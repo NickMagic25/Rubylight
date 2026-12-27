@@ -18,7 +18,7 @@ A physical Siri Remote (1st or 2nd generation) can move the PC’s mouse during 
 - Press the clickpad to click the left button. Hold it and slide to drag.
 - **Back** and **Play/Pause** work as before and stay on Apple TV.
 
-Nightjar adds no controller to the PC for this. Controller mouse mode pauses the remote pointer. With a Bluetooth keyboard connected, SDL can suppress remote keys. Use **Control+Option+Shift+Tab** to open the Control Center in that case. There is no right click or scrolling. The switch is not offered for the Apple TV Remote in an iPhone’s Control Center or for other TV remotes. It has not yet been tested on a physical Apple TV.
+Nightjar adds no controller to the PC for this. Controller mouse mode pauses the remote pointer. With a Bluetooth keyboard connected, you can also press **Control+Option+Shift+Tab** to open the Control Center. There is no right click or scrolling. The switch is not offered for the Apple TV Remote in an iPhone’s Control Center or for other TV remotes. It has not yet been tested on a physical Apple TV.
 
 Settings lists each section separately. Apple TV leaves out Work, touch controls, microphone and clipboard sharing, USB forwarding, file pickers, PIN setup and battery and mobile data options. When a link needs a browser, Nightjar shows the address so you can open it on another device.
 

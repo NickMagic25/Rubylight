@@ -37,6 +37,8 @@ struct ContactTracker {
     accepted: Option<(f32, f32)>,
     /// Previous sample, accepted or held.
     previous: (f32, f32),
+    /// The first sample may have arrived before the other axis updated.
+    landing: bool,
     /// The finger was already down at arm: that contact gives nothing until it lifts.
     ignored: bool,
 }
@@ -58,8 +60,15 @@ impl ContactTracker {
         }
         let Some((from_x, from_y)) = self.accepted else {
             self.accepted = Some((x, y));
+            self.landing = x == 0.0 || y == 0.0;
             return None;
         };
+        if std::mem::take(&mut self.landing)
+            && ((from_x == 0.0 && y == from_y) || (from_y == 0.0 && x == from_x))
+        {
+            self.accepted = Some((x, y));
+            return None;
+        }
         let snapped = (x == 0.0 && previous.0 != 0.0) || (y == 0.0 && previous.1 != 0.0);
         if snapped {
             return None;

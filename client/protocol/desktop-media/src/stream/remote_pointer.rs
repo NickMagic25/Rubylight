@@ -111,6 +111,8 @@ impl Streaming {
             self.close_remote_pointer();
         } else if self.remote_pointer_offered() {
             self.remote_pointer.on = true;
+            // Enabling the pointer requests capture once the last overlay closes.
+            self.overlay_capture.note_explicit_capture(true);
         }
     }
 

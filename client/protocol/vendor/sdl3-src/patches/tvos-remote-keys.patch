@@ -1,0 +1,33 @@
+Nightjar, 2026-12-27. SDL 3.4.20 (Sam Lantinga and contributors, zlib).
+Applied only to tvOS. A paired keyboard supplies its own keys through SDL,
+but Siri Remote presses have no UIKey and still need the local UIKit route.
+
+--- a/src/video/uikit/SDL_uikitview.m
++++ b/src/video/uikit/SDL_uikitview.m
+@@ -559,6 +559,6 @@
+ - (void)pressesBegan:(NSSet<UIPress *> *)presses withEvent:(UIPressesEvent *)event
+ {
+-    if (!SDL_HasKeyboard()) {
+-        for (UIPress *press in presses) {
++    for (UIPress *press in presses) {
++        if (!SDL_HasKeyboard() || press.key == nil) {
+             SDL_Scancode scancode = [self scancodeFromPress:press];
+             SDL_SendKeyboardKey(UIKit_GetEventTimestamp([event timestamp]), SDL_GLOBAL_KEYBOARD_ID, 0, scancode, true);
+@@ -572,6 +572,6 @@
+ - (void)pressesEnded:(NSSet<UIPress *> *)presses withEvent:(UIPressesEvent *)event
+ {
+-    if (!SDL_HasKeyboard()) {
+-        for (UIPress *press in presses) {
++    for (UIPress *press in presses) {
++        if (!SDL_HasKeyboard() || press.key == nil) {
+             SDL_Scancode scancode = [self scancodeFromPress:press];
+             SDL_SendKeyboardKey(UIKit_GetEventTimestamp([event timestamp]), SDL_GLOBAL_KEYBOARD_ID, 0, scancode, false);
+@@ -585,6 +585,6 @@
+ - (void)pressesCancelled:(NSSet<UIPress *> *)presses withEvent:(UIPressesEvent *)event
+ {
+-    if (!SDL_HasKeyboard()) {
+-        for (UIPress *press in presses) {
++    for (UIPress *press in presses) {
++        if (!SDL_HasKeyboard() || press.key == nil) {
+             SDL_Scancode scancode = [self scancodeFromPress:press];
+             SDL_SendKeyboardKey(UIKit_GetEventTimestamp([event timestamp]), SDL_GLOBAL_KEYBOARD_ID, 0, scancode, false);

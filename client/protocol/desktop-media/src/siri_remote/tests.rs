@@ -56,6 +56,17 @@ fn a_full_swipe_is_the_documented_counts() {
 }
 
 #[test]
+fn split_landing_anchors_both_axes_before_moving() {
+    for first in [(0.75, 0.0), (0.0, 0.5)] {
+        assert_eq!(
+            samples(&[(0.0, 0.0), first, (0.75, 0.5), (0.5, 0.75)]),
+            [travel(-0.25, -0.25)]
+        );
+    }
+    assert_eq!(samples(&[(0.0, 0.5), (0.0, 0.75)]), [travel(0.0, -0.25)]);
+}
+
+#[test]
 fn split_lift_in_either_order_never_moves() {
     assert_eq!(samples(&[(0.5, 0.5), (0.0, 0.5), (0.0, 0.0)]), []);
     assert_eq!(samples(&[(0.5, 0.5), (0.5, 0.0), (0.0, 0.0)]), []);
