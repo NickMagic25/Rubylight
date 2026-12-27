@@ -25,6 +25,8 @@ typedef void (*NJVTOutputCallback)(
     CMVideoFormatDescriptionRef formatDesc;
     NJVTOutputCallback callback;
     void *callbackCtx;
+    // NJVT_ACCELERATION_*, read once after the session is created.
+    int32_t acceleration;
 }
 @end
 
@@ -73,6 +75,38 @@ static void nj_vt_output_trampoline(
     }
 }
 
+// Mirrors `VtAcceleration::from_code` in `macos_vt.rs`.
+enum {
+    NJVT_ACCELERATION_UNKNOWN = 0,
+    NJVT_ACCELERATION_HARDWARE = 1,
+    NJVT_ACCELERATION_SOFTWARE = 2,
+};
+
+/// Whether VideoToolbox says `session` decodes in hardware. Unknown when the property cannot be
+/// read (iOS and tvOS before 17) or is not a boolean.
+static int32_t nj_vt_query_acceleration(VTDecompressionSessionRef session) {
+    int32_t acceleration = NJVT_ACCELERATION_UNKNOWN;
+    if (@available(iOS 17.0, tvOS 17.0, *)) {
+        CFTypeRef value = NULL;
+        OSStatus status = VTSessionCopyProperty(
+            session,
+            kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder,
+            kCFAllocatorDefault,
+            &value
+        );
+        if (status == noErr && value && CFGetTypeID(value) == CFBooleanGetTypeID()) {
+            acceleration = CFBooleanGetValue((CFBooleanRef)value)
+                ? NJVT_ACCELERATION_HARDWARE
+                : NJVT_ACCELERATION_SOFTWARE;
+        } else {
+            NSLog(@"VideoToolbox decoder acceleration unavailable (OSStatus %d, value type %@)",
+                (int)status, value ? @"unexpected" : @"missing");
+        }
+        if (value) CFRelease(value);
+    }
+    return acceleration;
+}
+
 static void *nj_vt_finish_session(
     CMVideoFormatDescriptionRef formatDesc,
     uint32_t pixel_format,
@@ -89,19 +123,15 @@ static void *nj_vt_finish_session(
     s->callback = cb;
     s->callbackCtx = cb_ctx;
 
-#if TARGET_OS_OSX
-    NSMutableDictionary *decoderSpec = [NSMutableDictionary dictionaryWithObject:@YES
-        forKey:(__bridge NSString *)kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder];
-    if (require_hw) {
-        decoderSpec[(__bridge NSString *)kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder] = @YES;
+    // The decoder specification keys exist on macOS and from iOS and tvOS 17. Before that the
+    // specification stays nil: the system chooses the decoder and `require_hw` cannot be asked.
+    NSDictionary *decoderSpec = nil;
+    if (@available(iOS 17.0, tvOS 17.0, *)) {
+        CFStringRef key = require_hw
+            ? kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder
+            : kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder;
+        decoderSpec = @{ (__bridge NSString *)key: @YES };
     }
-    CFDictionaryRef decoderSpecRef = (__bridge CFDictionaryRef)decoderSpec;
-#else
-    (void)require_hw;
-    // iOS VideoToolbox always prefers hardware acceleration; the macOS specification keys are
-    // unavailable in the iOS SDK.
-    CFDictionaryRef decoderSpecRef = NULL;
-#endif
 
     NSDictionary *destAttrs = @{
         (__bridge NSString *)kCVPixelBufferPixelFormatTypeKey: @(pixel_format),
@@ -116,12 +146,14 @@ static void *nj_vt_finish_session(
     OSStatus status = VTDecompressionSessionCreate(
         kCFAllocatorDefault,
         formatDesc,
-        decoderSpecRef,
+        (__bridge CFDictionaryRef)decoderSpec,
         (__bridge CFDictionaryRef)destAttrs,
         &record,
         &s->session
     );
     if (status != noErr || s->session == NULL) {
+        NSLog(@"VTDecompressionSessionCreate failed: OSStatus %d (hardware required: %d)",
+            (int)status, (int)(require_hw && decoderSpec != nil));
         // Release the ARC-owned session object instead of leaking it (and its
         // formatDesc) for the process lifetime: nil-ing the strong local releases
         // the [NJVTSession new] reference now, and its dealloc releases formatDesc
@@ -134,6 +166,7 @@ static void *nj_vt_finish_session(
     }
 
     VTSessionSetProperty(s->session, kVTDecompressionPropertyKey_RealTime, kCFBooleanTrue);
+    s->acceleration = nj_vt_query_acceleration(s->session);
     return (__bridge_retained void *)s;
 }
 
@@ -316,6 +349,13 @@ void *nj_vt_create_av1(
         }
         return nj_vt_finish_session(formatDesc, pixel_format, require_hw, cb, cb_ctx);
     }
+}
+
+int32_t nj_vt_acceleration(void *session) {
+    if (!session) {
+        return NJVT_ACCELERATION_UNKNOWN;
+    }
+    return ((__bridge NJVTSession *)session)->acceleration;
 }
 
 int32_t nj_vt_decode(void *session, const uint8_t *data, size_t len, uint64_t pts_us) {
