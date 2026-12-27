@@ -101,6 +101,10 @@ impl Streaming {
         if !self.absolute || !self.focused {
             return None;
         }
+        if cfg!(target_os = "tvos") {
+            let (x, y) = self.tv_pointer_seed(*map);
+            return map.local(x, y);
+        }
         // SAFETY: SDL's mouse state, on the main thread.
         let (x, y, over) = unsafe {
             let (mut x, mut y) = (0.0, 0.0);
@@ -108,6 +112,18 @@ impl Streaming {
             (x, y, SDL_GetMouseFocus() == window)
         };
         over.then(|| map.local(x, y)).flatten()
+    }
+
+    /// Start from the last real pointer position, then the PC's position if known.
+    pub(super) fn tv_pointer_seed(&self, map: PointerMap) -> (f32, f32) {
+        self.direct_motion.tracked_pointer().unwrap_or_else(|| {
+            let normalized = self
+                .mouse_auto
+                .as_ref()
+                .and_then(|auto| auto.policy.warp_target())
+                .unwrap_or((u16::MAX / 2, u16::MAX / 2));
+            map.window_point(normalized)
+        })
     }
 
     /// The positions the input filter sent during the present, before anything that comes after
@@ -167,7 +183,9 @@ impl Streaming {
         // A press the input filter sent during the present is held already, though its event
         // waits for this pass's events, after the states: a camera drag never ends in a jump.
         let held = mouse_mode::buttons_held(
-            !self.mouse_down.is_empty(),
+            !self.mouse_down.is_empty()
+                || self.remote_pointer.held()
+                || self.direct_motion.physical_left(),
             self.direct_motion.any_sent_button_down(),
         );
         let Some(auto) = self.mouse_auto.as_mut() else {
@@ -200,9 +218,19 @@ impl Streaming {
         if redraw {
             self.needs_redraw = true;
         }
+        // If tvOS has yet to see a real pointer, seat it at the first visible PC position.
+        // The policy can defer following that first state while it leaves fallback mode.
+        let initial = if cfg!(target_os = "tvos")
+            && over_picture
+            && self.direct_motion.tracked_pointer().is_none()
+        {
+            auto.policy.warp_target()
+        } else {
+            None
+        };
         // Followed only with the pointer over the picture, in a focused window.
         let moved = moved.filter(|_| over_picture);
-        self.apply_mouse_decision(window, moved.map(|moved| moved.to));
+        self.apply_mouse_decision(window, moved.map(|moved| moved.to).or(initial));
         if let Some(moved) = moved.filter(|moved| moved.send && self.absolute) {
             self.send_absolute_position(position_at(map.picture, moved.to));
         }
@@ -319,21 +347,27 @@ impl Streaming {
             *self.direct_motion.stick() = None;
             return;
         }
-        // SAFETY: a live window; SDL's mouse state, on the main thread.
-        let (renderer, x, y, over) = unsafe {
-            let (mut x, mut y) = (0.0, 0.0);
-            SDL_GetMouseState(&mut x, &mut y);
-            let over = SDL_GetMouseFocus() == window;
-            (SDL_GetRenderer(window), x, y, over)
+        // SAFETY: a live window, on the main thread.
+        let renderer = unsafe { SDL_GetRenderer(window) };
+        let pointer = if cfg!(target_os = "tvos") {
+            None
+        } else {
+            // SAFETY: SDL's mouse state, on the main thread.
+            unsafe {
+                let (mut x, mut y) = (0.0, 0.0);
+                SDL_GetMouseState(&mut x, &mut y);
+                (SDL_GetMouseFocus() == window).then_some((x, y))
+            }
         };
-        let map = (over && !renderer.is_null()).then(|| self.pointer_map(window, renderer));
+        let map = (!renderer.is_null() && (cfg!(target_os = "tvos") || pointer.is_some()))
+            .then(|| self.pointer_map(window, renderer));
         let Some(map) = map.filter(|map| map.picture.0 > 0 && map.picture.1 > 0) else {
             *self.direct_motion.stick() = None;
             return;
         };
         let auto = self.mouse_auto.as_ref().filter(|_| self.cursor.automatic);
         let at = Seat {
-            pointer: (x, y),
+            pointer: pointer.unwrap_or_else(|| self.tv_pointer_seed(map)),
             warping: self.direct_motion.pending_warps().expected(Instant::now()),
             host: auto.and_then(|auto| auto.policy.warp_target()),
             clip: auto.and_then(|auto| auto.policy.confinement(recovery::now_ms())),
@@ -348,14 +382,9 @@ impl Streaming {
             return;
         }
         // The mouse moved too and its event is still to come: it decides where the pointer is.
-        // SAFETY: SDL's event queue and a live window, on the main thread.
-        let (mouse_moves, renderer) = unsafe {
-            (
-                SDL_HasEvent(SDL_EVENT_MOUSE_MOTION.0),
-                SDL_GetRenderer(window),
-            )
-        };
-        if mouse_moves || renderer.is_null() {
+        // SAFETY: a live window, on the main thread.
+        let renderer = unsafe { SDL_GetRenderer(window) };
+        if renderer.is_null() || direct_motion::mouse_motion_queued() {
             return;
         }
         let moved = self
@@ -400,7 +429,12 @@ impl Streaming {
                 unsafe { SDL_WarpMouseInWindow(window, x, y) };
                 leave()
             }),
-            None => leave(),
+            None => {
+                if cfg!(target_os = "tvos") {
+                    self.direct_motion.forget_tracked_pointer();
+                }
+                leave()
+            }
         };
         if !left {
             eprintln!(
@@ -573,7 +607,9 @@ impl Streaming {
             return;
         }
         let held = mouse_mode::buttons_held(
-            !self.mouse_down.is_empty(),
+            !self.mouse_down.is_empty()
+                || self.remote_pointer.held()
+                || self.direct_motion.physical_left(),
             self.direct_motion.any_sent_button_down(),
         );
         let Some(auto) = self.mouse_auto.as_mut() else {
@@ -663,6 +699,12 @@ impl Streaming {
         if renderer.is_null() {
             return;
         }
+        if cfg!(target_os = "tvos") {
+            if let Some((x, y)) = self.direct_motion.tracked_pointer() {
+                self.absolute_position(x, y, window, renderer);
+            }
+            return;
+        }
         // SAFETY: SDL's mouse state, on the main thread.
         let (x, y, over) = unsafe {
             let (mut x, mut y) = (0.0, 0.0);
@@ -727,6 +769,21 @@ impl Streaming {
 /// switch to relative mode. Focus-loss, minimize, hide and close events become [`Queued::Barrier`]
 /// so motion generated after focus left the stream never leaks to the host.
 pub(super) fn classify_queued_event(event: &SDL_Event, touch: bool) -> (Queued, bool) {
+    classify_pointer_event(event, touch, cfg!(target_os = "tvos"))
+}
+
+pub(super) fn classify_pointer_event(
+    event: &SDL_Event,
+    touch: bool,
+    apple_tv: bool,
+) -> (Queued, bool) {
+    if super::input::remote_touch_mouse_event(apple_tv, event) {
+        // Still count motion so SDL_GETEVENT removes the same prefix that we scanned.
+        return (
+            Queued::Other,
+            unsafe { SDL_EventType(event.r#type) } == SDL_EVENT_MOUSE_MOTION,
+        );
+    }
     // SAFETY: union members read by event type.
     unsafe {
         match SDL_EventType(event.r#type) {

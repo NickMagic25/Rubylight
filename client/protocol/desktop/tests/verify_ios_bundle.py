@@ -71,6 +71,8 @@ def check_info_plist(info, *, platform):
         profiles = {controller.get("ProfileName") for controller in info["GCSupportedGameControllers"]}
         if not {"MicroGamepad", "ExtendedGamepad"} <= profiles:
             raise ValueError("Both the Siri Remote and extended gamepads must be supported")
+        if info.get("GCSupportsMultipleMicroGamepads") is not True:
+            raise ValueError("The Siri Remote must be separate from the Apple TV Remote app")
     elif info["NSSupportsLiveActivities"] is not True:
         raise ValueError("NSSupportsLiveActivities must be true")
     elif not info["CADisableMinimumFrameDurationOnPhone"]:

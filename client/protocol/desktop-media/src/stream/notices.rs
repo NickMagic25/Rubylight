@@ -458,6 +458,8 @@ impl Streaming {
             && (self.pads_focused() || self.settings.background_controllers)
             && pads.mouse_active()
         {
+            // Release a remote drag before the gamepad can take over the left button.
+            self.close_remote_pointer();
             pads.set_mouse_lines(self.mouse_lines());
             let points = self.stick_may_point();
             let mut active = false;
