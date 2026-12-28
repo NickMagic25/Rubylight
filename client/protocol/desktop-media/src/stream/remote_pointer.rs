@@ -176,6 +176,9 @@ impl Streaming {
             self.close_remote_pointer();
         } else if self.remote_pointer_offered() {
             self.remote_pointer.on = true;
+            // A field focused before Control Center opened must not bring the
+            // full-screen tvOS keyboard back when the menu closes.
+            self.text_field.put_away();
             // Enabling the pointer requests capture once the last overlay closes.
             self.overlay_capture.note_explicit_capture(true);
         }

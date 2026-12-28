@@ -689,7 +689,8 @@ impl Streaming {
             #[cfg(not(target_os = "ios"))]
             ControlEvent::TextInput(notice) => {
                 let playing = self.session.input(|q| q.playing(Instant::now()));
-                self.text_field.notice(&notice, playing);
+                let remote_pointer = self.remote_pointer_on();
+                self.text_field.notice_from_host(&notice, playing, remote_pointer);
             }
             ControlEvent::ClipboardSync(frame) => {
                 if let Some(step) = self
