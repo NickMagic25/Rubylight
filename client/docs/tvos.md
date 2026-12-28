@@ -44,6 +44,8 @@ The `aarch64-apple-tvos` target has no prebuilt standard library. The packager u
 
 ## Top Shelf prototype
 
+![Continue, Games and PCs on the Apple TV Home Screen](assets/shots/tvos-top-shelf.jpg)
+
 Releases show one static Nightjar picture on the Top Shelf. A build with `--top-shelf` adds an extension with three cards for the time Nightjar is in the top row of the Home Screen:
 
 - **Continue** opens the page of the most recent visible, installed game of a paired PC, or the start page if there is none.
