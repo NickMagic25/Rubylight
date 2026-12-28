@@ -3634,3 +3634,4 @@
 ["AMD low-latency decode", "AMD 低延遲解碼"]
 ["Shortens AMD video decoding slightly, but uses more GPU power and drains battery faster. Automatic keeps it off on devices with a battery and on for desktops; applies on next launch.", "略微縮短 AMD 視訊解碼時間，但會增加 GPU 耗電並加快電池消耗。自動模式在有電池的裝置上保持關閉、在桌上型電腦上開啟；下次啟動時套用。"]
 ["The game you played last shows at the top of the Home Screen while Nightjar is selected in the top row. Selecting it opens its page. Its name and cover stay on this device.", "在頂列選取 Nightjar 時，你上次玩的遊戲會顯示在主畫面頂端。選取它即可開啟遊戲頁面。遊戲名稱和封面只留在此裝置上。"]
+["The games you played last show at the top of the Home Screen while Nightjar is selected in the top row. Selecting one opens its page. Their names and covers stay on this device.", "在頂列選取 Nightjar 時，你最近玩的遊戲會顯示在主畫面頂端。選取其中一個即可開啟它的頁面。遊戲名稱和封面只留在此裝置上。"]

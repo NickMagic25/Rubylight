@@ -3634,3 +3634,4 @@
 ["AMD low-latency decode", "AMD 低遅延デコード"]
 ["Shortens AMD video decoding slightly, but uses more GPU power and drains battery faster. Automatic keeps it off on devices with a battery and on for desktops; applies on next launch.", "AMD の動画デコードをわずかに短縮しますが、GPU の消費電力が増えバッテリーの減りが早くなります。自動ではバッテリー搭載機器でオフ、デスクトップでオンになり、次回起動時に適用されます。"]
 ["The game you played last shows at the top of the Home Screen while Nightjar is selected in the top row. Selecting it opens its page. Its name and cover stay on this device.", "最上段で Nightjar を選択している間、最後にプレイしたゲームがホーム画面の上部に表示されます。選択するとゲームのページが開きます。ゲーム名とカバーがこのデバイスから出ることはありません。"]
+["The games you played last show at the top of the Home Screen while Nightjar is selected in the top row. Selecting one opens its page. Their names and covers stay on this device.", "最上段で Nightjar を選択している間、最近プレイしたゲームがホーム画面の上部に表示されます。選択するとそのゲームのページが開きます。ゲーム名とカバーがこのデバイスから出ることはありません。"]
