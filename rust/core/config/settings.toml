@@ -23,7 +23,7 @@ hardware_metrics = [
   "gpu_vram_usage_percent",
 ]
 settings_30_order = ["pen_barrel_roll", "touch_mode", "touch_sensitivity", "touch_gestures", "client_cursor", "webhooks", "dd_rotation_option", "dd_manual_rotation", "background_mode", "nucleus_path", "nucleus_coop_players"]
-override_order = ["controller", "gamepad", "sdl_gamepad_compatibility", "ds4_back_as_touchpad_click", "back_button_timeout", "guide_button_chord", "motion_as_ds4", "touchpad_as_ds4", "back_grip_r4", "back_grip_l4", "back_grip_r5", "back_grip_l5", "steam_deck_controller", "keyboard", "keyboard_mode", "key_repeat_delay", "key_repeat_frequency", "always_send_scancodes", "key_rightalt_to_key_win", "guide_button_hotkey", "mouse", "high_resolution_scrolling", "native_pen_touch", "mouse_mode", "native_touchpad", "keybindings", "couch_menu", "couch_menu_open_with", "couch_menu_controller_chord", "couch_menu_hold_ms", "couch_menu_corner_hold_ms", "couch_menu_keyboard_chord", "couch_menu_text_scale", "audio_haptics", "audio_haptics_strength", "audio_sink", "audio_capture_mode", "audio_sink_capture_only", "audio_night_mode", "audio_headphone_surround", "virtual_sink", "stream_audio", "play_audio_on_pc", "stream_mic", "adapter_name", "adapter_pnp_id", "dd_configuration_option", "dd_resolution_option", "dd_manual_resolution", "dd_refresh_rate_option", "dd_manual_refresh_rate", "dd_hdr_option", "dd_config_revert_delay", "dd_disconnect_behavior", "dd_hold_layout_while_paused", "dd_paused_virtual_display_timeout_secs", "dd_activate_virtual_display", "dd_virtual_display_scale", "virtual_display_d3d12", "max_bitrate", "phase_lock", "minimum_fps_target", "stream_preset", "fec_percentage", "packet_pacing", "bitrate_adaptation", "pyrowave_critical_fec_percentage", "hevc_mode", "av1_mode", "capture", "capture_window", "capture_window_exe", "capture_window_title", "capture_window_closed", "capture_window_frame", "encoder", "frame_limiter_enable", "frame_limiter_fps_limit", "virtual_display_refresh", "rtss_frame_limit_type", "amd_usage", "amd_rc", "amd_peak_bitrate_ratio", "amd_vbv_buffer_frames", "amd_max_frame_size", "amd_qvbr_quality_level", "amd_enforce_hrd", "amd_quality", "amd_preanalysis", "amd_vbaq", "amd_coder", "amd_ltr_frames", "amd_smart_access_video", "amd_split_frame", "amd_high_motion_quality_boost", "amd_av1_screen_content", "amd_av1_latency_mode", "amd_realtime_gpu_priority", "nvenc_preset", "nvenc_twopass", "nvenc_rate_control", "nvenc_target_quality", "nvenc_peak_bitrate_ratio", "nvenc_spatial_aq", "nvenc_temporal_aq", "nvenc_vbv_increase", "nvenc_split_encode", "nvenc_weighted_prediction", "nvenc_min_qp_h264", "nvenc_min_qp_hevc", "nvenc_min_qp_av1", "nvenc_h264_cavlc", "nvenc_insert_filler_data", "nvenc_high_refresh", "nvenc_realtime_hags", "encoder_focus", "hdr_peak_brightness", "rtx_hdr", "rtx_hdr_sdr_brightness", "rtx_hdr_contrast", "rtx_hdr_saturation", "rtx_hdr_middle_gray", "rtx_video", "rtx_video_intensity", "rtx_video_scale", "hdr_dynamic_metadata", "hdr_sdr_tone_map", "hdr_picture", "keyboard_follows_focus", "text_input_surrounding_text", "keyboard_layout", "touch_mode", "touch_sensitivity", "touch_gestures", "client_cursor", "dd_rotation_option", "dd_manual_rotation", "privacy_curtain_mode", "privacy_curtain_image", "gamescope", "gamescope_steam_profile", "steam_big_picture", "steam_account"]
+override_order = ["controller", "gamepad", "steam_stick_touch_threshold", "sdl_gamepad_compatibility", "ds4_back_as_touchpad_click", "back_button_timeout", "guide_button_chord", "motion_as_ds4", "touchpad_as_ds4", "back_grip_r4", "back_grip_l4", "back_grip_r5", "back_grip_l5", "steam_deck_controller", "keyboard", "keyboard_mode", "key_repeat_delay", "key_repeat_frequency", "always_send_scancodes", "key_rightalt_to_key_win", "guide_button_hotkey", "mouse", "high_resolution_scrolling", "native_pen_touch", "mouse_mode", "native_touchpad", "keybindings", "couch_menu", "couch_menu_open_with", "couch_menu_controller_chord", "couch_menu_hold_ms", "couch_menu_corner_hold_ms", "couch_menu_keyboard_chord", "couch_menu_text_scale", "audio_haptics", "audio_haptics_strength", "audio_sink", "audio_capture_mode", "audio_sink_capture_only", "audio_night_mode", "audio_headphone_surround", "virtual_sink", "stream_audio", "play_audio_on_pc", "stream_mic", "adapter_name", "adapter_pnp_id", "dd_configuration_option", "dd_resolution_option", "dd_manual_resolution", "dd_refresh_rate_option", "dd_manual_refresh_rate", "dd_hdr_option", "dd_config_revert_delay", "dd_disconnect_behavior", "dd_hold_layout_while_paused", "dd_paused_virtual_display_timeout_secs", "dd_activate_virtual_display", "dd_virtual_display_scale", "virtual_display_d3d12", "max_bitrate", "phase_lock", "minimum_fps_target", "stream_preset", "fec_percentage", "packet_pacing", "bitrate_adaptation", "pyrowave_critical_fec_percentage", "hevc_mode", "av1_mode", "capture", "capture_window", "capture_window_exe", "capture_window_title", "capture_window_closed", "capture_window_frame", "encoder", "frame_limiter_enable", "frame_limiter_fps_limit", "virtual_display_refresh", "rtss_frame_limit_type", "amd_usage", "amd_rc", "amd_peak_bitrate_ratio", "amd_vbv_buffer_frames", "amd_max_frame_size", "amd_qvbr_quality_level", "amd_enforce_hrd", "amd_quality", "amd_preanalysis", "amd_vbaq", "amd_coder", "amd_ltr_frames", "amd_smart_access_video", "amd_split_frame", "amd_high_motion_quality_boost", "amd_av1_screen_content", "amd_av1_latency_mode", "amd_realtime_gpu_priority", "nvenc_preset", "nvenc_twopass", "nvenc_rate_control", "nvenc_target_quality", "nvenc_peak_bitrate_ratio", "nvenc_spatial_aq", "nvenc_temporal_aq", "nvenc_vbv_increase", "nvenc_split_encode", "nvenc_weighted_prediction", "nvenc_min_qp_h264", "nvenc_min_qp_hevc", "nvenc_min_qp_av1", "nvenc_h264_cavlc", "nvenc_insert_filler_data", "nvenc_high_refresh", "nvenc_realtime_hags", "encoder_focus", "hdr_peak_brightness", "rtx_hdr", "rtx_hdr_sdr_brightness", "rtx_hdr_contrast", "rtx_hdr_saturation", "rtx_hdr_middle_gray", "rtx_video", "rtx_video_intensity", "rtx_video_scale", "hdr_dynamic_metadata", "hdr_sdr_tone_map", "hdr_picture", "keyboard_follows_focus", "text_input_surrounding_text", "keyboard_layout", "touch_mode", "touch_sensitivity", "touch_gestures", "client_cursor", "dd_rotation_option", "dd_manual_rotation", "privacy_curtain_mode", "privacy_curtain_image", "gamescope", "gamescope_steam_profile", "steam_big_picture", "steam_account", "library_limit_total"]
 restart_order = ["port", "address_family", "bind_address", "enable_discovery", "sunshine_name", "upnp", "origin_web_ui_allowed", "internet_play", "internet_play_stun_servers", "webrtc_server", "webrtc_port", "webrtc_media_port", "enable_dsu_server", "dsu_server_port", "dsu_server_lan", "system_tray", "hide_tray_controls", "log_path", "hevc_mode", "av1_mode", "encoder", "adapter_name", "adapter_pnp_id", "output_name", "nvenc_latency_over_power", "file_state", "credentials_file", "file_apps", "cert", "pkey"]
 
 [web]
@@ -32,26 +32,34 @@ debug_group = "Debug switches"
 update_keys = ["updates"]
 always_on = []
 diagnostics = []
-# Keep automatic choices out of the topic tabs. Search, direct links and saved
-# custom values still use the same schema and preserve their wire format.
+# Fold choices managed by the host, device or stream preset in their own group.
+# Search, direct links and explicit overrides keep the same controls and keys.
 automatic_keys = [
   "minimum_fps_target",
+  "fec_percentage",
   "packet_pacing",
   "pyrowave_critical_fec_percentage",
   "virtual_sink",
+  "auto_capture_sink",
+  "keyboard_layout",
   "keyboard_mode",
   "mouse_mode",
+  "steam_stick_touch_threshold",
   "sdl_gamepad_compatibility",
   "motion_as_ds4",
   "touchpad_as_ds4",
+  "couch_menu_text_scale",
   "dd_virtual_display_scale",
   "dd_activate_virtual_display",
+  "virtual_display_d3d12",
+  "dd_config_revert_delay",
   "fallback_mode",
   "frame_limiter_fps_limit",
   "rtss_frame_limit_type",
   "amd_peak_bitrate_ratio",
   "amd_vbv_buffer_frames",
   "amd_max_frame_size",
+  "amd_preanalysis",
   "amd_vbaq",
   "amd_coder",
   "amd_high_motion_quality_boost",
@@ -60,6 +68,10 @@ automatic_keys = [
   "amd_av1_latency_mode",
   "amd_av1_screen_content",
   "amd_av1_tiles",
+  "nvenc_twopass",
+  "nvenc_spatial_aq",
+  "nvenc_temporal_aq",
+  "nvenc_vbv_increase",
   "nvenc_split_encode",
 ]
 games_page_keys = ["steam_enabled", "steam_include_tools", "steam_include_shortcuts", "steam_exclude_games", "library_epic_enabled", "epic_exclude_games", "library_battlenet_enabled", "battlenet_exclude_games", "library_microsoft_enabled", "microsoft_exclude_games", "library_ea_enabled", "ea_exclude_games", "library_ubisoft_enabled", "ubisoft_exclude_games", "library_gog_enabled", "gog_exclude_games"]
@@ -100,6 +112,7 @@ folded_groups = [
   "Steam Deck and back grips",
   "USB devices",
   "Library sync",
+  "Game list limits",
   "Steam options",
   "Epic Games options",
   "Battle.net options",
@@ -246,6 +259,7 @@ rotations = [
 [web.shared_aliases]
 coderWords = { spellings = { ac = "cabac", vlc = "cavlc" } }
 switchWords = { match = "case", spellings = { 0 = "disabled", 1 = "enabled", true = "enabled", yes = "enabled", enable = "enabled", on = "enabled", false = "disabled", no = "disabled", disable = "disabled", off = "disabled" } }
+swapChainWords = { match = "case", spellings = { 0 = "disabled", 1 = "enabled", true = "enabled", yes = "enabled", direct = "enable", on = "enabled", false = "disabled", no = "disabled", disable = "disabled", off = "disabled" } }
 
 [docs]
 # Settings documented in the hand-written "Settings outside the console" section of
@@ -264,6 +278,7 @@ outside_console = [
   "wgc_helper_zero_copy",
   "wgc_user_helper",
   "idd_push_zero_copy",
+  "frame_warp_separate_analysis",
   "frame_pacing_predictive",
   "video_send_thread",
 ]
@@ -362,6 +377,7 @@ keys = [
   "encoder",
   "adapter_name",
   "encoder_focus",
+  "quicksync_d3d12_conversion",
   "adapter_pnp_id",
   "capture_gpu_priority",
   "capture_window",
@@ -410,6 +426,7 @@ keys = [
   "nvenc_min_qp_hevc",
   "nvenc_min_qp_av1",
   "nvenc_realtime_hags",
+  "nvenc_cuda_444_compute",
 ]
 
 [[docs.sections]]
@@ -448,6 +465,7 @@ keys = [
   "touch_gestures",
   "client_cursor",
   "gamepad",
+  "steam_stick_touch_threshold",
   "sdl_gamepad_compatibility",
   "enable_dsu_server",
   "forward_rumble",
@@ -502,6 +520,17 @@ keys = [
   "library_sync_all_installed",
   "library_recent_games",
   "library_recent_max_age_days",
+  "library_limit_total",
+  "library_limit_steam",
+  "library_limit_epic",
+  "library_limit_battlenet",
+  "library_limit_ea",
+  "library_limit_ubisoft",
+  "library_limit_gog",
+  "library_limit_microsoft",
+  "library_limit_local",
+  "library_limit_rom",
+  "library_limit_playnite",
   "playnite_enabled",
   "playnite_sync_categories",
   "playnite_exclude_games",
@@ -1314,7 +1343,7 @@ default = 0
 category = "network"
 group = "Streams"
 label = "Local network encryption"
-description = "Encrypts stream traffic on your local network (including Tailscale). Off avoids extra CPU work on slower clients; Required blocks unencrypted clients."
+description = "Encrypts stream traffic on your local network (including a system Tailscale VPN). Off avoids extra CPU work on slower clients; Required blocks unencrypted clients."
 details = "Required rejects clients that cannot encrypt video and audio. Off disables stream encryption on local connections."
 validate = { kind = "int_range", min = 0, max = 2, error = "lan_encryption_mode must be between 0 and 2" }
 control = { kind = "select", options_ref = "encryption" }
@@ -2017,6 +2046,23 @@ control = { kind = "select", options = [{ value = "auto", label = "Automatic" },
 aliases = { spellings = { x360 = "vhf_xbox_one", ds4 = "vhf_ds4", ds5 = "vhf_ds5", vhf = "auto" } }
 visible_when = { ref = "controllerOn" }
 doc_summary = "Virtual controller model shown to games. Automatic matches each device's controller; USB/IP and ViGEmBus types require their respective drivers."
+
+[[setting]]
+key = "steam_stick_touch_threshold"
+part = "basics_io"
+type = "int"
+default = 10
+override_allowed = true
+category = "input"
+group = "Controllers"
+label = "Stick touch from movement"
+description = "For sticks without touch sensors, the virtual Steam Controller counts a stick as touched once you push it this far. Set to 0 to turn it off."
+inactive_hint = "Enable Controller input to use this setting. Paired devices also need Controllers permission."
+control = { kind = "number", min = 0, max = 30, step = 1, unit = "%" }
+visible_when = { ref = "controllerOn" }
+validate = { kind = "int_range", min = 0, max = 30, error = "steam_stick_touch_threshold must be between 0 and 30" }
+rust_accessor = { kind = "ranged_int", method = "steam_stick_touch_threshold", ret = "u8", min = 0, max = 30, doc = "Stick movement that counts as touch on a virtual Steam Controller, in percent. Zero disables it." }
+doc_summary = "Stick movement that counts as touch on a virtual Steam Controller. 0 disables simulated touch. Real touch still works."
 
 [[setting]]
 key = "sdl_gamepad_compatibility"
@@ -2781,6 +2827,7 @@ search = ["packet loss", "glitches", "artifacts", "lost packets"]
 part = "video_stream"
 type = "int"
 default = 20
+default_text = "Automatic"
 override_allowed = true
 category = "video"
 group = "Bitrate and network"
@@ -2995,6 +3042,22 @@ control = { kind = "select", options = [{ value = "off", label = "Off" }, { valu
 aliases = { match = "case", spellings = { center = "centre" } }
 visible_when = { any = [{ ref = "amf" }, { ref = "nvenc" }] }
 doc_summary = "Allocate extra bitrate to static regions such as text and HUDs. See [Encoder focus](#encoder-focus)."
+
+[[setting]]
+key = "quicksync_d3d12_conversion"
+part = "video_encoders"
+type = "bool"
+default = false
+advanced = true
+category = "encoders"
+group = "Encoder"
+label = "Prepare Intel pictures beside the game"
+description = "Lets an Intel graphics card convert pictures for Quick Sync apart from the game's own graphics work. Leave it off unless the stream stutters while a game fills an Intel card."
+details = "Costs one more copy of each picture. Turn it off again if colors look wrong or the picture stutters more. Applies when the next stream starts. The first pictures are converted in the usual way until this is ready. If the graphics card or its driver cannot do it, or fails later, the same stream goes on in the usual way and shows the reason. Pictures that go through main memory are always converted in the usual way."
+inactive_hint = "Applies when Intel Quick Sync encodes, as Automatic does on PCs with Intel graphics only."
+control = { kind = "toggle" }
+visible_when = { ref = "qsv" }
+doc_summary = "Converts pictures for Quick Sync apart from the game's graphics work. See [Conversion beside the game](quick-sync.md#conversion-beside-the-game)."
 
 [[setting]]
 key = "amd_usage"
@@ -3629,6 +3692,22 @@ control = { kind = "toggle" }
 visible_when = { ref = "nvenc" }
 
 [[setting]]
+key = "nvenc_cuda_444_compute"
+part = "video_encoders"
+type = "bool"
+default = false
+advanced = true
+category = "encoders"
+group = "NVIDIA NVENC"
+label = "Prepare NVIDIA 10-bit 4:4:4 beside the game"
+description = "Lets an NVIDIA card convert 10-bit 4:4:4 pictures apart from the game's own graphics work. Leave it off unless such a stream stutters while a game fills the card."
+details = "Only HEVC streams with native 4:4:4 color in HDR or 10-bit use it. The encoder waits for each picture to be ready, which can add delay. Turn it off again if colors look wrong or the picture stutters more. Applies when the next stream starts. If the graphics card or its driver cannot do it, or fails later, the same stream goes on in the usual way and shows the reason."
+inactive_hint = "Applies when encoding with NVIDIA NVENC."
+control = { kind = "toggle" }
+visible_when = { ref = "nvenc" }
+doc_summary = "Converts native 10-bit 4:4:4 pictures apart from the game's graphics work. See [10-bit 4:4:4 beside the game](nvenc.md#10-bit-444-beside-the-game)."
+
+[[setting]]
 key = "output_name"
 search = ["second monitor", "wrong monitor", "which screen", "multi monitor"]
 part = "display_screen"
@@ -3710,7 +3789,7 @@ visible_when = { all = [{ ref = "virtualDisplayOs" }, { any = [{ read_in = "virt
 
 [[setting]]
 key = "virtual_display_d3d12"
-search = ["stutter", "gpu load", "compute queue"]
+search = ["stutter", "gpu load", "compute queue", "direct conversion", "nv12", "p010"]
 part = "display_screen"
 type = "enum"
 default = "auto"
@@ -3719,14 +3798,15 @@ advanced = true
 category = "encoders"
 group = "Capture"
 label = "D3D12 for virtual displays"
-description = "Keeps a stream smoother while a game uses the whole graphics card. Leave it on Automatic unless streams with a virtual display stutter or stay black."
-details = "Automatic turns it on for every graphics card. Off always uses D3D11: try it if 4K HDR feels slower. Needs Windows 11 24H2 or later, and a change applies when the next virtual display is created. If a display fails with it, or the card copies its picture too slowly, Rubylight goes back to D3D11 until it restarts."
-control = { kind = "select", options = [{ value = "auto", label = "Automatic" }, { value = "enabled", label = "On" }, { value = "disabled", label = "Off" }] }
-aliases_ref = "switchWords"
+description = "Keeps a stream smoother while a game uses the whole graphics card. If streams with a virtual display stutter or stay black, try D3D12, copy only first, then D3D11."
+details = "Automatic uses D3D12 and copies the picture on every graphics card. With direct conversion, the display driver prepares the picture for the encoder itself, which is meant to save AMD Radeon cards work at high resolutions. It is untested on NVIDIA cards and not available on Intel cards. It needs a single viewer; otherwise the stream uses the copy, and Stream details says why. D3D12 needs Windows 11 24H2 or later. A change applies when the next virtual display is created. If D3D12 has trouble on this PC, Rubylight uses D3D11 until it restarts."
+# "enable" is direct conversion and "enabled" the copy: core/config/src/config/swap_chain.rs says why.
+control = { kind = "select", options = [{ value = "auto", label = "Automatic" }, { value = "enable", label = "D3D12, direct conversion" }, { value = "enabled", label = "D3D12, copy only" }, { value = "disabled", label = "D3D11" }] }
+aliases_ref = "swapChainWords"
 visible_when = { ref = "virtualDisplayOs" }
 host_gated = "virtual_display_os"
-caution_when = { when = { read_eq = "virtual_display_d3d12", default = "auto", value = "enabled" }, message = "If 4K HDR feels slower, try Off." }
-validate = { kind = "tristate" }
+caution_when = { when = { read_eq = "virtual_display_d3d12", default = "auto", value = "enabled" }, message = "If 4K HDR feels slower, try D3D11." }
+validate = { kind = "swap_chain" }
 
 [[setting]]
 key = "dd_configuration_option"
@@ -3833,6 +3913,7 @@ key = "dd_config_revert_delay"
 part = "display_screen"
 type = "int"
 default = 3000
+default_text = "Automatic"
 override_allowed = true
 category = "display"
 group = "After a stream"
@@ -4452,6 +4533,140 @@ inactive_hint = "Turn off Sync all installed games to use this setting."
 validate = { kind = "int_range", min = 0, max = 3650, error = "library_recent_max_age_days must be between 0 and 3650" }
 control = { kind = "number", min = 0, max = 3650, step = 1, unit = "days" }
 visible_when = { ref = "recent" }
+
+[[setting]]
+key = "library_limit_total"
+part = "library"
+type = "int"
+default = 0
+override_allowed = true
+category = "library"
+group = "Game list limits"
+label = "Total synced games shown"
+description = "Show the first synced games in host order without removing anything from the library. Set to 0 for no total limit."
+details = "Manual apps and the running game stay available. A client’s local stars cannot override these limits."
+control = { kind = "number", min = 0, max = 10000, step = 1 }
+validate = { kind = "int_range", min = 0, max = 10000, error = "library_limit_total must be between 0 and 10000" }
+
+[[setting]]
+key = "library_limit_steam"
+part = "library"
+type = "int"
+default = 0
+category = "library"
+group = "Game list limits"
+label = "Steam limit"
+description = "Limit games from Steam in the client list. Set to 0 for no source limit."
+control = { kind = "number", min = 0, max = 10000, step = 1 }
+validate = { kind = "int_range", min = 0, max = 10000, error = "library_limit_steam must be between 0 and 10000" }
+
+[[setting]]
+key = "library_limit_epic"
+part = "library"
+type = "int"
+default = 0
+category = "library"
+group = "Game list limits"
+label = "Epic Games limit"
+description = "Limit games from Epic Games in the client list. Set to 0 for no source limit."
+control = { kind = "number", min = 0, max = 10000, step = 1 }
+validate = { kind = "int_range", min = 0, max = 10000, error = "library_limit_epic must be between 0 and 10000" }
+
+[[setting]]
+key = "library_limit_battlenet"
+part = "library"
+type = "int"
+default = 0
+category = "library"
+group = "Game list limits"
+label = "Battle.net limit"
+description = "Limit games from Battle.net in the client list. Set to 0 for no source limit."
+control = { kind = "number", min = 0, max = 10000, step = 1 }
+validate = { kind = "int_range", min = 0, max = 10000, error = "library_limit_battlenet must be between 0 and 10000" }
+
+[[setting]]
+key = "library_limit_ea"
+part = "library"
+type = "int"
+default = 0
+category = "library"
+group = "Game list limits"
+label = "EA app limit"
+description = "Limit games from EA app in the client list. Set to 0 for no source limit."
+control = { kind = "number", min = 0, max = 10000, step = 1 }
+validate = { kind = "int_range", min = 0, max = 10000, error = "library_limit_ea must be between 0 and 10000" }
+
+[[setting]]
+key = "library_limit_ubisoft"
+part = "library"
+type = "int"
+default = 0
+category = "library"
+group = "Game list limits"
+label = "Ubisoft Connect limit"
+description = "Limit games from Ubisoft Connect in the client list. Set to 0 for no source limit."
+control = { kind = "number", min = 0, max = 10000, step = 1 }
+validate = { kind = "int_range", min = 0, max = 10000, error = "library_limit_ubisoft must be between 0 and 10000" }
+
+[[setting]]
+key = "library_limit_gog"
+part = "library"
+type = "int"
+default = 0
+category = "library"
+group = "Game list limits"
+label = "GOG limit"
+description = "Limit games from GOG in the client list. Set to 0 for no source limit."
+control = { kind = "number", min = 0, max = 10000, step = 1 }
+validate = { kind = "int_range", min = 0, max = 10000, error = "library_limit_gog must be between 0 and 10000" }
+
+[[setting]]
+key = "library_limit_microsoft"
+part = "library"
+type = "int"
+default = 0
+category = "library"
+group = "Game list limits"
+label = "Microsoft Store and Xbox limit"
+description = "Limit games from Microsoft Store and Xbox in the client list. Set to 0 for no source limit."
+control = { kind = "number", min = 0, max = 10000, step = 1 }
+validate = { kind = "int_range", min = 0, max = 10000, error = "library_limit_microsoft must be between 0 and 10000" }
+
+[[setting]]
+key = "library_limit_local"
+part = "library"
+type = "int"
+default = 0
+category = "library"
+group = "Game list limits"
+label = "Game folders limit"
+description = "Limit games from Game folders in the client list. Set to 0 for no source limit."
+control = { kind = "number", min = 0, max = 10000, step = 1 }
+validate = { kind = "int_range", min = 0, max = 10000, error = "library_limit_local must be between 0 and 10000" }
+
+[[setting]]
+key = "library_limit_rom"
+part = "library"
+type = "int"
+default = 0
+category = "library"
+group = "Game list limits"
+label = "ROM folders limit"
+description = "Limit games from ROM folders in the client list. Set to 0 for no source limit."
+control = { kind = "number", min = 0, max = 10000, step = 1 }
+validate = { kind = "int_range", min = 0, max = 10000, error = "library_limit_rom must be between 0 and 10000" }
+
+[[setting]]
+key = "library_limit_playnite"
+part = "library"
+type = "int"
+default = 0
+category = "library"
+group = "Game list limits"
+label = "Playnite limit"
+description = "Limit games from Playnite in the client list. Set to 0 for no source limit."
+control = { kind = "number", min = 0, max = 10000, step = 1 }
+validate = { kind = "int_range", min = 0, max = 10000, error = "library_limit_playnite must be between 0 and 10000" }
 
 [[setting]]
 key = "steam_include_tools"
@@ -5139,6 +5354,13 @@ key = "idd_push_zero_copy"
 part = "outside_console"
 type = "bool"
 default = true
+
+[[setting]]
+key = "frame_warp_separate_analysis"
+part = "outside_console"
+type = "bool"
+default = false
+rust_accessor = { kind = "bool", method = "frame_warp_separate_analysis", doc = "Whether Frame Warp analyses the picture apart from colour conversion (`frame_warp_separate_analysis`, Windows)." }
 
 [[setting]]
 key = "frame_pacing_predictive"

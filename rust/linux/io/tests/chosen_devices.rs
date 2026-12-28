@@ -119,7 +119,12 @@ fn captured_on_its_own(directory: &Path) {
             }
             assert!(Instant::now() < until, "the capture goes on");
         };
-        assert!(ended.to_string().contains("went away"), "{ended:#}");
+        // PipeWire says it either way, depending on whether the node or its link goes first.
+        let ended = ended.to_string();
+        assert!(
+            ended.contains("went away") || ended.contains("target not found"),
+            "{ended}"
+        );
         assert!(route.capture_sink(&config).is_err());
         assert!(Loopback::new_sink(2, HEADSET).is_err());
 
@@ -218,6 +223,12 @@ fn the_choice_survives_the_session_manager(directory: &Path, server: &mut pipewi
     assert_eq!(saved(), [true, true]);
     // Nothing could say what to put back after a stream that starts now.
     assert!(MicrophoneRoute::acquire(directory).is_err());
+    // A stream that only listens to an output does not keep the PC from getting its own back.
+    let listens = self::config(&format!(
+        "audio_sink = {DESK}\naudio_sink_capture_only = enabled\n"
+    ));
+    let _listening = Route::acquire(&listens, directory, false, 2).unwrap();
+    assert_eq!(saved(), [true, true]);
 
     let _watch = PendingRestoreWatch::start(directory.into());
     server.start("wireplumber");

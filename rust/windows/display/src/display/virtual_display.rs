@@ -153,6 +153,9 @@ impl VirtualDisplay {
             },
             CREATE_RETRY,
         )?;
+        // The driver can change physical timings before resolve, even
+        // when resolve fails and the new display is rolled back.
+        Topology::layout_written();
         dpi_baseline.added();
         let mut display = Self {
             driver,
@@ -632,10 +635,13 @@ impl VirtualDisplay {
         self.maintain(true)
     }
     fn maintain(&mut self, recover: bool) -> Result<()> {
-        if recover {
+        let capture = || crate::display_arrangement::virtual_arrival(None);
+        let fallback = if recover {
             self.last_feed = Instant::now();
-            self.leave_d3d12();
-        }
+            self.leave_d3d12(capture)?
+        } else {
+            None
+        };
         let renewed = lease_exists(self.renew());
         if renewed.is_err() {
             // Reopen a stale transport for the next heartbeat, without
@@ -691,6 +697,7 @@ impl VirtualDisplay {
                     let shown = all.iter().filter(|m| !m.display_name.is_empty());
                     shown.map(|m| &m.device_id).collect()
                 });
+                let _arrival = fallback.map_or_else(capture, Ok)?;
                 activate_target(&self.routes()?, Recall::Keep)?
                     .context("owned virtual display has no connected route yet")?;
                 // Publish the change before the name lookup, which can lag
@@ -733,6 +740,7 @@ impl VirtualDisplay {
         .min(1_000_000);
         let recreated = (self.mode.0, self.mode.1, listed);
         // One this heartbeat removed ([`Self::leave_d3d12`]) can still be departing.
+        let _arrival = fallback.map_or_else(capture, Ok)?;
         let response = retry_busy(
             || {
                 self.driver.add_bytes(
@@ -748,6 +756,7 @@ impl VirtualDisplay {
             },
             DEPARTURE_WAIT,
         )?;
+        Topology::layout_written();
         // A new display: its driver list starts again from the mode it is created with.
         let previous_offered = std::mem::replace(&mut self.offered, vec![recreated]);
         let previous_protection = self.startup_protection.replace(protection);
@@ -789,7 +798,10 @@ impl VirtualDisplay {
 }
 impl Drop for VirtualDisplay {
     fn drop(&mut self) {
-        DisplayProvider::remove(&self.driver, self.id);
+        Topology::with_removal(
+            || crate::display_arrangement::virtual_arrival(None),
+            || DisplayProvider::remove(&self.driver, self.id),
+        );
         rubylight_vdd::unregister_registration(self.registration);
         swap_chain::removed(self.registration);
     }

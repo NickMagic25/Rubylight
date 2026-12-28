@@ -64,6 +64,63 @@ pub(super) fn repair_then_lay_out(
     lay_out()?;
     Ok(failure)
 }
+
+/// Only displays present at both boundaries of this synchronous transaction
+/// are candidates for repair. Never discover new owners after a write.
+struct LayoutModes(Vec<(String, (u32, u32, u32))>);
+
+/// Windows can recall another timing at driver arrival, before Lease::acquire
+/// (or without it on rollback). Do not hold the layout lock over driver calls.
+pub fn virtual_arrival(original: Option<&Snapshot>) -> Result<impl Drop + use<>> {
+    let mut state = crate::lock_unpoisoned(state());
+    let modes = LayoutModes::capture_from(&mut state, None, original)?;
+    Ok(Topology::verify_on_drop(move || {
+        // Verification logs each refusal and must not hide a creation error.
+        let _ = modes.verify(None);
+    }))
+}
+
+impl LayoutModes {
+    fn capture(state: &mut State, joining: Option<&str>) -> Result<Self> {
+        Self::capture_from(state, joining, None)
+    }
+
+    fn capture_from(
+        state: &mut State,
+        joining: Option<&str>,
+        original: Option<&Snapshot>,
+    ) -> Result<Self> {
+        let ids = state
+            .owners
+            .iter()
+            .map(|(id, _)| id.as_str())
+            .filter(|id| Some(*id) != joining)
+            .chain(joining);
+        let mut modes = Vec::new();
+        for id in ids {
+            if let Some(before) =
+                crate::display::Guard::before_layout(id, state.before.as_mut(), original)?
+            {
+                modes.push((id.to_owned(), before));
+            }
+        }
+        Ok(Self(modes))
+    }
+
+    fn verify(&self, rollback: Option<&str>) -> Result<()> {
+        let mut result = Ok(());
+        for (id, before) in &self.0 {
+            if let Err(error) =
+                crate::display::Guard::verify_layout(id, *before, Some(id.as_str()) == rollback)
+            {
+                tracing::warn!(%id, %error, "could not verify physical display after layout");
+                result = result.and(Err(error));
+            }
+        }
+        result
+    }
+}
+
 impl Lease {
     pub fn exclusive(&self) -> bool {
         self.arrangement == Arrangement::Exclusive
@@ -103,14 +160,48 @@ impl Lease {
             .iter()
             .find(|m| m.matches(output))
             .ok_or_else(|| anyhow::anyhow!("display arrangement target unavailable"))?;
-        let mut state = crate::lock_unpoisoned(state());
         let target_id = target.device_id.clone();
-        note_device(&mut state, &target_id, device);
         let retained: Vec<_> = monitors
             .iter()
             .filter(|m| retained.contains(&m.display_name) || retained.contains(&m.device_id))
             .map(|m| m.device_id.clone())
             .collect();
+        let mut state = crate::lock_unpoisoned(state());
+        let modes = LayoutModes::capture(&mut state, Some(&target_id))?;
+        let before = Topology::layout_writes();
+        let mut result = Self::acquire_inner(
+            &mut state,
+            target_id.clone(),
+            arrangement,
+            retained,
+            virtual_target,
+            original,
+            device,
+        );
+        if Topology::layout_writes() != before {
+            // A failed launch only observes its rollback. A committed lease
+            // still belongs to the caller if timing verification warns.
+            if let Err(error) = modes.verify(result.is_err().then_some(target_id.as_str()))
+                && let Ok(lease) = &mut result
+            {
+                lease
+                    .repair_failure
+                    .get_or_insert_with(|| format!("{error:#}"));
+            }
+        }
+        result
+    }
+
+    fn acquire_inner(
+        state: &mut State,
+        target_id: String,
+        arrangement: Arrangement,
+        retained: Vec<String>,
+        virtual_target: bool,
+        original: Option<Snapshot>,
+        device: &str,
+    ) -> Result<Self> {
+        note_device(state, &target_id, device);
         if state.users != 0 {
             // Another stream owns the layout: join without coercing an Isolated
             // lease into a physical/extended/exclusive layout (or vice versa).
@@ -133,7 +224,7 @@ impl Lease {
                 }
                 state.owners[pos].1 += 1;
                 state.users += 1;
-                let target_slot = owner_target_slot(&mut state, &target_id);
+                let target_slot = owner_target_slot(state, &target_id);
                 return Ok(Self {
                     arrangement: effective,
                     target: target_slot,
@@ -185,13 +276,13 @@ impl Lease {
                 tracing::info!(
                     "Windows recalled a saved layout over the other displays for a second stream's display; putting it back"
                 );
-                repair_failure = forget_saved_layout(original, &target_id, repair_saves(&state))
+                repair_failure = forget_saved_layout(original, &target_id, repair_saves(state))
                     .err()
                     .map(|error| {
                         failed_repair("putting back the saved display layout failed", error)
                     });
             }
-            add_owner(&mut state, &target_id, virtual_target);
+            add_owner(state, &target_id, virtual_target);
             let added_isolated =
                 requester_isolated && state.isolated_owners.insert(target_id.clone());
             if !requester_isolated && existing_all_isolated {
@@ -202,8 +293,8 @@ impl Lease {
                 .filter(|id| !state.retained.contains(id))
                 .collect();
             state.retained.extend(added.iter().cloned());
-            if let Err(error) = apply(&mut state, apply_arrangement, None) {
-                remove_added_owner(&mut state, &target_id);
+            if let Err(error) = apply(state, apply_arrangement, None) {
+                remove_added_owner(state, &target_id);
                 if added_isolated {
                     state.isolated_owners.remove(&target_id);
                 }
@@ -212,7 +303,7 @@ impl Lease {
                 return Err(error);
             }
             state.users += 1;
-            let target_slot = owner_target_slot(&mut state, &target_id);
+            let target_slot = owner_target_slot(state, &target_id);
             return Ok(Self {
                 arrangement: lease_arrangement,
                 target: target_slot,
@@ -339,9 +430,14 @@ impl Lease {
                 // A pending recovery may have supplied an older, healthy baseline.
                 // Only restoring that baseline permits clearing its journal, and with a
                 // display of it away that isn't done: see `left_watch`.
-                before.restore()?;
-                if !was_pending || before.displays_connected() {
-                    crate::display_recovery::arrangement(None)?;
+                let rollback = before.restore().and_then(|()| {
+                    if !was_pending || before.displays_connected() {
+                        crate::display_recovery::arrangement(None)?;
+                    }
+                    Ok(())
+                });
+                if let Err(rollback) = rollback {
+                    tracing::warn!(%rollback, "initial layout rollback also failed");
                 }
                 return Err(error);
             }
@@ -357,22 +453,15 @@ impl Lease {
         state.devices.retain(|t, _| *t == target_id);
         state.persists_for.clear();
         state.persisted = persist(arrangement, virtual_target);
-        add_owner(&mut state, &target_id, virtual_target);
-        let target_slot = owner_target_slot(&mut state, &target_id);
+        add_owner(state, &target_id, virtual_target);
+        let target_slot = owner_target_slot(state, &target_id);
         if arrangement == Arrangement::Isolated {
             state.isolated_owners.insert(target_id.clone());
         }
         state.arrangement = Some(arrangement);
         state.retained = retained;
         state.ports = ports;
-        settle_layout(
-            &mut state,
-            desired,
-            None,
-            &[],
-            mutated,
-            Topology::save_current,
-        );
+        settle_layout(state, desired, None, &[], mutated, Topology::save_current);
         Ok(Self {
             arrangement,
             target: target_slot,
@@ -401,18 +490,24 @@ impl Lease {
         match step {
             FollowStep::Nothing => Ok(false),
             FollowStep::SwitchOffStrays => {
+                let modes = LayoutModes::capture(state, None)?;
                 let before = state.before.as_ref().map_or(&[][..], |b| &b.nodes);
-                let switched = Topology::query()
-                    .and_then(|t| t.nodes())
-                    .and_then(|current| {
-                        let (keep, arrives) = beside_the_streams(
-                            state,
-                            &current,
-                            &physical_displays()?,
-                            &crate::display::leased_displays(),
-                        );
-                        switch_off_strays(before, &keep, !arrives)
-                    });
+                let switched = Topology::verified_layout(
+                    || {
+                        Topology::query()
+                            .and_then(|t| t.nodes())
+                            .and_then(|current| {
+                                let (keep, arrives) = beside_the_streams(
+                                    state,
+                                    &current,
+                                    &physical_displays()?,
+                                    &crate::display::leased_displays(),
+                                );
+                                switch_off_strays(before, &keep, !arrives)
+                            })
+                    },
+                    || modes.verify(None),
+                );
                 let follow = state.following.as_mut().expect("checked above");
                 if let Err(error) = switched
                     && !std::mem::replace(&mut follow.failed_strays, true)
@@ -423,7 +518,11 @@ impl Lease {
             }
             FollowStep::LayOut => {
                 let arrangement = state.arrangement.unwrap_or(self.arrangement);
-                let result = lay_out_after_wake(state, arrangement);
+                let modes = LayoutModes::capture(state, None)?;
+                let result = Topology::verified_layout(
+                    || lay_out_after_wake(state, arrangement),
+                    || modes.verify(None),
+                );
                 let follow = state.following.as_mut().expect("checked above");
                 match result {
                     Ok((put_back, failure)) => {
@@ -489,8 +588,16 @@ impl Lease {
     /// Reapply the stream layout after an owned VDD is recreated, retaining the
     /// original restoration snapshot and recovery journal.
     pub fn reapply(&self, output: &str, retained: &[String]) -> Result<()> {
-        let monitors = crate::display::basic_monitors()?;
         let mut state = crate::lock_unpoisoned(state());
+        let modes = LayoutModes::capture(&mut state, None)?;
+        Topology::verified_layout(
+            || self.reapply_inner(&mut state, output, retained),
+            || modes.verify(None),
+        )
+    }
+
+    fn reapply_inner(&self, state: &mut State, output: &str, retained: &[String]) -> Result<()> {
+        let monitors = crate::display::basic_monitors()?;
         let mut owned = crate::lock_unpoisoned(&self.target);
         let target = reapplied_target(&monitors, output, &owned)
             .ok_or_else(|| anyhow::anyhow!("recovered arrangement target unavailable"))?;
@@ -521,7 +628,7 @@ impl Lease {
             }
         }
         let arrangement = state.arrangement.unwrap_or(self.arrangement);
-        apply(&mut state, arrangement, None)
+        apply(state, arrangement, None)
     }
     /// Whether the active desktop topology `current` (queried from `monitors`) already
     /// matches this lease's applied layout, target display, and retained set so resume
@@ -567,20 +674,25 @@ impl Lease {
         output: &str,
         retained: &[String],
     ) -> Result<Option<String>> {
-        repair_then_lay_out(
+        let mut state = crate::lock_unpoisoned(state());
+        let modes = LayoutModes::capture(&mut state, None)?;
+        Topology::verified_layout(
             || {
-                let state = crate::lock_unpoisoned(state());
                 let arrangement = state.arrangement.unwrap_or(self.arrangement);
-                undo_recall_after_departure(&state, arrangement)
+                let repair = undo_recall_after_departure(&state, arrangement);
+                repair_then_lay_out(
+                    || repair,
+                    || self.reapply_inner(&mut state, output, retained),
+                )
             },
-            || self.reapply(output, retained),
+            || modes.verify(None),
         )
     }
 }
 /// The last lease on a layout ended: put back the entry it `saved` and the user's layout.
 /// Returns `(wake_end, should_restore)`, where `should_restore` is false when the user
 /// changed a non-exclusive layout and teardown deliberately left their change intact.
-fn end_layout(state: &State, target: &str, saved: bool) -> Result<(Option<WakeEnd>, bool)> {
+fn end_layout(state: &mut State, target: &str, saved: bool) -> Result<(Option<WakeEnd>, bool)> {
     // Put the saved entry back even when the user changed the layout:
     // Windows recalls the entry for the remaining displays anyway once
     // the virtual display is removed.
@@ -589,7 +701,7 @@ fn end_layout(state: &State, target: &str, saved: bool) -> Result<(Option<WakeEn
         .as_ref()
         .is_some_and(|before| disabled_original_displays(&before.nodes, &state.applied))
         || settled(|| unchanged(&state.applied))?;
-    let Some(before) = state.before.as_ref() else {
+    let Some(before) = state.before.as_mut() else {
         crate::display_recovery::arrangement(None)?;
         return Ok((None, false));
     };
@@ -598,6 +710,13 @@ fn end_layout(state: &State, target: &str, saved: bool) -> Result<(Option<WakeEn
     } else {
         Vec::new()
     };
+    let mut attempt = |write: &dyn Fn(&Snapshot) -> Result<()>| {
+        crate::display_recovery::restore_arrangement_with(|latest, _| {
+            *before = latest.clone();
+            write(latest)
+        })
+    };
+    let put_entry = |layout: &Snapshot| forget_saved_layout(layout, target, true);
     // Issue #129: log each layout commit of the way back and the windows that moved.
     let mut trace = (saved || restore).then(crate::display::end_trace::Trace::start);
     let mut outcome = |step, ok| {
@@ -607,11 +726,11 @@ fn end_layout(state: &State, target: &str, saved: bool) -> Result<(Option<WakeEn
     };
     if !woken.is_empty() {
         // One try each: a display dropping now fails them, and the watch tries again.
-        let first = forget_saved_layout(before, target, true);
+        let first = attempt(&put_entry);
         outcome("entry", first.is_ok());
         let restored = if restore {
             crate::display::end_trace::phase("user's layout");
-            let restored = before.restore();
+            let restored = attempt(&Snapshot::restore);
             outcome("user's layout", restored.is_ok());
             restored
         } else {
@@ -629,7 +748,7 @@ fn end_layout(state: &State, target: &str, saved: bool) -> Result<(Option<WakeEn
         ));
     }
     if saved {
-        let entry = settled(|| forget_saved_layout(before, target, true));
+        let entry = settled(|| attempt(&put_entry));
         outcome("entry", entry.is_ok());
         if let Err(error) = entry {
             tracing::warn!(error = %format!("{error:#}"), "putting back the saved display layout failed");
@@ -637,7 +756,7 @@ fn end_layout(state: &State, target: &str, saved: bool) -> Result<(Option<WakeEn
     }
     let restored = if restore {
         crate::display::end_trace::phase("user's layout");
-        let restored = settled(|| before.restore());
+        let restored = settled(|| attempt(&Snapshot::restore));
         outcome("user's layout", restored.is_ok());
         restored
     } else {
@@ -687,7 +806,11 @@ impl Drop for Lease {
                 let arrangement = state.arrangement.unwrap_or(self.arrangement);
                 let as_applied = left_as_applied(|| unchanged(&state.applied));
                 let result = display_left(&mut state, &target, as_applied, |state| {
-                    apply(state, arrangement, Some(&target))
+                    let modes = LayoutModes::capture(state, None)?;
+                    Topology::verified_layout(
+                        || apply(state, arrangement, Some(&target)),
+                        || modes.verify(None),
+                    )
                 });
                 if let Err(error) = result {
                     tracing::warn!(%error, "display arrangement update for the remaining streams failed");
@@ -695,7 +818,7 @@ impl Drop for Lease {
             }
             return;
         }
-        let (ended, should_restore) = match end_layout(&state, &target, saved) {
+        let (ended, should_restore) = match end_layout(&mut state, &target, saved) {
             Ok((wake_end, should_restore)) => (Ok(wake_end), should_restore),
             Err(error) => (Err(error), true),
         };

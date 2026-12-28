@@ -269,7 +269,8 @@ impl App {
         }
         streaming.watch_microphone_busy(self.waker.clone());
         self.pads.prepare_audio(
-            settings.controllers
+            !streaming.audio_only()
+                && settings.controllers
                 && settings.controller_audio
                 && streaming.facts.role != nightjar_core::http::AppRole::RemoteMonitor,
         );
@@ -289,7 +290,8 @@ impl App {
         ) {
             streaming.enable_adaptive_bitrate(true);
         }
-        if settings.controllers
+        if !streaming.audio_only()
+            && settings.controllers
             && streaming.facts.role != nightjar_core::http::AppRole::RemoteMonitor
         {
             self.pads.set_limit(streaming.facts.controller_limit);
@@ -532,6 +534,9 @@ impl App {
             handheld::gamescope(),
         );
         streaming.note_hand(by_hand, false);
+        // A shortcut held behind a launch dialog must not change the return page after play.
+        #[cfg(any(target_os = "ios", target_os = "tvos"))]
+        self.links.discard_if(crate::apple_page_link::is_page_link);
         self.streaming = Some((streaming, TimerResolution::begin()));
         self.start_second_screen(&settings);
         self.split_began();
@@ -889,7 +894,11 @@ impl App {
         let _ = self.pads.take_sc26_pointer_events();
         self.cancel_sc26_stream_pointer_buttons();
         streaming.clear_pending_warps();
+        let client_commands = streaming.plan.client_commands.clone();
         let (stop, teardown) = streaming.finish(self.window, &mut self.pads);
+        if reconnect.is_none() {
+            client_commands.end();
+        }
         if self.split.as_ref().is_some_and(|split| split.ends) {
             self.split_over();
         }
@@ -1619,10 +1628,10 @@ impl App {
         save_stream_settings(
             &mut self.launcher.settings,
             &self.store,
-            &mut self.overlay.disk_io,
+            &mut self.overlay,
             streaming,
+            self.split.is_some(),
             || self.gui.ctx.dragged_id().is_some(),
-            self.overlay.osc_editor.active,
             &self.waker,
         );
         if let Some(err) = self.overlay.disk_io.take_settings_error() {
@@ -1885,6 +1894,35 @@ impl App {
         }
         if let Some(action) = self.overlay.pending_radial_action.take() {
             self.apply_radial_pointer_action(action);
+        }
+        if self.overlay.take_turn_off_native()
+            && let Some((streaming, _)) = self.streaming.as_mut()
+        {
+            let saved = match streaming.plan.turn_off_native(
+                &mut streaming.settings,
+                self.hosts
+                    .get_mut(streaming.host_id)
+                    .map(|host| &mut host.record),
+                &mut self.launcher.profiles,
+                &mut self.launcher.settings,
+            ) {
+                Some(config::DecoderOverrideFile::Hosts) => save_hosts(&self.store, &self.hosts),
+                Some(config::DecoderOverrideFile::Profiles) => {
+                    self.store.save_profiles(&self.launcher.profiles)
+                }
+                None => Ok(()),
+            };
+            self.overlay
+                .disk_io
+                .schedule_settings(Instant::now(), true, false);
+            if let Err(error) = saved {
+                eprintln!("nightjar: saving the decoder override failed: {error}");
+                streaming.show_toast(save_failed_text(self.store.dir()));
+            } else {
+                streaming.show_toast(tr(
+                    "Native decoders are off. FFmpeg will decode the next stream.",
+                ));
+            }
         }
         if std::mem::take(&mut self.overlay.screenshot_after_menu) {
             self.screenshot_requested = true;
@@ -2393,6 +2431,7 @@ impl App {
             SDL_EVENT_WINDOW_HDR_STATE_CHANGED
                 | SDL_EVENT_WINDOW_DISPLAY_CHANGED
                 | SDL_EVENT_DISPLAY_CURRENT_MODE_CHANGED
+                | SDL_EVENT_DISPLAY_ORIENTATION
         ) && !headroom_only
             && let Some((streaming, _)) = self.streaming.as_mut()
         {
@@ -2905,7 +2944,9 @@ impl App {
         if visible {
             self.pads.stop_rumble();
             streaming.raise_all_keys();
-            streaming.session.input(|q| self.pads.release(q));
+            if !streaming.audio_only() {
+                streaming.session.input(|q| self.pads.release(q));
+            }
             streaming.pause_deck_imu(&mut self.pads);
             streaming.set_radial_wheel_open(self.window, true);
         } else {

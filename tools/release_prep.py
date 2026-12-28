@@ -7,7 +7,7 @@ fragments is 100% idempotent.
 
 Usage:
     python3 tools/release_prep.py [version] --status [--manifest <path>]
-        [--evidence <path>] [--json] [--no-gh]
+        [--evidence <path>] [--flow] [--json | --compact | --evidence-template] [--no-gh]
     python3 tools/release_prep.py <version> [--nightjar-code <int>]
         [--manifest <path>] [--prev-tag <tag>] [--changelog-en <path>]
         [--skip-gates] [--json] [--dry-run] [--audit-only] [--no-gh]
@@ -767,6 +767,8 @@ ASSISTANT_AUTHOR_RE = re.compile(
     r"@anthropic\.com>$|\[bot\]@users\.noreply\.github\.com>$"
     r"|^copilot\b.*[<+]copilot@users\.noreply\.github\.com>$"
     r"|^gpt-6\.3 astra <noreply@openai\.com>$"
+    r"|^gpt-6\.3-astra <gpt-6\.3-astra@users\.noreply\.github\.com>$"
+    r"|^deepseek v4\.1 flash <noreply@deepseek\.com>$"
     r"|^(?:openai )?codex\b.*@openai\.com>$|^cursor\b.*@cursor\.com>$"
 )
 
@@ -1878,10 +1880,19 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Skip local static/verification gates.",
     )
-    parser.add_argument(
+    output = parser.add_mutually_exclusive_group()
+    output.add_argument(
         "--json",
         action="store_true",
         help="Print structured JSON summary to stdout.",
+    )
+    output.add_argument(
+        "--compact", action="store_true",
+        help="Show outstanding checks and the next step for --status.",
+    )
+    output.add_argument(
+        "--evidence-template", action="store_true",
+        help="Print observed candidate identifiers as JSON for --status, without manual results.",
     )
     parser.add_argument(
         "--dry-run",
@@ -1897,6 +1908,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--status",
         action="store_true",
         help="Read release evidence and the next step without changing the manifest or starting jobs.",
+    )
+    parser.add_argument(
+        "--flow", action="store_true",
+        help="Show release dependencies, parallel checks and manual stops with --status.",
     )
     parser.add_argument(
         "--evidence", type=pathlib.Path,
@@ -1921,8 +1936,12 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     root = args.root.resolve()
 
-    if args.evidence and not args.status:
-        parser.error("--evidence requires --status")
+    if not args.status and (args.evidence or args.compact or args.evidence_template or args.flow):
+        parser.error("--evidence, --compact, --flow and --evidence-template require --status")
+    if args.flow and (args.compact or args.evidence_template):
+        parser.error("--flow cannot be combined with --compact or --evidence-template")
+    if args.evidence_template and args.evidence:
+        parser.error("--evidence-template cannot be combined with --evidence")
     if args.status and (args.audit_only or args.skip_gates or args.dry_run or args.prev_tag
                         or args.changelog_en or args.nightjar_code is not None):
         parser.error("--status cannot be combined with preparation options")
@@ -1936,7 +1955,8 @@ def main(argv: list[str] | None = None) -> int:
 
             version = normalize_version(raw_version)
             return release_status.report(root, version, args.manifest or default_manifest_path(version),
-                                         args.evidence, args.no_gh, args.json)
+                                         args.evidence, args.no_gh, args.json,
+                                         compact=args.compact, template=args.evidence_template, flow=args.flow)
         result = run_release_prep(
             root=root,
             version=raw_version,

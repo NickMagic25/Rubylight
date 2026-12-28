@@ -2,6 +2,8 @@
 *.sh text eol=lf
 # Unified patches use a single space to mark blank context lines.
 *.patch text eol=lf whitespace=-blank-at-eol
+# The ZeroTierOne core also uses tabs after the patch context marker.
+client/protocol/traverse/libzt/rubylight.patch whitespace=-blank-at-eol,-space-before-tab
 # The native API fixtures are byte-compared, so they stay LF on Windows runners.
 client/protocol/native-api/tests/fixtures/** text eol=lf
 # The timing-report tests edit these byte by byte and check they stay LF.
@@ -43,3 +45,5 @@ client/app/src/main/res/drawable/ic_home_nightjar.xml text eol=lf merge=rubyligh
 client/app/src/main/res/values/design_tokens.xml text eol=lf merge=rubylight-generated
 client/protocol/desktop-ui/src/ui/design_tokens.rs text eol=lf merge=rubylight-generated
 client/protocol/desktop-ui/src/ui/design_tokens/looks.rs text eol=lf merge=rubylight-generated
+# Interface sounds stay byte for byte as designed.
+client/design/sounds/*.wav binary

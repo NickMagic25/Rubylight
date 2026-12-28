@@ -3,6 +3,7 @@ use super::{
     Game, Launch, Settings, Source, command_program, containing_folders, folder_key, name_key,
 };
 use serde_json::{Value, json};
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
@@ -71,6 +72,11 @@ pub const MANAGED: &str = "launcher-managed";
 /// kept as they are: without the baseline nobody can tell a rename from the launcher
 /// from one the user made.
 pub const LAUNCHER_NAME: &str = "launcher-name";
+/// Original name of an import made to fill a gap beside Playnite. Only
+/// such imports can be retired when an older Playnite ID resolves.
+pub const PLAYNITE_FILL: &str = "playnite-fill-name";
+/// The last cover assigned by Playnite or to an Epic import beside it.
+pub(crate) const PLAYNITE_COVER: &str = "playnite-cover";
 /// The app field holding the command the launcher gave the game when its app was made:
 /// the baseline the sync refreshes launch fields from only while the app still carries
 /// it, and hands the app over when it no longer does.
@@ -82,6 +88,14 @@ pub const DISMISSED: &str = "launcher-dismissed";
 /// How a game is named in [`DISMISSED`].
 pub fn dismissed_key(source: Source, id: &str) -> String {
     format!("{}:{id}", source.key())
+}
+
+/// For membership checks only. Saved app, client and dismissal IDs stay intact.
+pub fn install_identity(key: &str) -> Cow<'_, str> {
+    if let Some(id) = key.strip_prefix("epic:") {
+        return dismissed_key(Source::Epic, &Source::Epic.install_key(id)).into();
+    }
+    key.into()
 }
 
 /// The [`DISMISSED`] entries for an app deleted from the library, whoever added it: its Steam
@@ -301,7 +315,7 @@ fn chosen_with_hasher<'a, S: std::hash::BuildHasher + Default>(
             .filter(|game| {
                 game.source == source
                     && game.unavailable_reason.is_none()
-                    && !options.excludes(&game.id, &game.name)
+                    && !options.excludes_game(source, &game.id, &game.name)
             })
             .collect();
         if !options.sync_all_installed {
@@ -329,7 +343,8 @@ fn chosen_with_hasher<'a, S: std::hash::BuildHasher + Default>(
 /// ([`SYNCED_BY`]) leaves when its game is left out (`<launcher>_exclude_games`), and, after a
 /// clean read of its launcher (`read`), when the game is no longer installed (with
 /// `remove_uninstalled`) or no longer among the recent games. An app of a launcher's game with
-/// no cover gets the launcher's, the one thing filled in on an app the user owns. An owned app
+/// no cover gets the launcher's. A handed-over Epic import can still follow an
+/// artifact change while its original launch command is untouched. An owned app
 /// still installed gets its launch fields (and its name, while untouched) refreshed from its
 /// game; an owned app edited outside the console is handed over to the user instead. Apps
 /// added by hand or imported are never otherwise changed. Steam keeps its own sync and is
@@ -347,7 +362,21 @@ pub fn reconcile(
     reconcile_at(apps, games, settings, read, dismissed, now)
 }
 
-fn edited_outside(app: &Value) -> bool {
+/// A synced cover is replaceable only while it is still the one we wrote.
+pub(crate) fn custom_cover(app: &Value) -> bool {
+    app["image-path"]
+        .as_str()
+        .is_some_and(|image| !image.is_empty() && image != app[PLAYNITE_COVER])
+        && !crate::steamgriddb::fetched_cover(app)
+}
+
+fn custom_epic_directory(app: &Value) -> bool {
+    app["launcher-source"] == "epic"
+        && app["working-dir"].is_string()
+        && app["working-dir"] != app["launcher-install-dir"]
+}
+
+pub(crate) fn edited_outside(app: &Value) -> bool {
     let Some(baseline) = app[LAUNCHER_COMMAND]
         .as_str()
         .filter(|command| !command.is_empty())
@@ -356,7 +385,104 @@ fn edited_outside(app: &Value) -> bool {
     };
     let name_baseline = app[LAUNCHER_NAME].as_str().filter(|name| !name.is_empty());
     app["cmd"].as_str().unwrap_or("") != baseline
+        || (app.get(PLAYNITE_FILL).is_some() && custom_epic_directory(app))
         || name_baseline.is_some_and(|base| base != app["name"].as_str().unwrap_or(""))
+}
+
+fn add_missing(
+    apps: &mut Vec<Value>,
+    games: &[Game],
+    wanted: &FastSet<(Source, &str)>,
+    dismissed: &[String],
+) -> usize {
+    let mut added = 0;
+    let mut dismissed_set: FastSet<Cow<'_, str>> =
+        FastSet::with_capacity_and_hasher(dismissed.len(), FastBuildHasher::default());
+    dismissed_set.extend(dismissed.iter().map(|key| install_identity(key)));
+    let mut index = AppIndex::for_games(apps, games);
+    for game in games {
+        if !wanted.contains(&(game.source, game.id.as_str()))
+            || (!dismissed_set.is_empty()
+                && dismissed_set.contains(
+                    dismissed_key(game.source, &game.source.install_key(&game.id)).as_str(),
+                ))
+            || index.matches(apps, game)
+        {
+            continue;
+        }
+        if let Ok(mut app) = game.app() {
+            app[MANAGED] = json!("auto");
+            app[SYNCED_BY] = json!("launcher");
+            // A later game finds the app just added, as it found the others.
+            index.add(apps.len(), &app);
+            apps.push(app);
+            added += 1;
+        }
+    }
+    added
+}
+
+/// Playnite handles automatic imports. On Sync now, fill gaps in its Epic catalog
+/// from the local manifests, without updating or replacing existing apps.
+pub fn reconcile_with_playnite(
+    apps: &mut Vec<Value>,
+    games: &[Game],
+    settings: &Settings,
+    read: &[Source],
+    dismissed: &[String],
+    automatic: bool,
+) -> SyncChange {
+    let mut change = prune_uninstalled(apps, games, settings, read);
+    if !automatic && read.contains(&Source::Epic) {
+        // Epic does not record play history, so selection is independent of the clock.
+        let mut wanted = chosen_with_hasher::<FastBuildHasher>(games, settings, 0);
+        wanted.retain(|(source, _)| *source == Source::Epic);
+        let before = apps.len();
+        change.added = add_missing(apps, games, &wanted, dismissed);
+        if change.added > 0 {
+            // A title alone cannot identify two distinct Epic installations.
+            let titles = super::epic_titles(games);
+            for app in &mut apps[before..] {
+                if super::launcher_epic_title(app)
+                    .is_some_and(|title| matches!(titles.get(&title), Some(Some(_))))
+                {
+                    app[PLAYNITE_FILL] = app["name"].clone();
+                    if app["image-path"].is_string() {
+                        app[PLAYNITE_COVER] = app["image-path"].clone();
+                    }
+                }
+            }
+        }
+        change.covered = repair_covers(
+            apps,
+            games.iter().filter(|g| g.source == Source::Epic),
+            settings,
+        );
+    }
+    change
+}
+
+fn installed_games(games: &[Game]) -> FastMap<(Source, Cow<'_, str>), &Game> {
+    let mut installed = FastMap::with_capacity_and_hasher(games.len(), FastBuildHasher::default());
+    for game in games {
+        let slot = installed.entry((game.source, game.source.install_key(&game.id)));
+        if game.deferred {
+            slot.or_insert(game);
+        } else {
+            slot.insert_entry(game);
+        }
+    }
+    installed
+}
+
+/// A title or cover edit does not replace the original Epic launch action.
+fn can_repair_epic(app: &Value) -> bool {
+    (app.get(PLAYNITE_FILL).is_some() || app[MANAGED] == "manual")
+        && app["launcher-source"] == "epic"
+        && app["cmd"] == app[LAUNCHER_COMMAND]
+        && app[LAUNCHER_COMMAND]
+            .as_str()
+            .is_some_and(|cmd| !cmd.is_empty())
 }
 
 /// Playnite supplies new games, but it does not own apps an earlier launcher
@@ -367,22 +493,48 @@ pub fn prune_uninstalled(
     settings: &Settings,
     read: &[Source],
 ) -> SyncChange {
-    let installed: FastSet<_> = games.iter().map(|g| (g.source, g.id.as_str())).collect();
+    let installed = installed_games(games);
+    let mut updated = 0;
     let before = apps.len();
-    apps.retain(|app| {
+    apps.retain_mut(|app| {
         let Some(source) = source_of(app) else {
             return true;
         };
+        let Some(options) = settings.syncs(source) else {
+            return true;
+        };
         let id = app["launcher-id"].as_str().unwrap_or("");
-        source == Source::Local
+        let managed = synced_by(app, "launcher") && !edited_outside(app);
+        if source == Source::Local
             || id.is_empty()
             || !read.contains(&source)
-            || !settings.syncs(source).is_some_and(|o| o.remove_uninstalled)
-            || !synced_by(app, "launcher")
-            || edited_outside(app)
-            || installed.contains(&(source, id))
+            || (!managed && !can_repair_epic(app))
+        {
+            return true;
+        }
+        let Some(game) = installed.get(&(source, source.install_key(id))) else {
+            return !managed
+                || !options.remove_uninstalled
+                || (app.get(PLAYNITE_FILL).is_some() && custom_cover(app));
+        };
+        // A new Epic artifact can invalidate the launch URI even after handover.
+        if source == Source::Epic
+            && !game.deferred
+            && (app["launcher-install-dir"] != game.install_dir
+                || game
+                    .launch
+                    .as_ref()
+                    .is_some_and(|launch| !launch_matches_value(&app["launcher-launch"], launch)))
+            && app[LAUNCHER_COMMAND]
+                .as_str()
+                .is_some_and(|c| !c.is_empty())
+        {
+            updated += usize::from(refresh(app, game, managed));
+        }
+        true
     });
     SyncChange {
+        updated,
         removed: before - apps.len(),
         ..Default::default()
     }
@@ -406,16 +558,13 @@ pub fn reconcile_at(
         if source_of(app).is_none_or(|source| !read.contains(&source)) {
             continue;
         }
-        if edited_outside(app) {
+        // An Epic import retains its cover baseline when Playnite is disabled.
+        if edited_outside(app) || (app.get(PLAYNITE_FILL).is_some() && custom_cover(app)) {
             hand_over(app, "launcher");
             change.handed_over += 1;
         }
     }
-    let mut installed: FastMap<(Source, &str), &Game> =
-        FastMap::with_capacity_and_hasher(games.len(), FastBuildHasher::default());
-    for game in games {
-        installed.insert((game.source, game.id.as_str()), game);
-    }
+    let installed = installed_games(games);
     let wanted = chosen_with_hasher::<FastBuildHasher>(games, settings, now);
     let before = apps.len();
     apps.retain(|app| {
@@ -435,51 +584,32 @@ pub fn reconcile_at(
         {
             return true;
         }
-        if options.excludes(id, app["name"].as_str().unwrap_or("")) {
+        if options.excludes_game(source, id, app["name"].as_str().unwrap_or("")) {
             return false;
         }
         if !read.contains(&source) {
             return true;
         }
-        if installed.contains_key(&(source, id)) {
+        if let Some(game) = installed.get(&(source, source.install_key(id))) {
+            if game.deferred {
+                return true;
+            }
+            if source == Source::Epic && options.excludes_game(source, &game.id, &game.name) {
+                return false;
+            }
             // Out of the recent games: it leaves, as Steam's does.
-            options.sync_all_installed || wanted.contains(&(source, id))
+            options.sync_all_installed || wanted.contains(&(source, game.id.as_str()))
         } else {
             !(options.remove_uninstalled || !options.sync_all_installed)
         }
     });
     change.removed = before - apps.len();
-    let mut dismissed_set: FastSet<&str> =
-        FastSet::with_capacity_and_hasher(dismissed.len(), FastBuildHasher::default());
-    dismissed_set.extend(dismissed.iter().map(String::as_str));
-    let mut index = AppIndex::new(apps);
-    for game in games {
-        if !wanted.contains(&(game.source, game.id.as_str()))
-            || (!dismissed_set.is_empty()
-                && dismissed_set.contains(dismissed_key(game.source, &game.id).as_str()))
-            || index.matches(apps, game)
-        {
-            continue;
-        }
-        if let Ok(mut app) = game.app() {
-            app[MANAGED] = json!("auto");
-            app[SYNCED_BY] = json!("launcher");
-            // A later game finds the app just added, as it found the others.
-            index.add(apps.len(), &app);
-            apps.push(app);
-            change.added += 1;
-        }
-    }
-    // Refresh the apps this sync owns and still has: their launch fields follow the
-    // launcher's game, as Steam's sync rewrites its apps, but only while the app still
-    // carries the command the sync gave it ([`LAUNCHER_COMMAND`]). An app edited
-    // outside the console — its command, or its name against the name the sync gave it
-    // ([`LAUNCHER_NAME`]) — is the user's from that moment ([`hand_over`], as a console
-    // save does), so nothing here overwrites or later removes it. The name follows the
-    // launcher only while it is still the synced one; an app made before the name
-    // baseline existed keeps its name. Custom fields and a cover the user set stay.
+    change.added = add_missing(apps, games, &wanted, dismissed);
+    // A handover preserves edits. Only an unchanged Epic launch action
+    // and its original directories may follow a reinstall.
     for app in apps.iter_mut() {
-        if !synced_by(app, "launcher") {
+        let managed = synced_by(app, "launcher");
+        if !managed && !can_repair_epic(app) {
             continue;
         }
         let Some(source) = source_of(app) else {
@@ -489,28 +619,37 @@ pub fn reconcile_at(
             continue;
         }
         let id = app["launcher-id"].as_str().unwrap_or("");
-        let key = (source, id);
-        if !wanted.contains(&key) || app[LAUNCHER_COMMAND].as_str().is_none_or(str::is_empty) {
-            continue;
-        }
-        // Externally edited apps lost their stamp before the removal pass.
-        // Refresh only managed fields, without cloning user data or rebuilding the app.
-        if let Some(game) = installed.get(&key) {
-            change.updated += usize::from(refresh(app, game));
+        if let Some(game) = installed.get(&(source, source.install_key(id)))
+            && wanted.contains(&(source, game.id.as_str()))
+            && app[LAUNCHER_COMMAND]
+                .as_str()
+                .is_some_and(|c| !c.is_empty())
+        {
+            change.updated += usize::from(refresh(app, game, managed));
         }
     }
+    change.covered = repair_covers(apps, games.iter(), settings);
+    change
+}
+
+fn repair_covers<'a>(
+    apps: &mut [Value],
+    games: impl Iterator<Item = &'a Game>,
+    settings: &Settings,
+) -> usize {
+    let mut repaired = 0;
     // A cover the launcher has now, for its games' apps that have none: an app synced before
     // the launcher's covers were read, or an import without one. A cover of the user's stays.
-    let mut covers: FastMap<(Source, &str), &Path> = FastMap::default();
+    let mut covers: FastMap<(Source, Cow<'_, str>), &Path> = FastMap::default();
     for game in games {
         if settings.syncs(game.source).is_some()
             && let Some(cover) = game.cover.as_deref()
         {
-            covers.insert((game.source, game.id.as_str()), cover);
+            covers.insert((game.source, game.source.install_key(&game.id)), cover);
         }
     }
     if covers.is_empty() {
-        return change;
+        return 0;
     }
     for app in apps.iter_mut() {
         let Some(source) = source_of(app) else {
@@ -525,15 +664,18 @@ pub fn reconcile_at(
         {
             continue;
         }
-        if let Some(cover) = covers.get(&(source, id)) {
+        if let Some(cover) = covers.get(&(source, source.install_key(id))) {
             app["image-path"] = json!(cover.to_string_lossy().replace('\\', "/"));
+            if app.get(PLAYNITE_FILL).is_some() {
+                app[PLAYNITE_COVER] = app["image-path"].clone();
+            }
             if let Some(fields) = app.as_object_mut() {
                 fields.remove(crate::steamgriddb::COVER_FIELD);
             }
-            change.covered += 1;
+            repaired += 1;
         }
     }
-    change
+    repaired
 }
 
 /// Returns `true` if `value` is already the JSON serialization of `launch`,
@@ -558,24 +700,31 @@ fn launch_matches_value(value: &Value, launch: &Launch) -> bool {
 }
 
 /// Refresh a launcher's own fields once, leaving a name without a baseline alone.
-fn refresh(app: &mut Value, game: &Game) -> bool {
+fn refresh(app: &mut Value, game: &Game, managed: bool) -> bool {
     let Ok((launch, command)) = game.launch_command() else {
         return false;
     };
-    let has_baseline = app[LAUNCHER_NAME]
-        .as_str()
-        .is_some_and(|name| !name.is_empty());
+    // Epic uses its install folder as the original working directory. Keep an
+    // override, but track the new install whenever the original action moves.
+    let custom_dir = custom_epic_directory(app);
+    let has_baseline = managed
+        && app["launcher-id"].as_str() == Some(&game.id)
+        && app[LAUNCHER_NAME]
+            .as_str()
+            .is_some_and(|name| !name.is_empty());
     let launch_same = app
         .get("launcher-launch")
         .is_some_and(|existing| launch_matches_value(existing, launch));
     let mut edit = AppEdit::new(app);
     edit.set("cmd", command.as_str());
     edit.set(LAUNCHER_COMMAND, command);
-    edit.set("working-dir", game.working_dir.to_string_lossy().as_ref());
-    edit.set("launcher-install-dir", game.install_dir.as_str());
     if !launch_same {
         edit.set("launcher-launch", json!(launch));
     }
+    if !custom_dir {
+        edit.set("working-dir", game.working_dir.to_string_lossy().as_ref());
+    }
+    edit.set("launcher-install-dir", game.install_dir.as_str());
     if has_baseline {
         edit.set("name", game.name.as_str());
         edit.set(LAUNCHER_NAME, game.name.as_str());
@@ -674,6 +823,7 @@ pub struct AppIndex {
     by_uuid: FastMap<String, Slots>,
     by_steam: FastMap<u32, Slots>,
     by_name: FastMap<String, Slots>,
+    ambiguous_epic: FastSet<String>,
     contiguous_len: usize,
     by_folder: RefCell<FolderIndex>,
 }
@@ -690,6 +840,24 @@ impl AppIndex {
         index
     }
 
+    /// Keep exact IDs available even when a title alone is ambiguous.
+    pub fn for_games(apps: &[Value], games: &[Game]) -> Self {
+        let mut index = Self::new(apps);
+        if !index.by_name.is_empty() {
+            index.ambiguous_epic = super::epic_titles(games)
+                .into_iter()
+                .filter_map(|(name, id)| id.is_none().then_some(name))
+                .collect();
+            let mut playnite = FastSet::default();
+            for title in apps.iter().filter_map(super::playnite_epic_title) {
+                if !playnite.insert(title.clone()) {
+                    index.ambiguous_epic.insert(title);
+                }
+            }
+        }
+        index
+    }
+
     /// Notes `app`, found at `at` in the apps.
     pub fn add(&mut self, at: usize, app: &Value) {
         if at == self.contiguous_len {
@@ -702,13 +870,20 @@ impl AppIndex {
         };
         let text = |key: &str| obj.get(key).and_then(Value::as_str);
         if let (Some(source), Some(id)) = (source_of(app), text("launcher-id")) {
-            record_str_slot(&mut self.by_launcher[source as usize], id, at);
+            record_str_slot(
+                &mut self.by_launcher[source as usize],
+                &source.install_key(id),
+                at,
+            );
         }
         if let Some(uuid) = text("uuid") {
             record_str_slot(&mut self.by_uuid, uuid, at);
         }
-        if let Some(id) = crate::steam::game_of(app) {
+        if let Some(id) = crate::steam::library_id(app) {
             record_slot(&mut self.by_steam, id, at);
+        }
+        if let Some(title) = super::playnite_epic_title(app) {
+            record_slot(&mut self.by_name, title, at);
         }
         // Only Steam and Playnite copies can match by title.
         if text("playnite-id").is_some_and(|id| !id.is_empty())
@@ -732,7 +907,9 @@ impl AppIndex {
     }
 
     fn visit_candidates(&self, apps: &[Value], game: &Game, mut visit: impl FnMut(usize) -> bool) {
-        if let Some(slots) = self.by_launcher[game.source as usize].get(game.id.as_str()) {
+        if let Some(slots) =
+            self.by_launcher[game.source as usize].get(game.source.install_key(&game.id).as_ref())
+        {
             for &at in slots.as_slice() {
                 if visit(at) {
                     return;
@@ -763,6 +940,7 @@ impl AppIndex {
         if !self.by_name.is_empty() {
             let name = name_key(&game.name);
             if !name.is_empty()
+                && (game.source != Source::Epic || !self.ambiguous_epic.contains(&name))
                 && let Some(slots) = self.by_name.get(name.as_str())
             {
                 for &at in slots.as_slice() {

@@ -32,7 +32,7 @@ class Handoff(unittest.TestCase):
         with mock.patch.object(dev, 'plan', side_effect=select, return_value=(planned, [])), \
                 mock.patch.object(dev, 'stage_groups', return_value=[]), \
                 mock.patch.object(dev, 'execute', side_effect=execute, return_value=True), \
-                contextlib.redirect_stdout(io.StringIO()):
+                contextlib.redirect_stdout(io.StringIO()) as self.output:
             return dev.main(['check', '--base', 'HEAD', *args])
 
     def handoff(self, *args, code=0):
@@ -73,6 +73,51 @@ class Handoff(unittest.TestCase):
         self.check('--fast', checks=[dev.Check('host', 'host', ['one'])])
         self.assertEqual(self.handoff()['checks'][0]['coverage'], 'compile')
 
+    def test_compact_keeps_scope_and_coverage_without_item_lists(self):
+        checks = [dev.Check('host', 'host', ['one'], check_only=['two']), dev.Check('app', 'gradle')]
+        self.check('--local', '--elsewhere', 'app', '--paths', 'file.py', checks=checks)
+        data = self.handoff('--compact', code=1)
+        self.assertEqual(data['mode'], 'local')
+        self.assertTrue(data['focused'])
+        self.assertEqual(data['remaining'], ['app'])
+        self.assertEqual(data['checks'], {'host': 'PASS', 'app': 'SKIP'})
+        self.assertEqual(data['compile_only'], ['host'])
+        self.assertEqual(data['path_count'], 1)
+        self.assertNotIn('file.py', json.dumps(data))
+        self.assertTrue((pathlib.Path(data['log_dir']) / 'summary.json').is_file())
+        self.check('--fast', checks=[dev.Check('host', 'host', ['one'])])
+        row = self.handoff('--compact')
+        self.assertEqual(row['mode'], 'fast')
+        self.assertIn('combined diff', row['next'])
+
+    def test_worktrees_recheck_each_root_and_show_the_latest_failure(self):
+        self.check('--local')
+        other = self.root.parent / 'second'
+        dev.git('worktree', 'add', '-q', '--detach', str(other), root=self.root)
+        (other / 'file.py').write_bytes(b'other')
+        with mock.patch.object(dev, 'ROOT', other):
+            self.check('--local')
+            self.check('--local', execute=[False])
+        args = ['--worktrees', str(self.root), str(other)]
+        rows = self.handoff(*args, code=1)
+        self.assertEqual([x['status'] for x in rows], ['passed', 'failed'])
+        self.assertIn('tools-py.log', rows[1]['next'])
+        self.file.write_bytes(b'changed')
+        rows = self.handoff(*args, str(self.root.parent / 'missing'), code=2)
+        self.assertEqual([x['status'] for x in rows], ['stale', 'failed', 'unavailable'])
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(dev.main(['handoff', *args]), 1)
+        self.assertIn('stale', out.getvalue())
+        self.assertIn('tools-py.log', out.getvalue())
+
+    def test_compact_rejects_malformed_latest_summary_without_falling_back(self):
+        self.check('--local')
+        bad = self.logs / self.root.name / 'z-last' / 'summary.json'
+        bad.parent.mkdir()
+        for invalid in ('{"worktree":', '{}'):
+            bad.write_text(invalid)
+            self.assertEqual(self.handoff('--compact', code=2)['status'], 'unavailable')
+
     def test_an_interrupted_run_supersedes_an_old_pass_and_keeps_finished_steps(self):
         self.check()
         with self.assertRaises(KeyboardInterrupt):
@@ -80,6 +125,9 @@ class Handoff(unittest.TestCase):
                        execute=[True, KeyboardInterrupt()])
         data = self.handoff(code=1)
         self.assertEqual(data['status'], 'incomplete')
+        short = self.handoff('--compact', code=1)
+        self.assertEqual(short['status'], 'incomplete')
+        self.assertEqual(short['started_at'], data['started_at'])
         self.assertEqual(data['remaining'], ['two'])
         self.assertEqual(data['checks'][0]['result'], 'PASS')
         self.assertFalse(data['passed'])
@@ -167,12 +215,72 @@ class Handoff(unittest.TestCase):
         run.write_text(json.dumps(data))
         return data
 
+    def test_halves_partition_every_kind_including_future_checks(self):
+        kinds = {'host', 'client', 'service', 'interop', 'gradle', 'future'}
+        ran = {}
+        for half in ('rust', 'rest'):
+            ran[half] = set()
+            def record(check, *args, **kwargs):
+                ran[half].add(check.name)
+                return True
+            self.assertEqual(self.check('--local', '--half', half, execute=record,
+                                        checks=[dev.Check(k, k) for k in sorted(kinds)]), 0)
+            report = self.handoff(code=1)
+            self.assertEqual(report['status'], 'partial')
+            self.assertEqual(report['elsewhere'], sorted(kinds - ran[half]))
+        self.assertEqual(ran['rust'] | ran['rest'], kinds)
+        self.assertFalse(ran['rust'] & ran['rest'])
+        self.assertEqual(ran['rest'], {'gradle', 'future'})
+
+    def test_empty_half_and_its_partner_are_partial_even_with_all_checks_on_one_side(self):
+        for half in ('rust', 'rest'):
+            self.assertEqual(self.check('--local', '--half', half), 0)
+            self.assertEqual(self.handoff(code=1)['status'], 'partial')
+
+    def test_runner_skips_only_a_completely_empty_plan(self):
+        self.assertEqual(self.check('--local', '--half', 'rust'), 0)
+        self.assertNotRegex(self.output.getvalue(), r'Nothing to check\.|0 checks selected|No checks selected')
+        self.assertEqual(self.check('--local', '--half', 'rust', select=lambda *a, **k: ([], [])), 0)
+        self.assertIn('Nothing to check.', self.output.getvalue())
+
+    def test_windows_before_positional_linux_run(self):
+        self.pair()
+        self.assertEqual(self.handoff('--windows', str(self.windows), str(self.linux))['status'], 'passed')
+
+    def test_two_matching_windows_halves_cover_the_plan(self):
+        win = self.pair()
+        files = []
+        plan = dev.plan
+        for half in ('rust', 'rest'):
+            with mock.patch.object(dev_handoff, 'sys', platform='win32'):
+                self.assertEqual(self.check('--local', '--base', win['scope']['base'], '--half', half,
+                                            select=lambda *a, **k: plan(*a, platform='win32', **k)), 0)
+            files.append(str(max((self.logs / 'checkout').glob('*/summary.json'))))
+        args = [str(self.linux), '--windows']
+        self.assertEqual(self.handoff(*args, *reversed(files))['status'], 'passed')
+        for bad in (files[:1], files[:1] * 2, files + files[:1]):
+            self.handoff(*args, *bad, code=2)
+        path = pathlib.Path(files[0])
+        data = json.loads(path.read_text())
+        for change in (dict(head='other'), dict(status='stale'), dict(finished=False), dict(fingerprint='dirty'),
+                       dict(scope=dict(data['scope'], fast=True)), dict(scope=dict(data['scope'], base='other')),
+                       dict(scope=dict(data['scope'], paths=[])), dict(scope=dict(data['scope'], incremental=True)),
+                       dict(checks=data['checks'][1:]), dict(elsewhere=[]),
+                       dict(checks=[dict(c, result='SKIP') for c in data['checks']])):
+            with self.subTest(change=change):
+                path.write_text(json.dumps(dict(data, **change)))
+                self.handoff(*args, *files, code=2)
+
     def test_windows_covers_its_own_skips_and_preserves_original_results(self):
         windows = self.pair()
         raw = self.linux.read_bytes()
         local = self.handoff(str(self.linux), code=1)
         report = self.handoff(str(self.linux), '--windows', str(self.windows.parent))
         self.assertEqual(report['status'], 'passed')
+        combined = self.handoff(str(self.linux), '--windows', str(self.windows), '--compact')
+        self.assertEqual(combined['windows']['covered'], report['windows']['covered'])
+        self.assertEqual(combined['remaining'], [])
+        self.assertIn('windows/host', combined['compile_only'])
         self.assertEqual(report['local_status'], 'partial')
         self.assertEqual(report['remaining'], [])
         self.assertEqual(report['windows']['covered'], ['host-windows', 'interop', 'service', 'release-py-win'])

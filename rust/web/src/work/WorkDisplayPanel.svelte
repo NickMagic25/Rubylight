@@ -1,8 +1,9 @@
 <script lang="ts">
   /** The desktop's own screen: its size, how large things are on it and which way up it is. */
   import Field from '../components/Field.svelte';
+  import FailureText from '../components/FailureText.svelte';
   import WorkButton from './WorkButton.svelte';
-  import WorkPanel from './WorkPanel.svelte';
+  import WorkPanel, { revealFailure } from './WorkPanel.svelte';
   import WorkSegments from './WorkSegments.svelte';
   import { percent } from '../lib/i18n';
   import {
@@ -20,12 +21,14 @@
     display,
     applying = false,
     errorMessage = '',
+    ondismiss,
     onapply,
     onclose,
   }: {
     display: WorkDisplayTarget;
     applying?: boolean;
     errorMessage?: string;
+    ondismiss: () => void;
     onapply: (config: WorkDisplayConfig) => Promise<void> | void;
     onclose: () => void;
   } = $props();
@@ -119,7 +122,12 @@
 {/snippet}
 
 <WorkPanel title="Display" closeLabel="Close display" {onclose} foot={changed || applying ? foot : undefined}>
-  {#if errorMessage}<p class="notice danger" role="alert">{errorMessage}</p>{/if}
+  {#if errorMessage}
+    <div class="notice danger" role="alert" {@attach revealFailure}>
+      <FailureText title="Work couldn’t change the display." detail={errorMessage} />
+      <WorkButton variant="ghost" icon="x" label="Dismiss" onclick={ondismiss} />
+    </div>
+  {/if}
 
   <form id={formId} onsubmit={handleSubmit}>
     <section>

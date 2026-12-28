@@ -162,10 +162,35 @@ const S_PUBLISH_QPC: usize = 3;
 const S_FRAME_NUMBER: usize = 4;
 /// A fence ring's [`SlotState`], packed; unused in a keyed-mutex ring.
 const S_STATE: usize = 5;
+/// Slot zero's first reserved word. This is a generation-wide handshake
+/// only for CAP_DIRECT_RGB peers, independent of all slot ownership words.
+const W_DIRECT_SETUP: usize = W_SLOTS + 6;
+
+/// Prepare the matching fixed shader while the original RGB ring is live.
+/// The request and response can only move forward within a generation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u64)]
+pub enum DirectSetup {
+    Idle,
+    Requested,
+    Ready,
+    Unavailable,
+    Switching,
+}
+
+impl DirectSetup {
+    /// Whether this RGB ring is preparing or handing off to a direct-conversion successor, so the
+    /// driver must keep its retained RGB snapshot current on every acquisition.
+    #[must_use]
+    pub const fn is_preparing(self) -> bool {
+        matches!(self, Self::Requested | Self::Ready | Self::Switching)
+    }
+}
 
 /// The driver's copies: which queue does them and how long the newest finished sample ran, a packed
 /// [`CopyRun`]. Behind the slots, where drivers and hosts before it neither read nor write: `0`
-/// from such a driver, from D3D11, and before the first copy ended.
+/// from such a driver, from D3D11, and before the first copy ended. In a ring made for converted
+/// pictures it is about the conversions, counted for themselves; drivers may leave it `0` there.
 pub const W_COPY_RUN: usize = W_SLOTS + MAX_SLOTS * SLOT_WORDS;
 
 /// Words in a header.
@@ -180,6 +205,10 @@ const _: () = assert!(HEADER_BYTES <= SECTION_BYTES);
 pub const STATUS_WAITING: u32 = 0;
 /// Frames are being pushed.
 pub const STATUS_STREAMING: u32 = 1;
+/// Detail for [`STATUS_STREAMING`] when a direct-conversion ring skipped an over-rate frame
+/// and then went idle for one stream period, asking the host to nudge DWM once so the final
+/// picture is delivered without converting discarded intermediate frames.
+pub const STREAMING_SETTLE: u32 = 1;
 /// The surface is not the ring's size; [`W_SURFACE_SIZE`] has the real one.
 pub const STATUS_SIZE_MISMATCH: u32 = 2;
 /// The surface is not the ring's format; [`W_SURFACE_FORMAT`] has the real one.
@@ -193,6 +222,8 @@ pub const STATUS_WRONG_ADAPTER: u32 = 5;
 pub const STATUS_DEVICE_LOST: u32 = 6;
 /// The fence ring exhausted its monotonic sequence; the host replaces it with fresh fences.
 pub const STATUS_RENEW_REQUIRED: u32 = 7;
+/// This generation cannot deliver converted pictures. Request a fresh RGB ring.
+pub const STATUS_DIRECT_UNAVAILABLE: u32 = 8;
 /// Leave headroom for a host to observe retirement before any 32-bit sequence could wrap.
 pub const FENCE_SEQUENCE_LIMIT: u32 = u32::MAX - 1024;
 
@@ -536,6 +567,57 @@ impl<'a> Header<'a> {
     #[must_use]
     pub fn copy_run(&self) -> Option<CopyRun> {
         CopyRun::unpack(self.get(W_COPY_RUN))
+    }
+
+    #[must_use]
+    pub fn direct_setup(&self) -> DirectSetup {
+        match self.get(W_DIRECT_SETUP) {
+            0 => DirectSetup::Idle,
+            1 => DirectSetup::Requested,
+            2 => DirectSetup::Ready,
+            4 => DirectSetup::Switching,
+            _ => DirectSetup::Unavailable,
+        }
+    }
+
+    /// Host requests a pipeline for the RGB ring's immutable source format.
+    pub fn prepare_direct(&self) {
+        let _ = self.words[W_DIRECT_SETUP].compare_exchange(
+            DirectSetup::Idle as u64,
+            DirectSetup::Requested as u64,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+    }
+
+    /// The driver can withdraw a ready reply if the acquisition or worker
+    /// changes while the host allocates the next ring.
+    pub fn direct_prepared(&self, ready: bool) {
+        let result = if ready {
+            DirectSetup::Ready
+        } else {
+            DirectSetup::Unavailable
+        };
+        let _ =
+            self.words[W_DIRECT_SETUP].fetch_update(Ordering::AcqRel, Ordering::Acquire, |state| {
+                (state == DirectSetup::Requested as u64
+                    || (!ready && state == DirectSetup::Ready as u64))
+                    .then_some(result as u64)
+            });
+    }
+
+    /// Host commits only if eligibility is still current immediately before
+    /// retiring RGB. A later source change is handled on the new generation.
+    #[must_use]
+    pub fn begin_direct_switch(&self) -> bool {
+        self.words[W_DIRECT_SETUP]
+            .compare_exchange(
+                DirectSetup::Ready as u64,
+                DirectSetup::Switching as u64,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
     }
 
     // Both sides, fence ring.

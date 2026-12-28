@@ -4,8 +4,9 @@
    * where a file from here may go, and how each one is doing.
    */
   import Icon from '../components/Icon.svelte';
+  import FailureText from '../components/FailureText.svelte';
   import WorkButton from './WorkButton.svelte';
-  import WorkPanel from './WorkPanel.svelte';
+  import WorkPanel, { revealFailure } from './WorkPanel.svelte';
   import { percent } from '../lib/i18n';
   import {
     formatTransferBytes,
@@ -37,8 +38,13 @@
     loadingFolder = false,
     loadingMore = false,
     folderError = '',
+    reconnect = false,
+    sharesReady = false,
+    earlierFailures = 0,
+    ondismissearlier,
     offers = [],
     transfers = [],
+    transfersFull = false,
     onselectshare,
     onbrowse,
     onloadmore,
@@ -48,6 +54,7 @@
     ondeclineoffer,
     onuploadfiles,
     oncanceltransfer,
+    ondismissfailure,
     onclose,
   }: {
     capabilities: EffectiveWorkCapabilities;
@@ -57,8 +64,13 @@
     loadingFolder?: boolean;
     loadingMore?: boolean;
     folderError?: string;
+    reconnect?: boolean;
+    sharesReady?: boolean;
+    earlierFailures?: number;
+    ondismissearlier: () => void;
     offers?: WorkFileOffer[];
     transfers?: WorkTransferRecord[];
+    transfersFull?: boolean;
     onselectshare: (shareId: number) => void;
     onbrowse: (shareId: number, path: string) => void;
     onloadmore?: (shareId: number, path: string, cursor: string) => void;
@@ -68,15 +80,18 @@
     ondeclineoffer: (offer: WorkFileOffer) => void;
     onuploadfiles: (files: File[], shareId: number | null, path: string) => void;
     oncanceltransfer: (transferId: string) => void;
+    ondismissfailure: (transferId: string) => void;
     onclose: () => void;
   } = $props();
 
   const uid = $props.id();
   let fileInput = $state<HTMLInputElement>();
+  let foldersSection = $state<HTMLElement>();
   let dragActive = $state(false);
   let allTransfers = $state(false);
-  /** Everything that moves and the latest that did, so the folder under them stays in reach. */
-  const shownTransfers = $derived(allTransfers ? transfers : transfers.filter((item, i) => i < 3 || isActiveState(item.state)));
+  /** Active transfers and undismissed failures stay in view when more files arrive. */
+  const shownTransfers = $derived(allTransfers ? transfers :
+    transfers.filter((item, i) => i < 3 || isActiveState(item.state) || troubled(item.state)));
 
   const activeShare = $derived(
     sharedFolders.find((folder) => folder.id === activeShareId) ?? sharedFolders[0] ?? null,
@@ -99,7 +114,7 @@
       hasWritableShare,
     }),
   );
-  const canUploadHere = $derived(uploadDestination.allowed);
+  const canUploadHere = $derived(sharesReady && !reconnect && !transfersFull && uploadDestination.allowed);
 
   function percentFor(record: WorkTransferRecord): number {
     if (record.state === 'completed') return 100;
@@ -114,6 +129,7 @@
   /** How a transfer is doing, on one line: what happens, how much of it, how far. */
   function progress(record: WorkTransferRecord): string {
     const up = record.direction === 'upload';
+    const label = `"${record.name}"`;
     const size = record.totalBytes > 0 ? formatTransferBytes(record.totalBytes) : '';
     switch (record.state) {
       case 'offered':
@@ -134,19 +150,27 @@
       case 'cancelled':
         return 'Cancelled';
       case 'rejected':
-        return 'The PC refused it';
+        return `The PC refused ${label}.`;
       case 'failed':
-        return 'Failed';
+        return `${label} could not be moved.`;
     }
   }
 
-  const troubled = (state: WorkFileTransferState) => state === 'failed' || state === 'rejected';
+  function troubled(state: WorkFileTransferState) {
+    return state === 'failed' || state === 'rejected';
+  }
+
+  function refresh() {
+    // The focused button goes away while the list loads. Keep Escape in this panel.
+    foldersSection?.focus({ preventScroll: true });
+    onrefresh();
+  }
 
   function handlePickedFiles(event: Event & { currentTarget: HTMLInputElement }) {
     const input = event.currentTarget;
     const files = input.files ? Array.from(input.files) : [];
     input.value = '';
-    if (!files.length || !uploadDestination.allowed) return;
+    if (input !== fileInput || !files.length || !canUploadHere || !uploadDestination.allowed) return;
     onuploadfiles(files, uploadDestination.shareId, uploadDestination.path);
   }
 
@@ -163,7 +187,7 @@
   function handleDrop(event: DragEvent) {
     event.preventDefault();
     dragActive = false;
-    if (!uploadDestination.allowed) return;
+    if (!canUploadHere || !uploadDestination.allowed) return;
     const files = event.dataTransfer?.files ? Array.from(event.dataTransfer.files) : [];
     if (files.length) {
       onuploadfiles(files, uploadDestination.shareId, uploadDestination.path);
@@ -172,7 +196,7 @@
 </script>
 
 <WorkPanel title="Files" closeLabel="Close files" {onclose}>
-  {#if capabilities.filesRead && offers.length > 0}
+  {#if capabilities.filesRead && offers.length > 0 && !reconnect}
     <section aria-labelledby="{uid}-offers">
       <h3 id="{uid}-offers">Offered by the PC</h3>
       <ul class="rows">
@@ -187,6 +211,7 @@
             <div class="buttons">
               <WorkButton
                 icon="download"
+                disabled={transfersFull}
                 label={`Download ${offer.files.length === 1 && offer.files[0] ? offer.files[0].name : 'them'}`}
                 onclick={() => onacceptoffer(offer)}
               />
@@ -198,16 +223,26 @@
     </section>
   {/if}
 
-  {#if transfers.length > 0}
+  {#if transfers.length > 0 || earlierFailures > 0}
     <section aria-labelledby="{uid}-transfers">
       <h3 id="{uid}-transfers">Transfers</h3>
+      {#if earlierFailures}
+        <div class="notice danger" role="status">
+          <span>Earlier transfers that failed: {earlierFailures}</span>
+          <WorkButton variant="ghost" icon="x" label="Dismiss earlier failures" onclick={ondismissearlier} />
+        </div>
+      {/if}
       <ul class="rows">
         {#each shownTransfers as item (item.transferId)}
           <li>
             <div class="what">
-              <span class="name">{item.name}</span>
-              <span class="fact num" class:trouble={troubled(item.state)}>{progress(item)}</span>
-              {#if item.message && !isActiveState(item.state) && item.state !== 'cancelled'}<span class="fact">{item.message}</span>{/if}
+              {#if troubled(item.state)}
+                <div class="fact trouble"><FailureText title={progress(item)} detail={item.message} /></div>
+              {:else}
+                <span class="name">{item.name}</span>
+                <span class="fact num">{progress(item)}</span>
+                {#if item.message && item.state === 'completed'}<span class="fact">{item.message}</span>{/if}
+              {/if}
             </div>
             {#if isActiveState(item.state)}
               <WorkButton variant="ghost" onclick={() => oncanceltransfer(item.transferId)}>Cancel</WorkButton>
@@ -221,6 +256,8 @@
               >
                 <div style:width={`${percentFor(item)}%`}></div>
               </div>
+            {:else if troubled(item.state)}
+              <WorkButton variant="ghost" icon="x" label="Dismiss" onclick={() => ondismissfailure(item.transferId)} />
             {:else if item.state === 'completed' && item.downloadUrl}
               <WorkButton variant="ghost" href={item.downloadUrl} download={item.name}>Save again</WorkButton>
             {/if}
@@ -233,11 +270,24 @@
     </section>
   {/if}
 
-  <section aria-label="Shared folders">
-    {#if sharedFolders.length === 0}
+  <section bind:this={foldersSection} tabindex="-1" aria-label="Shared folders">
+    {#if reconnect || folderError}
+      <div class="notice danger" role="alert" {@attach revealFailure}>
+        {#if reconnect}
+          <FailureText title="Reconnect to Work to use files again." detail={folderError} />
+          <WorkButton onclick={onclose}>Close files</WorkButton>
+        {:else}
+          <FailureText title="Could not load shared folders." detail={folderError} />
+          <WorkButton icon="refresh" onclick={refresh}>Look again</WorkButton>
+        {/if}
+      </div>
+    {/if}
+    {#if !sharesReady && !folderError && !reconnect}
+      <p class="quiet" role="status">Checking shared folders…</p>
+    {:else if sharesReady && sharedFolders.length === 0 && !folderError && !reconnect}
       <p class="quiet">No folder is shared. On the PC, open Rubylight, go to Work and share one.</p>
-      <div class="buttons"><WorkButton icon="refresh" onclick={onrefresh}>Look again</WorkButton></div>
-    {:else}
+      <div class="buttons"><WorkButton icon="refresh" onclick={refresh}>Look again</WorkButton></div>
+    {:else if sharesReady && sharedFolders.length && !reconnect}
       <div class="shares">
         <div class="folders" role="group" aria-label="Choose a folder">
           {#each sharedFolders as folder (folder.id)}
@@ -247,10 +297,10 @@
             </button>
           {/each}
         </div>
-        <WorkButton variant="ghost" icon="refresh" label="Look again" onclick={onrefresh} />
+        {#if !folderError}
+          <WorkButton variant="ghost" icon="refresh" label="Look again" onclick={refresh} />
+        {/if}
       </div>
-
-      {#if folderError}<p class="notice danger" role="alert">{folderError}</p>{/if}
 
       {#if activeShare && capabilities.filesRead}
         {#if parentPath !== null}
@@ -291,6 +341,7 @@
                     <WorkButton
                       variant="ghost"
                       icon="download"
+                      disabled={transfersFull}
                       label="Download {entry.name}"
                       onclick={() => ondownload(activeShare.id, entry)}
                     />
@@ -318,7 +369,7 @@
     {/if}
   </section>
 
-  {#if capabilities.filesWrite}
+  {#if capabilities.filesWrite && sharesReady && !reconnect}
     <section aria-labelledby="{uid}-upload">
       <h3 id="{uid}-upload">Upload</h3>
       {#if !uploadDestination.allowed}
@@ -349,16 +400,19 @@
               ? `Drop files here to put them in ${uploadDestination.shareName}.`
               : 'Drop files here to put them on the private desktop’s clipboard.'}
           </p>
-          <WorkButton icon="upload" onclick={() => fileInput?.click()}>Choose files…</WorkButton>
-          <input
-            bind:this={fileInput}
-            class="visually-hidden"
-            type="file"
-            multiple
-            tabindex="-1"
-            aria-label="Files to upload"
-            onchange={handlePickedFiles}
-          />
+          <WorkButton icon="upload" disabled={transfersFull} onclick={() => fileInput?.click()}>Choose files…</WorkButton>
+          {#key uploadDestination}
+            <input
+              bind:this={fileInput}
+              class="visually-hidden"
+              type="file"
+              disabled={transfersFull}
+              multiple
+              tabindex="-1"
+              aria-label="Files to upload"
+              onchange={handlePickedFiles}
+            />
+          {/key}
         </div>
       {/if}
     </section>

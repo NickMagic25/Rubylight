@@ -1,4 +1,5 @@
 import copy, csv, json, pathlib, tempfile, unittest
+from subprocess import CalledProcessError
 from unittest.mock import Mock, patch
 from soak_result import audio_windows, fault_outcome, load_limit, resource_growth, video_windows
 try:
@@ -14,6 +15,11 @@ except ModuleNotFoundError as exc:
 
 
 class SoakMeasurements(unittest.TestCase):
+    def setUp(self):
+        bindings = patch('soak.ownership.missing_bindings', return_value=set())
+        bindings.start()
+        self.addCleanup(bindings.stop)
+
     def test_only_a_gpu_hang_stops_the_hardware_batch(self):
         self.assertEqual(soak_status(dict(passed=False, gpu_hang='encoder stalled')), ('HANG', 3))
         self.assertEqual(soak_status(dict(passed=False)), ('FAIL', 1))
@@ -38,6 +44,40 @@ class SoakMeasurements(unittest.TestCase):
             self.assertEqual(admin.headers['X-CSRF-Token'], 'authenticated')
             self.assertEqual(admin.headers['Accept'], 'application/json')
 
+    def test_diagnostic_exit_three_wins_before_job_creation_even_if_reporting_fails(self):
+        for flag, code, writable in (('--diagnostics', 1, True), ('--diagnostics', 3, True),
+                                     ('--list', 3, True), ('--list', 3, False)):
+            with self.subTest(flag=flag, code=code, writable=writable), tempfile.TemporaryDirectory() as directory:
+                root = pathlib.Path(directory)
+                for name in ('butterpollo.exe', 'client.exe', 'gpu_load.exe', 'audio_probe.exe', 'motion_probe.exe'):
+                    (root / name).touch()
+                argv = ['soak.py', '--package', directory, '--client', str(root / 'client.exe'),
+                        '--gpu-load', str(root / 'gpu_load.exe'), '--work', str(root / 'work')]
+
+                def diagnostic(command, **kwargs):
+                    if command[1] == flag:
+                        raise CalledProcessError(code, command)
+                    return json.dumps(dict(monitors=[dict(primary=True, display_name='test', hdr_enabled=False)],
+                                           displays=[dict(display_name='test')]))
+
+                with (patch('sys.argv', argv), patch('soak.wait_idle'), patch('soak.socket.socket'),
+                      patch('e2e_host.subprocess.check_output', side_effect=diagnostic) as commands,
+                      patch('e2e_host.display_refresh', return_value=60),
+                      patch('soak.create_job') as create, patch('soak.subprocess.Popen') as spawn,
+                      patch('builtins.print', side_effect=BrokenPipeError())):
+                    if writable:
+                        self.assertEqual(main(), code)
+                        report = json.loads(next((root / 'work').glob('*/result.json')).read_text())
+                        self.assertIn('CalledProcessError', report['fatal'])
+                        self.assertEqual('gpu_hang' in report, code == 3)
+                        self.assertFalse(report['passed'])
+                    else:
+                        with patch('soak.write', side_effect=[None, OSError('disk full')]):
+                            self.assertEqual(main(), 3)
+                    create.assert_not_called()
+                    spawn.assert_not_called()
+                    self.assertEqual(commands.call_count, 1 if flag == '--diagnostics' else 2)
+
     def test_startup_failure_preserves_original_error_in_report(self):
         with tempfile.TemporaryDirectory() as directory:
             root = pathlib.Path(directory)
@@ -45,11 +85,23 @@ class SoakMeasurements(unittest.TestCase):
                 (root / name).touch()
             argv = ['soak.py', '--package', directory, '--client', str(root / 'client.exe'),
                     '--gpu-load', str(root / 'gpu_load.exe'), '--work', str(root / 'work')]
+
+            def prepare(args, run, port):
+                (run / 'config').mkdir()
+                (run / 'config/sunshine.conf').write_text(f'port={port}')
+                return {}, {}, {'warning': None}
+
             with (patch('sys.argv', argv), patch('soak.wait_idle'), patch('soak.socket.socket'),
-                  patch('soak.prepare', return_value=({}, {}, {'warning': None})),
+                  patch('soak.ownership.started', return_value=12345),
+                  patch('soak.prepare', side_effect=prepare),
                   patch('soak.create_job', return_value=(Mock(), 1)), patch('soak.subprocess') as processes,
                   patch('builtins.print')):
-                processes.Popen.return_value.poll.return_value = 1
+                def failed(command, **kwargs):
+                    process = Mock(_handle=1, pid=42, args=command)
+                    process.poll.return_value = 1
+                    return process
+
+                processes.Popen.side_effect = failed
                 self.assertEqual(main(), 1)
             report = json.loads(next((root / 'work').glob('*/result.json')).read_text())
             self.assertFalse(report['passed'])
@@ -72,15 +124,15 @@ class SoakMeasurements(unittest.TestCase):
                     nonlocal log
                     log = run / 'config/logs/butterpollo.log'
                     log.parent.mkdir(parents=True)
-                    (run / 'config/sunshine.conf').write_text('capture=wgc')
-                    return {}, display, dict(id='test', warning=None)
+                    (run / 'config/sunshine.conf').write_text('capture=wgc\nport=48723')
+                    return {'PATH': ''}, display, dict(id='test', warning=None)
 
                 def hang():
                     with log.open('a') as output:
                         output.write('slow encoder call call="AMF QueryOutput" elapsed_ms=3000\n')
 
                 def spawn(command, **kwargs):
-                    process = Mock(_handle=1, pid=1, returncode=0)
+                    process = Mock(_handle=1, pid=1, returncode=0, args=command)
                     process.poll.return_value = None
                     if command[0].endswith('butterpollo.exe'):
                         log.write_text('encoder capability probe completed\n')
@@ -106,11 +158,12 @@ class SoakMeasurements(unittest.TestCase):
                         hang()
 
                 with (patch('sys.argv', argv), patch('soak.wait_idle', side_effect=idle), patch('soak.socket.socket'),
+                      patch('soak.ownership.started', return_value=12345),
                       patch('soak.prepare', side_effect=prepare), patch('soak.create_job', return_value=(Mock(), 1)),
                       patch('soak.subprocess.Popen', side_effect=spawn), patch('soak.subprocess.CREATE_NO_WINDOW', 0, create=True),
                       patch('soak.Guard', side_effect=lambda path: Guard(path, root / 'reports')) as guard,
                       patch('soak.login_host'), patch('soak.snapshot', return_value={}), patch('soak.time.sleep'),
-                      patch('soak.receiver_environment', return_value={}), patch('soak.INSTALLED_LOG', root / 'client.exe'),
+                      patch('soak.ownership.Run.paired'), patch('soak.INSTALLED_LOG', root / 'client.exe'),
                       patch('soak.requests.Session') as session, patch('soak.session_request'), patch('builtins.print')):
                     session.return_value.get.return_value.json.return_value = {}
                     session.return_value.patch.side_effect = patch_config
@@ -140,12 +193,12 @@ class SoakMeasurements(unittest.TestCase):
                     nonlocal log
                     log = run / 'config/logs/butterpollo.log'
                     log.parent.mkdir(parents=True)
-                    (run / 'config/sunshine.conf').write_text('capture=wgc')
-                    return {}, display, dict(id='test', warning=None)
+                    (run / 'config/sunshine.conf').write_text('capture=wgc\nport=48723')
+                    return {'PATH': ''}, display, dict(id='test', warning=None)
 
                 def spawn(command, **kwargs):
                     nonlocal hang_triggered
-                    process = Mock(_handle=1, pid=1, returncode=0)
+                    process = Mock(_handle=1, pid=1, returncode=0, args=command)
                     process.poll.return_value = None
                     if command[0].endswith('butterpollo.exe'):
                         log.write_text('encoder capability probe completed\n'
@@ -167,6 +220,7 @@ class SoakMeasurements(unittest.TestCase):
                         raise OSError('broken pipe on diagnostic output')
 
                 with (patch('sys.argv', argv), patch('soak.wait_idle'), patch('soak.socket.socket'),
+                      patch('soak.ownership.started', return_value=12345),
                       patch('soak.prepare', side_effect=prepare), patch('soak.create_job', return_value=(Mock(), 1)),
                       patch('soak.subprocess.Popen', side_effect=spawn), patch('soak.subprocess.CREATE_NO_WINDOW', 0, create=True),
                       patch('soak.Guard', side_effect=lambda path: Guard(path, root / 'reports')),
@@ -197,8 +251,8 @@ class SoakMeasurements(unittest.TestCase):
                 nonlocal log
                 log = (run / 'config/logs/butterpollo.log').resolve()
                 log.parent.mkdir(parents=True)
-                (run / 'config/sunshine.conf').write_text('capture=wgc')
-                return {}, display, dict(id='test', warning=None)
+                (run / 'config/sunshine.conf').write_text('capture=wgc\nport=48723')
+                return {'PATH': ''}, display, dict(id='test', warning=None)
 
             def guarded_open(path_self, *args, **kwargs):
                 if block_log_open and log is not None and path_self.resolve() == log:
@@ -206,7 +260,7 @@ class SoakMeasurements(unittest.TestCase):
                 return real_open(path_self, *args, **kwargs)
 
             def spawn(command, **kwargs):
-                process = Mock(_handle=1, pid=1, returncode=0)
+                process = Mock(_handle=1, pid=1, returncode=0, args=command)
                 process.poll.return_value = None
                 if command[0].endswith('butterpollo.exe'):
                     log.write_text('encoder capability probe completed\n')
@@ -222,11 +276,12 @@ class SoakMeasurements(unittest.TestCase):
                 raise requests.Timeout('HTTP timeout')
 
             with (patch('sys.argv', argv), patch('soak.wait_idle'), patch('soak.socket.socket'),
+                  patch('soak.ownership.started', return_value=12345),
                   patch('soak.prepare', side_effect=prepare), patch('soak.create_job', return_value=(Mock(), 1)),
                   patch('soak.subprocess.Popen', side_effect=spawn), patch('soak.subprocess.CREATE_NO_WINDOW', 0, create=True),
                   patch('soak.Guard', side_effect=lambda path: Guard(path, reports)),
                   patch('soak.login_host'), patch('soak.snapshot', return_value={}), patch('soak.time.sleep'),
-                  patch('soak.receiver_environment', return_value={}), patch('soak.INSTALLED_LOG', root / 'client.exe'),
+                  patch('soak.ownership.Run.paired'), patch('soak.INSTALLED_LOG', root / 'client.exe'),
                   patch('soak.requests.Session') as session, patch('soak.session_request'),
                   patch.object(pathlib.Path, 'open', guarded_open), patch('builtins.print')):
                 session.return_value.get.return_value.json.return_value = {}
@@ -264,11 +319,11 @@ class SoakMeasurements(unittest.TestCase):
             "        nonlocal log\n"
             "        log = run_dir / 'config/logs/butterpollo.log'\n"
             "        log.parent.mkdir(parents=True)\n"
-            "        (run_dir / 'config/sunshine.conf').write_text('capture=wgc')\n"
-            "        return {}, display, dict(id='test', warning=None)\n"
+            "        (run_dir / 'config/sunshine.conf').write_text('capture=wgc\\nport=48723')\n"
+            "        return {'PATH': ''}, display, dict(id='test', warning=None)\n"
             "    def spawn(command, **kw):\n"
             "        nonlocal hang_triggered\n"
-            "        p = Mock(_handle=1, pid=1, returncode=0); p.poll.return_value = None\n"
+            "        p = Mock(_handle=1, pid=1, returncode=0, args=command); p.poll.return_value = None\n"
             "        if str(command[0]).endswith('butterpollo.exe'):\n"
             "            log.write_text('encoder capability probe completed\\n'\n"
             "                           'slow encoder call call=\"AMF QueryOutput\" elapsed_ms=3000\\n')\n"
@@ -280,6 +335,8 @@ class SoakMeasurements(unittest.TestCase):
             "            raise OSError('disk full')\n"
             "        return real_write(path, value)\n"
             "    with (patch('sys.argv', argv), patch('soak.wait_idle'), patch('soak.socket.socket'),\n"
+            "          patch('soak.ownership.started', return_value=12345),\n"
+            "          patch('soak.ownership.missing_bindings', return_value=set()),\n"
             "          patch('soak.prepare', side_effect=prepare), patch('soak.create_job', return_value=(Mock(), 1)),\n"
             "          patch('soak.subprocess.Popen', side_effect=spawn), patch('soak.subprocess.CREATE_NO_WINDOW', 0, create=True),\n"
             "          patch('soak.Guard', side_effect=lambda path: Guard(path, reports)),\n"

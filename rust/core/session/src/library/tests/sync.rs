@@ -458,6 +458,10 @@ fn an_uninstalled_synced_game_leaves_only_after_a_clean_read_and_manual_apps_sta
         reconcile(&mut apps, &games[..1], &settings, &read, &[]).removed,
         0
     );
+    // A readable Ubisoft record on an offline drive still identifies the game.
+    let offline = [epic_game(), mirage().defer()];
+    assert!(!reconcile(&mut apps, &offline, &settings, &Source::ALL, &[]).changed());
+    assert!(!prune_uninstalled(&mut apps, &offline, &settings, &Source::ALL).changed());
     // A clean read without Mirage removes the synced copy, never the import.
     let change = reconcile(&mut apps, &games[..1], &settings, &Source::ALL, &[]);
     assert_eq!(
@@ -693,4 +697,378 @@ fn playnite_leaves_launcher_cleanup_to_each_readable_store() {
     );
     assert_eq!(apps[0]["cmd"], "custom");
     assert_eq!(apps[1]["name"], "Manual");
+}
+
+#[test]
+fn sync_now_fills_missing_epic_installs_beside_playnite_without_duplicates() {
+    let settings = Settings::default();
+    let mut apps = Vec::new();
+    let games = [epic_game(), mirage()];
+    let read = [Source::Epic, Source::Ubisoft];
+    let sync = |apps: &mut Vec<Value>,
+                games: &[Game],
+                read: &[Source],
+                dismissed: &[String],
+                automatic| {
+        reconcile_with_playnite(apps, games, &settings, read, dismissed, automatic)
+    };
+    assert!(!sync(&mut apps, &games, &read, &[], true).changed());
+    assert!(!sync(&mut apps, &games, &[], &[], false).changed());
+    assert_eq!(sync(&mut apps, &games, &read, &[], false).added, 1);
+    let original = apps.clone();
+    assert!(games[0].matches(&apps[0]));
+    assert!(!sync(&mut apps, &games, &read, &[], false).changed());
+    assert!(!sync(&mut apps, &[], &[], &[], false).changed());
+    assert_eq!(sync(&mut apps, &[], &read, &[], true).removed, 1);
+    assert_eq!(sync(&mut apps, &games, &read, &[], false).added, 1);
+    assert_eq!(apps, original);
+    let dismissed = dismissal_keys(&apps.pop().unwrap());
+    assert!(!sync(&mut apps, &games, &read, &dismissed, false).changed());
+    apps.push(json!({"name":"Étoile", "playnite-id":"p1", "playnite-plugin-name":"Epic Library"}));
+    assert!(!sync(&mut apps, &games, &read, &[], false).changed());
+    assert_eq!(apps.len(), 1);
+}
+
+#[test]
+fn epic_unavailability_cannot_prove_an_uninstall() {
+    let settings = Settings::default();
+    let mut apps = Vec::new();
+    reconcile(&mut apps, &[epic_game()], &settings, &[Source::Epic], &[]);
+    for (available, signed_out, error) in [
+        (false, false, false),
+        (true, true, false),
+        (true, false, true),
+        (true, false, false),
+    ] {
+        let discovery = Discovery::scan(&settings, |status, _| {
+            status.signed_out = signed_out;
+            if error {
+                status.errors.push("unreadable manifest".into());
+            }
+            available
+        });
+        let read: Vec<_> = discovery
+            .sources
+            .iter()
+            .filter(|s| s.read_for_sync())
+            .map(|s| s.source)
+            .collect();
+        let change = reconcile_with_playnite(&mut apps, &[], &settings, &read, &[], false);
+        assert_eq!(
+            change.removed,
+            usize::from(available && !signed_out && !error)
+        );
+    }
+}
+
+#[test]
+fn stale_store_records_keep_only_offline_or_incomplete_installs() {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().canonicalize().unwrap().join("Game");
+    let mut record: Value = serde_json::from_slice(EPIC_ITEM).unwrap();
+    record["InstallLocation"] = json!(folder);
+    let epic_manifest = |pending| {
+        let mut data = record.clone();
+        data["bIsIncompleteInstall"] = json!(pending);
+        epic(&serde_json::to_vec(&data).unwrap()).unwrap().unwrap()
+    };
+    let settings = Settings::default();
+    for game in [
+        epic_manifest(false),
+        ubisoft("13504", &folder, "Mirage").unwrap(),
+    ] {
+        let read = [game.source];
+        for playnite in [false, true] {
+            std::fs::create_dir(&folder).unwrap();
+            let mut apps = vec![];
+            let installed = game.clone().installed_with_cover().unwrap();
+            assert_eq!(
+                reconcile(&mut apps, &[installed], &settings, &read, &[]).added,
+                1
+            );
+            let original = apps.clone();
+            std::fs::remove_dir(&folder).unwrap();
+            let sync = |apps: &mut Vec<Value>, entry: Option<Game>, automatic| {
+                let mut entry = entry;
+                let discovery = Discovery::scan(&settings, |status, games| {
+                    if status.source == game.source {
+                        games.extend(entry.take());
+                    }
+                    true
+                });
+                assert!(discovery.games.is_empty());
+                let games = discovery.into_sync_games();
+                if playnite {
+                    reconcile_with_playnite(apps, &games, &settings, &read, &[], automatic)
+                } else {
+                    reconcile(apps, &games, &settings, &read, &[])
+                }
+            };
+            let offline = game.clone().installed_on(|root| {
+                assert!(root == folder || root == folder.ancestors().last().unwrap());
+                Err(std::io::ErrorKind::NotFound.into())
+            });
+            assert!(!sync(&mut vec![], offline.clone(), false).changed());
+            assert!(!sync(&mut apps, offline, true).changed());
+            if game.source == Source::Epic {
+                assert!(
+                    !sync(&mut apps, epic_manifest(true).installed_with_cover(), false).changed()
+                );
+            }
+            assert_eq!(apps, original);
+            assert_eq!(
+                sync(&mut apps, game.clone().installed_with_cover(), false).removed,
+                1
+            );
+            assert!(apps.is_empty());
+            let mut gone = original;
+            assert_eq!(sync(&mut gone, None, true).removed, 1);
+        }
+    }
+}
+
+#[test]
+fn inaccessible_epic_folder_preserves_existing_apps_without_importing() {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().canonicalize().unwrap().join("Game");
+    let mut game = epic_game();
+    game.install_dir = folder.to_string_lossy().into_owned();
+    let settings = Settings::default();
+    let read = [Source::Epic];
+    let mut original = vec![];
+    reconcile(
+        &mut original,
+        std::slice::from_ref(&game),
+        &settings,
+        &read,
+        &[],
+    );
+    assert_eq!(original.len(), 1);
+    std::fs::create_dir(&folder).unwrap();
+    let recovered = [game.clone().installed_with_cover().unwrap()];
+    for error in [
+        std::io::ErrorKind::PermissionDenied,
+        std::io::ErrorKind::Other,
+    ] {
+        let blocked = [game
+            .clone()
+            .installed_on(|path| {
+                if path == folder {
+                    Err(error.into())
+                } else {
+                    Ok(true)
+                }
+            })
+            .unwrap()];
+        for playnite in [false, true] {
+            let sync = |apps: &mut Vec<Value>, games: &[Game]| {
+                if playnite {
+                    reconcile_with_playnite(apps, games, &settings, &read, &[], false)
+                } else {
+                    reconcile(apps, games, &settings, &read, &[])
+                }
+            };
+            let mut apps = original.clone();
+            assert!(!sync(&mut apps, &blocked).changed());
+            assert!(!sync(&mut vec![], &blocked).changed());
+            assert!(!sync(&mut apps, &recovered).changed());
+            assert_eq!(apps, original);
+        }
+    }
+}
+
+fn epic_transition() -> (Game, Game) {
+    let mut record: Value = serde_json::from_slice(EPIC_ITEM).unwrap();
+    record["CatalogNamespace"] = json!("ns-1");
+    record["CatalogItemId"] = json!("item-2");
+    record["AppName"] = json!("LegacyAppName");
+    record["MainGameAppName"] = json!("");
+    let legacy = epic(&serde_json::to_vec(&record).unwrap())
+        .unwrap()
+        .unwrap();
+    let (mut games, errors) = epic_v2(
+        json!({
+            "installationId":"V2-1", "complete":true, "dir":r"F:\New\Garden",
+            "platform":"Windows", "namespace":"ns-1", "itemId":"item-2",
+            "artifactId":"artifact-x", "launchExecutable":"Garden.exe"
+        })
+        .to_string()
+        .as_bytes(),
+        |_| "Garden".into(),
+    )
+    .unwrap();
+    assert!(errors.is_empty());
+    (legacy, games.pop().unwrap())
+}
+
+#[test]
+fn late_alias_epic_replacement_repairs_only_the_original_launch_action() {
+    let (legacy, current) = epic_transition();
+    let read = [Source::Epic];
+    let mut moved = current.clone();
+    moved.install_dir = r"G:\Moved".into();
+    moved.working_dir = moved.install_dir.clone().into();
+    let mut settings = Settings::default();
+    let mut imported = vec![];
+    reconcile_with_playnite(
+        &mut imported,
+        std::slice::from_ref(&legacy),
+        &settings,
+        &read,
+        &[],
+        false,
+    );
+    for edit in [
+        json!({"name":"My title"}),
+        json!({"working-dir":"custom"}),
+        json!({"image-path":"mine.png","working-dir":"custom"}),
+        json!({"image-path":"mine.png"}),
+        json!({"cmd":"mine.exe"}),
+        json!({"cmd":"mine.exe","image-path":"mine.png","name":"My title"}),
+    ] {
+        for active in [false, true] {
+            for running in [false, true] {
+                // The host defers removals while the game runs.
+                settings
+                    .sources
+                    .get_mut(&Source::Epic)
+                    .unwrap()
+                    .remove_uninstalled = !running;
+                let mut apps = imported.clone();
+                apps[0]
+                    .as_object_mut()
+                    .unwrap()
+                    .extend(edit.as_object().unwrap().clone());
+                let original = apps[0].clone();
+                for (enabled, game) in [
+                    (active, &current),
+                    (active, &moved),
+                    (!active, &legacy),
+                    (active, &current),
+                ] {
+                    let pass = |apps: &mut Vec<Value>| {
+                        let games = std::slice::from_ref(game);
+                        if enabled {
+                            reconcile_with_playnite(apps, games, &settings, &read, &[], false)
+                        } else {
+                            reconcile(apps, games, &settings, &read, &[])
+                        }
+                    };
+                    pass(&mut apps);
+                    assert!(!pass(&mut apps).changed());
+                    assert_eq!(apps.len(), 1);
+                    for key in ["name", "image-path", "uuid", "launcher-id"] {
+                        assert_eq!(apps[0][key], original[key]);
+                    }
+                    if edit.get("cmd").is_some() {
+                        assert_eq!(apps[0]["cmd"], "mine.exe");
+                        assert_ne!(apps[0]["cmd"], apps[0][LAUNCHER_COMMAND]);
+                        for key in ["working-dir", "launcher-install-dir", "launcher-launch"] {
+                            assert_eq!(apps[0][key], original[key]);
+                        }
+                    } else {
+                        let (launch, cmd) = game.launch_command().unwrap();
+                        assert_eq!(apps[0]["cmd"], cmd, "{edit} active={enabled}");
+                        assert_eq!(apps[0][LAUNCHER_COMMAND], cmd);
+                        assert_eq!(apps[0]["launcher-launch"], json!(launch));
+                        let cwd = edit["working-dir"].as_str().unwrap_or(&game.install_dir);
+                        assert_eq!(apps[0]["working-dir"], cwd, "{edit} active={enabled}");
+                        assert_eq!(apps[0]["launcher-install-dir"], game.install_dir);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn epic_manifest_transition_keeps_the_tile_and_legacy_dismissal() {
+    let settings = Settings::default();
+    let read = [Source::Epic];
+    let (legacy, current) = epic_transition();
+    for playnite in [false, true] {
+        let sync = |apps: &mut Vec<Value>, games: &[Game], deleted: &[String]| {
+            if playnite {
+                reconcile_with_playnite(apps, games, &settings, &read, deleted, false)
+            } else {
+                reconcile(apps, games, &settings, &read, deleted)
+            }
+        };
+        let mut apps = vec![];
+        sync(&mut apps, std::slice::from_ref(&legacy), &[]);
+        apps[0]["image-path"] = json!("my-cover.png");
+        let original = apps[0].clone();
+        let deleted = dismissal_keys(&original);
+        for pass in [
+            vec![legacy.clone().defer(), current.clone()],
+            vec![current.clone()],
+        ] {
+            let change = sync(&mut apps, &pass, &[]);
+            assert_eq!((change.removed, change.added), (0, 0));
+            assert_eq!(apps.len(), 1);
+            for key in ["name", "uuid", "image-path"] {
+                assert_eq!(apps[0][key], original[key]);
+            }
+            assert!(apps[0]["cmd"].as_str().unwrap().contains("artifact-x"));
+            assert!(!sync(&mut vec![], &pass, &deleted).changed());
+        }
+        let retained = apps.clone();
+        let back = std::slice::from_ref(&legacy);
+        assert_eq!(sync(&mut apps, back, &[]).updated, 1);
+        for key in [
+            "cmd",
+            "launcher-launch",
+            "uuid",
+            "launcher-id",
+            "image-path",
+            "name",
+        ] {
+            assert_eq!(apps[0][key], original[key]);
+        }
+        assert!(!sync(&mut apps, back, &[]).changed());
+        if !playnite {
+            for exclusion in [&legacy.id, &current.id, &current.name] {
+                let mut filtered = settings.clone();
+                filtered.sources.get_mut(&Source::Epic).unwrap().exclusions =
+                    vec![(exclusion.clone(), String::new())];
+                let mut other = current.clone();
+                other.id = "different:item-2:artifact-x".into();
+                other.name = "Other game".into();
+                let games = [current.clone(), other.clone()];
+                let mut apps = retained.clone();
+                assert_eq!(
+                    reconcile(&mut apps, &games, &filtered, &read, &[]).removed,
+                    1
+                );
+                assert_eq!(apps.len(), 1);
+                assert_eq!(apps[0]["launcher-id"], other.id);
+                assert!(!reconcile(&mut apps, &games, &filtered, &read, &[]).changed());
+            }
+        }
+    }
+}
+#[test]
+fn renamed_playnite_epic_keeps_custom_artwork_and_only_matches_a_unique_title() {
+    let game = epic_game();
+    let settings = Settings::default();
+    let mut apps = vec![json!({"name":"My custom game","playnite-name":game.name,
+        "playnite-id":"p1","playnite-plugin-name":"Epic Library","image-path":"my.png"})];
+    let original = apps.clone();
+    let sync = |apps: &mut Vec<Value>, games: &[Game]| {
+        reconcile_with_playnite(apps, games, &settings, &[Source::Epic], &[], false)
+    };
+    assert!(!sync(&mut apps, std::slice::from_ref(&game)).changed());
+    assert_eq!(apps, original);
+    let mut other = game.clone();
+    other.id = "other:item:other".into();
+    let mut renamed = other.clone();
+    renamed.name = "My custom game".into();
+    let mut distinct = original.clone();
+    assert_eq!(
+        sync(&mut distinct, &[game.clone(), renamed.clone()]).added,
+        1
+    );
+    assert!(!renamed.matches(&distinct[0]));
+    assert!(renamed.matches(&distinct[1]));
+    assert_eq!(sync(&mut apps, &[game, other]).added, 2);
 }

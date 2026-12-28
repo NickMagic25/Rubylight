@@ -628,12 +628,79 @@ fn an_open_game_or_what_8_0_reports_after_a_failed_work_check_is_named() -> Resu
     Ok(())
 }
 #[test]
+fn a_running_host_that_misses_an_answer_is_asked_again() {
+    use std::cell::Cell;
+    let tries_after = |missed: Option<&str>, answers_at: u32, running: bool| {
+        let asked = Cell::new(0);
+        let answer = answer_of(
+            || {
+                asked.set(asked.get() + 1);
+                if asked.get() == answers_at {
+                    Ok("<root><RustHostVersion>8.1.6</RustHostVersion></root>".to_owned())
+                } else {
+                    missed
+                        .map(str::to_owned)
+                        .ok_or_else(|| std::io::ErrorKind::TimedOut.into())
+                }
+            },
+            || running,
+            || {},
+        );
+        (asked.get(), answer.is_ok())
+    };
+    let tries = |answers_at, running| tries_after(None, answers_at, running);
+    assert_eq!(tries(1, true), (1, true));
+    assert_eq!(tries(3, true), (3, true));
+    // A host that stays silent holds setup up for a moment, not for good.
+    assert_eq!(tries(0, true), (5, false));
+    // An empty answer and one cut off after its headers tell nothing about a stream.
+    for missed in [
+        "",
+        "HTTP/1.1 200 OK\r\nContent-Type: text/xml\r\n\r\n",
+        "HTTP/1.1 200 OK\r\n\r\n<root><RustHostVersion>8.1.6</RustHostVersion>",
+    ] {
+        assert_eq!(tries_after(Some(missed), 3, true), (3, true));
+        assert_eq!(tries_after(Some(missed), 0, true), (5, true));
+    }
+    // Nobody is there to ask again.
+    assert_eq!(tries(3, false), (1, false));
+}
+#[test]
+fn retries_cannot_erase_a_partial_busy_answer() {
+    let active = "<root><RustHostVersion>8.1.6</RustHostVersion><RustHostSessionCount>1</RustHostSessionCount>";
+    let idle = "<root><RustHostVersion>8.1.6</RustHostVersion><RustHostSessionCount>0</RustHostSessionCount><RustHostPendingSessionCount>0</RustHostPendingSessionCount><RustHostApplicationActive>0</RustHostApplicationActive></root>";
+    let open = "<root><RustHostSessionCount>0</RustHostSessionCount><RustHostPendingSessionCount>0</RustHostPendingSessionCount><RustHostApplicationActive>1</RustHostApplicationActive>";
+    let retry = |first: &str, next: Option<&str>, last: Option<&str>| {
+        let mut replies = [Some(first), next, None, None, last].into_iter();
+        let answer = answer_of(
+            || {
+                replies
+                    .next()
+                    .unwrap()
+                    .map(str::to_owned)
+                    .ok_or_else(|| std::io::ErrorKind::TimedOut.into())
+            },
+            || true,
+            || {},
+        );
+        activity_in(&answer.unwrap())
+    };
+    for last in [None, Some(""), Some("HTTP/1.1 200 OK\r\n\r\n")] {
+        assert_eq!(retry(active, None, last), Activity::Streaming);
+        assert_eq!(retry(open, None, last), Activity::Open);
+        assert_eq!(retry(open, Some(active), last), Activity::Streaming);
+        assert_eq!(retry(active, Some(open), last), Activity::Streaming);
+    }
+    // A later complete report can confirm that the stream ended.
+    assert_eq!(retry(active, None, Some(idle)), Activity::Idle);
+}
+#[test]
 fn a_stopped_or_unresponsive_host_does_not_block_setup() -> Result<()> {
     // Windows refuses a closed loopback port only after about two seconds.
     let closed = std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()?;
-    ensure_idle(closed, false)?;
+    ensure_idle_while(closed, false, || false)?;
     let silent = std::net::TcpListener::bind("127.0.0.1:0")?;
-    ensure_idle(silent.local_addr()?, false)?;
+    ensure_idle_while(silent.local_addr()?, false, || false)?;
     // A busy host is still refused over a real connection, unless the
     // user chose to end its stream.
     let busy = std::net::TcpListener::bind("127.0.0.1:0")?;
@@ -652,8 +719,9 @@ fn a_stopped_or_unresponsive_host_does_not_block_setup() -> Result<()> {
         }
         Ok(())
     });
-    assert!(ensure_idle(address, false).is_err());
-    ensure_idle(address, true)?;
+    // Its first complete answer counts, also without a version.
+    assert!(ensure_idle_while(address, false, || true).is_err());
+    ensure_idle_while(address, true, || true)?;
     server.join().unwrap()?;
     Ok(())
 }

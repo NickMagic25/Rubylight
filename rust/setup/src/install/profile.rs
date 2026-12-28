@@ -755,7 +755,7 @@ pub(super) fn secure_profile_with(
     // Lock what is private directly, without ever resetting its ACL to
     // inherit users' read access from `profile` or `root`.
     let folders = || private.folders.iter().chain(&private.previous);
-    let counted = ["credentials", "backups"].map(|folder| profile.join(folder));
+    let counted = ["credentials", "networks", "backups"].map(|folder| profile.join(folder));
     let mut first = None;
     let mut failed = |path: &Path, error: anyhow::Error| {
         line(format!("warning: securing the profile: {error:#}"));
@@ -925,13 +925,20 @@ fn trusted_settings(profile: &Path) -> Result<()> {
 }
 /// Where the profile and its private folders are, if a link leads there.
 fn moved_folders(profile: &Path) -> Result<Vec<PathBuf>> {
+    moved_folders_with(profile, system::followed)
+}
+pub(super) fn moved_folders_with(
+    profile: &Path,
+    follow: impl Fn(&Path) -> Result<PathBuf>,
+) -> Result<Vec<PathBuf>> {
     let mut moved = Vec::new();
     for folder in [
         profile,
         &profile.join("credentials"),
+        &profile.join("networks"),
         &profile.join("backups"),
     ] {
-        let real = system::followed(folder)?;
+        let real = follow(folder)?;
         if real != folder && real.is_dir() {
             moved.push(real);
         }

@@ -155,6 +155,49 @@ fn completed_output_retains_inputs_and_async_event_survives_a_busy_lock() -> Res
     Ok(())
 }
 #[test]
+fn a_busy_encoder_is_retried_before_the_picture_is_rejected() -> Result<()> {
+    reset();
+    state(|d| d.encoder_busy = 3);
+    let mut encoder = session(&Negotiated::default(), ApiVersion(13, 0))?;
+    let slot = input(&mut encoder, 17)?;
+    encoder.submit(slot, None, true, Instant::now())?;
+    state(|d| {
+        assert_eq!(d.pictures.len(), 4, "three busy answers then the picture");
+        assert_eq!(d.mapped.len(), 1, "the mapping stays across retries");
+    });
+    assert_eq!(encoder.poll()?[0].bytes, 1u64.to_le_bytes());
+    drop(encoder);
+    assert_clean();
+
+    // Three waits are all; a still-busy picture fails and its mapping is released.
+    reset();
+    state(|d| d.encoder_busy = 4);
+    let mut encoder = session(&Negotiated::default(), ApiVersion(13, 0))?;
+    let slot = input(&mut encoder, 18)?;
+    let error = encoder
+        .submit(slot, None, true, Instant::now())
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("submit picture"), "{error:#}");
+    state(|d| {
+        assert_eq!(d.pictures.len(), 4, "only busy answers are retried");
+        assert!(d.mapped.is_empty());
+    });
+    drop(encoder);
+    assert_clean();
+
+    // Another submission error is not retried.
+    reset();
+    state(|d| d.reject_submit = true);
+    let mut encoder = session(&Negotiated::default(), ApiVersion(13, 0))?;
+    let slot = input(&mut encoder, 19)?;
+    assert!(encoder.submit(slot, None, true, Instant::now()).is_err());
+    state(|d| assert_eq!(d.pictures.len(), 1));
+    drop(encoder);
+    assert_clean();
+    Ok(())
+}
+
+#[test]
 fn timed_out_submission_retains_resources_until_native_session_destruction() -> Result<()> {
     reset();
     state(|d| {
@@ -191,12 +234,183 @@ fn partial_output_allocation_is_released_and_reference_caps_control_advertisemen
     assert!(encoder.poll()?[0].idr);
     drop(encoder);
     assert_clean();
+    for codec in [0, 1, 2] {
+        reset();
+        state(|d| d.no_multiple_refs = true);
+        let encoder = session(
+            &Negotiated {
+                codec,
+                ..Default::default()
+            },
+            ApiVersion(13, 0),
+        )?;
+        assert_eq!(encoder.retained, 1);
+        assert!(!encoder.invalidation);
+        let (_, config) = initialized();
+        // SAFETY: `codec` selects the active plain-data union member.
+        unsafe {
+            match codec {
+                0 => {
+                    let c = config.encodeCodecConfig.h264Config;
+                    assert_eq!(
+                        c.numRefL0,
+                        _NV_ENC_NUM_REF_FRAMES_NV_ENC_NUM_REF_FRAMES_AUTOSELECT
+                    );
+                    assert_eq!(
+                        c.numRefL1,
+                        _NV_ENC_NUM_REF_FRAMES_NV_ENC_NUM_REF_FRAMES_AUTOSELECT
+                    );
+                    assert_eq!(
+                        c.useBFramesAsRef,
+                        _NV_ENC_BFRAME_REF_MODE_NV_ENC_BFRAME_REF_MODE_DISABLED
+                    );
+                    assert_eq!(
+                        c.tfLevel,
+                        _NV_ENC_TEMPORAL_FILTER_LEVEL_NV_ENC_TEMPORAL_FILTER_LEVEL_0
+                    );
+                }
+                1 => {
+                    let c = config.encodeCodecConfig.hevcConfig;
+                    assert_eq!(
+                        c.numRefL0,
+                        _NV_ENC_NUM_REF_FRAMES_NV_ENC_NUM_REF_FRAMES_AUTOSELECT
+                    );
+                    assert_eq!(
+                        c.numRefL1,
+                        _NV_ENC_NUM_REF_FRAMES_NV_ENC_NUM_REF_FRAMES_AUTOSELECT
+                    );
+                    assert_eq!(
+                        c.useBFramesAsRef,
+                        _NV_ENC_BFRAME_REF_MODE_NV_ENC_BFRAME_REF_MODE_DISABLED
+                    );
+                    assert_eq!(
+                        c.tfLevel,
+                        _NV_ENC_TEMPORAL_FILTER_LEVEL_NV_ENC_TEMPORAL_FILTER_LEVEL_0
+                    );
+                }
+                _ => {
+                    let c = config.encodeCodecConfig.av1Config;
+                    assert_eq!(
+                        c.numFwdRefs,
+                        _NV_ENC_NUM_REF_FRAMES_NV_ENC_NUM_REF_FRAMES_AUTOSELECT
+                    );
+                    assert_eq!(
+                        c.numBwdRefs,
+                        _NV_ENC_NUM_REF_FRAMES_NV_ENC_NUM_REF_FRAMES_AUTOSELECT
+                    );
+                    assert_eq!(
+                        c.useBFramesAsRef,
+                        _NV_ENC_BFRAME_REF_MODE_NV_ENC_BFRAME_REF_MODE_DISABLED
+                    );
+                    assert_eq!(
+                        c.tfLevel,
+                        _NV_ENC_TEMPORAL_FILTER_LEVEL_NV_ENC_TEMPORAL_FILTER_LEVEL_0
+                    );
+                }
+            }
+        }
+        drop(encoder);
+        assert_clean();
+    }
+    // When MULTIPLE_REF_FRAMES is supported, numRefL0/numFwdRefs uses 1 while
+    // backward refs, B-frame refs, and temporal filter stay disabled.
+    for codec in [0, 1, 2] {
+        reset();
+        let encoder = session(
+            &Negotiated {
+                codec,
+                ..Default::default()
+            },
+            ApiVersion(13, 0),
+        )?;
+        assert!(encoder.retained >= 1);
+        let (_, config) = initialized();
+        // SAFETY: `codec` selects the active plain-data union member.
+        unsafe {
+            match codec {
+                0 => {
+                    let c = config.encodeCodecConfig.h264Config;
+                    assert_eq!(c.numRefL0, _NV_ENC_NUM_REF_FRAMES_NV_ENC_NUM_REF_FRAMES_1);
+                    assert_eq!(
+                        c.numRefL1,
+                        _NV_ENC_NUM_REF_FRAMES_NV_ENC_NUM_REF_FRAMES_AUTOSELECT
+                    );
+                    assert_eq!(
+                        c.useBFramesAsRef,
+                        _NV_ENC_BFRAME_REF_MODE_NV_ENC_BFRAME_REF_MODE_DISABLED
+                    );
+                    assert_eq!(
+                        c.tfLevel,
+                        _NV_ENC_TEMPORAL_FILTER_LEVEL_NV_ENC_TEMPORAL_FILTER_LEVEL_0
+                    );
+                }
+                1 => {
+                    let c = config.encodeCodecConfig.hevcConfig;
+                    assert_eq!(c.numRefL0, _NV_ENC_NUM_REF_FRAMES_NV_ENC_NUM_REF_FRAMES_1);
+                    assert_eq!(
+                        c.numRefL1,
+                        _NV_ENC_NUM_REF_FRAMES_NV_ENC_NUM_REF_FRAMES_AUTOSELECT
+                    );
+                    assert_eq!(
+                        c.useBFramesAsRef,
+                        _NV_ENC_BFRAME_REF_MODE_NV_ENC_BFRAME_REF_MODE_DISABLED
+                    );
+                    assert_eq!(
+                        c.tfLevel,
+                        _NV_ENC_TEMPORAL_FILTER_LEVEL_NV_ENC_TEMPORAL_FILTER_LEVEL_0
+                    );
+                }
+                _ => {
+                    let c = config.encodeCodecConfig.av1Config;
+                    assert_eq!(c.numFwdRefs, _NV_ENC_NUM_REF_FRAMES_NV_ENC_NUM_REF_FRAMES_1);
+                    assert_eq!(
+                        c.numBwdRefs,
+                        _NV_ENC_NUM_REF_FRAMES_NV_ENC_NUM_REF_FRAMES_AUTOSELECT
+                    );
+                    assert_eq!(
+                        c.useBFramesAsRef,
+                        _NV_ENC_BFRAME_REF_MODE_NV_ENC_BFRAME_REF_MODE_DISABLED
+                    );
+                    assert_eq!(
+                        c.tfLevel,
+                        _NV_ENC_TEMPORAL_FILTER_LEVEL_NV_ENC_TEMPORAL_FILTER_LEVEL_0
+                    );
+                }
+            }
+        }
+        drop(encoder);
+        assert_clean();
+    }
+    // API 11.0 lays out NV_ENC_PIC_PARAMS::qpDeltaMap at offset 1696 instead of 1712,
+    // so Session::configure must never enable qpMapMode below API 12.0, while API 12.0+
+    // enables delta QP maps as requested.
     reset();
-    state(|d| d.no_multiple_refs = true);
-    let encoder = session(&Negotiated::default(), ApiVersion(13, 0))?;
-    assert_eq!(encoder.retained, 1);
-    assert!(!encoder.invalidation);
-    drop(encoder);
+    let api11 = open_with(
+        &Negotiated::default(),
+        ApiVersion(11, 0),
+        "encoder_focus = centre\n",
+        None,
+    )?;
+    assert!(!api11.qp_map);
+    assert_eq!(
+        initialized().1.rcParams.qpMapMode,
+        _NV_ENC_QP_MAP_MODE_NV_ENC_QP_MAP_DISABLED
+    );
+    drop(api11);
+    assert_clean();
+    reset();
+    let api12 = open_with(
+        &Negotiated::default(),
+        ApiVersion(12, 0),
+        "encoder_focus = centre\n",
+        None,
+    )?;
+    assert!(api12.qp_map);
+    assert_eq!(
+        initialized().1.rcParams.qpMapMode,
+        _NV_ENC_QP_MAP_MODE_NV_ENC_QP_MAP_DELTA
+    );
+    drop(api12);
     assert_clean();
     Ok(())
 }

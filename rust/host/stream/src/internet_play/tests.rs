@@ -3,6 +3,24 @@
 use super::*;
 
 #[test]
+fn console_hides_virtual_peers_even_after_their_profile_is_gone() {
+    let path = |peer: &str| {
+        console_path(&traverse::host::PathStatus {
+            device: "Phone".into(),
+            peer: Some(peer.parse().unwrap()),
+            connected: true,
+        })
+    };
+    assert_eq!(
+        path("[100::1:6440:1]:50000"),
+        json!({"device": "Phone", "peer": null, "provider": null, "connected": true})
+    );
+    for peer in ["198.51.100.7:50000", "[2001:db8::1]:50000"] {
+        assert_eq!(path(peer)["peer"], peer);
+    }
+}
+
+#[test]
 fn only_public_ipv4_counts_as_external() {
     assert!(public_ipv4("203.0.113.5".parse().unwrap()));
     assert!(!public_ipv4("192.168.1.1".parse().unwrap()));
@@ -443,4 +461,45 @@ mod lan_priority_tests {
         assert_eq!(outer_endpoint_of(&routes, shared), None);
         assert!(!outer_ipv6_of(&routes, shared, true));
     }
+}
+
+#[test]
+fn a_failed_network_lock_keeps_networks_closed_and_says_why() {
+    let fixture = crate::state::test_support::Fixture::new();
+    let reason = "The private networks folder could not be locked: access denied";
+    *fixture.host.private_networks_error.lock().unwrap() = Some(reason.to_owned());
+    let answer = networks(&fixture.host, None).unwrap();
+    assert_eq!(answer["profiles"], json!([]));
+    assert_eq!(answer["error"], reason);
+    let refused = networks(
+        &fixture.host,
+        Some(&json!({"provider": "tailscale", "network": ""})),
+    )
+    .unwrap_err();
+    assert!(refused.to_string().contains(reason), "{refused}");
+}
+#[test]
+fn the_network_reply_says_when_joined_networks_are_still_pending() {
+    let id = "0123456789abcdef0123456789abcdef";
+    let ready = json!([{"id": id, "address": "192.0.2.1:47998"}]);
+    let joined = json!([id]);
+    let mut pending = json!({});
+    add_network_status(&mut pending, json!([]), joined.clone(), true);
+    assert_eq!(
+        pending,
+        json!({"networksPending": true, "networksJoined": joined})
+    );
+    let mut removed = json!({});
+    add_network_status(&mut removed, json!([]), json!([]), false);
+    assert!(removed.get("networks").is_none());
+    assert!(removed.get("networksPending").is_none());
+    assert!(removed.get("networksJoined").is_none());
+    let mut online = json!({});
+    add_network_status(&mut online, ready.clone(), joined.clone(), true);
+    assert_eq!(online["networks"], ready);
+    assert_eq!(online["networksPending"], true);
+    assert_eq!(online["networksJoined"], joined);
+    let mut only_online = json!({});
+    add_network_status(&mut only_online, ready.clone(), joined, false);
+    assert_eq!(only_online, json!({"networks": ready}));
 }

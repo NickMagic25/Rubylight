@@ -1,5 +1,10 @@
 //! Latest-frame ownership and notifications shared by capture consumers.
+#[cfg(windows)]
+mod direct;
+
 use anyhow::{Result, bail};
+#[cfg(windows)]
+use butterpollo_win_graphics::capture::DirectRgb;
 use butterpollo_win_graphics::device_loss::DeviceLost;
 use butterpollo_win_graphics::timing::{Signal, Timer, WaitEnd};
 use std::{
@@ -49,8 +54,20 @@ struct State<T> {
     generation: u64,
     trace: PublicationTrace<T>,
     recovery: super::device_recovery::DeviceRecovery,
+    #[cfg(windows)]
+    direct: Option<DirectRgb>,
 }
 impl<T> State<T> {
+    /// A joining stream always needs RGB for setup, even while the old
+    /// stream still has a previous converted frame on the GPU.
+    fn join_generation(&mut self) -> u64 {
+        #[cfg(windows)]
+        {
+            self.direct = None;
+        }
+        self.generation
+    }
+
     fn check(&self) -> Result<()> {
         if let Some(error) = &self.error {
             bail!("capture stopped: {error}");
@@ -64,6 +81,11 @@ impl<T> State<T> {
 /// Each stream acknowledges a reset only after releasing its encoder, images
 /// and filters. Dropping the subscription removes a departing stream's lease.
 pub(super) struct Consumer {
+    #[cfg(windows)]
+    direct_attempt: std::sync::Once,
+    /// The sentence about direct conversion in this stream's details.
+    #[cfg(windows)]
+    direct_note: Mutex<Option<&'static str>>,
     signal: Signal,
     released: AtomicU64,
     session: Weak<crate::state::Session>,
@@ -133,6 +155,12 @@ pub(super) struct PacingSnapshot {
     pub(super) source_interval: Option<std::time::Duration>,
 }
 pub(super) struct Latest<T> {
+    /// Fast rejection before consulting the encoder on an RGB-only capture.
+    #[cfg(windows)]
+    pub(super) direct_available: AtomicBool,
+    /// What became of direct conversion in the capture.
+    #[cfg(windows)]
+    pub(super) conversion: Mutex<butterpollo_media_policy::display_conversion::State>,
     state: Mutex<State<T>>,
     changed: Mutex<Vec<Weak<Consumer>>>,
     origin: Instant,
@@ -149,6 +177,10 @@ impl<T> Latest<T> {
     pub(super) fn new() -> Self {
         static NEXT_SOURCE_ID: AtomicU64 = AtomicU64::new(1);
         Self {
+            #[cfg(windows)]
+            direct_available: AtomicBool::new(false),
+            #[cfg(windows)]
+            conversion: Default::default(),
             state: Mutex::new(State {
                 image: None,
                 cursor_only: false,
@@ -158,6 +190,8 @@ impl<T> Latest<T> {
                 generation: 0,
                 trace: PublicationTrace::new(),
                 recovery: Default::default(),
+                #[cfg(windows)]
+                direct: None,
             }),
             changed: Mutex::new(Vec::new()),
             origin: Instant::now(),
@@ -179,11 +213,15 @@ impl<T> Latest<T> {
         )
     }
     pub(super) fn subscribe(&self, session: Weak<crate::state::Session>) -> Result<Arc<Consumer>> {
-        let state = self.state.lock().unwrap();
+        let mut state = self.state.lock().unwrap();
         let signal = Arc::new(Consumer {
             signal: Signal::new()?,
+            #[cfg(windows)]
+            direct_attempt: std::sync::Once::new(),
+            #[cfg(windows)]
+            direct_note: Mutex::new(None),
             // A new subscriber owns nothing from an earlier generation.
-            released: AtomicU64::new(state.generation),
+            released: AtomicU64::new(state.join_generation()),
             session,
             recovery_pending: AtomicBool::new(false),
         });
@@ -206,6 +244,10 @@ impl<T> Latest<T> {
         let mut state = self.state.lock().unwrap();
         state.check()?;
         state.generation = state.generation.wrapping_add(1);
+        #[cfg(windows)]
+        {
+            state.direct = None;
+        }
         let image = state.image.take();
         state.cursor_only = false;
         state.captured = None;
@@ -258,6 +300,10 @@ impl<T> Latest<T> {
                 })?;
         }
         self.recovering.store(true, Ordering::Release);
+        #[cfg(windows)]
+        {
+            state.direct = None;
+        }
         let image = state.image.take();
         state.cursor_only = false;
         let result = self.notify();
@@ -269,6 +315,11 @@ impl<T> Latest<T> {
         let mut state = self.state.lock().unwrap();
         state.check()?;
         Ok(std::mem::take(&mut state.recovery.restart))
+    }
+    /// The capture opened anew and has shown nothing yet, so a loss reported until now, such as
+    /// the encoder's late one, was the old device's and asks for no other restart.
+    pub(super) fn reopened(&self) {
+        self.state.lock().unwrap().recovery.restart = false;
     }
     /// The GPU was lost, and no picture was encoded on the new device yet.
     pub(super) fn recovering(&self) -> bool {
@@ -348,7 +399,7 @@ impl<T> Latest<T> {
         captured: Instant,
         focus: Option<bool>,
     ) -> Result<()> {
-        self.publish(image, captured, focus, true).map(|_| ())
+        self.publish_capture(image, captured, focus, true)
     }
     /// Publish a capture and whether it changed the focus window, also telling cadence tracking whether
     /// the captured desktop pixels updated (`desktop_updated == false` for DDX
@@ -360,7 +411,7 @@ impl<T> Latest<T> {
         focus: Option<bool>,
         desktop_updated: bool,
     ) -> Result<()> {
-        self.publish(image, captured, focus, desktop_updated)
+        self.publish(image, captured, focus, desktop_updated, |_| true)
             .map(|_| ())
     }
     fn publish(
@@ -369,13 +420,14 @@ impl<T> Latest<T> {
         captured: Instant,
         focus: Option<bool>,
         desktop_updated: bool,
+        allowed: impl FnOnce(&State<T>) -> bool,
     ) -> Result<bool> {
         let now = Instant::now();
         let nanos =
             |duration: std::time::Duration| duration.as_nanos().min(u128::from(u64::MAX)) as u64;
         let mut state = self.state.lock().unwrap();
         state.check()?;
-        if state.recovery.restart {
+        if state.recovery.restart || !allowed(&state) {
             return Ok(false);
         }
         state.recovery.captured = true;

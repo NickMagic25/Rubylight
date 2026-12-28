@@ -40,11 +40,22 @@ else
 	remove=(dnf remove -y rubylight)
 fi
 "${install[@]}"
+if [[ ${RUBYLIGHT_NETWORK_SDKS:-0} == 1 ]]; then
+  for lib in librltsnet.so libzt.so; do
+    file=/usr/lib/rubylight/$lib
+    [[ -s $file && -s $file.notices.txt ]]
+    read -r name label digest < "$file.notices.txt"
+    [[ $name == "$lib" && $label == SHA256 && $digest == "$(sha256sum "$file" | cut -d' ' -f1)" ]]
+  done
+fi
 rubylight --version
 [[ -s /usr/lib/rubylight/package && -s /usr/share/polkit-1/actions/io.github.ramazankara.rubylight.policy ]]
 # The root half of an update refuses anybody it isn't started for.
 useradd -m -U tester
 tester=(setpriv --reuid=tester --regid=tester --clear-groups env HOME=/home/tester)
+if [[ ${RUBYLIGHT_NETWORK_SDKS:-0} == 1 ]]; then
+  "${tester[@]}" rubylight --check-private-networks
+fi
 refused=$("${tester[@]}" /usr/lib/rubylight/rubylight-update v99.0.0 2>&1 </dev/null) && exit 1
 [[ $refused == *pkexec* ]]
 "${tester[@]}" rubylight --config-dir /home/tester/profile --no-tray --bind 127.0.0.1 >/tmp/host.log 2>&1 &

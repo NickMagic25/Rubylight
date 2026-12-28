@@ -34,6 +34,82 @@ fn tokens_pack_into_their_fields() {
 }
 
 #[test]
+fn direct_setup_is_scoped_to_the_rgb_generation_and_leaves_every_slot_alone() {
+    let w = words();
+    let h = Header::new(&w).unwrap();
+    let layout = Layout {
+        kind: Kind::Fence,
+        slot_count: 2,
+        width: 1920,
+        height: 1080,
+        format: FORMAT_BGRA8,
+        generation: 1,
+    };
+    h.init(layout);
+    h.direct_prepared(true);
+    assert_eq!(h.direct_setup(), DirectSetup::Idle);
+    h.prepare_direct();
+    let mut picker = Picker::new(2);
+    let slot = picker.claim_fenced(&h, 0).unwrap().slot();
+    let seq = picker.next_seq();
+    assert!(picker.publish_fenced(&h, slot, seq));
+    h.publish(Token {
+        generation: layout.generation,
+        seq,
+        slot: slot as u8,
+    });
+    let published = h.latest().unwrap();
+    assert_eq!(h.direct_setup(), DirectSetup::Requested);
+    h.direct_prepared(true);
+    h.prepare_direct();
+    assert_eq!(h.direct_setup(), DirectSetup::Ready);
+    assert_eq!(h.latest(), Some(published));
+    assert_eq!(h.slot_state(slot), SlotState::Published { seq });
+    assert_eq!(h.layout(), Some(layout));
+    h.init(Layout {
+        generation: 2,
+        ..layout
+    });
+    assert_eq!(h.direct_setup(), DirectSetup::Idle);
+    h.prepare_direct();
+    h.direct_prepared(false);
+    h.direct_prepared(true);
+    assert_eq!(h.direct_setup(), DirectSetup::Unavailable);
+    w[W_DIRECT_SETUP].store(u64::MAX, Ordering::Release);
+    assert_eq!(h.direct_setup(), DirectSetup::Unavailable);
+}
+
+#[test]
+fn a_changed_surface_can_revoke_ready_until_the_host_commits_the_switch() {
+    let w = words();
+    let h = Header::new(&w).unwrap();
+    for (generation, revoke_first) in [(1, true), (2, false)] {
+        h.init(Layout {
+            kind: Kind::Fence,
+            slot_count: 2,
+            width: 640,
+            height: 384,
+            format: FORMAT_BGRA8,
+            generation,
+        });
+        h.prepare_direct();
+        assert!(!h.begin_direct_switch());
+        h.direct_prepared(true);
+        if revoke_first {
+            h.direct_prepared(false);
+            assert!(!h.begin_direct_switch(), "keep the working RGB generation");
+            h.direct_prepared(true);
+            assert_eq!(h.direct_setup(), DirectSetup::Unavailable);
+        } else {
+            assert!(h.begin_direct_switch());
+            h.direct_prepared(false);
+            assert_eq!(h.direct_setup(), DirectSetup::Switching);
+            assert!(!h.begin_direct_switch(), "one host commit per generation");
+        }
+    }
+}
+
+#[test]
 fn the_header_fits_its_page_and_initialises() {
     assert_eq!(HEADER_BYTES, 648);
     // What a driver before the copies were timed maps: the word is behind it.
@@ -777,4 +853,20 @@ fn a_copys_run_time_survives_its_word_and_an_older_driver_says_nothing() {
     // The word is no slot's.
     let last = header.slot_state(MAX_SLOTS - 1);
     assert_eq!(last, SlotState::Free { release: 0 });
+}
+
+#[test]
+fn direct_setup_preparing_includes_switching_and_excludes_idle_and_unavailable() {
+    assert!(!DirectSetup::Idle.is_preparing());
+    assert!(!DirectSetup::Unavailable.is_preparing());
+    assert!(DirectSetup::Requested.is_preparing());
+    assert!(DirectSetup::Ready.is_preparing());
+    assert!(DirectSetup::Switching.is_preparing());
+
+    let ring = words();
+    let header = Header::new(&ring).unwrap();
+    header.set_status(STATUS_STREAMING, STREAMING_SETTLE);
+    assert_eq!(header.status(), (STATUS_STREAMING, STREAMING_SETTLE));
+    header.set_status(STATUS_STREAMING, 0);
+    assert_eq!(header.status(), (STATUS_STREAMING, 0));
 }

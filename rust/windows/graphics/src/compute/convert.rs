@@ -242,11 +242,11 @@ impl Converter {
                         Type: D3D12_HEAP_TYPE_DEFAULT,
                         ..Default::default()
                     },
-                    D3D12_HEAP_FLAG_NONE,
+                    self.layout.heap_flags(),
                     &D3D12_RESOURCE_DESC {
                         Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
                         Width: u64::from(self.width),
-                        Height: self.height,
+                        Height: self.layout.rows(self.height),
                         DepthOrArraySize: 1,
                         MipLevels: 1,
                         Format: self.layout.texture_format(),
@@ -268,12 +268,58 @@ impl Converter {
             let index = self.targets.len();
             self.targets.push(Target {
                 texture: Arc::new(texture),
-                fence: self.compute.device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?,
+                fence: self
+                    .compute
+                    .device
+                    .CreateFence(0, self.layout.fence_flags())?,
                 value: 0,
             });
             self.create_target_uavs(index);
             Ok(index)
         }
+    }
+    /// Register an externally created D3D12 texture (such as a shared NV12/P010 output) as the
+    /// converter's sole target so conversion writes directly into it without a staging copy.
+    pub(crate) fn set_external_target(&mut self, texture: ID3D12Resource) -> Result<()> {
+        self.check_yuv_support()?;
+        anyhow::ensure!(
+            self.targets.is_empty(),
+            "external target must be registered before allocating internal targets"
+        );
+        // SAFETY: `texture` is a live D3D12 resource.
+        let desc = unsafe { texture.GetDesc() };
+        anyhow::ensure!(
+            desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+                && desc.Width == u64::from(self.width)
+                && desc.Height == self.height
+                && desc.Format == self.layout.texture_format()
+                && desc
+                    .Flags
+                    .contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),
+            "external target descriptor does not match converter layout ({}x{}, {:?})",
+            self.width,
+            self.height,
+            self.layout.texture_format(),
+        );
+        crate::amf::gpu::set_resource_state(&texture, D3D12_RESOURCE_STATE_COMMON)?;
+        // SAFETY: `self.compute.device` is live and `self.heap` has space for target 0's UAVs.
+        unsafe {
+            let fence = self.compute.device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
+            self.targets.push(Target {
+                texture: Arc::new(texture),
+                fence,
+                value: 0,
+            });
+            self.create_target_uavs(0);
+        }
+        if let Some(loss) = crate::device_loss::DeviceLost::d3d12(&self.compute.device) {
+            self.targets.pop();
+            self.compute.retire();
+            return Err(anyhow::Error::new(loss)
+                .context("D3D12 device rejected UAV views on shared output target"));
+        }
+        self.max_targets = 1;
+        Ok(())
     }
     /// Write the permanent UAV descriptor(s) for `self.targets[index]` at
     /// `TARGET_UAV_BASE + index * 2`.
@@ -344,34 +390,54 @@ impl Converter {
             }
         }
     }
-    /// Convert `source` (an RGB texture opened on this device) into a new
-    /// YUV texture. The values follow the D3D11 converter's constants.
-    pub fn convert(
+    /// Bind `slot`'s `t0` and `t1` SRVs to a direct-converted P010 texture's
+    /// luma (`R16_UNORM`, plane 0) and chroma (`R16G16_UNORM`, plane 1) planes
+    /// for `hdr_stats_p010_cs`, invalidating `pointer_srv` so any subsequent
+    /// RGB conversion recreates `at(1)`.
+    ///
+    /// # Safety
+    /// `slot`'s descriptor region is idle on the GPU and `source` is a live
+    /// `DXGI_FORMAT_P010` texture on `self.compute.device`.
+    pub(super) unsafe fn update_p010_srvs(&mut self, slot: usize, source: &ID3D12Resource) {
+        let cache_epoch = self.compute.cache_epoch.load(Ordering::Acquire);
+        let source_key = (
+            source.as_raw() as usize,
+            DXGI_FORMAT_R16_UNORM.0,
+            cache_epoch,
+        );
+        if self.slots[slot].source_srv == Some(source_key) {
+            return;
+        }
+        // SAFETY: `self.heap` is live on `device` and the caller guarantees `slot` is idle.
+        unsafe {
+            let device = &self.compute.device;
+            let cpu = self.heap.GetCPUDescriptorHandleForHeapStart();
+            let at = |index: usize| D3D12_CPU_DESCRIPTOR_HANDLE {
+                ptr: cpu.ptr + (slot * VIEWS + index) * self.increment as usize,
+            };
+            device.CreateShaderResourceView(
+                source,
+                Some(&texture_srv_plane(DXGI_FORMAT_R16_UNORM, 0)),
+                at(0),
+            );
+            device.CreateShaderResourceView(
+                source,
+                Some(&texture_srv_plane(DXGI_FORMAT_R16G16_UNORM, 1)),
+                at(1),
+            );
+        }
+        self.slots[slot].source_srv = Some(source_key);
+        self.slots[slot].pointer_srv = None;
+    }
+    fn record_rgb(
         &mut self,
-        source: &ID3D12Resource,
-        format: DXGI_FORMAT,
+        slot: usize,
+        index: usize,
+        state: D3D12_RESOURCE_STATES,
+        (source, format): (&ID3D12Resource, DXGI_FORMAT),
         pointer: Option<&ID3D12Resource>,
-        image: &crate::capture::GpuImage,
-    ) -> Result<Converted> {
-        self.compute.ensure_active()?;
-        self.release_completed();
-        validate_colour_input(&self.values)?;
-        let ready = image.ready.as_ref();
-        let index = self.target()?;
-        let target = self.targets[index].texture.clone();
-        // AMF updates this private data when it reads a submitted texture. Its
-        // native surface release and completion fence make the selected target
-        // free; neither returns its resource state to COMMON.
-        let state = crate::amf::gpu::resource_state(&target)?;
-        ensure_compute_texture_state(state)?;
-        let slot = self.slot;
-        self.slot = (self.slot + 1) % SLOTS;
-        self.compute.wait(self.slots[slot].last())?;
-        self.slots[slot].capture = None;
-        self.reset_hdr_stats(slot);
-        let (entry, block) = self.layout.menu_entry(self.packs_chroma, self.values[11]);
-        self.menu.expected = image.gpu.menu_expected();
-        let menu = self.menu_pass(slot, entry, 0, self.layout.uav_count(), block)?;
+        menu: Option<&menu::Pass>,
+    ) -> Result<Option<PreparedPointerUploads>> {
         let pointer_uploads = self.prepare_pointer_uploads()?;
         let focus_active = self
             .focus
@@ -385,12 +451,12 @@ impl Converter {
         if !focus_active {
             self.poll_shader(false)?;
         }
-        // SAFETY: The slot's last conversion has finished (waited above), so its constants and
+        // SAFETY: The caller waited for this slot's last conversion, so its constants and
         // views may be rewritten, and every view and barrier names a live resource on this device.
         unsafe {
             self.write_values(slot);
-            self.slots[slot].planar_view = None;
             self.update_input_srvs(slot, source, format, pointer);
+            let target = &self.targets[index].texture;
             let gpu = self.heap.GetGPUDescriptorHandleForHeapStart();
             let Slot {
                 allocator, list, ..
@@ -411,7 +477,7 @@ impl Converter {
             if let Some(uploads) = &pointer_uploads {
                 Self::record_pointer_uploads(list, &uploads.buffer, &uploads.copies);
             }
-            if let Some(menu) = &menu {
+            if let Some(menu) = menu {
                 menu.copy(list);
             }
             let mut barriers = [transition(
@@ -454,7 +520,7 @@ impl Converter {
             if let Some(focus) = focus {
                 focus.record(list, slot);
             }
-            if let Some(menu) = &menu {
+            if let Some(menu) = menu {
                 menu.record(list, self.constants.GetGPUVirtualAddress(), slot, table);
             }
             let mut barriers = [transition(
@@ -466,6 +532,48 @@ impl Converter {
             drop_barriers(&mut barriers);
             list.Close()?;
         }
+        Ok(pointer_uploads)
+    }
+
+    /// Convert an RGB capture or copy a driver-converted picture into the
+    /// same private encoder targets. Both paths retire the capture by the
+    /// compute queue's fence and give the encoder a separate fence per target.
+    pub fn convert(
+        &mut self,
+        source: &ID3D12Resource,
+        format: DXGI_FORMAT,
+        pointer: Option<&ID3D12Resource>,
+        image: &crate::capture::GpuImage,
+    ) -> Result<Converted> {
+        self.compute.ensure_active()?;
+        self.release_completed();
+        validate_colour_input(&self.values)?;
+        let ready = image.ready.as_ref();
+        let index = self.target()?;
+        // AMF updates this private data when it reads a submitted texture. Its
+        // native surface release and completion fence make the selected target
+        // free; neither returns its resource state to COMMON.
+        let state = crate::amf::gpu::resource_state(&self.targets[index].texture)?;
+        ensure_compute_texture_state(state)?;
+        let slot = self.slot;
+        self.slot = (self.slot + 1) % SLOTS;
+        self.compute.wait(self.slots[slot].last())?;
+        self.slots[slot].capture = None;
+        self.reset_hdr_stats(slot);
+        let (entry, block) = self.layout.menu_entry(self.packs_chroma, self.values[11]);
+        self.menu.expected = image.gpu.menu_expected();
+        let menu = self.menu_pass(slot, entry, 0, self.layout.uav_count(), block)?;
+        self.slots[slot].planar_view = None;
+        let pointer_uploads = if let Some(request) = image.direct_rgb() {
+            anyhow::ensure!(
+                pointer.is_none() && menu.is_none(),
+                "a pointer or menu needs an RGB capture"
+            );
+            self.record_direct(slot, index, state, source, request)?;
+            None
+        } else {
+            self.record_rgb(slot, index, state, (source, format), pointer, menu.as_ref())?
+        };
         // The slot's previous conversion has finished (waited above), so its
         // inputs can go; this one's stay until the slot comes round again.
         self.slots[slot].inputs = [

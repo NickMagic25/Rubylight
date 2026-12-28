@@ -222,20 +222,11 @@ impl Streaming {
                 vrr_sync.label()
             );
         }
-        // `NIGHTJAR_VRR_LFC=1` has the stream repeat pictures for a VRR panel itself
-        // (`lfc::Keeper`), `count` only counts the pictures that meet a scan under way; without
-        // it the stream reads no scan line for this. The scan line is read on Windows.
-        let lfc_mode = std::env::var("NIGHTJAR_VRR_LFC").ok();
-        let lfc_repeats = lfc_mode
-            .as_deref()
-            .is_some_and(|mode| connect::flag_value(mode) == Some(true));
-        let lfc_counts = lfc_mode
-            .as_deref()
-            .is_some_and(|mode| mode.trim().eq_ignore_ascii_case("count"));
-        let vrr_lfc = cfg!(windows)
-            && connecting.plan.vrr
-            && connecting.pacing != PacingMode::Vsync
-            && (lfc_repeats || lfc_counts);
+        // Whether the stream repeats pictures for a VRR panel itself (`lfc::Repeats`), from the
+        // scan line, which is read on Windows.
+        let repeats = lfc::Repeats::choose(std::env::var("NIGHTJAR_VRR_LFC").ok().as_deref());
+        let vrr_lfc =
+            cfg!(windows) && connecting.plan.vrr && repeats.runs(connecting.pacing, vrr_sync);
         if matches!(vrr_sync, present::VrrSync::Scan | present::VrrSync::Blank) && !vrr_check {
             eprintln!(
                 "nightjar: VRR sync {} reads the scan line; the display check's verdict changes no pacing on this stream",
@@ -443,7 +434,7 @@ impl Streaming {
             scan_settles: env_flag("NIGHTJAR_VRR_SETTLE") != Some(false),
             keeper: None,
             keeper_on: false,
-            keeper_repeats: lfc_repeats,
+            repeats,
             flip_guard: present::FlipGuard::default(),
             overlay_visible: settings.overlay,
             virtual_keyboard_visible: false,
@@ -669,7 +660,9 @@ impl Streaming {
             client.cancel_pending_requests();
         }
         self.raise_all_keys_with_pad_mask(pads.active_mask());
-        self.session.input(|q| pads.release(q));
+        if !self.audio_only() {
+            self.session.input(|q| pads.release(q));
+        }
         self.text_field.stop(window);
         self.set_capture(window, false);
         self.ime_guard.restore();
@@ -688,12 +681,14 @@ impl Streaming {
         self.cursor.clear();
         crate::sdl::alt_f4_to_host(false);
         crate::sdl::keep_screen_awake(false);
-        for controller in 0..16 {
-            if self.audio_status.0[usize::from(controller)] != 0 {
-                let _ = self.session.send(ClientMessage::ControllerAudioStatus {
-                    controller,
-                    flags: 0,
-                });
+        if self.sends_controllers() {
+            for controller in 0..16 {
+                if self.audio_status.0[usize::from(controller)] != 0 {
+                    let _ = self.session.send(ClientMessage::ControllerAudioStatus {
+                        controller,
+                        flags: 0,
+                    });
+                }
             }
         }
         // SAFETY: a live window.
@@ -731,15 +726,20 @@ impl Streaming {
         self.monitor.drop_canvas();
         self.texture.destroy();
         watch.next("reading the stream's last numbers");
+        if let Some(warp) = &self.facts.frame_warp
+            && let Some(summary) = warp.cover_summary()
+        {
+            eprintln!("nightjar: motion cover: {summary}");
+        }
         if self.facts.format & VIDEO_FORMAT_MASK_PYROWAVE != 0 {
-            eprintln!("nightjar: decoder {}", lock(&self.shared.decoder_name));
+            eprintln!("nightjar: decoder {}", lock(&self.shared.decoder).name);
         }
         if let Some(summary) = self.texture.pyrowave_stages.summary() {
             eprintln!("nightjar: PyroWave presenter stages {summary} (CPU submit time)");
         }
         #[cfg(target_os = "linux")]
         {
-            self.glass.poll(session::now_us());
+            self.take_glass_answers();
             for line in self.glass.lines() {
                 eprintln!("nightjar: {line}");
             }
@@ -751,16 +751,13 @@ impl Streaming {
         #[cfg(any(windows, target_os = "linux"))]
         if self.pointer_refresh.count > 0 {
             eprintln!(
-                "nightjar: pointer: the picture was shown again {} times for its moves on this VRR screen",
+                "nightjar: pointer: submitted {} refreshes for pointer movement on this VRR screen",
                 self.pointer_refresh.count
             );
         }
         #[cfg(target_os = "linux")]
-        if self.even_refresh.count > 0 {
-            eprintln!(
-                "nightjar: pacing: a picture was shown again {} times before this VRR screen would have refreshed by itself",
-                self.even_refresh.count
-            );
+        if let Some(line) = self.even_refresh.line() {
+            eprintln!("nightjar: {line}");
         }
         #[cfg(target_os = "linux")]
         {
@@ -875,7 +872,7 @@ impl Streaming {
         let onscreen_motion = crate::gamepad::device_motion(&self.settings)
             && !physical_pad_has_gyro
             && self.onscreen_pad_shown(pads);
-        let device_gyro = !physical_pad_has_gyro && !self.menu_visible;
+        let device_gyro = !physical_pad_has_gyro && !self.menu_visible && self.sends_controllers();
         let host_touch = self.facts.touch;
         let rumble_allowed = self.rumble_allowed();
         let settings = &self.settings;
@@ -914,7 +911,9 @@ impl Streaming {
         self.mobile.ios_audio_mic_state = None;
         pads.stop_rumble();
         self.raise_all_keys_with_pad_mask(pads.active_mask());
-        self.session.input(|q| pads.release(q));
+        if !self.audio_only() {
+            self.session.input(|q| pads.release(q));
+        }
         self.text_field.stop(window);
         self.shared.background_muted.store(true, Ordering::Relaxed);
         let ui_window = crate::ios_bridge::uikit_window(window);

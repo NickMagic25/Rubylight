@@ -5,6 +5,7 @@ import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
 
+import release_flow
 import release_host
 import release_nightjar
 import release_prep as prep
@@ -28,9 +29,10 @@ def _read(path):
 
 def _get(repo, path):
     try:
-        result = prep.run_cmd(["gh", "api", "--method", "GET", f"repos/{repo}/{path}"], prep.ROOT, timeout=30)
+        headers = ["-H", "Accept: application/octet-stream"] if path.startswith("releases/assets/") else []
+        result = prep.run_cmd(["gh", "api", "--method", "GET", *headers, f"repos/{repo}/{path}"], prep.ROOT, timeout=30)
         if result.returncode == 0:
-            return json.loads(result.stdout)
+            return json.loads(result.stdout.lstrip("\ufeff"))
     except (OSError, ValueError, subprocess.TimeoutExpired):
         pass
     return None
@@ -119,6 +121,10 @@ def candidate(root, version, head, clean):
     return check("candidate", "passed", f"Both versions are {version}.")
 
 
+def outstanding(rows):
+    return [row for row in rows if row["status"] not in ("passed", "recorded")]
+
+
 def snapshot(root, version, manifest_path, evidence_path=None, offline=False):
     _, sha, _ = prep.git_stdout(root, "rev-parse", "--verify", "HEAD")
     head = sha.strip()
@@ -155,6 +161,9 @@ def snapshot(root, version, manifest_path, evidence_path=None, offline=False):
         return all(value and evidence.get(key) == value for key, value in fields.items())
 
     rows = {r["id"]: r for r in checks}
+    if (tagged is False and nj["tagged"] is False and rows.get("host_signing", {}).get("status") == "missing"
+            and rows.get("nightjar_dry_run", {}).get("status") == "passed"):
+        checks.append(release_host.signing_queue(get))
     same = matches(host_sha=host_sha, version=version, client_tree=tree, candidate_sha=head)
     mirror = same and matches(mirror_sha=nj["mirror_sha"])
     signed = same and matches(artifact_id=rows.get("host_signing", {}).get("artifact_id"),
@@ -173,20 +182,39 @@ def snapshot(root, version, manifest_path, evidence_path=None, offline=False):
     if report and not signed:
         hardware.update(status="stale", detail="Cannot match validation to this candidate and signed artifact.",
                         next="Confirm the signed test marker, artifact and tested host SHA-256.")
+    if hardware["status"] == "missing":
+        hardware["next"] = ("Check full isolated check.ps1 -Package -NoInstall -VirtualHdr results and host SHA-256. "
+                            "AMD exit 3 means stop and investigate. Never retry.")
     checks.append(hardware)
-    for name, detail in [("xinput", "Real-PC XInput and driver replacement"),
-                         ("devices", "Device checks and applicable soak")]:
-        row = check(name, "manual", detail, f"Review the evidence for {detail.lower()} with the maintainer.")
+    for name, detail, action in [
+        ("xinput", "Real-PC XInput and driver replacement",
+         "Check real-PC XInput results. Obtain maintainer approval each time before installation or driver replacement."),
+        ("devices", "Device checks and applicable soak",
+         "Verify device and soak results on the tested package. Stop on AMD exit 3 and never retry."),
+    ]:
+        row = check(name, "manual", detail, action)
         record(row, evidence, signed and mirror)
         checks.append(row)
 
     follow = nj["follow_up"]
+    if tagged and host_sha:
+        marker = rows.get("signed_driver_update", {}).get("sha256sums")
+        follow.extend(release_flow.published("host", version, get, sums=marker,
+                                             digest=evidence.get("host_sha256") if signed else None))
+    if nj["tagged"] and nj["mirror_sha"]:
+        follow = [r for r in follow if r["id"] != "nightjar_apple"]
+        follow.extend(release_flow.published("nightjar", version, get))
+    for row in follow:
+        if row["id"] in ("host_follow_up", "nightjar_follow_up"):
+            project = row["id"].removesuffix("_follow_up")
+            valid = same if project == "host" else mirror
+            record(row, evidence, valid and matches(**{project + "_release_id": row["release_id"]}))
     if batch.get("sha") == head:
         for name, result in batch.get("optional", {}).items():
             state = {"success": "passed", "missing": "missing", "in_progress": "pending", "queued": "pending",
                      "waiting": "pending", "pending": "pending"}.get(result, "failed")
             follow.append(check(name, state, result, f"Review {name} separately."))
-    blocked = next((r for r in checks if r["status"] not in ("passed", "recorded")), None)
+    blocked = outstanding(checks)
     if tagged and nj["tagged"]:
         state, action = "tagged", "Both tags exist. Verify the published assets and post-release checks."
     elif tagged or nj["tagged"]:
@@ -194,27 +222,78 @@ def snapshot(root, version, manifest_path, evidence_path=None, offline=False):
         existing = "Rubylight" if tagged else "Nightjar"
         action = f"{existing} is tagged. Preserve that tag and verify the other project's release separately."
     elif blocked:
-        state, action = "blocked", blocked["next"]
+        state, action = "blocked", blocked[0]["next"]
     else:
         state, action = "awaiting_approval", "Review the evidence and request explicit maintainer approval for each tag."
+    if failure := release_flow.driver_failure(checks):
+        action = failure["next"]
     return dict(version=version, candidate_sha=head, host_sha=host_sha, client_tree=tree, mirror_sha=nj["mirror_sha"],
                 audit_base=manifest.get("audit_base"), approval="explicit maintainer decision required for each new tag",
                 host_tagged=tagged, nightjar_tagged=nj["tagged"], checks=checks, follow_up=follow,
                 status=state, next=action)
 
 
-def report(root, version, manifest, evidence, offline, as_json):
+def evidence_template(status):
+    """Only copy identifiers verified for this candidate, never prior results."""
+    rows = {row["id"]: row for row in status["checks"]}
+    if rows["candidate"]["status"] != "passed":
+        return {}
+    fields = {key: status[key] for key in ("version", "candidate_sha", "client_tree")}
+    if rows["notes_credits"]["status"] == "passed":
+        fields["audit_base"] = status["audit_base"]
+    # With unknown tag state, host_sha is just a provisional lookup against HEAD.
+    if status["host_tagged"] is not None and status["host_sha"]:
+        fields["host_sha"] = status["host_sha"]
+        if rows.get("host_signing", {}).get("status") == "passed":
+            fields["artifact_id"] = rows["host_signing"]["artifact_id"]
+            marker = rows.get("signed_driver_update", {}).get("sha256sums")
+            if marker:
+                fields["sha256sums"] = marker
+    if status["mirror_sha"]:
+        fields["mirror_sha"] = status["mirror_sha"]
+        proof = rows.get("nightjar_provenance", {}).get("evidence_id")
+        if proof:
+            fields["evidence_id"] = proof
+    for row in status["follow_up"]:
+        if row.get("release_id"):
+            fields[row["id"].removesuffix("_follow_up") + "_release_id"] = row["release_id"]
+    return fields
+
+
+def print_compact(status):
+    groups = {}
+    rows = outstanding(status["checks"])
+    for row in rows:
+        groups.setdefault(row["status"], []).append(row["id"])
+    for state, names in groups.items():
+        print(f"{state:11} {', '.join(names)}")
+    if rows:
+        print(f"{rows[0]['id']}  {rows[0]['detail']}")
+    follow = outstanding(status["follow_up"])
+    if follow:
+        print("Separate follow-up  " + ", ".join(f"{r['id']} ({r['status']})" for r in follow))
+
+
+def report(root, version, manifest, evidence, offline, as_json, *, compact=False, template=False, flow=False):
     status = snapshot(root, version, manifest, evidence, offline)
-    if as_json:
-        print(json.dumps(status, indent=2))
+    if flow:
+        status["flow"] = release_flow.plan(status)
+    if as_json or template:
+        print(json.dumps(evidence_template(status) if template else status, indent=2))
     else:
         print(f"Release {version}  {status['status']}  {status['candidate_sha']}")
-        for key in ("host_sha", "client_tree", "mirror_sha"):
-            print(f"{key:14} {status[key] or 'unverified'}")
-        for group in ("checks", "follow_up"):
-            if group == "follow_up":
-                print("Separate follow-up")
-            for row in status[group]:
-                print(f"{row['status']:11} {row['id']}  {row['detail']}")
-        print("Next  " + status["next"])
+        if flow:
+            release_flow.print_plan(status["flow"])
+        elif compact:
+            print_compact(status)
+        else:
+            for key in ("host_sha", "client_tree", "mirror_sha"):
+                print(f"{key:14} {status[key] or 'unverified'}")
+            for group in ("checks", "follow_up"):
+                if group == "follow_up":
+                    print("Separate follow-up")
+                for row in status[group]:
+                    print(f"{row['status']:11} {row['id']}  {row['detail']}")
+        if not flow:
+            print("Next  " + status["next"])
     return 0 if status["status"] == "awaiting_approval" else 1

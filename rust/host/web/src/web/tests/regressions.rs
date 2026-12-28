@@ -647,6 +647,47 @@ async fn the_list_of_store_apps_is_for_a_signed_in_console_only() {
 }
 
 #[tokio::test]
+async fn private_networks_require_a_live_local_console_session() {
+    const ROUTE: &str = "/api/private-networks";
+    let f = Fixture::new();
+    signed_up(&f);
+    let catalog = token_catalog();
+    assert!(!catalog.iter().any(|scope| scope.path == ROUTE));
+    let config = catalog.iter().find(|s| s.path == "/api/config").unwrap();
+    let (secret, token) =
+        crypto_auth::issue("user".into(), vec![config.clone()], &catalog).unwrap();
+    f.host.aliases.lock().unwrap()["root"]["api_tokens"] = json!([token]);
+    let bearer = format!("Bearer {secret}");
+    let basic = "Basic dXNlcjpwYXNzd29yZDE="; // user:password1
+    let login = log_in(&f).await;
+    let cookie = format!(
+        "__Host-apollo_session={}",
+        login["access_token"].as_str().unwrap()
+    );
+    let session = ("Cookie", cookie.as_str());
+    for method in ["GET", "POST"] {
+        let body = (method == "POST").then(|| json!({}));
+        for auth in [basic, &bearer] {
+            let headers = [("Authorization", auth)];
+            let res = console_request(&f, method, ROUTE, &headers, body.clone()).await;
+            assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+        }
+        let headers = [session, ("Forwarded", "for=192.0.2.1")];
+        let res = console_request(&f, method, ROUTE, &headers, body).await;
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    }
+    let res = console_request(&f, "GET", ROUTE, &[session], None).await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let res = console_request(&f, "POST", ROUTE, &[session], Some(json!({}))).await;
+    let refused = value(res, StatusCode::BAD_REQUEST).await;
+    assert!(refused["error"].as_str().unwrap().contains("CSRF"));
+
+    f.host.web_sessions.lock().unwrap().clear();
+    let res = console_request(&f, "GET", ROUTE, &[session], None).await;
+    assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
 async fn ai_troubleshooting_is_for_a_signed_in_console_only() {
     const ROUTE: &str = "/api/assistant";
     let f = Fixture::new();
@@ -702,4 +743,71 @@ async fn an_outdated_save_of_a_game_is_a_conflict() {
     .await;
     let body = value(response, StatusCode::CONFLICT).await;
     assert_eq!(body["reason"], "deleted");
+}
+
+/// The console, an API caller, a device's settings and an app's: all save the word that 8.1.6
+/// reads as On, and only the two words for it turn direct conversion on.
+#[test]
+fn direct_conversion_is_saved_as_one_word_at_every_level() {
+    use butterpollo_config::config::{SwapChainChoice as Choice, VIRTUAL_DISPLAY_D3D12 as KEY};
+    use butterpollo_session::session::Role;
+    let f = Fixture::new();
+    let client = f.client(u32::MAX);
+    let send = |keys: &Value| {
+        super::super::config::handle(&f.host, "PATCH", "/api/config", keys).unwrap();
+        super::super::clients::handle(
+            &f.host,
+            "POST",
+            "/api/clients/update",
+            &json!({"uuid": client.uuid, "config_overrides": keys}),
+        )
+        .unwrap();
+        let app = json!({
+            "name": "Game",
+            "cmd": "game.exe",
+            "config-overrides": keys,
+            "device-overrides": {(client.uuid.clone()): {"config-overrides": keys}},
+        });
+        super::super::apps::handle(&f.host, "POST", "/api/apps", &app).unwrap();
+        let apps = f.host.apps.read().unwrap();
+        let app = serde_json::to_value(apps.iter().rfind(|app| app.name == "Game")).unwrap();
+        let device = f.host.paired.read().unwrap().clients[0].extra["config_overrides"].clone();
+        [
+            json!(f.host.config.read().unwrap().get(KEY, "")),
+            device[KEY].clone(),
+            app["config-overrides"][KEY].clone(),
+            app["device-overrides"][&client.uuid]["config-overrides"][KEY].clone(),
+        ]
+    };
+    for (sent, saved, choice) in [
+        ("direct", "enable", Choice::Direct),
+        ("enable", "enable", Choice::Direct),
+        ("enabled", "enabled", Choice::On),
+        ("true", "true", Choice::On),
+        ("disabled", "disabled", Choice::Off),
+        ("auto", "auto", Choice::Automatic),
+    ] {
+        assert_eq!(
+            send(&json!({KEY: sent})),
+            [saved; 4].map(Value::from),
+            "{sent}"
+        );
+        let file = std::fs::read_to_string(&f.host.config_path).unwrap();
+        assert!(
+            file.contains(&format!("{KEY} = {saved}\n")),
+            "{sent}: {file}"
+        );
+        let mut device = client.clone();
+        device
+            .extra
+            .insert("config_overrides".into(), json!({KEY: sent}));
+        for host in ["auto", "enable", "enabled", "disabled"] {
+            let mut config = f.host.config.write().unwrap();
+            config.values.insert(KEY.into(), host.into());
+            drop(config);
+            let launch = f.launch(device.clone(), Role::Stream);
+            let config = butterpollo_stream::stream::effective_config(&f.host, &launch).unwrap();
+            assert_eq!(Choice::of(&config), choice, "{sent} over {host}");
+        }
+    }
 }

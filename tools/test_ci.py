@@ -31,12 +31,14 @@ class Filters(unittest.TestCase):
         self.assertFalse(ci.glob_regex('wip/**').match('main'))
 
     def test_workflow_inventory_matches_the_push_triggers_and_names(self):
-        workflows = {}
+        workflows, tags_only = {}, {}
         for path in (ci.ROOT / '.github/workflows').glob('*.yml'):
             data = yaml.safe_load(path.read_text(encoding='utf-8'))
             if 'push' in data[True]:
-                workflows[path.name] = data['name']
+                (workflows if 'branches' in data[True]['push'] else tags_only)[path.name] = data['name']
         self.assertEqual(workflows, {v: ci.WORKFLOW_NAMES[k] for k, v in ci.WORKFLOWS.items()})
+        # The optional Gamescope workflow is called by the release workflow instead.
+        self.assertEqual(tags_only, {})
         self.assertEqual(ci.CHECKS.keys(), ci.WORKFLOWS.keys())
         self.assertNotIn('mirror', ci.DISPATCH)
         self.assertEqual(ci.DISPATCH_ALL, ['host', 'android', 'macos', 'ios', 'webos', 'windows', 'tools'])
@@ -44,6 +46,43 @@ class Filters(unittest.TestCase):
         steps = mirror['jobs']['mirror']['steps']
         app = next(i for i, step in enumerate(steps) if 'actions/create-github-app-token@' in step.get('uses', ''))
         self.assertEqual(steps[app + 1]['id'], 'push')
+
+    def test_the_release_attaches_gamescope_packages_after_publishing(self):
+        gs = yaml.safe_load((ci.ROOT / '.github/workflows/linux-gamescope.yml').read_text(encoding='utf-8'))
+        on = gs.get('on', gs.get(True))
+        self.assertIn('workflow_call', on)
+        self.assertIn('workflow_dispatch', on)
+        self.assertNotIn('push', on)
+        self.assertEqual(gs['permissions'], {'contents': 'read'})
+        rw = yaml.safe_load((ci.ROOT / '.github/workflows/rust-windows.yml').read_text(encoding='utf-8'))
+        jobs = rw['jobs']
+        gamescope = jobs['gamescope']
+        self.assertEqual(gamescope['needs'], ['tag'])
+        self.assertEqual(gamescope['uses'], './.github/workflows/linux-gamescope.yml')
+        self.assertIn("needs.tag.result == 'success'", gamescope['if'])
+        self.assertIn("!contains(needs.tag.outputs.version, '-')", gamescope['if'])
+        publish = jobs['publish']
+        self.assertNotIn('gamescope', publish['needs'])
+        self.assertNotIn('gamescope', publish['if'])
+        step = next(s for s in publish['steps'] if s.get('name') == 'Publish the release')
+        self.assertNotIn('rubylight-gamescope', step['run'])
+        assets = jobs['gamescope-assets']
+        self.assertEqual(assets['needs'], ['tag', 'gamescope', 'publish'])
+        self.assertIn("needs.publish.result == 'success'", assets['if'])
+        self.assertIn("!contains(needs.tag.outputs.version, '-')", assets['if'])
+        self.assertNotIn("needs.gamescope.result == 'success'", assets['if'])
+        self.assertEqual(assets['permissions'], {'contents': 'write', 'actions': 'read'})
+        attach = next(s for s in assets['steps'] if s.get('name') == 'Attach the Gamescope packages')
+        self.assertIn('for distro in ubuntu debian fedora opensuse arch; do', attach['run'])
+        self.assertIn('rubylight-gamescope-$distro-x86_64', attach['run'])
+        self.assertIn('sha256sum --strict --quiet -c', attach['run'])
+        self.assertIn('SHA256SUMS-gamescope', attach['run'])
+        self.assertIn('--clobber', attach['run'])
+        self.assertIn('::error::Optional Linux Gamescope packages missing or damaged', attach['run'])
+        self.assertLess(
+            attach['run'].index('gh release upload'),
+            attach['run'].index('::error::Optional Linux Gamescope packages missing or damaged'),
+        )
 
     def test_failed_fetch_does_not_use_a_stale_comparison_base(self):
         with mock.patch.object(ci, 'run', side_effect=SystemExit('unavailable')) as run:
@@ -151,6 +190,7 @@ class Filters(unittest.TestCase):
         self.assertIn('metal-command-queue.patch', shared)
         self.assertIn('mfi-back-buttons.patch', shared)
         self.assertIn('tvos-pq-present.patch', tvos_only)
+        self.assertIn('tvos-back-leaves.patch', tvos_only)
         self.assertTrue(ios_only)
         for wf_path in ('.github/workflows/nightjar-ios.yml', 'client/.github/workflows/ios.yml',
                         'client/.github/workflows/release-apple.yml'):
@@ -224,6 +264,16 @@ chmod +x "$2"/configure"""
                         cache = step['with'].get('key', step['with'].get('shared-key'))
                         self.assertIn('${{ env.DEPENDENCY_CACHE }}', cache, f'{name}/{job_name}')
                         self.assertNotIn('hashFiles', cache, f'{name}/{job_name}')
+
+    def test_only_host_package_jobs_enable_private_networks(self):
+        rw = yaml.safe_load((ci.ROOT / '.github/workflows/rust-windows.yml').read_text(encoding='utf-8'))
+        self.assertNotIn('private_networks', rw[True]['workflow_dispatch']['inputs'])
+        key = 'RUBYLIGHT_NETWORK_SDKS'
+        self.assertEqual(rw['env'][key], '0')
+        for name, job in rw['jobs'].items():
+            # The same literal settings apply to WIP branches, main and release tags.
+            expected = '1' if name in ('windows', 'linux-package') else '0'
+            self.assertEqual(job.get('env', {}).get(key, rw['env'][key]), expected, name)
 
     def test_rust_windows_web_lint_job_is_parallel_and_blocks_publish(self):
         rw = yaml.safe_load((ci.ROOT / '.github/workflows/rust-windows.yml').read_text(encoding='utf-8'))
@@ -598,7 +648,7 @@ chmod +x "$2"/configure"""
             entries = re.findall(r'\("(\w+)", "[vpc]s_5_0"\)', production)
             rtx = ('vertex', 'prepare', 'resolve')
             blobs = [f'rtx_video_{e}' if e in rtx else e for e in entries]
-            self.assertEqual(len(blobs), 22)
+            self.assertEqual(len(blobs), 23)
             # Each kind of stream and capture in fixed.rs, at the capture's own size and scaled.
             kinds = (ci.ROOT / 'rust/windows/abi/src/shaders/fixed.rs').read_text(encoding='utf-8')
             kinds = re.findall(r'^ +"(\w+)": \d', kinds, re.M)
@@ -1385,11 +1435,10 @@ class MirrorAndReleaseWorkflows(unittest.TestCase):
         check()
         # No release goes out without the package for LG TVs.
         for version in ('7.9.3', '7.9.3-rc.1'):
-            for required in ('_arm.ipk', 'windows-arm64.zip', 'x86_64.AppImage', '.aab'):
+            for required in ('_arm.ipk', 'windows-arm64.zip', 'x86_64.AppImage', 'linux-aarch64.deb', '.aab'):
                 with self.assertRaises(SystemExit):
                     check(required, version)
-            for optional in ('nightjar-decky.zip', 'linux-aarch64.deb'):
-                check(optional, version)
+            check('nightjar-decky.zip', version)
 
     @unittest.skipUnless(os.name == 'posix' and shutil.which('bash'), 'runs the step with a stand-in for gh')
     def test_an_android_prerelease_ships_the_pictures_of_its_smoke_test(self):
@@ -1732,7 +1781,7 @@ command=$1; shift; sign=(); rest=()
 for a in "$@"; do case $a in --gpg-*) sign+=("$a");; --*) ;; *) rest+=("$a");; esac; done
 repo=${rest[0]}
 if [ "$command" = build-import-bundle ]; then
-  arch=${rest[1]##*-}; tree=$(mktemp -d); cp "${rest[1]}" "$tree/app"
+  arch=${rest[1]##*-}; tree=$(mktemp -d "$RUNNER_TEMP/tree.XXXXXXXX"); cp "${rest[1]}" "$tree/app"
   ostree --repo="$repo" commit "${sign[@]}" -b "app/io.github.ramazankara.nightjar/${arch%.flatpak}/stable" "$tree"
 else ostree --repo="$repo" summary -u "${sign[@]}"; fi
 ''')
@@ -1763,7 +1812,7 @@ else ostree --repo="$repo" summary -u "${sign[@]}"; fi
                 else:
                     super().do_GET()
 
-        def feed(version, published, *arches):
+        def feed(version, published, *arches, refresh=True):
             work = root / version
             (work / 'linux').mkdir(parents=True)
             (work / 'temp').mkdir()
@@ -1778,7 +1827,7 @@ else ostree --repo="$repo" summary -u "${sign[@]}"; fi
                                          os.environ, PATH=f'{root / "bin"}:{os.environ["PATH"]}', VERSION=version,
                                          RUNNER_TEMP=str(work / 'temp'), GITHUB_STEP_SUMMARY=str(work / 'summary'),
                                          PAGES_BASE_URL=f'http://127.0.0.1:{server.server_port}',
-                                         FLATPAK_GPG_KEY_B64=key, FLATPAK_GPG_KEY_ID=key_id))
+                                         REFRESH=str(refresh).lower(), FLATPAK_GPG_KEY_B64=key, FLATPAK_GPG_KEY_ID=key_id))
             finally:
                 server.shutdown()
                 server.server_close()
@@ -1794,6 +1843,8 @@ else ostree --repo="$repo" summary -u "${sign[@]}"; fi
         empty.mkdir()
         run, apps, old = feed('1.0.0', empty, 'x86_64', 'aarch64')
         self.assertEqual((run.returncode, apps), (0, dict(x86_64='1.0.0 x86_64', aarch64='1.0.0 aarch64')), run.stderr)
+        run, _, _ = feed('1.5.0', old, 'x86_64', refresh=False)
+        self.assertNotEqual(run.returncode, 0)
         run, apps, new = feed('2.0.0', old, 'x86_64')
         self.assertEqual((run.returncode, apps), (0, dict(x86_64='2.0.0 x86_64', aarch64='1.0.0 aarch64')), run.stderr)
         self.assertIn('keeps the aarch64 version', run.stdout)
@@ -2208,7 +2259,8 @@ else ostree --repo="$repo" summary -u "${sign[@]}"; fi
         names = {name.replace('{version}', '<version>') for name in optional}
         tails = {name.split('{version}')[1].lstrip('-_') for name in optional if '{version}' in name}
         names |= {tail for tail in tails if not any(name.endswith(tail) for name in required)}
-        self.assertIn('linux-aarch64.deb', names)
+        self.assertTrue(any(name.endswith('linux-aarch64.deb') for name in required))
+        self.assertNotIn('linux-aarch64.deb', names)
 
         def promises(text):
             return [line for line in text.splitlines() if any(name in line for name in names)
@@ -2664,6 +2716,7 @@ class NightjarAutomationScripts(unittest.TestCase):
                        GITHUB_REPOSITORY='o/r', GITHUB_RUN_ID='777', GITHUB_TOKEN='tok',
                        RUNNER_TEMP=str(root / 'rtmp'))
             (root / 'rtmp').mkdir()
+            env.update(TMPDIR=env['RUNNER_TEMP'], TEMP=env['RUNNER_TEMP'], TMP=env['RUNNER_TEMP'])
             script = str(ci.ROOT / 'client/.github/scripts/device-results-issue.mjs')
             ok = subprocess.run(['node', script, '--event', str(event), '--today', '2026-11-25'],
                                 cwd=str(work), env=env, capture_output=True, text=True, timeout=30)
@@ -2672,6 +2725,9 @@ class NightjarAutomationScripts(unittest.TestCase):
             self.assertEqual(_git(origin, 'rev-parse', 'refs/heads/main'), main_before)
             data_tip = _git(origin, 'rev-parse', 'refs/heads/device-results')
             self.assertNotEqual(data_tip, main_before)
+            self.assertEqual(_git(origin, 'log', '-1', '--format=%B', data_tip),
+                             'docs(devices): add results from issue #99\n\n'
+                             'Signed-off-by: github-actions[bot] <41898282+github-actions[bot]@users.noreply.github.com>')
             self.assertIn('Pixel Test Device', _git(origin, 'show', f'{data_tip}:site/data/device-results.json'))
             self.assertEqual(len(comments), 1)
             self.assertIn('<!-- device-results-bot -->', comments[0]['body'])
@@ -2700,6 +2756,7 @@ class NightjarAutomationScripts(unittest.TestCase):
             fail = subprocess.run(['node', script, '--event', str(event2), '--today', '2026-11-25'],
                                   cwd=str(work), env=env, capture_output=True, text=True, timeout=30)
             self.assertNotEqual(fail.returncode, 0)
+            self.assertEqual(list((root / 'rtmp').glob('commit-*')), [])
             self.assertEqual(len(comments), 1)
             self.assertIn('<!-- device-results-bot -->', comments[0]['body'])
             self.assertIn('/actions/runs/777', comments[0]['body'])

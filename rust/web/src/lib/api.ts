@@ -360,6 +360,14 @@ export function coverSearchPath(search: CoverSearch): string {
   return `/api/covers/steamgriddb?${new URLSearchParams(given)}`;
 }
 
+export interface PrivateNetworks {
+  enabled: boolean;
+  tailscale: boolean;
+  zerotier: boolean;
+  profiles: Array<{id: string; provider: string; network: string; state: string; detail: string; again?: boolean}>;
+  error?: string;
+}
+
 const get = <T>(path: string, timeout = REQUEST_TIMEOUT_MS) => json<T>('GET', path, undefined, timeout);
 const post = <T>(path: string, body: unknown = {}, timeout = REQUEST_TIMEOUT_MS) => json<T>('POST', path, body, timeout);
 
@@ -420,6 +428,8 @@ export const api = {
     get<BrowseListing>(`/api/browse?path=${encodeURIComponent(path)}&type=${type}`, ACTION_TIMEOUT_MS),
   config: {
     get: () => get<Config>('/api/config'),
+    folderStatus: (paths: Record<string, string>) =>
+      post<{ folders: Record<string, import('./shared-folders').FolderStatus> }>('/api/config/folder-status', paths),
     /** Merge keys; null or "" resets a key to its default. */
     patch: (values: Config) => json<{ status: true; restart_required: boolean; warning: string | null }>('PATCH', '/api/config', values),
   },
@@ -651,6 +661,9 @@ export const api = {
   },
   health: {
     limiter: () => get<LimiterStatus>('/api/frame-limiter/status'),
+    networks: () => get<PrivateNetworks>('/api/private-networks'),
+    changeNetwork: (body: {provider: string; network: string; acceptRoutes: boolean} | {remove: string} | {login: string}) =>
+      post<PrivateNetworks>('/api/private-networks', body),
     internetPlay: () => get<InternetPlayStatus>('/api/internet-play'),
     vulkanLayer: () => get<VulkanLayerStatus>('/api/health/vulkan-hdr-layer'),
     registerVulkanLayer: () => post<VulkanLayerStatus>('/api/health/vulkan-hdr-layer/register'),

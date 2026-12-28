@@ -1,6 +1,6 @@
 //! Side-by-side port allocation, profile creation and host health probing.
 use super::profile::profile_empty;
-use crate::{detect, host_service, log::line, private_files::PREVIOUS};
+use crate::{detect, host_service, log::line, private_files::PREVIOUS, system};
 use anyhow::{Context, Result, bail};
 use std::{
     net::{IpAddr, SocketAddr},
@@ -573,8 +573,25 @@ pub(super) fn activity_in(response: &str) -> Activity {
 /// none is running (Windows refuses a closed loopback port only after about
 /// two seconds), or it is Vibepollo, Apollo or Sunshine. A Rust host whose
 /// counts are blank (a LAN bind_address) may be streaming and is refused.
+/// While the host's process runs, one missed answer proves nothing: it is asked
+/// again for a few seconds. One that stays silent is stopped, or setup could
+/// never replace a host that hangs.
 pub(crate) fn ensure_idle(address: SocketAddr, end_streams: bool) -> Result<()> {
-    match serverinfo(address) {
+    ensure_idle_while(address, end_streams, || {
+        system::process_running("butterpollo.exe")
+    })
+}
+pub(super) fn ensure_idle_while(
+    address: SocketAddr,
+    end_streams: bool,
+    host_running: impl Fn() -> bool,
+) -> Result<()> {
+    let answer = answer_of(
+        || serverinfo(address),
+        || !end_streams && host_running(),
+        || std::thread::sleep(Duration::from_secs(1)),
+    );
+    match answer {
         Ok(response) => match activity_in(&response) {
             Activity::Idle => Ok(()),
             busy if end_streams => {
@@ -589,6 +606,38 @@ pub(crate) fn ensure_idle(address: SocketAddr, end_streams: bool) -> Result<()> 
             Ok(())
         }
     }
+}
+/// The first complete answer of up to five tries, the later ones only while the host runs. An empty
+/// or cut off answer may lack the counts of its streams. Keep evidence of
+/// activity until a complete answer can supersede it.
+pub(super) fn answer_of(
+    mut ask: impl FnMut() -> std::io::Result<String>,
+    host_running: impl Fn() -> bool,
+    pause: impl Fn(),
+) -> std::io::Result<String> {
+    let complete = |answer: &std::io::Result<String>| {
+        answer.as_ref().is_ok_and(|text| text.contains("</root>"))
+    };
+    let activity =
+        |reply: &std::io::Result<String>| reply.as_deref().map_or(Activity::Idle, activity_in);
+    let mut answer = ask();
+    for _ in 0..4 {
+        if complete(&answer) || !host_running() {
+            break;
+        }
+        pause();
+        let next = ask();
+        if !complete(&next)
+            && matches!(
+                (activity(&answer), activity(&next)),
+                (Activity::Streaming, _) | (Activity::Open, Activity::Idle)
+            )
+        {
+            continue;
+        }
+        answer = next;
+    }
+    answer
 }
 pub(super) fn serverinfo(address: SocketAddr) -> std::io::Result<String> {
     use std::io::{Read, Write};

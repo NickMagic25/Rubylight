@@ -992,9 +992,14 @@ class Signing(unittest.TestCase):
                 self.assertEqual(parameter.get('required'), 'true')
                 for element in root.iter():
                     if element.tag in (f'{NS}pe-file', f'{NS}pe-file-set'):
+                        includes = [include.get('path') for include in element.iter(f'{NS}include')]
+                        # Only the two private network libraries carry no version information.
+                        if includes == ['rltsnet.dll', 'libzt-shared.dll']:
+                            self.assertEqual((slug, element.get('product-name'), element.get('product-version')),
+                                             ('binaries', None, None))
+                            continue
                         self.assertEqual(element.get('product-name'), 'Rubylight')
                         # The service alone carries its own version (rust/service).
-                        includes = [include.get('path') for include in element.iter(f'{NS}include')]
                         service = includes == ['butterpollo-service.exe']
                         self.assertEqual(element.get('product-version'),
                                          '${service_version}' if service else '${version}', includes)
@@ -1026,7 +1031,21 @@ class Signing(unittest.TestCase):
         script = (ROOT / 'rust/release/sign-artifacts.ps1').read_text(encoding='utf-8')
         staged = set(re.findall(r"'([^']+)'", re.search(r'(?s)\$binaries = @\((.*?)\)', script)[1]))
         includes = {element.get('path') for element in self.configurations['binaries'].iter(f'{NS}include')}
-        self.assertEqual(includes - {'drivers/rubylight-display/*.dll', 'drivers/rubylight-gamepad/*.dll'}, staged)
+        networks = set(re.findall(r"'([^']+)'", re.search(r'\$networks = @\((.*?)\)', script)[1]))
+        self.assertEqual(networks, {'rltsnet.dll', 'libzt-shared.dll'})
+        self.assertEqual(includes - {'drivers/rubylight-display/*.dll', 'drivers/rubylight-gamepad/*.dll'}, staged | networks)
+
+    def test_signed_network_libraries_match_their_notices(self):
+        # Signing changes the digest the notice names, so the notice follows: checked before, bound after.
+        script = (ROOT / 'rust/release/sign-artifacts.ps1').read_text(encoding='utf-8')
+        phase = lambda name: script.split(f"($Phase -eq '{name}') {{")[1].split('} elseif')[0]
+        self.assertIn('$names + @(Get-Networks)', script)
+        apply = phase('ApplyBinaries')
+        order = [apply.index(step) for step in ('{ Sync-NetworkNotice $name }\n', 'Copy-Item ', 'Sync-NetworkNotice $name -AfterSigning')]
+        self.assertEqual(order, sorted(order))
+        for name in ('CheckMetadata', 'CheckSigned'):
+            self.assertIn('Sync-NetworkNotice $name }', phase(name))
+            self.assertNotIn('-AfterSigning', phase(name))
 
     def test_the_ffmpeg_build_takes_the_checked_hash_instead_of_sha256sum(self):
         # MSYS sha256sum failed in the laptop gate's scheduled task (no
@@ -1066,6 +1085,47 @@ class Signing(unittest.TestCase):
         self.assertIn('/releases/download/$tag/SHA256SUMS-linux"', install)
         # A host takes no release candidate for a release: its files have other names.
         self.assertIn('"out/rubylight-rc-$VERSION-linux-x86_64.${file#*-linux-x86_64.}"', jobs['rc'])
+
+    def test_the_release_attaches_gamescope_packages_after_publishing(self):
+        gamescope = (ROOT / '.github/workflows/linux-gamescope.yml').read_text(encoding='utf-8')
+        self.assertIn('\n  workflow_call:\n', gamescope)
+        self.assertIn('\n  workflow_dispatch:\n', gamescope)
+        self.assertNotIn('\n  push:\n', gamescope)
+        job = re.search(r'(?ms)^  gamescope:\n(.*?)(?=^  \S)', self.workflow)[1]
+        self.assertIn('needs: [tag]\n', job)
+        self.assertIn('uses: ./.github/workflows/linux-gamescope.yml\n', job)
+        self.assertIn("needs.tag.result == 'success'", job)
+        self.assertIn("!contains(needs.tag.outputs.version, '-')", job)
+        publish = re.search(r'(?ms)^  publish:\n(.*?)(?=^  \S)', self.workflow)[1]
+        self.assertIn('needs: [tag, checks, windows, linux-package, installed, certum]\n', publish)
+        self.assertNotIn('gamescope', publish)
+        assets = re.search(r'(?ms)^  gamescope-assets:\n(.*?)(?=^  \S)', self.workflow)[1]
+        self.assertIn('needs: [tag, gamescope, publish]\n', assets)
+        self.assertIn("needs.publish.result == 'success'", assets)
+        self.assertIn("!contains(needs.tag.outputs.version, '-')", assets)
+        self.assertNotIn("needs.gamescope.result == 'success'", assets)
+        self.assertIn('contents: write\n      actions: read\n', assets)
+        self.assertIn('for distro in ubuntu debian fedora opensuse arch; do', assets)
+        self.assertIn('rubylight-gamescope-$distro-x86_64', assets)
+        self.assertIn('sha256sum --strict --quiet -c', assets)
+        self.assertIn('SHA256SUMS-gamescope', assets)
+        self.assertIn('--clobber', assets)
+        self.assertIn('::error::Optional Linux Gamescope packages missing or damaged', assets)
+        self.assertLess(
+            assets.index('gh release upload'),
+            assets.index('::error::Optional Linux Gamescope packages missing or damaged'),
+        )
+        notes = (ROOT / 'rust/RELEASE_NOTES.md').read_text(encoding='utf-8')
+        self.assertIn('The optional [Rubylight Gamescope package](../docs/linux.md#gamescope)', notes)
+        self.assertIn('when its builds pass', notes)
+        package = (ROOT / 'packaging/gamescope/README.md').read_text(encoding='utf-8')
+        self.assertIn('gamescope-assets', package)
+        self.assertIn('require all five builds to pass', package)
+        release = (ROOT / 'rust/release/README.md').read_text(encoding='utf-8')
+        self.assertIn(
+            'Start **Optional Linux Gamescope** by hand on the release commit and require all five builds to pass',
+            release,
+        )
 
     @unittest.skipUnless(sys.platform == 'linux', 'a shell script for Linux')
     def test_a_copy_in_the_home_folder_is_replaced_given_back_and_removed(self):
@@ -1463,20 +1523,18 @@ def _run_driver_policy_cases(driver):
     return json.loads(result.stdout.strip())
 
 
-@unittest.skipUnless(os.name == 'nt', 'Windows PowerShell')
-class DisplayDriverPolicy(unittest.TestCase):
-    """install-local.ps1's Get-Refusal against the policies that refuse a
-    driver signed on the PC, with the registry and WMI answers mocked."""
+class _DriverPolicyCases:
+    """The two install-local.ps1 scripts share policy expectations but have different remediation text."""
 
     @classmethod
     def setUpClass(cls):
-        cls.results = _run_driver_policy_cases('rubylight-vdisplay')
+        cls.results = _run_driver_policy_cases(cls.driver)
 
     def test_smart_app_control_on_refuses_and_says_what_to_do(self):
         text = self.results['sac_on']
         self.assertTrue(text.startswith('Smart App Control is on'), text)
         self.assertIn('signed Rubylight release', text)
-        self.assertIn('physical display', text)
+        self.assertIn(self.alternative, text)
 
     def test_smart_app_control_evaluating_does_not_refuse(self):
         self.assertEqual(self.results['sac_evaluating'], 'NONE')
@@ -1494,31 +1552,15 @@ class DisplayDriverPolicy(unittest.TestCase):
 
 
 @unittest.skipUnless(os.name == 'nt', 'Windows PowerShell')
-class GamepadDriverPolicy(unittest.TestCase):
-    """install-local.ps1's Get-Refusal for the virtual gamepad driver against the
-    policies that refuse a driver signed on the PC."""
+class DisplayDriverPolicy(_DriverPolicyCases, unittest.TestCase):
+    driver = 'rubylight-vdisplay'
+    alternative = 'physical display'
 
-    @classmethod
-    def setUpClass(cls):
-        cls.results = _run_driver_policy_cases('rubylight-vgamepad')
 
-    def test_smart_app_control_on_refuses_and_says_what_to_do(self):
-        text = self.results['sac_on']
-        self.assertTrue(text.startswith('Smart App Control is on'), text)
-        self.assertIn('signed Rubylight release', text)
-        self.assertIn('controller input', text)
-
-    def test_smart_app_control_evaluating_does_not_refuse(self):
-        self.assertEqual(self.results['sac_evaluating'], 'NONE')
-
-    def test_s_mode_refuses(self):
-        self.assertTrue(self.results['s_mode'].startswith('Windows runs in S mode'))
-
-    def test_an_enforced_app_control_policy_refuses(self):
-        self.assertTrue(self.results['umci_enforced'].startswith('An App Control policy'))
-
-    def test_memory_integrity_alone_does_not_refuse(self):
-        self.assertEqual(self.results['hvci_only'], 'NONE')
+@unittest.skipUnless(os.name == 'nt', 'Windows PowerShell')
+class GamepadDriverPolicy(_DriverPolicyCases, unittest.TestCase):
+    driver = 'rubylight-vgamepad'
+    alternative = 'controller input'
 
 
 class OfflineDriver(unittest.TestCase):
@@ -1804,6 +1846,32 @@ class PortedCredits(unittest.TestCase):
                              if not line.lstrip().startswith(('//', '*', '/*')))
             for name in ('Foundation Sunshine', 'AlkaidLab', 'Annex'):
                 self.assertNotIn(name, text, path)
+
+
+class HostThirdPartyNotices(unittest.TestCase):
+    """Each host package carries the notice for every library it ships, including Project Nayuki's."""
+
+    def test_the_nayuki_notice_is_complete_and_covers_the_console(self):
+        third_party = (ROOT / 'rust/THIRD_PARTY.md').read_text(encoding='utf-8')
+        contributors = (ROOT / 'client/CONTRIBUTORS.md').read_text(encoding='utf-8')
+        notice = contributors[contributors.index('QR Code generator library (Rust)'):].strip()
+        self.assertIn(notice, third_party)
+        self.assertIn('host console', third_party)
+        self.assertIn('rust/host/web/Cargo.toml', third_party)
+        self.assertIn('rust/host/web/src/web/clients.rs', third_party)
+        self.assertIn('client/CONTRIBUTORS.md', (ROOT / 'NOTICE').read_text(encoding='utf-8'))
+
+    def test_windows_and_linux_packaging_copy_the_third_party_notices(self):
+        windows = (ROOT / 'rust/build.ps1').read_text(encoding='utf-8')
+        linux = (ROOT / 'packaging/linux/stage.sh').read_text(encoding='utf-8')
+        self.assertIn(
+            "Copy-Item -LiteralPath (Join-Path $repo 'rust\\THIRD_PARTY.md') -Destination \"$distribution\\licenses\"",
+            windows,
+        )
+        self.assertIn(
+            'install -Dm644 -t "$licenses" LICENSE NOTICE rust/THIRD_PARTY.md',
+            linux,
+        )
 
 
 @unittest.skipUnless(sys.platform == 'win32', 'the stream fixtures use Windows')

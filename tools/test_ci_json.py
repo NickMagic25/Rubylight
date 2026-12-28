@@ -1,4 +1,4 @@
-import contextlib, io, json, pathlib, sys, unittest
+import contextlib, io, json, pathlib, sys, tempfile, unittest
 from unittest import mock
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
@@ -292,6 +292,171 @@ class CiJsonAndDigest(unittest.TestCase):
         started = dict(tools, event='workflow_dispatch')
         code, out, _ = self._invoke(['--json', '--dispatch', 'tools'], [], [started])
         self.assertEqual((code, json.loads(out)['readiness']), (0, 'dispatch_only'))
+
+    mac = _run_item(10, 'Nightjar macOS', event='workflow_dispatch')
+    ios = _run_item(11, 'Nightjar iOS', event='workflow_dispatch')
+    android = _run_item(12, 'Nightjar Android')
+    batch_jobs = {10: _jobs(*ci.CHECKS['macos'], 'Desktop on macos-15-intel'),
+                  11: _jobs(*ci.CHECKS['ios']), 12: _jobs(*ci.CHECKS['android'])}
+
+    def resume(self, *snapshots, wanted='macos,ios', extra=(), files=(), jobs=None, **options):
+        argv = ['--resume', '--json', *extra]
+        if wanted:
+            argv.extend(['--dispatch', wanted])
+        runs = [[{'headBranch': 'wip/test', **r} for r in group] for group in snapshots]
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(ci.build_lock, 'lock_directory', return_value=pathlib.Path(tmp)):
+            code, out, calls = self._invoke(argv, *runs, files=files, jobs_by_id=jobs or self.batch_jobs, **options)
+        data = json.loads(out)
+        self.assertEqual(code, data['exit_code'])
+        self.assertEqual(data['ready'], data['readiness'] == 'ready')
+        return data, [c for c in calls if c[:2] in (('workflow', 'run'), ('run', 'rerun'))]
+
+    def test_resume_attaches_to_both_macs_and_verifies_the_whole_batch(self):
+        tools = _run_item(1, 'Developer workflow checks')
+        waiting = [dict(self.mac, status='queued', conclusion=''), self.ios, tools]
+        passed = [self.mac, self.ios, tools]
+        jobs = {**self.batch_jobs, 1: TOOLS}
+        data, started = self.resume(waiting, waiting, passed, files=['tools/dev.py'], jobs=jobs)
+        self.assertEqual((data['exit_code'], data['ready'], started), (0, True, []))
+        self.assertEqual(data['expected'], ['Developer workflow checks', 'Nightjar iOS', 'Nightjar macOS'])
+        self.assertEqual(data['optional'], {})
+        for runs, kwargs, reason in (
+                (passed, dict(jobs=jobs, files=None), 'unknown_scope'),
+                (passed, dict(jobs=jobs, heads=[self.mac['headSha'], 'new']), 'stale'),
+                (passed, dict(jobs={**jobs, 11: jobs[11][:-1]}), 'missing'),
+                (passed, dict(jobs={**jobs, 1: TOOLS[1:]}), 'missing'),
+                (passed[:2], dict(files=['tools/dev.py']), 'missing')):
+            data, started = self.resume(runs, **kwargs)
+            self.assertEqual((data['exit_code'], data['readiness'], started), (2, reason, []))
+
+    def test_resume_only_starts_missing_dispatch_after_linux_compiles(self):
+        others = [self.mac, self.android, dict(self.ios, headSha='old'),
+                  dict(self.ios, headBranch='wip/other'), dict(self.ios, event='push')]
+        data, started = self.resume(others, others, others, [*others, self.ios], wanted='macos,ios,ios')
+        self.assertEqual(started, [('workflow', 'run', 'nightjar-ios.yml', '--ref', 'wip/test')])
+        self.assertTrue(data['ready'])
+        data, started = self.resume(others, jobs={12: _jobs('desktop-lint', conclusion='failure')})
+        self.assertEqual((data['exit_code'], data['status'], started), (1, 'not_compiled', []))
+        data, started = self.resume(others, others, [*others, self.ios])
+        self.assertTrue(data['ready'])
+        self.assertEqual(started, [], 'an iOS run appeared while waiting for Linux')
+        data, started = self.resume(others, heads=[self.mac['headSha'], 'new'], extra=['--anyway'])
+        self.assertEqual((data['readiness'], started), ('stale', []))
+
+    def test_resume_uses_latest_push_or_dispatch_for_non_mac_workflows(self):
+        data, started = self.resume([self.android], wanted='android')
+        self.assertEqual((data['ready'], started), (True, []))
+        earlier = dict(self.android, event='workflow_dispatch')
+        later = dict(self.android, databaseId=13, conclusion='failure')
+        data, started = self.resume([later, earlier], wanted='android')
+        self.assertEqual((data['readiness'], started), ('failed', []))
+        self.assertEqual(data['runs'][0]['database_id'], 13)
+
+    def test_resume_requires_intel_on_a_mac_batch_but_main_pushes_do_not(self):
+        jobs = {10: _jobs(*ci.CHECKS['macos'])}
+        data, started = self.resume([self.mac], wanted='macos', jobs=jobs)
+        self.assertEqual((data['readiness'], started), ('missing', []))
+        self.assertEqual(data['runs'][0]['missing_jobs'], ['Desktop on macos-15-intel'])
+        _, out, _ = self._invoke(['--json', '--resume'], [dict(self.mac, event='push')],
+                                 branch='main', files=(), jobs_by_id=jobs)
+        self.assertEqual(json.loads(out)['optional'], {'Nightjar macOS': 'success'})
+
+    def test_resume_stops_before_starting_the_other_mac_unless_keep_going(self):
+        for failed, missing in ((self.mac, 'ios'), (self.ios, 'macos')):
+            runs = [dict(failed, conclusion='failure'), self.android]
+            data, started = self.resume(runs)
+            self.assertEqual((data['readiness'], started), ('failed', []))
+            self.assertEqual(self.resume(runs, wanted=missing)[1], [])
+            data, started = self.resume(runs, extra=['--keep-going'])
+            self.assertEqual(started, [('workflow', 'run', ci.WORKFLOWS[missing], '--ref', 'wip/test')])
+            self.assertEqual(data['readiness'], 'failed')
+        red = [dict(self.mac, conclusion='failure'), self.android]
+        data, started = self.resume([self.android], [self.android], red)
+        self.assertEqual((data['readiness'], started), ('failed', []), 'the failure appeared while waiting for Linux')
+
+    def test_resume_checks_other_required_workflows_before_spending_a_mac(self):
+        failed = dict(self.android, conclusion='failure')
+        red = dict(self.android, status='in_progress', conclusion=None)
+        jobs = {12: [*_jobs('desktop-lint'), *_jobs('lint', conclusion='failure')]}
+        for snapshots in (([failed],), ([red],), ([self.android], [self.android], [failed])):
+            data, started = self.resume(*snapshots, jobs=jobs)
+            self.assertEqual((data['readiness'], started), ('failed', []))
+        _, started = self.resume([failed], jobs=jobs, extra=['--keep-going'])
+        self.assertEqual(len(started), 2)
+
+    def test_resume_mac_after_verified_android_reuse_across_branches(self):
+        sha = self.android['headSha']
+        source = dict(id=8, head_sha=sha, head_branch='wip/earlier', path='.github/workflows/nightjar-android.yml',
+                      event='push', head_repository=dict(full_name=ci.REPO), status='completed',
+                      conclusion='success', run_attempt=1)
+        gate = dict(name='gate', databaseId=123, conclusion='success')
+        jobs = {**self.batch_jobs, 12: [gate, *_jobs('desktop-lint', conclusion='skipped')],
+                8: _jobs(*ci.CHECKS['android'])}
+        options = dict(wanted='android,macos', jobs=jobs, sources={'actions/runs/8': source},
+                       gate_log=[f'{sha} already passed in https://github.com/{ci.REPO}/actions/runs/8'])
+        base = [self.android]
+        data, started = self.resume(base, base, base, [*base, self.mac], **options)
+        self.assertEqual(started, [('workflow', 'run', ci.WORKFLOWS['macos'], '--ref', 'wip/test')])
+        self.assertTrue(data['ready'])
+        for changes in (dict(extra=['--digest-lines', '0']), dict(sources={}), dict(jobs={**jobs, 8: jobs[8][1:]})):
+            data, started = self.resume(base, **(options | changes))
+            self.assertEqual((data['readiness'], started), ('not_compiled', []))
+
+    def test_resuming_before_a_dispatch_appears_does_not_send_it_twice(self):
+        args = ['--json', '--resume', '--dispatch', 'ios', '--anyway', '--no-wait']
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(ci.build_lock, 'lock_directory', return_value=pathlib.Path(tmp)):
+            for expected in (1, 0):
+                _, out, calls = self._invoke(args, [])
+                self.assertEqual(sum(call[:2] == ('workflow', 'run') for call in calls), expected)
+                self.assertFalse(json.loads(out)['ready'])
+
+    def test_resume_does_not_restart_failed_attempts_even_without_a_machine(self):
+        failed = dict(self.mac, attempt=2, conclusion='failure')
+        jobs = {**self.batch_jobs, 10: [dict(name='DMG', conclusion='cancelled', steps=[])]}
+        for wanted in ('macos,ios', ''):
+            data, started = self.resume([failed, self.mac, self.ios], wanted=wanted, jobs=jobs)
+            self.assertEqual((data['exit_code'], data['status'], started), (1, 'failed', []))
+        self.assertFalse(self.resume([failed, self.mac, self.ios], jobs=jobs)[0]['ready'])
+
+    def test_resume_follows_another_local_watcher_and_times_out_without_relaunching(self):
+        with mock.patch.object(ci.build_lock.HandleSlot, 'try_take', return_value=False):
+            data, started = self.resume([self.mac], [self.mac, self.ios])
+            self.assertEqual((data['ready'], started), (True, []))
+            data, started = self.resume([self.mac], extra=['--timeout', '0', '--settle', '60'])
+            self.assertEqual((data['exit_code'], data['ready'], started), (3, False, []))
+            self.assertEqual(data['missing'], ['Nightjar iOS'])
+        for branch in ('main', 'topic'):
+            with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+                ci.main([branch, '--resume', '--dispatch', 'macos'])
+
+    def test_events_are_change_only_with_one_verified_terminal_verdict(self):
+        sha = 'a' * 40
+        green = dict(self.android, headSha=sha)
+        busy = dict(green, status='in_progress', conclusion=None)
+        argv = ['--resume', '--events', '--expect-head', sha]
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(ci.build_lock, 'lock_directory', return_value=pathlib.Path(tmp)):
+            code, out, _ = self._invoke(argv, [busy], [busy], [green], sha=sha,
+                                       files=(), jobs_by_id=self.batch_jobs)
+            events = [json.loads(line) for line in out.splitlines()]
+            self.assertEqual([e['event'] for e in events], ['changed', 'changed', 'finished'])
+            self.assertEqual([e['status'] for e in events], ['in_progress', 'success', 'passed'])
+            self.assertEqual((code, events[-1]['ready']), (0, True))
+            with mock.patch.object(ci.build_lock.HandleSlot, 'try_take', return_value=False):
+                code, out, calls = self._invoke(argv, [green], sha=sha)
+                self.assertEqual((code, json.loads(out)['event'], calls), (2, 'busy', []))
+            code, out, _ = self._invoke(argv, sha='f' * 40)
+            self.assertEqual((code, json.loads(out)['readiness']), (2, 'stale'))
+
+    def test_expect_head_refuses_the_wrong_candidate_before_reading_or_starting_runs(self):
+        sha = 'a' * 40
+        args = ['--json', '--expect-head', sha.upper(), '--resume', '--dispatch', 'macos,ios']
+        code, out, calls = self._invoke(args, sha='b' * 40)
+        self.assertEqual((code, json.loads(out)['readiness'], calls), (2, 'stale', []))
+        runs = [dict(r, headSha=sha) for r in (self.mac, self.ios)]
+        data, started = self.resume(runs, sha=sha, extra=['--expect-head', sha.upper()])
+        self.assertEqual((data['ready'], started), (True, []))
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+            ci.main(['wip/test', '--expect-head', sha[:9]])
 
     def test_only_the_same_commits_verified_gate_source_can_supply_skipped_tests(self):
         host = _run_item(9, 'Rubylight Windows')

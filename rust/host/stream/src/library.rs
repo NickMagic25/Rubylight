@@ -77,7 +77,7 @@ fn scan_installed(settings: library::Settings) -> Scan {
         let roots = butterpollo_win_io::steam::roots();
         (
             discovery,
-            butterpollo_session::steam::discover_checked_with(&roots, true).games,
+            butterpollo_session::steam::discover_checked_with(&roots, true),
             butterpollo_session::steam::collections(&roots),
         )
     });
@@ -96,19 +96,7 @@ fn scan_installed(settings: library::Settings) -> Scan {
         tracing::warn!("{told}");
     }
     Scan::from_games(&discovery.games)
-        .adding(
-            steam
-                .iter()
-                .filter(|game| game.installed)
-                .map(|game| format!("steam:{}", game.appid)),
-        )
-        // A Playnite game of Steam's library takes its Steam id by title (`Scan::playnite_store`).
-        .titled(steam.iter().filter(|game| game.installed).map(|game| {
-            let game_id = format!("steam:{}", game.appid);
-            (library::Source::Steam, game.name.clone(), game_id)
-        }))
-        // Steam's installs are read above with its library off too, so its apps still say
-        // whether their game is installed.
+        .with_steam(&steam)
         .skipping(
             discovery
                 .skipped()
@@ -120,6 +108,7 @@ fn scan_installed(settings: library::Settings) -> Scan {
         // `0` is Steam's never played; without a read history the time is unknown.
         .playing(
             steam
+                .games
                 .iter()
                 .filter(|game| game.history)
                 .map(|game| (format!("steam:{}", game.appid), game.last_played)),
@@ -128,6 +117,7 @@ fn scan_installed(settings: library::Settings) -> Scan {
         // Steam's minutes count only when its play history was read.
         .played_for(
             steam
+                .games
                 .iter()
                 .filter(|game| game.history)
                 .map(|game| (format!("steam:{}", game.appid), game.playtime_minutes)),
@@ -484,7 +474,7 @@ pub fn discovery(h: &Shared) -> Result<Value> {
         .collect::<Result<_, _>>()?;
     // Each game looks up its few candidate apps in the index ([`library::AppIndex`])
     // instead of trying every app, with its name keys recomputed per comparison.
-    let index = library::AppIndex::new(&apps);
+    let index = library::AppIndex::for_games(&apps, &found);
     let mut games = vec![];
     for game in &mut found {
         let existing = index.find(&apps, game);
@@ -524,21 +514,13 @@ pub fn dismissed(document: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Remembers the deleted apps' games so no sync brings them back: each one's Steam, launcher and
-/// Playnite game, whoever added the app. `apps` are the deleted apps as JSON.
-pub fn dismiss(document: &mut Value, apps: &[Value]) {
-    let mut list = dismissed(document);
-    let before = list.len();
-    let mut known: HashSet<String> = list.iter().cloned().collect();
-    for key in apps.iter().flat_map(library::dismissal_keys) {
-        if known.insert(key.clone()) {
-            list.push(key);
-        }
-    }
-    if list.len() != before {
-        document[library::DISMISSED] = json!(list);
-    }
-}
+mod dismissals;
+pub use dismissals::dismiss;
+pub(crate) use dismissals::{
+    epic_exclusions, playnite_dismissals, remember_steam, resolve_steam, saved_tile_steam,
+    steam_exclusions,
+};
+use dismissals::{launcher_dismissals, undismiss};
 
 /// `POST /api/library/restore`: takes deleted games off the list, the ones named by their
 /// `launcher-dismissed` key or, for `None`, all of them, so the next sync adds them again.
@@ -546,22 +528,14 @@ pub fn restore(h: &Shared, keys: Option<&[String]>) -> Result<Value> {
     if keys.is_some_and(<[String]>::is_empty) {
         anyhow::bail!("Select at least one game.");
     }
-    let chosen: Option<HashSet<&str>> = keys.map(|keys| keys.iter().map(String::as_str).collect());
+    let chosen = keys.map(|keys| {
+        keys.iter()
+            .map(|k| library::install_identity(k).into_owned())
+            .collect::<HashSet<_>>()
+    });
     let mut restored = 0;
     crate::steam::update_library(h, |_, document| {
-        let before = dismissed(document);
-        let kept: Vec<&String> = before
-            .iter()
-            .filter(|key| {
-                chosen
-                    .as_ref()
-                    .is_some_and(|chosen| !chosen.contains(key.as_str()))
-            })
-            .collect();
-        restored = before.len() - kept.len();
-        if restored > 0 {
-            document[library::DISMISSED] = json!(kept);
-        }
+        restored = undismiss(document, chosen.as_ref());
         restored > 0
     })?;
     Ok(json!({ "status": true, "restored": restored }))
@@ -807,8 +781,8 @@ fn corrupt_downloads_keep_accumulating_conversion_failures() {
 
 /// `POST /api/library/sync` (Sync now): every installed game of the launchers that are on joins
 /// the library as each launcher's options choose, as Steam's Sync now does whether or not it
-/// syncs automatically (see `library::reconcile`). While Playnite syncs the library, it is
-/// the only importer. Store scans still retire their own uninstalls.
+/// syncs automatically (see `library::reconcile`). Playnite handles automatic imports when
+/// enabled. Sync now also checks Epic for installs missing from Playnite.
 pub fn sync(h: &Shared) -> Result<Value> {
     sync_with(h, false)
 }
@@ -848,10 +822,10 @@ fn sync_with(h: &Shared, automatic: bool) -> Result<Value> {
         let read = discovery
             .sources
             .iter()
-            .filter(|status| !matches!(status.state, "error" | "disabled") && !status.signed_out)
+            .filter(|status| status.read_for_sync())
             .map(|status| status.source)
             .collect();
-        (discovery.games, read)
+        (discovery.into_sync_games(), read)
     })?;
     if !automatic && let Some((discovered, sources)) = summary {
         tracing::info!(
@@ -868,6 +842,45 @@ fn sync_with(h: &Shared, automatic: bool) -> Result<Value> {
     }
     Ok(result)
 }
+/// Check after discovery and cover preparation, while the writer owns the library.
+/// Never block on a launch holding the current app lock in the opposite order.
+pub(crate) fn can_prune(
+    h: &Shared,
+    apps: &[butterpollo_session::state::App],
+    belongs: impl Fn(&butterpollo_session::state::App) -> bool,
+) -> bool {
+    let Some(current) = h.try_current_app() else {
+        return false;
+    };
+    current.as_ref().is_none_or(|running| {
+        !apps.iter().any(|app| {
+            (app.id() == running.id || app.aliases.contains(&running.id)) && belongs(app)
+        })
+    })
+}
+
+fn update_launcher_apps(
+    h: &Shared,
+    settings: &library::Settings,
+    change: impl FnOnce(&mut Vec<Value>, &mut Value, &library::Settings) -> bool,
+) -> Result<bool> {
+    crate::steam::update_library_with_apps(h, |apps, document, current| {
+        let mut settings = std::borrow::Cow::Borrowed(settings);
+        if !can_prune(h, current, |app| {
+            app.extra.get("launcher-source").and_then(Value::as_str) == Some("epic")
+        }) && let Some(epic) = settings.to_mut().sources.get_mut(&library::Source::Epic)
+        {
+            epic.remove_uninstalled = false;
+            // An exclusion can also remove the running tile. Defer that
+            // source until exit instead of importing an excluded game.
+            if !epic.exclusions.is_empty() {
+                epic.enabled = false;
+            }
+        }
+        change(apps, document, &settings)
+    })
+}
+
 /// One sync at a time, Sync now's and the tick's: an older discovery reconciling last would remove
 /// an app a newer one just added.
 static SYNC: Mutex<()> = Mutex::new(());
@@ -896,14 +909,24 @@ fn sync_discovering_reported(
     // automatic sync only touches sources with `auto_sync` enabled: narrow before scanning
     // disk to avoid redundant full Steam and disabled-launcher rescans.
     keeping.steam = false;
-    let (games, read) = discover(&keeping);
+    let (mut games, read) = discover(&keeping);
     let (change, kept) = if playnite {
         let mut change = library::SyncChange::default();
         let mut kept = KeptUninstalled::default();
-        crate::steam::update_apps(h, |apps| {
-            change = library::prune_uninstalled(apps, &games, &keeping, &read);
-            kept = kept_uninstalled(apps, &games, &keeping, &read);
-            change.changed()
+        if !automatic && read.contains(&library::Source::Epic) {
+            prepare_covers(
+                h,
+                games
+                    .iter_mut()
+                    .filter(|g| g.source == library::Source::Epic),
+            )?;
+        }
+        update_launcher_apps(h, &keeping, |apps, document, keeping| {
+            let (deleted, resolved) = epic_exclusions(document, apps, &games, &read);
+            change =
+                library::reconcile_with_playnite(apps, &games, keeping, &read, &deleted, automatic);
+            kept = kept_uninstalled(apps, &games, keeping, &read);
+            resolved || change.changed()
         })?;
         if change.changed() {
             invalidate(h);
@@ -923,7 +946,10 @@ fn sync_discovering_reported(
 /// one whose own app (by `launcher-source` and `launcher-id`) has no cover. Any other game's
 /// cover is dropped, so only a converted cover reaches the library. True when covers wait for
 /// the next pass.
-fn prepare_covers(h: &Shared, games: &mut [library::Game]) -> Result<bool> {
+fn prepare_covers<'a>(
+    h: &Shared,
+    games: impl IntoIterator<Item = &'a mut library::Game>,
+) -> Result<bool> {
     let apps: Vec<Value> = h
         .apps
         .read()
@@ -932,7 +958,7 @@ fn prepare_covers(h: &Shared, games: &mut [library::Game]) -> Result<bool> {
         .map(serde_json::to_value)
         .collect::<Result<_, _>>()?;
     let index = library::AppIndex::new(&apps);
-    let own: HashMap<(&str, &str), bool> = apps
+    let own: HashMap<_, bool> = apps
         .iter()
         .filter_map(|app| {
             // A cover from SteamGridDB only stands in until the launcher has one.
@@ -940,11 +966,10 @@ fn prepare_covers(h: &Shared, games: &mut [library::Game]) -> Result<bool> {
                 .as_str()
                 .is_some_and(|path| !path.is_empty())
                 && !butterpollo_session::steamgriddb::fetched_cover(app);
+            let key = app["launcher-source"].as_str()?;
+            let source = library::Source::ALL.into_iter().find(|s| s.key() == key)?;
             Some((
-                (
-                    app["launcher-source"].as_str()?,
-                    app["launcher-id"].as_str()?,
-                ),
+                (source, source.install_key(app["launcher-id"].as_str()?)),
                 covered,
             ))
         })
@@ -955,11 +980,11 @@ fn prepare_covers(h: &Shared, games: &mut [library::Game]) -> Result<bool> {
     // library.
     let budget = crate::steam::CoverBudget::pass(h, crate::steam::COVER_DOWNLOADS_PER_PASS);
     for game in games {
-        if budget.expired() {
+        if game.deferred || budget.expired() {
             game.cover = None;
             continue;
         }
-        let wants_cover = match own.get(&(game.source.key(), game.id.as_str())) {
+        let wants_cover = match own.get(&(game.source, game.source.install_key(&game.id))) {
             Some(covered) => !covered,
             None => !index.matches(&apps, game),
         };
@@ -990,9 +1015,9 @@ fn kept_uninstalled(
     read: &[library::Source],
 ) -> KeptUninstalled {
     let mut kept = KeptUninstalled::default();
-    let installed: HashSet<(library::Source, &str)> = games
+    let installed: HashSet<_> = games
         .iter()
-        .map(|game| (game.source, game.id.as_str()))
+        .map(|game| (game.source, game.source.install_key(&game.id)))
         .collect();
     for app in apps {
         let Some(source) = app["launcher-source"]
@@ -1010,7 +1035,7 @@ fn kept_uninstalled(
         let Some(id) = app["launcher-id"].as_str().filter(|id| !id.is_empty()) else {
             continue;
         };
-        if installed.contains(&(source, id)) {
+        if installed.contains(&(source, source.install_key(id))) {
             continue;
         }
         if library::synced_by(app, "launcher") {
@@ -1025,7 +1050,7 @@ fn kept_uninstalled(
 }
 
 #[cfg(test)]
-fn sync_games(
+pub(crate) fn sync_games(
     h: &Shared,
     settings: &library::Settings,
     games: Vec<library::Game>,
@@ -1047,10 +1072,11 @@ fn sync_games_reported(
     }
     let mut change = library::SyncChange::default();
     let mut kept = KeptUninstalled::default();
-    crate::steam::update_library(h, |apps, document| {
-        change = library::reconcile(apps, &games, settings, read, &dismissed(document));
+    update_launcher_apps(h, settings, |apps, document, settings| {
+        let (deleted, resolved) = launcher_dismissals(document, &games, read);
+        change = library::reconcile(apps, &games, settings, read, &deleted);
         kept = kept_uninstalled(apps, &games, settings, read);
-        change.changed()
+        resolved || change.changed()
     })?;
     if change.changed() {
         tracing::info!(
@@ -1340,21 +1366,34 @@ fn watch_stamp(h: &Shared, stamp: u64) {
 pub fn import(h: &Shared, selected: &[Selection]) -> Result<Value> {
     ensure!(!selected.is_empty(), "Select at least one installed game.");
     let settings = settings(h);
-    let result = import_games(
-        h,
-        butterpollo_win_io::library::in_background(|| {
-            butterpollo_win_io::library::discover(&settings).games
-        }),
-        selected,
-    );
+    let scan = butterpollo_win_io::library::in_background(|| {
+        butterpollo_win_io::library::discover(&settings)
+    });
+    let read: Vec<_> = scan
+        .sources
+        .iter()
+        .filter(|s| s.read_for_sync())
+        .map(|s| s.source)
+        .collect();
+    let result = import_read(h, scan.games, selected, &read);
     invalidate(h);
     result
 }
 
+#[cfg(test)]
 pub(crate) fn import_games(
+    h: &Shared,
+    games: Vec<library::Game>,
+    selected: &[Selection],
+) -> Result<Value> {
+    import_read(h, games, selected, &library::Source::ALL)
+}
+
+fn import_read(
     h: &Shared,
     mut games: Vec<library::Game>,
     selected: &[Selection],
+    read: &[library::Source],
 ) -> Result<Value> {
     let existing: Vec<Value> = h
         .apps
@@ -1365,7 +1404,7 @@ pub(crate) fn import_games(
         .collect::<Result<_, _>>()?;
     // Each game looks up its few candidate apps in the index ([`library::AppIndex`])
     // and the selection once in a set, instead of trying every app per game.
-    let index = library::AppIndex::new(&existing);
+    let index = library::AppIndex::for_games(&existing, &games);
     let chosen: HashSet<(library::Source, String)> = selected
         .iter()
         .map(|entry| (entry.source, entry.id.clone()))
@@ -1387,15 +1426,16 @@ pub(crate) fn import_games(
         let added: HashSet<String> = results
             .iter()
             .filter(|result| result.result == "added")
-            .map(|result| library::dismissed_key(result.source, &result.id))
+            .map(|result| {
+                library::dismissed_key(result.source, &result.source.install_key(&result.id))
+            })
             .collect();
-        let before = dismissed(document);
-        let kept: Vec<&String> = before.iter().filter(|key| !added.contains(*key)).collect();
-        let undismissed = kept.len() != before.len();
-        if undismissed {
-            document[library::DISMISSED] = json!(kept);
+        if added.is_empty() {
+            return false;
         }
-        undismissed || results.iter().any(|result| result.result == "added")
+        launcher_dismissals(document, &games, read);
+        undismiss(document, Some(&added));
+        true
     })?;
     if results.iter().any(|result| result.result == "added") {
         crate::steamgriddb::trigger(h);

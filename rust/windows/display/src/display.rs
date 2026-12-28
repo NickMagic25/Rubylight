@@ -31,15 +31,19 @@ pub(crate) use hdr::hdr_matches_applied;
 use hdr::set_hdr_while;
 pub use hdr::{sdr_white_nits, set_hdr};
 pub use modes::{
-    dpi_scale, highest_refresh, largest_scale, mode, output_scale, scale_percent, set_dpi_scale,
-    set_mode, timing_matches, timing_matches_exact, virtual_scale,
+    CustomScale, dpi_scale, highest_refresh, largest_scale, mode, output_scale, scale_percent,
+    set_dpi_scale, set_mode, timing_matches, timing_matches_exact, virtual_scale,
 };
 pub use real_hdr::{is_real, screens};
 pub use recovery::{
     DisplayDiagnostics, DisplayStatus, Guard, Retained, Snapshot, apply_layout, baseline_nodes,
     leased_displays, restore_positions, stream_display_rotation,
 };
-pub(crate) use recovery::{over_if_refused, restore_was_refused, rotation, set_rotation};
+pub(crate) use recovery::{
+    before_turn, over_if_refused, restore_recorded_mode, restore_was_incomplete,
+    restore_was_refused, rotation, set_rotation,
+};
+pub(crate) use topology::RecoveryListing;
 pub(crate) use topology::basic_monitors;
 pub use topology::{
     Monitor, Topology, active_device_ids, active_displays, active_displays_on_now, edid_refresh,

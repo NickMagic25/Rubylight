@@ -190,6 +190,11 @@ pub fn game_of(app: &Value) -> Option<u32> {
         })
         .or_else(|| command_app_id(app.get("cmd")?.as_str()?))
 }
+/// Playnite launches its own games. A store ID on one of its tiles is for
+/// library matching only, never for launch or controller routing.
+pub fn library_id(app: &Value) -> Option<u32> {
+    game_of(app).or_else(|| app["playnite-steam-id"].as_str()?.parse().ok())
+}
 /// The raw numeric ID in a `steam://rungameid/<id>` or `steam://run/<id>` command.
 fn command_raw_id(command: &str) -> Option<u64> {
     let lower = command.to_ascii_lowercase();
@@ -305,11 +310,16 @@ fn set_cover(edit: &mut AppEdit<'_>, cover: &Path) {
 pub(super) fn update(app: &mut Value, game: &Game, source: &str, cover: Option<&Path>) -> bool {
     let image = app["image-path"].as_str().unwrap_or("");
     let replace_image = image.is_empty() || app["steam-artwork-client-path"] == image;
+    let supplemental = app.get(library::PLAYNITE_FILL).is_some();
     let mut edit = AppEdit::new(app);
-    if game.name.is_empty() {
-        edit.set("name", format!("Steam {}", game.appid));
+    let name = if game.name.is_empty() {
+        std::borrow::Cow::Owned(format!("Steam {}", game.appid))
     } else {
-        edit.set("name", game.name.as_str());
+        std::borrow::Cow::Borrowed(game.name.as_str())
+    };
+    edit.set("name", name.as_ref());
+    if supplemental {
+        edit.set(library::PLAYNITE_FILL, name.as_ref());
     }
     edit.set("uuid", canonical_uuid(game.appid));
     edit.set("steam-id", game.appid.to_string());
@@ -361,34 +371,56 @@ fn expected_cmd(app: &Value, appid: u32) -> String {
         launch_command(appid)
     }
 }
-/// Whether `app` was edited outside the console since this sync wrote it: its command
-/// is no longer the one the sync writes for its game, or its cover is no longer the
-/// sync's (`steam-artwork-client-path`) while still being a cover of the user's (not
-/// SteamGridDB's, which the sync may replace, and not the placeholder). Such an app is
-/// handed over ([`library::hand_over`]) instead of being rewritten or removed, as a
-/// console save hands a synced app over. An app with no command or no sync cover yet
-/// has nothing to diverge from.
-fn edited_outside(app: &Value, expected: &str) -> bool {
-    let cmd = app.get("cmd").and_then(Value::as_str).unwrap_or("");
-    if !cmd.is_empty() && cmd != expected {
-        return true;
-    }
+/// A custom image is still the user's if Steam only supplied a placeholder
+/// and never wrote a client artwork path.
+fn user_cover(app: &Value) -> bool {
     let previous = app
         .get("steam-artwork-client-path")
         .and_then(Value::as_str)
         .unwrap_or("");
     let image = app.get("image-path").and_then(Value::as_str).unwrap_or("");
-    !previous.is_empty()
-        && !image.is_empty()
+    !image.is_empty()
         && image != previous
         && image != FALLBACK_IMAGE
         && !crate::steamgriddb::fetched_cover(app)
+}
+/// A supplemental import records the name even when it had no artwork.
+/// Older Steam tiles without either baseline keep a custom image in place
+/// without changing ownership.
+#[derive(PartialEq, Eq)]
+enum Edit {
+    Unchanged,
+    KeepCover,
+    HandOver,
+}
+
+fn edits(app: &Value, expected: &str) -> Edit {
+    let name = app[library::PLAYNITE_FILL].as_str();
+    if name.is_some_and(|original| app["name"] != original)
+        || app["cmd"]
+            .as_str()
+            .is_some_and(|cmd| !cmd.is_empty() && cmd != expected)
+    {
+        return Edit::HandOver;
+    }
+    if !user_cover(app) {
+        return Edit::Unchanged;
+    }
+    if name.is_some()
+        || app["steam-artwork-client-path"]
+            .as_str()
+            .is_some_and(|path| !path.is_empty())
+    {
+        Edit::HandOver
+    } else {
+        Edit::KeepCover
+    }
 }
 /// Bring the Steam apps this sync owns ([`library::SYNCED_BY`]) in `apps` in line with
 /// `selected`. Every other app belongs to the user, whatever its marker or UUID: it is never
 /// renamed, changed or removed, no second app is added for its game, and only a missing
 /// Steam cover is filled in. A synced app edited outside the console (its command or its
-/// cover no longer the sync's, [`edited_outside`]) is handed over to the user on the way
+/// cover no longer the sync's) is handed over to the user on the way
 /// and from then on left alone like one. Games in `dismissed` (`steam:<appid>`, deleted
 /// from the library) are not added. Returns whether anything changed.
 pub fn reconcile(
@@ -408,6 +440,14 @@ pub fn reconcile(
     )
 }
 
+pub(crate) fn unchanged_import(app: &Value) -> Option<u32> {
+    let id = app_id_of(app)?;
+    (library::synced_by(app, "steam")
+        && !is_shortcut_app(app)
+        && edits(app, &expected_cmd(app, id)) == Edit::Unchanged)
+        .then_some(id)
+}
+
 /// While Playnite supplies new games, still retire Steam's own uninstalls.
 /// Shortcuts can be absent simply because shortcut discovery is off.
 pub fn prune_uninstalled(apps: &mut Vec<Value>, discovery: &super::Discovery) -> bool {
@@ -419,15 +459,46 @@ pub fn prune_uninstalled(apps: &mut Vec<Value>, discovery: &super::Discovery) ->
         .collect();
     let before = apps.len();
     apps.retain(|app| {
-        let Some(id) = app_id_of(app) else {
-            return true;
-        };
-        !library::synced_by(app, "steam")
-            || is_shortcut_app(app)
-            || installed.contains(&id)
-            || !discovery.allows_removal(app, Some(id))
-            || edited_outside(app, &expected_cmd(app, id))
+        unchanged_import(app)
+            .is_none_or(|id| installed.contains(&id) || !discovery.allows_removal(app, Some(id)))
     });
+    apps.len() != before
+}
+
+/// Games already represented in the library or explicitly removed.
+pub fn represented(apps: &[Value], dismissed: &[String]) -> HashSet<u32> {
+    let mut present: HashSet<_> = apps.iter().filter_map(library_id).collect();
+    present.extend(
+        dismissed
+            .iter()
+            .filter_map(|key| key.strip_prefix("steam:")?.parse::<u32>().ok()),
+    );
+    present
+}
+/// Only fill gaps beside Playnite. Check IDs again against the locked
+/// library, as Playnite or a manual import may have just added a game.
+pub fn add_missing(
+    apps: &mut Vec<Value>,
+    selected: &[&Game],
+    settings: &Settings,
+    covers: &HashMap<u32, PathBuf>,
+    dismissed: &[String],
+) -> bool {
+    let mut present = represented(apps, dismissed);
+    let before = apps.len();
+    for game in selected {
+        if present.insert(game.appid) {
+            let mut app = json!({});
+            update(
+                &mut app,
+                game,
+                settings.source(),
+                covers.get(&game.appid).map(PathBuf::as_path),
+            );
+            app[library::PLAYNITE_FILL] = app["name"].clone();
+            apps.push(app);
+        }
+    }
     apps.len() != before
 }
 
@@ -457,7 +528,25 @@ pub fn reconcile_checked(
         })
         .collect();
     let by_id: HashMap<String, &Game> = games.iter().map(|g| (g.appid.to_string(), *g)).collect();
-    // The games the user's own apps already have.
+    // Hand edits over before building the index. Even an earlier copy
+    // of the same game must yield to the user's command or cover.
+    let mut changed = false;
+    for app in apps
+        .iter_mut()
+        .filter(|app| library::synced_by(app, "steam"))
+    {
+        if let Some(id) = app_id_of(app) {
+            let expected = by_id
+                .get(&id.to_string())
+                .map_or_else(|| expected_cmd(app, id), |game| launch_command_for(game));
+            if edits(app, &expected) == Edit::HandOver {
+                library::hand_over(app, "steam");
+                changed = true;
+            }
+        }
+    }
+    // A Playnite link prevents another import, but only a complete Playnite
+    // export can confirm its GUID still launches and retire a Steam copy.
     let users: BTreeSet<u32> = apps
         .iter()
         .filter(|app| !library::synced_by(app, "steam"))
@@ -465,7 +554,6 @@ pub fn reconcile_checked(
         .collect();
     let source = settings.source();
     let remove_missing = settings.removes_missing();
-    let mut changed = false;
     let mut seen = BTreeSet::new();
     apps.retain_mut(|app| {
         let steam_id = id_of(app);
@@ -491,6 +579,12 @@ pub fn reconcile_checked(
             }
             return true;
         }
+        if user_cover(app) {
+            // No old Steam artwork path to hand over from. Do not remove
+            // this tile as a duplicate or refresh its custom cover.
+            seen.insert(steam_id);
+            return true;
+        }
         let name = app.get("name").and_then(Value::as_str).unwrap_or("");
         if excluded(&steam_id, name, &settings.exclusions)
             || seen.contains(&steam_id)
@@ -501,21 +595,12 @@ pub fn reconcile_checked(
         }
         seen.insert(steam_id.clone());
         if let Some(game) = by_id.get(&steam_id) {
-            if edited_outside(app, &launch_command_for(game)) {
-                // A manual command or cover belongs to the user from now on.
-                library::hand_over(app, "steam");
-                changed = true;
-            } else {
-                changed |= update(
-                    app,
-                    game,
-                    source,
-                    covers.get(&game.appid).map(PathBuf::as_path),
-                );
-            }
-        } else if parsed.is_some_and(|id| edited_outside(app, &expected_cmd(app, id))) {
-            library::hand_over(app, "steam");
-            changed = true;
+            changed |= update(
+                app,
+                game,
+                source,
+                covers.get(&game.appid).map(PathBuf::as_path),
+            );
         } else {
             if let Some(id) = parsed {
                 let mut edit = AppEdit::new(app);
@@ -531,10 +616,9 @@ pub fn reconcile_checked(
         }
         true
     });
-    let existing_ids: HashSet<String> = apps.iter().map(id_of).collect();
+    let existing = represented(apps, &[]);
     for game in games {
-        let key = game.appid.to_string();
-        if seen.contains(&key) || users.contains(&game.appid) || existing_ids.contains(&key) {
+        if seen.contains(&game.appid.to_string()) || existing.contains(&game.appid) {
             continue;
         }
         let mut app = json!({});

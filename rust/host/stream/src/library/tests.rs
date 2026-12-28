@@ -768,6 +768,7 @@ mod hsc14_tests {
                 }
                 butterpollo_win_io::library::Discovery {
                     sources: vec![],
+                    deferred: vec![],
                     games: vec![library::Game::new(
                         library::Source::Local,
                         "one".into(),
@@ -987,4 +988,502 @@ fn a_server_that_wants_fewer_requests_costs_no_game_its_next_try() {
         assert!(!answer(&format!("game-{game}"), url, 429));
     }
     assert_eq!(asked.get(), 5);
+}
+
+#[test]
+fn disconnected_running_game_defers_its_sources_cleanup() {
+    let f = Fixture::new();
+    let app = f.host.apps.read().unwrap()[0].clone();
+    let running = crate::process::RunningApp::with_environment(&app, Default::default()).unwrap();
+    let owns = |candidate: &butterpollo_session::state::App| candidate.id() == app.id();
+    let apps = f.host.apps.read().unwrap();
+    let mut current = f.host.current_app.lock().unwrap();
+    assert!(!can_prune(&f.host, &apps, owns));
+    *current = Some(running);
+    drop(current);
+    assert!(!can_prune(&f.host, &apps, owns));
+    let mut changed = app.clone();
+    changed.computed_id = Some(app.id().wrapping_add(1));
+    changed.aliases.push(app.id());
+    assert!(!can_prune(&f.host, &[changed], |_| true));
+    assert!(can_prune(&f.host, &apps, |_| false));
+    f.host.current_app.lock().unwrap().take();
+    assert!(can_prune(&f.host, &apps, owns));
+}
+
+#[test]
+fn an_epic_launch_after_discovery_prevents_cleanup_at_commit() {
+    let f = Fixture::new();
+    let settings = library::Settings::default();
+    let read = [library::Source::Epic];
+    let game = library::epic(include_bytes!(
+        "../../../../core/session/src/library/fixtures/epic.item"
+    ))
+    .unwrap()
+    .unwrap();
+    let desktop = f.host.apps.read().unwrap()[0].clone();
+    let title = game.name.clone();
+    sync_games(&f.host, &settings, vec![game], &read).unwrap();
+    let id = f
+        .host
+        .apps
+        .read()
+        .unwrap()
+        .iter()
+        .find(|app| app.name == title)
+        .unwrap()
+        .id();
+    for (playnite, excluded) in [(false, false), (false, true), (true, false)] {
+        let mut settings = settings.clone();
+        if excluded {
+            settings
+                .sources
+                .get_mut(&library::Source::Epic)
+                .unwrap()
+                .exclusions
+                .push((title.clone(), String::new()));
+        }
+        let commit = || {
+            update_launcher_apps(&f.host, &settings, |apps, _, options| {
+                if playnite {
+                    library::reconcile_with_playnite(apps, &[], options, &read, &[], true).changed()
+                } else {
+                    library::reconcile(apps, &[], options, &read, &[]).changed()
+                }
+            })
+            .unwrap()
+        };
+        assert!(f.host.current_app.lock().unwrap().is_none());
+        // A running-app identity only. Never invoke a launcher in a fixture.
+        let mut running =
+            crate::process::RunningApp::with_environment(&desktop, Default::default()).unwrap();
+        running.id = id;
+        *f.host.current_app.lock().unwrap() = Some(running);
+        assert!(!commit());
+        assert!(f.host.apps.read().unwrap().iter().any(|a| a.id() == id));
+        f.host.current_app.lock().unwrap().take();
+    }
+    assert_eq!(
+        sync_games(&f.host, &settings, vec![], &read)
+            .unwrap()
+            .removed,
+        1
+    );
+}
+
+#[test]
+fn playnite_epic_removal_survives_reload_and_both_sync_orders_until_restore() {
+    use butterpollo_session::playnite::{self, Artwork, SyncMode};
+    let epic = library::epic(include_bytes!(
+        "../../../../core/session/src/library/fixtures/epic.item"
+    ))
+    .unwrap()
+    .unwrap();
+    let copy = playnite::Game {
+        id: "p1".into(),
+        name: epic.name.clone(),
+        plugin_name: "Epic Library".into(),
+        installed: true,
+        ..Default::default()
+    };
+    for epic_first in [true, false] {
+        let f = Fixture::new();
+        let playnite_pass = || {
+            crate::steam::update_library(&f.host, |apps, doc| {
+                playnite::reconcile(
+                    apps,
+                    std::slice::from_ref(&copy),
+                    &playnite::Settings::from_config(&Default::default()),
+                    0,
+                    &Artwork::new(),
+                    SyncMode::Full,
+                    &dismissed(doc),
+                )
+            })
+            .unwrap()
+        };
+        let epic_pass = || {
+            sync_games(
+                &f.host,
+                &library::Settings::default(),
+                vec![epic.clone()],
+                &[library::Source::Epic],
+            )
+            .unwrap()
+        };
+        let both = || {
+            if epic_first {
+                epic_pass();
+            }
+            playnite_pass();
+            if !epic_first {
+                epic_pass();
+            }
+        };
+        assert!(playnite_pass());
+        crate::steam::update_library(&f.host, |apps, doc| {
+            let at = apps.iter().position(|a| a["playnite-id"] == "p1").unwrap();
+            let removed = apps.remove(at);
+            dismiss(doc, &[removed]);
+            true
+        })
+        .unwrap();
+        let saved: Value =
+            serde_json::from_slice(&std::fs::read(&f.host.apps_path).unwrap()).unwrap();
+        *f.host.app_document.write().unwrap() = saved;
+        let count = || {
+            f.host.app_document.read().unwrap()["apps"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|a| epic.matches(a))
+                .count()
+        };
+        both();
+        assert_eq!(count(), 0);
+        let key = if epic_first {
+            "playnite:p1".to_owned()
+        } else {
+            library::dismissed_key(epic.source, &epic.id)
+        };
+        assert_eq!(restore(&f.host, Some(&[key])).unwrap()["restored"], 1);
+        both();
+        assert_eq!(count(), 1);
+    }
+}
+
+#[test]
+fn epic_alias_requires_a_unique_install_and_keeps_its_identity_after_a_rename() {
+    let mut doc = json!({"launcher-dismissed":["playnite:legacy","ubisoft:13504"]});
+    let mut epic = library::epic(include_bytes!(
+        "../../../../core/session/src/library/fixtures/epic.item"
+    ))
+    .unwrap()
+    .unwrap();
+    let mut other = epic.clone();
+    other.id = "different:item:artifact".into();
+    let read = [library::Source::Epic];
+    let legacy = doc.clone();
+    assert!(!launcher_dismissals(&mut doc, std::slice::from_ref(&epic), &read).1);
+    assert_eq!(doc, legacy);
+    dismiss(
+        &mut doc,
+        &[json!({"playnite-id":"p1","playnite-name":epic.name,
+        "playnite-plugin-name":"Epic Library","name":"Edited"})],
+    );
+    let keys = dismissed(&doc);
+    assert_eq!(
+        launcher_dismissals(&mut doc, &[epic.clone(), other.clone()], &read),
+        (keys.clone(), false)
+    );
+    assert!(launcher_dismissals(&mut doc, std::slice::from_ref(&epic), &read).1);
+    let mut expected = keys;
+    expected.push(library::dismissed_key(epic.source, &epic.id));
+    epic.name = "New name".into();
+    assert_eq!(
+        launcher_dismissals(&mut doc, &[epic, other], &read),
+        (expected, false)
+    );
+}
+
+#[test]
+fn epic_cover_repair_follows_the_installation_across_artifacts() {
+    for playnite in [false, true] {
+        let f = Fixture::new();
+        let settings = library::Settings::default();
+        let read = [library::Source::Epic];
+        let mut game = library::epic(include_bytes!(
+            "../../../../core/session/src/library/fixtures/epic.item"
+        ))
+        .unwrap()
+        .unwrap();
+        game.id = "ns:item:old".into();
+        game.cover_url = None;
+        sync_games(&f.host, &settings, vec![game.clone()], &read).unwrap();
+        let uuid = game.uuid();
+        game.id = "ns:item:new".into();
+        let covers = f.host.directory.join("covers");
+        std::fs::create_dir_all(&covers).unwrap();
+        let cover = covers.join(format!("launcher_{}.png", game.uuid()));
+        std::fs::write(&cover, b"png").unwrap();
+        game.cover_url = Some("https://cdn1.epicgames.com/tall.jpg".into());
+        prepare_covers(&f.host, [&mut game]).unwrap();
+        assert_eq!(game.cover.as_ref(), Some(&cover));
+        let mut apps = f.host.app_document.read().unwrap()["apps"]
+            .as_array()
+            .unwrap()
+            .clone();
+        let games = [game];
+        let change = if playnite {
+            library::reconcile_with_playnite(&mut apps, &games, &settings, &read, &[], false)
+        } else {
+            library::reconcile(&mut apps, &games, &settings, &read, &[])
+        };
+        assert_eq!(change.covered, 1);
+        let app = apps.iter().find(|app| app["uuid"] == uuid).unwrap();
+        assert_eq!(app["launcher-id"], "ns:item:old");
+        assert_eq!(
+            app["image-path"],
+            cover.to_string_lossy().replace('\\', "/")
+        );
+    }
+}
+
+#[test]
+fn an_epic_removal_survives_a_late_playnite_export_in_both_orders() {
+    use butterpollo_session::playnite::{self, Artwork, SyncMode};
+    let epic = library::epic(include_bytes!(
+        "../../../../core/session/src/library/fixtures/epic.item"
+    ))
+    .unwrap()
+    .unwrap();
+    let games = [playnite::Game {
+        id: "p1".into(),
+        name: epic.name.clone(),
+        plugin_name: "Epic Library".into(),
+        installed: true,
+        ..Default::default()
+    }];
+    for playnite_first in [false, true] {
+        let f = Fixture::new();
+        let launchers = || {
+            crate::steam::update_library(&f.host, |apps, doc| {
+                let read = [library::Source::Epic];
+                let records = std::slice::from_ref(&epic);
+                let (keys, resolved) = launcher_dismissals(doc, records, &read);
+                library::reconcile_with_playnite(
+                    apps,
+                    records,
+                    &Default::default(),
+                    &read,
+                    &keys,
+                    false,
+                )
+                .changed()
+                    || resolved
+            })
+            .unwrap()
+        };
+        let export = || {
+            crate::steam::update_library(&f.host, |apps, doc| {
+                let (keys, resolved) = playnite_dismissals(doc, &games, true);
+                playnite::reconcile(
+                    apps,
+                    &games,
+                    &playnite::Settings::from_config(&Default::default()),
+                    0,
+                    &Artwork::new(),
+                    SyncMode::Full,
+                    &keys,
+                ) || resolved
+            })
+            .unwrap()
+        };
+        let both = || {
+            if playnite_first {
+                export();
+            }
+            launchers();
+            if !playnite_first {
+                export();
+            }
+        };
+        let before = f.host.apps.read().unwrap().len();
+        assert!(launchers());
+        crate::steam::update_library(&f.host, |apps, doc| {
+            let mut tile = apps.pop().unwrap();
+            tile["name"] = json!("Edited");
+            dismiss(doc, &[tile]);
+            true
+        })
+        .unwrap();
+        let saved = std::fs::read(&f.host.apps_path).unwrap();
+        *f.host.app_document.write().unwrap() = serde_json::from_slice(&saved).unwrap();
+        both();
+        assert_eq!(f.host.apps.read().unwrap().len(), before);
+        assert!(!export());
+        assert!(!launchers());
+        let key = if playnite_first {
+            "playnite:p1".to_owned()
+        } else {
+            library::dismissed_key(epic.source, &epic.id)
+        };
+        assert_eq!(restore(&f.host, Some(&[key])).unwrap()["restored"], 1);
+        both();
+        assert_eq!(f.host.apps.read().unwrap().len(), before + 1);
+    }
+}
+
+#[test]
+fn legacy_playnite_dismissals_wait_for_a_complete_scan_and_partial_imports_do_not_bind() {
+    use butterpollo_session::playnite;
+    let epic = library::epic(include_bytes!(
+        "../../../../core/session/src/library/fixtures/epic.item"
+    ))
+    .unwrap()
+    .unwrap();
+    let games = [playnite::Game {
+        id: "P1".into(),
+        plugin_name: "Epic".into(),
+        name: epic.name.clone(),
+        ..Default::default()
+    }];
+    let mut doc = json!({"launcher-dismissed":["playnite:p1"]});
+    assert!(!playnite_dismissals(&mut doc, &games, false).1);
+    assert!(playnite_dismissals(&mut doc, &games, true).1);
+    let unresolved = doc.clone();
+    let records = std::slice::from_ref(&epic);
+    let mut apps = vec![];
+    for read in [&[][..], &[library::Source::Epic][..]] {
+        let (keys, resolved) = launcher_dismissals(&mut doc, records, read);
+        assert_eq!(resolved, !read.is_empty());
+        assert_eq!(
+            library::reconcile(&mut apps, records, &Default::default(), read, &keys).added,
+            0
+        );
+    }
+    assert_eq!(undismiss(&mut doc, None), 1);
+    assert_eq!(
+        library::reconcile(
+            &mut apps,
+            records,
+            &Default::default(),
+            &[library::Source::Epic],
+            &dismissed(&doc)
+        )
+        .added,
+        1
+    );
+    let f = Fixture::new();
+    crate::steam::update_library(&f.host, |_, doc| {
+        *doc = unresolved;
+        true
+    })
+    .unwrap();
+    let selected = [Selection {
+        source: epic.source,
+        id: epic.id.clone(),
+    }];
+    import_read(&f.host, vec![epic], &selected, &[]).unwrap();
+    assert_eq!(
+        dismissed(&f.host.app_document.read().unwrap()),
+        ["playnite:p1"]
+    );
+}
+
+#[test]
+fn an_epic_removal_cannot_bind_to_another_store_or_ambiguous_title() {
+    use butterpollo_session::playnite::Game;
+    let mut doc = json!({});
+    dismiss(
+        &mut doc,
+        &[
+            json!({"launcher-source":"epic","launcher-id":"ns:item:old","name":"Edited","launcher-name":"Original"}),
+        ],
+    );
+    let game = |id: &str, plugin: &str| Game {
+        id: id.into(),
+        name: "Original".into(),
+        plugin_name: plugin.into(),
+        installed: true,
+        ..Default::default()
+    };
+    let games = [game("gog", "GOG"), game("one", "Epic"), game("two", "Epic")];
+    let keys = dismissed(&doc);
+    assert_eq!(
+        playnite_dismissals(&mut doc, &games, true),
+        (keys.clone(), false)
+    );
+    assert_eq!(
+        playnite_dismissals(&mut doc, &games[..1], true),
+        (keys, false)
+    );
+    assert!(!playnite_dismissals(&mut doc, &games[..2], false).1);
+    let (keys, changed) = playnite_dismissals(&mut doc, &games[..2], true);
+    assert!(changed);
+    assert_eq!(keys.last().unwrap(), "playnite:one");
+    assert_eq!(
+        playnite_dismissals(&mut doc, &games[2..], true),
+        (keys, false)
+    );
+}
+
+#[test]
+fn restoring_either_copy_clears_both_linked_removals_only() {
+    let saved = json!({
+        "launcher-dismissed":["playnite:a","epic:ns:item:old","playnite:b"],
+        "playnite-dismissed-epic":{
+            "playnite:a":{"title":"game","id":"ns:item"},
+            "epic:ns:item:old":{"title":"game","playnite":"playnite:a"},
+            "playnite:b":{"title":"other"}
+        }
+    });
+    for chosen in ["playnite:a", "epic:ns:item"] {
+        let mut doc = saved.clone();
+        assert_eq!(
+            undismiss(&mut doc, Some(&HashSet::from([chosen.to_owned()]))),
+            2
+        );
+        assert_eq!(dismissed(&doc), ["playnite:b"]);
+        assert_eq!(
+            doc["playnite-dismissed-epic"],
+            json!({"playnite:b":{"title":"other"}})
+        );
+    }
+}
+
+#[test]
+fn late_alias_epic_dismissal_retires_a_cold_import_only_after_a_complete_export() {
+    use butterpollo_session::playnite::{self, Artwork, SyncMode};
+    let epic = library::epic(include_bytes!(
+        "../../../../core/session/src/library/fixtures/epic.item"
+    ))
+    .unwrap()
+    .unwrap();
+    let games = [playnite::Game {
+        id: "cold-epic".into(),
+        name: epic.name.clone(),
+        plugin_name: "Epic Library".into(),
+        installed: true,
+        ..Default::default()
+    }];
+    let mut doc = json!({"launcher-dismissed":["playnite:cold-epic"]});
+    let mut apps = Vec::new();
+    let import = |apps: &mut Vec<Value>, doc: &mut Value| {
+        let records = std::slice::from_ref(&epic);
+        let read = [library::Source::Epic];
+        let (keys, _) = launcher_dismissals(doc, records, &read);
+        library::reconcile_with_playnite(apps, records, &Default::default(), &read, &keys, false)
+    };
+    assert_eq!(import(&mut apps, &mut doc).added, 1);
+    let export = |apps: &mut Vec<Value>, doc: &mut Value, mode| {
+        // The host resolves store aliases against the saved pre-sync tiles.
+        doc["apps"] = json!(apps);
+        let (keys, resolved) = playnite_dismissals(doc, &games, mode == SyncMode::Full);
+        playnite::reconcile(
+            apps,
+            &games,
+            &playnite::Settings::from_config(&Default::default()),
+            0,
+            &Artwork::new(),
+            mode,
+            &keys,
+        ) || resolved
+    };
+    export(&mut apps, &mut doc, SyncMode::AddOnly);
+    assert_eq!(apps.len(), 1);
+    let mut edited = apps.clone();
+    edited[0]["image-path"] = json!("mine.png");
+    let original = edited.clone();
+    export(&mut edited, &mut doc.clone(), SyncMode::Full);
+    assert_eq!(edited, original);
+    let read = [library::Source::Epic];
+    let removed =
+        library::reconcile_with_playnite(&mut edited, &[], &Default::default(), &read, &[], false);
+    assert!(!removed.changed());
+    assert_eq!(edited, original);
+    assert!(export(&mut apps, &mut doc, SyncMode::Full));
+    assert!(apps.is_empty());
+    assert_eq!(import(&mut apps, &mut doc).added, 0);
+    assert!(!export(&mut apps, &mut doc, SyncMode::Full));
 }

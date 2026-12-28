@@ -13,7 +13,7 @@ use lease::failed_repair;
 pub(crate) use lease::layout_is_the_users;
 #[cfg(test)]
 use lease::{EndLeaves, reapplied_target, repair_then_lay_out, what_an_end_leaves};
-pub use lease::{Lease, has_active_lease};
+pub use lease::{Lease, has_active_lease, virtual_arrival};
 pub use recall::undo_recall_for_remote_monitor;
 #[cfg(test)]
 use recall::{
@@ -47,7 +47,7 @@ use wake_follow::{
     FollowStep, WakeFollow, beside_the_streams, joins_a_cut_watch, lay_out_after_wake, wake_follow,
 };
 
-use crate::display::{Snapshot, Topology};
+use crate::display::{RecoveryListing, Snapshot, Topology};
 use anyhow::Result;
 use butterpollo_media_policy::{display_policy::Arrangement, topology::Node};
 use std::sync::{
@@ -165,8 +165,99 @@ pub fn disabled_original_displays(before: &[Node], applied: &[Node]) -> bool {
     })
 }
 pub fn restore_arrangement(before: &Snapshot, applied: &[Node]) -> Result<()> {
-    if disabled_original_displays(&before.nodes, applied) || unchanged(applied)? {
-        before.restore()?;
+    if applied.is_empty() || disabled_original_displays(&before.nodes, applied) {
+        return before.restore();
+    }
+    restore_live_if_unchanged_or_incomplete(before, applied)
+}
+
+/// Restore an activation snapshot unless the user changed the layout on a
+/// complete display listing.
+pub(crate) fn restore_activation(before: &Snapshot, applied: &[Node]) -> Result<()> {
+    if applied.is_empty() {
+        return before.restore();
+    }
+    restore_live_if_unchanged_or_incomplete(before, applied)
+}
+
+fn restore_live_if_unchanged_or_incomplete(before: &Snapshot, applied: &[Node]) -> Result<()> {
+    let current = Topology::query()?;
+    let active = current.identified_monitors(false);
+    let available = Topology::query_all()?.available_for_recovery();
+    let nodes = current.nodes_of_monitors(&active.monitors)?;
+    restore_if_unchanged_or_incomplete(before, applied, &nodes, &active, &available, || {
+        before.restore()
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn restore_arrangement_with(
+    before: &Snapshot,
+    applied: &[Node],
+    current_nodes: &[Node],
+    active: &RecoveryListing,
+    available: &RecoveryListing,
+    restore: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    if applied.is_empty() || disabled_original_displays(&before.nodes, applied) {
+        return restore();
+    }
+    restore_if_unchanged_or_incomplete(before, applied, current_nodes, active, available, restore)
+}
+
+#[cfg(test)]
+pub(super) fn restore_activation_with(
+    before: &Snapshot,
+    applied: &[Node],
+    current_nodes: &[Node],
+    active: &RecoveryListing,
+    available: &RecoveryListing,
+    restore: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    if applied.is_empty() {
+        return restore();
+    }
+    restore_if_unchanged_or_incomplete(before, applied, current_nodes, active, available, restore)
+}
+
+fn restore_if_unchanged_or_incomplete(
+    before: &Snapshot,
+    applied: &[Node],
+    current_nodes: &[Node],
+    active: &RecoveryListing,
+    available: &RecoveryListing,
+    restore: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    let connected: std::collections::BTreeSet<String> = available
+        .monitors
+        .iter()
+        .map(|m| m.device_id.clone())
+        .collect();
+    if matches_connected(current_nodes, applied, Some(&connected)) {
+        return restore();
+    }
+    let active_ids: std::collections::BTreeSet<&str> = active
+        .monitors
+        .iter()
+        .map(|m| m.device_id.as_str())
+        .collect();
+    let missing_saved = (!active.complete
+        && before
+            .nodes
+            .iter()
+            .chain(applied.iter())
+            .any(|n| n.active && !active_ids.contains(n.device_id.as_str())))
+        || (!available.complete
+            && before
+                .nodes
+                .iter()
+                .chain(applied.iter())
+                .any(|n| n.active && !connected.contains(&n.device_id)));
+    if missing_saved {
+        // An unidentifiable saved display means we cannot tell whether a
+        // mismatch against `applied` came from the user or from an earlier
+        // partial restore; delegate to `restore` so the record stays pending.
+        return restore();
     }
     Ok(())
 }
@@ -282,7 +373,11 @@ fn first_baseline(
         None if virtual_target => {
             original_layout(original.unwrap_or_else(|| current.clone()), target)
         }
-        None => current.clone(),
+        None => {
+            let mut before = current.clone();
+            before.physical_lease_modes();
+            before
+        }
     }
 }
 fn connected() -> Result<Vec<String>> {

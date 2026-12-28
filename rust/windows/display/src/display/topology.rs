@@ -1,7 +1,7 @@
 //! Display identities, topology queries, and desktop route changes.
 
 use super::modes::{
-    apply_mode_with, gdi_fallback_candidates, timing_matches, timing_matches_exact,
+    Timing, apply_mode_with, gdi_fallback_candidates, timing_matches, timing_matches_exact,
 };
 pub use super::monitor::Monitor;
 use super::*;
@@ -21,12 +21,86 @@ use routes::{
     activation_paths, extended_paths, extended_paths_preferred, keep_active_modes, moving_targets,
     switch_on,
 };
+#[cfg(test)]
+pub(super) use routes::{active_paths_with_unidentified, keep_unidentified_active};
 
 pub struct Topology {
     pub(super) paths: Vec<DISPLAYCONFIG_PATH_INFO>,
     pub(super) modes: Vec<DISPLAYCONFIG_MODE_INFO>,
 }
+/// Displays a recovery lookup could identify, and whether every path was seen.
+/// An incomplete lookup is never evidence that a missing display is absent.
+#[derive(Clone)]
+pub(crate) struct RecoveryListing {
+    pub monitors: Vec<Monitor>,
+    pub complete: bool,
+}
+// A synchronous layout can fail after Windows has accepted only its first
+// write. Count real commits on this thread, never a concurrent session's.
+thread_local! {
+    static DRIVER_GUARDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static LAYOUT_WRITES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
 impl Topology {
+    /// A query, fallback or positioning failure cannot undo an earlier CCD
+    /// commit. Finish verification even on error, retaining the layout error.
+    pub(crate) fn verified_layout<T>(
+        layout: impl FnOnce() -> Result<T>,
+        verify: impl FnOnce() -> Result<()>,
+    ) -> Result<T> {
+        let before = Topology::layout_writes();
+        let result = layout();
+        if Topology::layout_writes() != before
+            && let Err(error) = verify()
+        {
+            if result.is_ok() {
+                return Err(error);
+            }
+            tracing::warn!(%error, "timing verification also failed after a partial layout");
+        }
+        result
+    }
+
+    /// Driver arrival, removal and the following lookups can fail independently.
+    /// Verify once on any exit after a successful write, preserving the error.
+    pub(crate) fn verify_on_drop(verify: impl FnMut()) -> impl Drop {
+        // The counter and evidence belong to this thread.
+        struct Arrival<F: FnMut()>(u64, F, std::marker::PhantomData<*const ()>);
+        impl<F: FnMut()> Drop for Arrival<F> {
+            fn drop(&mut self) {
+                DRIVER_GUARDS.set(DRIVER_GUARDS.get() - 1);
+                if Topology::layout_writes() != self.0 {
+                    (self.1)();
+                }
+            }
+        }
+        DRIVER_GUARDS.set(DRIVER_GUARDS.get() + 1);
+        Arrival(Self::layout_writes(), verify, std::marker::PhantomData)
+    }
+
+    /// The last reference can outlive its arrangement. During creation rollback
+    /// the outer guard already owns the pre-driver evidence. Recapturing then
+    /// would adopt the driver's intermediate timing as a manual edit.
+    pub(crate) fn with_removal<G>(capture: impl FnOnce() -> Result<G>, remove: impl FnOnce()) {
+        let _guard = (DRIVER_GUARDS.get() == 0).then(|| {
+            capture().inspect_err(|error| {
+                tracing::warn!(%error, "could not preserve physical timings before virtual removal");
+            })
+        });
+        remove();
+    }
+
+    pub(crate) fn layout_writes() -> u64 {
+        LAYOUT_WRITES.get()
+    }
+    pub(super) fn layout_written() {
+        LAYOUT_WRITES.set(Self::layout_writes().wrapping_add(1));
+    }
+    #[cfg(test)]
+    pub(crate) fn note_layout_write_for_test() {
+        Self::layout_written();
+    }
+
     pub(super) fn rotations(&self) -> std::collections::BTreeMap<String, u32> {
         self.rotations_of(&self.basic_monitors())
     }
@@ -49,7 +123,32 @@ impl Topology {
         &mut self,
         rotations: &std::collections::BTreeMap<String, u32>,
     ) -> Result<()> {
-        let monitors = self.basic_monitors();
+        self.apply_rotations(
+            rotations,
+            |topology| Ok(topology.identified_monitors(false).monitors),
+            Self::restore,
+            Self::commit_rotation,
+        )
+    }
+
+    fn apply_rotations(
+        &mut self,
+        rotations: &std::collections::BTreeMap<String, u32>,
+        list: impl FnOnce(&Self) -> Result<Vec<Monitor>>,
+        apply_ccd: impl FnOnce(&Self) -> Result<()>,
+        mut commit: impl FnMut(&str, u32),
+    ) -> Result<()> {
+        if rotations.is_empty() {
+            return Ok(());
+        }
+        let monitors = list(self)?;
+        // A missing active route is not a successful no-op. Check all
+        // requested displays before changing the first CCD path.
+        for id in rotations.keys() {
+            if !monitors.iter().any(|monitor| &monitor.device_id == id) {
+                bail!("display unavailable for rotation: {id}");
+            }
+        }
         let mut changed = Vec::new();
         for monitor in monitors {
             if let Some(rotation) = rotations.get(&monitor.device_id) {
@@ -78,25 +177,42 @@ impl Topology {
                     }
                     path.targetInfo.rotation = DISPLAYCONFIG_ROTATION(*rotation as i32);
                     path.targetInfo.Anonymous.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
-                    changed.push((monitor.display_name, *rotation));
+                    changed.push((monitor.device_id, *rotation));
                 }
             }
         }
         if !changed.is_empty() {
-            self.restore()?;
+            apply_ccd(self)?;
             super::end_trace::committed("rotation", false);
-            for (display_name, rotation) in changed {
-                if let Err(error) = super::modes::commit_rotated_mode(&display_name, rotation) {
-                    tracing::warn!(
-                        output = %display_name,
-                        rotation,
-                        error = %format!("{error:#}"),
-                        "GDI orientation commit after SetDisplayConfig rotation failed"
-                    );
-                }
+            for (id, rotation) in changed {
+                commit(&id, rotation);
             }
         }
         Ok(())
+    }
+
+    fn device(monitors: Vec<Monitor>, id: &str) -> Result<Monitor> {
+        anyhow::ensure!(!id.is_empty(), "display identity unavailable");
+        monitors
+            .into_iter()
+            .find(|m| m.device_id == id && !m.display_name.is_empty())
+            .context("display unavailable")
+    }
+
+    pub(crate) fn current_name(id: &str) -> Result<String> {
+        Ok(Self::device(basic_monitors()?, id)?.display_name)
+    }
+
+    /// A CCD commit or a previous GDI commit can reassign a display name.
+    pub(super) fn commit_rotation(id: &str, rotation: u32) {
+        if let Err(error) = Self::current_name(id)
+            .and_then(|name| super::modes::commit_rotated_mode(&name, rotation))
+        {
+            tracing::warn!(
+                id, rotation, error = %format!("{error:#}"),
+                "GDI orientation commit failed"
+            );
+        }
     }
     pub fn nodes(&self) -> Result<Vec<butterpollo_media_policy::topology::Node>> {
         self.nodes_of(self.basic_monitors())
@@ -113,34 +229,40 @@ impl Topology {
         &self,
         monitors: Vec<Monitor>,
     ) -> Result<Vec<butterpollo_media_policy::topology::Node>> {
-        use butterpollo_media_policy::topology::{Kind, Mode, Node, Position};
         let listed = monitors.clone();
         monitors
-            .into_iter()
-            .map(|m| {
-                let mode = mode(&m.display_name)?;
-                let refresh = self.refresh_in(&listed, &m.device_id)?;
-                // SAFETY: mode() returns a display DEVMODEW, whose display position union field is initialized.
-                let position = unsafe { mode.Anonymous1.Anonymous2.dmPosition };
-                Ok(Node {
-                    id: m.device_id.clone(),
-                    label: m.friendly_name,
-                    kind: Kind::Physical,
-                    active: true,
-                    primary: m.primary,
-                    device_id: m.device_id,
-                    desired_position: Position {
-                        x: position.x,
-                        y: position.y,
-                    },
-                    mode: Mode {
-                        width: mode.dmPelsWidth,
-                        height: mode.dmPelsHeight,
-                        refresh_hz: f64::from(refresh.0) / 1000.0,
-                    },
-                })
-            })
+            .iter()
+            .map(|m| self.node_of_monitor(m, &listed))
             .collect()
+    }
+    /// The current node of one listed monitor, reading its mode and refresh.
+    pub(super) fn node_of_monitor(
+        &self,
+        m: &Monitor,
+        listed: &[Monitor],
+    ) -> Result<butterpollo_media_policy::topology::Node> {
+        use butterpollo_media_policy::topology::{Kind, Mode, Node, Position};
+        let mode = mode(&m.display_name)?;
+        let refresh = self.refresh_in(listed, &m.device_id)?;
+        // SAFETY: mode() returns a display DEVMODEW, whose display position union field is initialized.
+        let position = unsafe { mode.Anonymous1.Anonymous2.dmPosition };
+        Ok(Node {
+            id: m.device_id.clone(),
+            label: m.friendly_name.clone(),
+            kind: Kind::Physical,
+            active: true,
+            primary: m.primary,
+            device_id: m.device_id.clone(),
+            desired_position: Position {
+                x: position.x,
+                y: position.y,
+            },
+            mode: Mode {
+                width: mode.dmPelsWidth,
+                height: mode.dmPelsHeight,
+                refresh_hz: f64::from(refresh.0) / 1000.0,
+            },
+        })
     }
     pub fn set_positions(
         &mut self,
@@ -259,7 +381,11 @@ impl Topology {
                 modes,
                 SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES,
             ))
-        }
+        }?;
+        // Position, rotation, clone and mode changes can all renegotiate
+        // other paths because Windows is allowed to adjust this layout.
+        Self::layout_written();
+        Ok(())
     }
     /// Save the active layout to the Windows display database for the
     /// connected displays, as the layout Windows recalls for them. Windows
@@ -333,18 +459,42 @@ impl Topology {
         rate: butterpollo_media_policy::framegen::Rate,
         exact: bool,
     ) -> Result<()> {
-        if width == 0 || height == 0 || rate.0 == 0 {
+        Self::apply_mode_rate(
+            name,
+            (width, height, rate.0),
+            exact,
+            || {
+                let topology = Self::query()?;
+                let monitors = topology.basic_monitors();
+                Ok((topology, monitors))
+            },
+            mode,
+            Self::restore,
+            |name, next| apply_mode_with(name, next, CDS_TYPE(0)),
+        )
+    }
+
+    fn apply_mode_rate(
+        name: &str,
+        (width, height, mhz): Timing,
+        exact: bool,
+        query: impl Fn() -> Result<(Self, Vec<Monitor>)>,
+        mode: impl Fn(&str) -> Result<DEVMODEW>,
+        apply_ccd: impl FnOnce(&Self) -> Result<()>,
+        mut apply_gdi: impl FnMut(&str, &DEVMODEW) -> Result<()>,
+    ) -> Result<()> {
+        if width == 0 || height == 0 || mhz == 0 {
             bail!("invalid display mode");
         }
-        let mut topology = Self::query()?;
-        let monitor = topology
-            .basic_monitors()
+        let requested = (width, height, mhz);
+        let (mut topology, monitors) = query()?;
+        let monitor = monitors
             .into_iter()
             .find(|m| m.matches(name))
             .context("display unavailable")?;
-        let matches_requested = |actual: butterpollo_media_policy::framegen::Rate| -> Result<bool> {
-            let current = mode(&monitor.display_name)?;
-            let requested = (width, height, rate.0);
+        let matches_requested = |topology: &Self, target: &Monitor| -> Result<bool> {
+            let actual = topology.refresh_in(std::slice::from_ref(target), &target.device_id)?;
+            let current = mode(&target.display_name)?;
             let shown = (current.dmPelsWidth, current.dmPelsHeight, actual.0);
             Ok(if exact {
                 timing_matches_exact(requested, shown)
@@ -355,16 +505,21 @@ impl Topology {
         // Windows chooses the target timing itself, even for the mode a display
         // already has, so a display already in this mode is left alone. Reuse the
         // topology just queried for the initial check.
-        if matches_requested(
-            topology.refresh_in(std::slice::from_ref(&monitor), &monitor.device_id)?,
-        )? {
+        if matches_requested(&topology, &monitor)? {
             return Ok(());
         }
-        let applied = || -> Result<bool> {
-            let actual = Self::query()?.refresh(&monitor.device_id)?;
-            matches_requested(actual)
+        // Even a refused mode switch can reassign GDI names. Resolve the
+        // original device for each subsequent read and fallback write.
+        let target = || -> Result<_> {
+            let (topology, monitors) = query()?;
+            let current = Self::device(monitors, &monitor.device_id)?;
+            Ok((topology, current))
         };
-        let (num, den) = rate.rational();
+        let applied = || {
+            let (topology, current) = target()?;
+            matches_requested(&topology, &current)
+        };
+        let (num, den) = butterpollo_media_policy::framegen::Rate(mhz).rational();
         for path in &mut topology.paths {
             if path.targetInfo.adapterId == monitor.adapter && path.targetInfo.id == monitor.target
             {
@@ -386,7 +541,7 @@ impl Topology {
                 path.targetInfo.Anonymous.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
             }
         }
-        let ccd_result = topology.restore();
+        let ccd_result = apply_ccd(&topology);
         if ccd_result.is_ok() {
             super::end_trace::committed("mode", false);
             if applied()? {
@@ -395,7 +550,7 @@ impl Topology {
         } else if let Err(error) = &ccd_result {
             tracing::debug!(
                 output = %monitor.display_name,
-                requested = %super::modes::format_timing((width, height, rate.0)),
+                requested = %super::modes::format_timing(requested),
                 error = %format!("{error:#}"),
                 "SetDisplayConfig did not apply display rate; trying GDI mode list"
             );
@@ -406,14 +561,15 @@ impl Topology {
         // fractional NTSC modes (59.94 / 119.88) are listed under truncated GDI
         // labels (59 / 119). Try each GDI candidate and verify CCD readback.
         let mut last_gdi_error = None;
-        for hz in gdi_fallback_candidates(rate.0) {
+        for hz in gdi_fallback_candidates(mhz) {
+            let (_, monitor) = target()?;
             tracing::debug!(output = %monitor.display_name, hz, "display rate applied through the mode list");
             let mut next = mode(&monitor.display_name)?;
             next.dmPelsWidth = width;
             next.dmPelsHeight = height;
             next.dmDisplayFrequency = hz;
             next.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY;
-            match apply_mode_with(&monitor.display_name, &next, CDS_TYPE(0)) {
+            match apply_gdi(&monitor.display_name, &next) {
                 Ok(()) => {
                     super::end_trace::committed("mode from the mode list", false);
                     if applied()? {
@@ -436,9 +592,10 @@ impl Topology {
         {
             return Err(ccd_error);
         }
+        let (topology, monitor) = target()?;
         let current = mode(&monitor.display_name)?;
-        let actual_mhz = Self::query()
-            .and_then(|t| t.refresh(&monitor.device_id))
+        let actual_mhz = topology
+            .refresh_in(std::slice::from_ref(&monitor), &monitor.device_id)
             .map(|r| r.0)
             .unwrap_or_else(|_| current.dmDisplayFrequency.saturating_mul(1000));
         bail!(
@@ -446,7 +603,7 @@ impl Topology {
             current.dmPelsWidth,
             current.dmPelsHeight,
             f64::from(actual_mhz) / 1000.,
-            f64::from(rate.0) / 1000.
+            f64::from(mhz) / 1000.
         );
     }
     pub fn monitors(&self) -> Vec<Monitor> {
@@ -458,6 +615,239 @@ impl Topology {
     /// returns `Err` if ANY active path fails its DisplayConfig source-name or
     /// target-name query.
     pub fn active_monitors_strict(&self) -> Result<Vec<Monitor>> {
+        self.active_monitors_with_color(false)
+    }
+
+    /// A partial list must not turn a failed route lookup into an absent display.
+    pub(crate) fn recovery_monitors(&self) -> RecoveryListing {
+        let primary = self
+            .paths
+            .iter()
+            .any(|p| p.flags & DISPLAYCONFIG_PATH_ACTIVE != 0)
+            .then(crate::desktop::primary_display_name)
+            .flatten();
+        // SAFETY: `query_monitor_path` passes raw pointers derived from complete,
+        // initialized source- and target-name structures with matching header
+        // types and sizes that remain live throughout each call.
+        self.recovery_monitors_with(
+            primary.as_deref(),
+            true,
+            |header_ptr| unsafe { DisplayConfigGetDeviceInfo(header_ptr) },
+            monitor_id,
+            |m| {
+                mode(&m.display_name).is_ok()
+                    && self
+                        .refresh_in(std::slice::from_ref(m), &m.device_id)
+                        .is_ok()
+            },
+        )
+    }
+
+    pub(crate) fn identified_monitors(&self, with_color: bool) -> RecoveryListing {
+        let primary = self
+            .paths
+            .iter()
+            .any(|p| p.flags & DISPLAYCONFIG_PATH_ACTIVE != 0)
+            .then(crate::desktop::primary_display_name)
+            .flatten();
+        // SAFETY: `query_monitor_path` passes raw pointers derived from complete,
+        // initialized source- and target-name structures with matching header
+        // types and sizes that remain live throughout each call.
+        self.identified_monitors_with(
+            primary.as_deref(),
+            with_color,
+            |header_ptr| unsafe { DisplayConfigGetDeviceInfo(header_ptr) },
+            monitor_id,
+        )
+    }
+
+    fn identified_monitors_with(
+        &self,
+        primary: Option<&str>,
+        with_color: bool,
+        device_info: impl FnMut(*mut DISPLAYCONFIG_DEVICE_INFO_HEADER) -> i32,
+        resolve_id: impl FnMut(&str) -> String,
+    ) -> RecoveryListing {
+        let paths: Vec<_> = self
+            .paths
+            .iter()
+            .filter(|p| p.flags & DISPLAYCONFIG_PATH_ACTIVE != 0)
+            .collect();
+        self.recovery_listing(paths, primary, with_color, device_info, resolve_id)
+    }
+
+    /// The identified active displays used by recovery. A display whose mode
+    /// cannot be read is skipped and makes the listing incomplete.
+    fn recovery_monitors_with(
+        &self,
+        primary: Option<&str>,
+        with_color: bool,
+        device_info: impl FnMut(*mut DISPLAYCONFIG_DEVICE_INFO_HEADER) -> i32,
+        resolve_id: impl FnMut(&str) -> String,
+        mut readable: impl FnMut(&Monitor) -> bool,
+    ) -> RecoveryListing {
+        let paths: Vec<_> = self
+            .paths
+            .iter()
+            .filter(|p| p.flags & DISPLAYCONFIG_PATH_ACTIVE != 0)
+            .collect();
+        let mut listing =
+            self.recovery_listing(paths, primary, with_color, device_info, resolve_id);
+        let mut complete = listing.complete;
+        listing.monitors.retain(|m| {
+            let ok = readable(m);
+            complete &= ok;
+            ok
+        });
+        listing.complete = complete;
+        listing
+    }
+
+    fn recovery_listing<'a>(
+        &self,
+        paths: impl IntoIterator<Item = &'a DISPLAYCONFIG_PATH_INFO>,
+        primary: Option<&str>,
+        with_color: bool,
+        mut device_info: impl FnMut(*mut DISPLAYCONFIG_DEVICE_INFO_HEADER) -> i32,
+        mut resolve_id: impl FnMut(&str) -> String,
+    ) -> RecoveryListing {
+        let mut complete = true;
+        let mut monitors = Vec::new();
+        for p in paths {
+            let active = p.flags & DISPLAYCONFIG_PATH_ACTIVE != 0;
+            match Self::query_monitor_path(
+                p,
+                primary,
+                with_color,
+                &mut device_info,
+                &mut resolve_id,
+            ) {
+                Ok(m) if !active || !m.display_name.is_empty() => monitors.push(m),
+                Ok(_) => complete = false,
+                Err(error) => {
+                    complete = false;
+                    tracing::debug!(error = %format!("{error:#}"), "display identity query failed; skipping it");
+                }
+            }
+        }
+        let mut counts = std::collections::BTreeMap::<String, usize>::new();
+        for m in &monitors {
+            *counts.entry(m.device_id.clone()).or_default() += 1;
+        }
+        if counts.values().any(|count| *count > 1) {
+            complete = false;
+            monitors.retain(|m| counts.get(&m.device_id) == Some(&1));
+        }
+        RecoveryListing { monitors, complete }
+    }
+
+    /// Source keys `(adapter.LowPart, adapter.HighPart, source_id)` held by active
+    /// paths not covered by `listed` (and not sharing a source with a `listed` display).
+    pub(super) fn unidentified_active_sources(
+        &self,
+        listed: &[Monitor],
+    ) -> std::collections::BTreeSet<(u32, i32, u32)> {
+        let covered_sources: std::collections::BTreeSet<(u32, i32, u32)> = self
+            .paths
+            .iter()
+            .filter(|p| {
+                p.flags & DISPLAYCONFIG_PATH_ACTIVE != 0
+                    && listed
+                        .iter()
+                        .any(|m| m.adapter == p.targetInfo.adapterId && m.target == p.targetInfo.id)
+            })
+            .map(|p| {
+                (
+                    p.sourceInfo.adapterId.LowPart,
+                    p.sourceInfo.adapterId.HighPart,
+                    p.sourceInfo.id,
+                )
+            })
+            .collect();
+        self.paths
+            .iter()
+            .filter(|p| {
+                p.flags & DISPLAYCONFIG_PATH_ACTIVE != 0
+                    && !listed
+                        .iter()
+                        .any(|m| m.adapter == p.targetInfo.adapterId && m.target == p.targetInfo.id)
+            })
+            .map(|p| {
+                (
+                    p.sourceInfo.adapterId.LowPart,
+                    p.sourceInfo.adapterId.HighPart,
+                    p.sourceInfo.id,
+                )
+            })
+            .filter(|key| !covered_sources.contains(key))
+            .collect()
+    }
+
+    /// Active paths not covered by `listed`, represented as live desktop rectangles
+    /// from their CCD `sourceMode` so position adjustment never shifts a restored
+    /// display onto them (in particular `(0, 0)`).
+    pub(super) fn unidentified_active_nodes(
+        &self,
+        listed: &[Monitor],
+    ) -> Vec<butterpollo_media_policy::topology::Node> {
+        use butterpollo_media_policy::topology::{Kind, Mode, Node, Position};
+        let mut remaining = self.unidentified_active_sources(listed);
+        let mut nodes = Vec::new();
+        for path in self
+            .paths
+            .iter()
+            .filter(|p| p.flags & DISPLAYCONFIG_PATH_ACTIVE != 0)
+        {
+            let source_key = (
+                path.sourceInfo.adapterId.LowPart,
+                path.sourceInfo.adapterId.HighPart,
+                path.sourceInfo.id,
+            );
+            if !remaining.contains(&source_key) {
+                continue;
+            }
+            // SAFETY: Active paths returned by QueryDisplayConfig without virtual-mode
+            // awareness store the source mode index in `sourceInfo.Anonymous.modeInfoIdx`.
+            let index = unsafe { path.sourceInfo.Anonymous.modeInfoIdx };
+            let Some(mode) = self.modes.get(index as usize) else {
+                continue;
+            };
+            if mode.infoType != DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE {
+                continue;
+            }
+            // SAFETY: `mode.infoType` was checked as `DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE`
+            // before reading `sourceMode`.
+            let (position, width, height) = unsafe {
+                let source = &mode.Anonymous.sourceMode;
+                (source.position, source.width, source.height)
+            };
+            remaining.remove(&source_key);
+            let id = format!(
+                "unidentified:{:x}:{}:{}",
+                source_key.0, source_key.1, source_key.2
+            );
+            nodes.push(Node {
+                id: id.clone(),
+                device_id: id,
+                label: String::new(),
+                kind: Kind::Physical,
+                active: true,
+                primary: position.x == 0 && position.y == 0,
+                desired_position: Position {
+                    x: position.x,
+                    y: position.y,
+                },
+                mode: Mode {
+                    width: width.max(1),
+                    height: height.max(1),
+                    refresh_hz: 60.0,
+                },
+            });
+        }
+        nodes
+    }
+
+    fn active_monitors_with_color(&self, with_color: bool) -> Result<Vec<Monitor>> {
         let primary = self
             .paths
             .iter()
@@ -469,7 +859,7 @@ impl Topology {
         // types and sizes that remain live throughout each call.
         self.active_monitors_strict_with(
             primary.as_deref(),
-            false,
+            with_color,
             |header_ptr| unsafe { DisplayConfigGetDeviceInfo(header_ptr) },
             monitor_id,
         )
@@ -502,6 +892,33 @@ impl Topology {
     pub(crate) fn available_basic_monitors(&self) -> Vec<Monitor> {
         self.monitors_filtered(true, false)
     }
+    /// An entry can expire only after every available target was identified.
+    pub(crate) fn available_for_recovery(&self) -> RecoveryListing {
+        let paths = self.target_paths(true);
+        let primary = paths
+            .iter()
+            .any(|p| p.flags & DISPLAYCONFIG_PATH_ACTIVE != 0)
+            .then(crate::desktop::primary_display_name)
+            .flatten();
+        // SAFETY: `query_monitor_path` passes raw pointers derived from complete,
+        // initialized source- and target-name structures with matching header
+        // types and sizes that remain live throughout each call.
+        self.available_for_recovery_with(
+            primary.as_deref(),
+            |header_ptr| unsafe { DisplayConfigGetDeviceInfo(header_ptr) },
+            monitor_id,
+        )
+    }
+
+    fn available_for_recovery_with(
+        &self,
+        primary: Option<&str>,
+        device_info: impl FnMut(*mut DISPLAYCONFIG_DEVICE_INFO_HEADER) -> i32,
+        resolve_id: impl FnMut(&str) -> String,
+    ) -> RecoveryListing {
+        let paths = self.target_paths(true);
+        self.recovery_listing(paths, primary, false, device_info, resolve_id)
+    }
     fn target_paths(&self, only_available: bool) -> Vec<&DISPLAYCONFIG_PATH_INFO> {
         let mut paths: Vec<_> = self
             .paths
@@ -528,6 +945,15 @@ impl Topology {
         device_info: &mut impl FnMut(*mut DISPLAYCONFIG_DEVICE_INFO_HEADER) -> i32,
         resolve_id: &mut impl FnMut(&str) -> String,
     ) -> Result<Monitor> {
+        // Test-only fault for the isolated debug host, never compiled into a release binary.
+        #[cfg(debug_assertions)]
+        if std::env::var("BUTTERPOLLO_TEST_FAIL_DISPLAY_TARGET")
+            .ok()
+            .and_then(|value| value.parse::<u32>().ok())
+            == Some(p.targetInfo.id)
+        {
+            bail!("display target query failed (test hook)");
+        }
         let active = p.flags & DISPLAYCONFIG_PATH_ACTIVE != 0;
         let display_name = if active {
             let mut source = DISPLAYCONFIG_SOURCE_DEVICE_NAME {
@@ -593,6 +1019,15 @@ impl Topology {
         })
     }
     fn monitors_filtered(&self, only_available: bool, with_color: bool) -> Vec<Monitor> {
+        self.monitor_results(only_available, with_color)
+            .filter_map(Result::ok)
+            .collect()
+    }
+    fn monitor_results(
+        &self,
+        only_available: bool,
+        with_color: bool,
+    ) -> impl Iterator<Item = Result<Monitor>> + '_ {
         let selected = self.target_paths(only_available);
         let primary = selected
             .iter()
@@ -605,19 +1040,15 @@ impl Topology {
         let mut device_info = |header_ptr: *mut DISPLAYCONFIG_DEVICE_INFO_HEADER| unsafe {
             DisplayConfigGetDeviceInfo(header_ptr)
         };
-        selected
-            .into_iter()
-            .filter_map(|p| {
-                Self::query_monitor_path(
-                    p,
-                    primary.as_deref(),
-                    with_color,
-                    &mut device_info,
-                    &mut monitor_id,
-                )
-                .ok()
-            })
-            .collect()
+        selected.into_iter().map(move |p| {
+            Self::query_monitor_path(
+                p,
+                primary.as_deref(),
+                with_color,
+                &mut device_info,
+                &mut monitor_id,
+            )
+        })
     }
     /// Whether a path still leads to this monitor, as `monitors` would list
     /// it: the lease heartbeat's check each second, without the DXGI and

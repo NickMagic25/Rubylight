@@ -44,6 +44,15 @@ test('Linux keeps shared encoder IDs and window matching, with a private close d
   assert.equal(linux.has('capture_window_frame'), false);
 });
 
+test('Linux offers limits only for sources it can sync', async () => {
+  const { linuxSettings } = await server.ssrLoadModule('/src/lib/schema/linux.ts');
+  const limits = linuxSettings(parts).map(setting => setting.key).filter(key => key.startsWith('library_limit_'));
+  assert.deepEqual(limits.sort(), ['epic', 'gog', 'local', 'rom', 'steam', 'total'].map(source => 'library_limit_' + source));
+  for (const source of ['battlenet', 'ea', 'microsoft', 'playnite', 'ubisoft']) {
+    assert.ok(settings.has('library_limit_' + source), source);
+  }
+});
+
 test('Linux offers static HDR controls without promising dynamic metadata', async () => {
   const { linuxSettings } = await server.ssrLoadModule('/src/lib/schema/linux.ts');
   const keys = new Set(linuxSettings(parts).map(setting => setting.key));
@@ -337,6 +346,37 @@ test('encoder focus shows in the Encoder group for AMF and for NVENC', () => {
   assert.equal(focus.visibleWhen({ encoder: 'auto', [NATIVE_ENCODERS]: ['qsv'] }), false, 'Intel-only Automatic hides AMF/NVENC focus');
 });
 
+test('the Intel conversion shows only where Quick Sync encodes on Windows, and is off', async () => {
+  const { NATIVE_ENCODERS } = types;
+  const beside = settings.get('quicksync_d3d12_conversion');
+  assert.equal(beside.group, 'Encoder');
+  assert.equal(beside.default, false);
+  assert.equal(beside.advanced, true);
+  assert.equal(beside.visibleWhen({ encoder: 'qsv', [NATIVE_ENCODERS]: ['amf', 'qsv'] }), true);
+  assert.equal(beside.visibleWhen({ encoder: 'auto', [NATIVE_ENCODERS]: ['qsv'] }), true);
+  assert.equal(beside.visibleWhen({ encoder: 'auto', [NATIVE_ENCODERS]: ['amf', 'nvenc'] }), false);
+  for (const encoder of ['amf', 'nvenc']) {
+    assert.equal(beside.visibleWhen({ encoder, [NATIVE_ENCODERS]: ['amf', 'nvenc', 'qsv'] }), false, encoder);
+  }
+  const { linuxSettings } = await server.ssrLoadModule('/src/lib/schema/linux.ts');
+  assert.ok(!linuxSettings(parts).some(setting => setting.key === beside.key));
+});
+
+test('the NVIDIA 10-bit 4:4:4 conversion shows only where NVENC encodes on Windows, and is off', async () => {
+  const { NATIVE_ENCODERS } = types;
+  const beside = settings.get('nvenc_cuda_444_compute');
+  assert.equal(beside.group, 'NVIDIA NVENC');
+  assert.equal(beside.default, false);
+  assert.equal(beside.advanced, true);
+  assert.equal(beside.visibleWhen({ encoder: 'nvenc', [NATIVE_ENCODERS]: ['nvenc'] }), true);
+  assert.equal(beside.visibleWhen({ encoder: 'auto', [NATIVE_ENCODERS]: ['nvenc'] }), true);
+  for (const encoder of ['amf', 'qsv']) {
+    assert.equal(beside.visibleWhen({ encoder, [NATIVE_ENCODERS]: ['amf', 'nvenc', 'qsv'] }), false, encoder);
+  }
+  const { linuxSettings } = await server.ssrLoadModule('/src/lib/schema/linux.ts');
+  assert.ok(!linuxSettings(parts).some(setting => setting.key === beside.key));
+});
+
 test('Automatic uses AMF on AMD, NVENC on NVIDIA and QSV on Intel GPUs, on the chosen graphics card', () => {
   const gpu = (name, vendor, pnp_id = null) => ({ name, vendor, dedicated_memory: 0, luid: [1, 0], pnp_id });
   const radeon = gpu('AMD Radeon RX 7900 XT', 0x1002, 'PCI\\VEN_1002&DEV_744C\\1');
@@ -375,7 +415,7 @@ test('the encoders offered are Automatic, AMD AMF, NVIDIA NVENC, Intel Quick Syn
 test('the NVENC group holds exactly the settings the NVENC encoder reads, with its defaults', async () => {
   const { readFile } = await import('node:fs/promises');
   // The encoder's settings, the GPU priority it runs at and the driver's power profile.
-  const source = (await Promise.all(['../core/media-policy/src/nvenc.rs', '../windows/graphics/src/gpu_priority.rs', '../windows/graphics/src/nvidia_profile.rs']
+  const source = (await Promise.all(['../core/media-policy/src/nvenc.rs', '../core/media-policy/src/nvenc_444.rs', '../windows/graphics/src/gpu_priority.rs', '../windows/graphics/src/nvidia_profile.rs']
     .map(path => readFile(new URL(path, import.meta.url), 'utf8')))).join('\n');
   const read = [...new Set([...source.matchAll(/"(nvenc_[a-z0-9_]+)"/g)].map(match => match[1]))].sort();
   const shown = [...settings.values()].filter(setting => setting.key.startsWith('nvenc_'));
@@ -387,13 +427,14 @@ test('the NVENC group holds exactly the settings the NVENC encoder reads, with i
   assert.equal(differsFromDefault(highRefresh, {}, { nvenc_high_refresh: true }), true);
   const { OVERRIDE_ALLOWED } = await server.ssrLoadModule('/src/lib/schema/overrides.gen.ts');
   assert(OVERRIDE_ALLOWED.includes(highRefresh.key));
-  // nvenc.rs Tuning::new defaults.
+  // nvenc.rs Tuning::new and nvenc_444.rs defaults.
   for (const [key, value] of [
     ['nvenc_preset', '1'], ['nvenc_twopass', 'quarter_res'], ['nvenc_rate_control', 'cbr'], ['nvenc_target_quality', 0], ['nvenc_peak_bitrate_ratio', '1.5'],
     ['nvenc_spatial_aq', true], ['nvenc_temporal_aq', false], ['nvenc_split_encode', 'auto'],
     ['nvenc_latency_over_power', true],
     ['nvenc_vbv_increase', 0], ['nvenc_weighted_prediction', false], ['nvenc_h264_cavlc', false], ['nvenc_insert_filler_data', false],
     ['nvenc_min_qp_h264', 0], ['nvenc_min_qp_hevc', 0], ['nvenc_min_qp_av1', 0],
+    ['nvenc_cuda_444_compute', false],
   ]) {
     assert.equal(settings.get(key).default, value, key);
   }
@@ -523,6 +564,17 @@ test('activating a virtual display is offered only where it changes the stream',
   assert.equal(activate.visibleWhen({ virtual_display_mode: 'shared', dd_activate_virtual_display: 'true' }), true);
   assert.equal(activate.visibleWhen({ virtual_display_mode: 'shared', dd_activate_virtual_display: false }), false);
   assert.ok(activate.inactiveHint);
+});
+
+test('client list limits are optional whole numbers independent of recent imports', () => {
+  for (const source of ['total', 'steam', 'epic', 'battlenet', 'ea', 'ubisoft', 'gog', 'microsoft', 'local', 'rom', 'playnite']) {
+    const key = `library_limit_${source}`;
+    const setting = settings.get(key);
+    assert.equal(setting.group, 'Game list limits', key);
+    assert.equal(setting.default, 0, key);
+    for (const valid of ['0', '1', '10000']) assert.equal(numberError(setting, valid), '', key);
+    for (const invalid of ['-1', '1.5', '10001']) assert.ok(numberError(setting, invalid), key);
+  }
 });
 
 test('library counts and time limits reject fractions instead of saving values the host would ignore', () => {
@@ -1209,26 +1261,36 @@ test('the generated web schema matches the declarative TOML catalog in rust/core
     restartKeys.sort(),
     'restart flags must match settings.toml',
   );
-  assert.equal(parts.length, 285);
+  assert.equal(parts.length, 299);
 });
 
-test('D3D12 for virtual displays is Automatic, keeps a saved switch and warns only when On', () => {
+test('D3D12 for virtual displays has four choices, keeps what was saved and never calls direct conversion a custom value', () => {
   const { VIRTUAL_DISPLAY_OS } = types;
   const setting = settings.get('virtual_display_d3d12');
   assert.ok(setting);
   assert.equal(setting.default, 'auto');
   assert.equal(setting.advanced, true);
-  assert.deepEqual(setting.control.options.map((option) => [option.value, option.label]), [['auto', 'Automatic'], ['enabled', 'On'], ['disabled', 'Off']]);
+  assert.deepEqual(setting.control.options.map((option) => [option.value, option.label]), [
+    ['auto', 'Automatic'], ['enable', 'D3D12, direct conversion'], ['enabled', 'D3D12, copy only'], ['disabled', 'D3D11'],
+  ]);
   assert.deepEqual([setting.category, setting.group], ['encoders', 'Capture']);
   assert.equal(setting.visibleWhen({ [VIRTUAL_DISPLAY_OS]: false }), false);
   assert.equal(setting.visibleWhen({ [VIRTUAL_DISPLAY_OS]: true }), true);
-  // What a host of 8.1.0 saved: a switch.
-  for (const [saved, shown] of [[true, 'enabled'], ['true', 'enabled'], [false, 'disabled'], ['false', 'disabled'], ['auto', 'auto'], [undefined, 'auto']]) {
-    const value = values.normalise(setting, saved ?? setting.default);
-    assert.equal(value, shown, String(saved));
+  assert.match(setting.description, /copy only first, then D3D11/);
+  assert.doesNotMatch(`${setting.description} ${setting.details}`, /queue|CUDA|Experimental/i);
+  // Only the two words for it are direct conversion. What a switch saved is the copy.
+  const words = {
+    auto: ['auto', undefined],
+    enable: ['enable', 'direct', 'Enable', 'DIRECT', ' direct '],
+    enabled: [true, 1, 'true', 'enabled', 'yes', 'on', '1', 'ON'],
+    disabled: [false, 0, 'false', 'disabled', 'disable', 'no', 'off', '0'],
+  };
+  for (const [shown, saved] of Object.entries(words)) for (const word of saved) {
+    const value = values.normalise(setting, word ?? setting.default);
+    assert.equal(value, shown, String(word));
     const caution = setting.cautionWhen({ virtual_display_d3d12: value });
-    if (shown === 'enabled') assert.match(caution, /4K HDR.*try Off/);
-    else assert.equal(caution, undefined, String(saved));
+    if (shown === 'enabled') assert.match(caution, /4K HDR.*try D3D11/);
+    else assert.equal(caution, undefined, String(word));
   }
 });
 
@@ -1322,4 +1384,13 @@ test('background games default to Workstation and keep the helper an explicit ho
   assert.deepEqual(mode.control.options.map(option => option.value), ['workstation', 'coop_helper']);
   assert.ok(!mode.overrideAllowed);
   assert.match(mode.description, /Work runs it in a Windows session of its own once set up/);
+});
+
+test('Steam Controller stick touch is an overridable percentage', async () => {
+  const { OVERRIDE_ALLOWED } = await server.ssrLoadModule('/src/lib/schema/overrides.gen.ts');
+  const setting = shipped.get('steam_stick_touch_threshold');
+  assert.equal(OVERRIDE_ALLOWED.includes(setting.key), true);
+  assert.deepEqual([setting.group, setting.default], ['Controllers', 10]);
+  assert.deepEqual(setting.control, { kind: 'number', min: 0, max: 30, step: 1, unit: '%' });
+  assert.equal(setting.visibleWhen({ controller: false }), false);
 });

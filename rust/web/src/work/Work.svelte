@@ -4,6 +4,8 @@
   import { linuxHost } from '../lib/platform';
   import { onDestroy, onMount, tick, untrack } from 'svelte';
   import Dialog from '../components/Dialog.svelte';
+  import FailureText from '../components/FailureText.svelte';
+  import { errorMessage } from '../lib/errors';
   import WorkAudiencePanel from './WorkAudiencePanel.svelte';
   import WorkAuthCard from './WorkAuthCard.svelte';
   import WorkButton from './WorkButton.svelte';
@@ -78,6 +80,7 @@
   let connectionState = $state('disconnected');
   let now = $state(Date.now());
   let notice = $state('');
+  let noticeDetail = $state('');
   /** It says that something failed or waits for an answer, so it does not leave by itself. */
   let noticeStays = $state(false);
   /** The panel that shows the same: opening it answers the notice. */
@@ -97,6 +100,8 @@
   let hasDedicatedAudioTrack = $state(false);
   let audioBlocked = $state(false);
   let controlReady = $state(false);
+  let controlFailure = $state<string | null>(null);
+  const controlLost = $derived(controlFailure !== null);
   let transportSuspended = $state(false);
 
   let muted = $state(false);
@@ -123,6 +128,9 @@
 
   // Files drawer state (cleared + Blob URLs revoked on disconnect/revocation/expiry).
   let sharedFolders = $state<WorkSharedFolder[]>([]);
+  let shareList = $state<'idle' | 'pending' | 'ready'>('idle');
+  let shareGeneration = 0;
+  let shareSelection = new AbortController();
   let activeShareId = $state<number | null>(null);
   let folderListing = $state.raw<WorkFolderListing | null>(null);
   let loadingFolder = $state(false);
@@ -132,6 +140,7 @@
   let folderRequestSeq = 0;
   let fileOffers = $state<WorkFileOffer[]>([]);
   let transfers = $state<WorkTransferRecord[]>([]);
+  let earlierFailures = $state(0);
   const uploadControllers = new Map<string, AbortController>();
   const requestedDownloadIds = new Set<string>();
   const objectUrls = new Set<string>();
@@ -160,7 +169,6 @@
   let audioEl = $state<HTMLAudioElement>();
   let surface = $state<HTMLDivElement>();
   let stage = $state<HTMLElement>();
-  let fileInput = $state<HTMLInputElement>();
 
   let stream: WorkStream | null = null;
   let connectController: AbortController | null = null;
@@ -179,7 +187,7 @@
   );
   // Linux app windows are view-only. A controller can still choose the private desktop.
   const appView = $derived(linuxHost && grant?.activePresentationId !== 'desktop');
-  const canControl = $derived(Boolean(effectiveCaps?.control) && !appView && !(linuxHost && switchingPresentation));
+  const canControl = $derived(Boolean(effectiveCaps?.control) && !controlLost && !appView && !(linuxHost && switchingPresentation));
   const remainingGrantSec = $derived(grant ? remainingGrantSeconds(grant, now) : 0);
   const approvalRemainingSec = $derived(grant ? remainingApprovalSeconds(grant, now) : null);
   const activeDisplay = $derived(
@@ -205,6 +213,8 @@
         item.state === 'verifying',
     ).length,
   );
+  // Every active transfer needs a row so it can still be cancelled.
+  const transfersFull = $derived(activeTransferCount >= MAX_TRANSFER_HISTORY);
   const inputCaptured = $derived(
     phase === 'streaming' &&
       !transportSuspended &&
@@ -246,19 +256,20 @@
     onEscape: () => releaseLocalInput(),
   });
 
-  function say(message: string, stays = false, drawer: WorkDrawer | null = null) {
+  function say(message: string, stays = false, drawer: WorkDrawer | null = null, detail = '') {
     notice = message;
+    noticeDetail = detail;
     noticeStays = stays;
     noticeDrawer = drawer;
   }
 
   /** Says what a panel's own action did: in the panel while it is open, as a notice otherwise. */
-  function tell(drawer: WorkDrawer, message: string, stays = false) {
+  function tell(drawer: WorkDrawer, message: string, stays = false, detail = '') {
     if (activeDrawer === drawer) {
-      notice = '';
+      say('');
       spoken = message;
     } else {
-      say(message, stays, drawer);
+      say(message, stays, drawer, detail);
     }
   }
 
@@ -266,11 +277,11 @@
   $effect(() => {
     if (!notice) return;
     if (noticeDrawer !== null && activeDrawer === noticeDrawer) {
-      notice = '';
+      say('');
       return;
     }
     if (noticeStays) return;
-    const timer = setTimeout(() => (notice = ''), NOTICE_MS);
+    const timer = setTimeout(() => say(''), NOTICE_MS);
     return () => clearTimeout(timer);
   });
 
@@ -558,6 +569,7 @@
     clipboardStatus = '';
     clipboardUnread = false;
     sharedFolders = [];
+    shareList = 'idle';
     activeShareId = null;
     folderListing = null;
     loadingFolder = false;
@@ -578,6 +590,7 @@
     }
     objectUrls.clear();
     transfers = [];
+    earlierFailures = 0;
   }
 
   function openConfirmDialog(kind: 'restart' | 'end' | 'share-desktop', presentationId: string | null = null) {
@@ -610,10 +623,11 @@
     displayError = '';
     switchingPresentation = false;
     controlReady = false;
+    controlFailure = null;
     transportSuspended = false;
     audioBlocked = false;
     if (options?.clearNotice !== false) {
-      notice = '';
+      say('');
       spoken = '';
     }
     cursor.reset();
@@ -642,24 +656,47 @@
     }
   }
 
+  // A share ID can survive a change of folder. Retire even the files still being
+  // read locally and any later files selected in the same drop.
+  function retireUploads() {
+    ++shareGeneration;
+    for (const controller of uploadControllers.values()) controller.abort('policy-changed');
+  }
+
+  function invalidateDestinations() {
+    retireUploads();
+    ++folderRequestSeq;
+    sharedFolders = [];
+    // Queued or still arriving requests will read the new policy. The transport
+    // rejects a pending request only when the host discarded its reply.
+    if (shareList !== 'pending') shareList = 'idle';
+    activePolicyRevision = undefined;
+    fileOffers = [];
+    folderListing = null;
+    loadingFolder = false;
+    loadingMoreFolder = false;
+  }
+
   async function loadSharesAndInitialListing(myId: number, mySignal: AbortSignal | null) {
     const activeStream = stream;
-    if (!activeStream || !isAttachmentCurrent(myId, mySignal)) return;
+    if (!activeStream || controlLost || shareList === 'pending' || !isAttachmentCurrent(myId, mySignal)) return;
     const canRead = Boolean(effectiveCaps?.filesRead);
     const canWrite = Boolean(effectiveCaps?.filesWrite);
     if (!canRead && !canWrite) return;
 
+    // The host can resolve the next start against a replacement folder as soon
+    // as it sees our list request, before we see its policy notification.
+    shareSelection.abort();
+    shareSelection = new AbortController();
+    ++folderRequestSeq;
+    shareList = 'pending';
+    folderListing = null;
     folderError = '';
     try {
-      const result = await activeStream.listSharedFolders({ signal: mySignal ?? undefined });
+      // onSharedFoldersUpdated installs the list and selects a valid ID before this resumes.
+      await activeStream.listSharedFolders({ signal: mySignal ?? undefined });
       if (!isAttachmentCurrent(myId, mySignal) || stream !== activeStream) return;
-      sharedFolders = result.folders;
-      if (result.policyRevision !== undefined) {
-        activePolicyRevision = result.policyRevision;
-      }
-      if (activeShareId === null || !result.folders.some((f) => f.id === activeShareId)) {
-        activeShareId = result.folders[0]?.id ?? null;
-      }
+      shareList = 'ready';
       if (canRead && activeShareId !== null) {
         await fetchFolderPage(myId, mySignal, activeShareId, '');
       } else {
@@ -668,7 +705,8 @@
         loadingMoreFolder = false;
       }
     } catch (error) {
-      if (!isAttachmentCurrent(myId, mySignal)) return;
+      if (!isAttachmentCurrent(myId, mySignal) || stream !== activeStream) return;
+      shareList = 'idle';
       loadingFolder = false;
       loadingMoreFolder = false;
       const msg = error instanceof Error ? error.message : String(error);
@@ -729,13 +767,7 @@
       }
     } catch (error) {
       if (!isAttachmentCurrent(myId, mySignal) || reqSeq !== folderRequestSeq) return;
-      const isPolicyChanged = error instanceof SignallingError && error.code === 'policy-changed';
-      const msg = error instanceof Error ? error.message : String(error);
-      folderError = neutral(msg);
-      if (isPolicyChanged) {
-        folderListing = null;
-        void loadSharesAndInitialListing(myId, mySignal);
-      }
+      folderError = neutral(errorMessage(error));
     } finally {
       if (isAttachmentCurrent(myId, mySignal) && reqSeq === folderRequestSeq) {
         loadingFolder = false;
@@ -803,7 +835,7 @@
     authError = '';
     authBusy = true;
     ending = null;
-    notice = '';
+    say('');
     let issued: WorkAuthGrant;
     try {
       if (linuxHost && request.requestedRole === 'controller' && !offerControl) {
@@ -850,13 +882,22 @@
       }
       transfers[index] = nextRecord;
     } else {
-      const combined = [record, ...transfers];
-      if (combined.length > MAX_TRANSFER_HISTORY) {
-        for (const evicted of combined.slice(MAX_TRANSFER_HISTORY)) {
-          revokeObjectUrl(evicted.downloadUrl);
-        }
+      transfers.unshift(record);
+    }
+    if (transfers.length <= MAX_TRANSFER_HISTORY) return;
+    // Keep active transfers cancellable. Reclaim successful rows before any failure.
+    let oldestFailure = -1;
+    for (let i = transfers.length - 1; i >= 0; --i) {
+      const state = transfers[i]!.state;
+      if (state === 'completed' || state === 'cancelled') {
+        revokeObjectUrl(transfers.splice(i, 1)[0]?.downloadUrl);
+        return;
       }
-      transfers = combined.slice(0, MAX_TRANSFER_HISTORY);
+      if (oldestFailure < 0 && (state === 'failed' || state === 'rejected')) oldestFailure = i;
+    }
+    if (oldestFailure >= 0) {
+      transfers.splice(oldestFailure, 1);
+      ++earlierFailures;
     }
   }
 
@@ -923,10 +964,10 @@
         tell('files', update.message || `Checking ${label}…`);
         break;
       case 'rejected':
-        tell('files', update.message || `The PC refused ${label}.`, true);
+        tell('files', `The PC refused ${label}.`, true, update.message);
         break;
       case 'failed':
-        tell('files', update.message || `${label} could not be moved.`, true);
+        tell('files', `${label} could not be moved.`, true, update.message);
         break;
       case 'cancelled':
         tell('files', update.message || `${label} was cancelled.`);
@@ -1017,9 +1058,13 @@
             if (!isAttachmentCurrent(myId, mySignal)) return;
             connectionState = state;
           },
-          onControlReady: (ready) => {
+          onControlReady: (ready, failure) => {
             if (!isAttachmentCurrent(myId, mySignal)) return;
             controlReady = ready;
+            if (failure) {
+              controlFailure = neutral(failure.message);
+              releaseLocalInput(true);
+            }
             if (ready && activeDrawer === 'files') {
               void loadSharesAndInitialListing(myId, mySignal);
             }
@@ -1033,7 +1078,7 @@
               surfaceInput.resetButtons();
               surfaceFocused = false;
               surface?.blur();
-              notice = '';
+              say('');
             } else {
               // H4: Reconcile DOM focus on transport recovery so indicator and forwarding always agree.
               surfaceFocused = Boolean(surface && document.activeElement === surface);
@@ -1069,6 +1114,7 @@
           onSharedFoldersUpdated: (folders, policyRevision) => {
             if (!isAttachmentCurrent(myId, mySignal)) return;
             const revChanged = policyRevision !== undefined && activePolicyRevision !== undefined && policyRevision !== activePolicyRevision;
+            if (revChanged) retireUploads();
             if (policyRevision !== undefined) activePolicyRevision = policyRevision;
             sharedFolders = folders;
             if (activeShareId === null || !folders.some((f) => f.id === activeShareId)) {
@@ -1081,19 +1127,26 @@
           onFileOffer: (offer) => handleHostFileOffer(myId, mySignal, offer),
           onFileTransferUpdate: (update) => handleFileTransferUpdate(myId, mySignal, update),
           onFileDownloaded: (file) => handleFileDownloaded(myId, mySignal, file),
-          onWorkError: ({ message, policyChanged }) => {
+          onWorkError: ({ message, policyChanged, request, transferId }) => {
             if (!isAttachmentCurrent(myId, mySignal)) return;
+            if (transferId && transfers.some(t => t.transferId === transferId && t.state === 'failed')) return;
             if (policyChanged) {
-              fileOffers = [];
-              folderListing = null;
-              loadingFolder = false;
-              loadingMoreFolder = false;
-              folderError = message;
+              // Only this callback refreshes a stale listing. Never retry a failed refresh in a loop.
+              invalidateDestinations();
+              folderError = request === 'files_list_shares' ? message : '';
+              if (controlLost) return;
               if (activeDrawer === 'files') {
-                void loadSharesAndInitialListing(myId, mySignal);
+                if (request !== 'files_list_shares') void loadSharesAndInitialListing(myId, mySignal);
+                return;
               }
             }
-            say(message, true);
+            // The requesting clipboard instance owns the reply even after its panel closes.
+            if (request?.startsWith('clipboard_')) return;
+            if (request || policyChanged) {
+              if (activeDrawer !== 'files') say('Could not load shared folders.', true, 'files', message);
+            } else {
+              say('Work couldn’t finish the request.', true, null, message);
+            }
           },
           onEnded: (why) => {
             if (myId !== activeAttachmentId) return;
@@ -1309,7 +1362,7 @@
       say(`Now showing ${label}.`);
     } catch (error) {
       if (!isAttachmentCurrent(myId, mySignal)) return;
-      say(error instanceof Error ? error.message : String(error), true);
+      say('Work couldn’t switch displays.', true, null, errorMessage(error));
     }
   }
 
@@ -1339,7 +1392,7 @@
       if (!isAttachmentCurrent(myId, mySignal)) return;
       displayError = error instanceof Error ? error.message : String(error);
       // The panel shows it; without the panel (Reset display) it is a notice.
-      tell('display', displayError, true);
+      tell('display', 'Work couldn’t change the display.', true, displayError);
     } finally {
       if (isAttachmentCurrent(myId, mySignal)) {
         applyingDisplay = false;
@@ -1390,7 +1443,7 @@
       say(`Now showing ${label}.`);
     } catch (error) {
       if (!isAttachmentCurrent(myId, mySignal)) return;
-      say(error instanceof Error ? error.message : String(error), true);
+      say('Work couldn’t change the view.', true, null, errorMessage(error));
     } finally {
       if (isAttachmentCurrent(myId, mySignal)) {
         switchingPresentation = false;
@@ -1459,7 +1512,11 @@
       throw new SignallingError('Clipboard reads are not available in this Work session.', 'clipboard-read-denied');
     }
     clipboardStatus = 'Asking for the text…';
-    await activeStream.requestClipboardText({ signal: mySignal ?? undefined });
+    try {
+      await activeStream.requestClipboardText({ signal: mySignal ?? undefined });
+    } finally {
+      if (isAttachmentCurrent(myId, mySignal)) clipboardStatus = '';
+    }
   }
 
   async function handleRequestClipboardImage(): Promise<void> {
@@ -1470,7 +1527,11 @@
       throw new SignallingError('Clipboard image reads are not available in this Work session.', 'clipboard-read-denied');
     }
     clipboardStatus = 'Asking for the picture…';
-    await activeStream.requestClipboardImage({ signal: mySignal ?? undefined });
+    try {
+      await activeStream.requestClipboardImage({ signal: mySignal ?? undefined });
+    } finally {
+      if (isAttachmentCurrent(myId, mySignal)) clipboardStatus = '';
+    }
   }
 
   function handleSelectShare(shareId: number) {
@@ -1502,7 +1563,7 @@
   function handleDownloadEntry(shareId: number, entry: WorkFolderEntry) {
     const myId = activeAttachmentId;
     const mySignal = activeAttachmentSignal;
-    if (!effectiveCaps?.filesRead || !stream || !isAttachmentCurrent(myId, mySignal)) return;
+    if (transfersFull || !effectiveCaps?.filesRead || !stream || !isAttachmentCurrent(myId, mySignal)) return;
     try {
       const transferId = stream.requestFileDownload(shareId, entry.path, entry.name);
       requestedDownloadIds.add(transferId);
@@ -1516,7 +1577,7 @@
       });
       tell('files', `Downloading "${entry.name}"…`);
     } catch (error) {
-      say(error instanceof Error ? error.message : String(error), true);
+      say('Work couldn’t download the file.', true, null, errorMessage(error));
     }
   }
 
@@ -1524,6 +1585,7 @@
     const myId = activeAttachmentId;
     const mySignal = activeAttachmentSignal;
     if (
+      transfersFull ||
       !effectiveCaps?.filesRead ||
       !effectiveCaps?.clipboardRead ||
       !stream ||
@@ -1537,7 +1599,7 @@
       stream.acceptFileOffer(offer.transferId);
     } catch (error) {
       requestedDownloadIds.delete(offer.transferId);
-      say(error instanceof Error ? error.message : String(error), true);
+      say('Work couldn’t download the file.', true, null, errorMessage(error));
       return;
     }
     fileOffers = fileOffers.filter((item) => item.transferId !== offer.transferId);
@@ -1575,6 +1637,7 @@
     shareId: number | null,
     path: string,
     batch: string,
+    startSignal: AbortSignal | undefined,
   ): Promise<boolean> {
     if (!isAttachmentCurrent(myId, mySignal) || stream !== activeStream || !effectiveCaps?.filesWrite || !grant) {
       return false;
@@ -1619,7 +1682,7 @@
         {
           transferId,
           signal: controller.signal,
-          ...(shareId !== null ? { shareId, path } : { batch }),
+          ...(shareId !== null ? { shareId, path, startSignal } : { batch }),
         },
       );
       if (!isAttachmentCurrent(myId, mySignal) || stream !== activeStream) return false;
@@ -1655,7 +1718,8 @@
         totalBytes: file.size,
         message: neutral(msg),
       });
-      tell('files', cancelled ? `"${displayName}" was cancelled.` : `Could not upload "${displayName}": ${neutral(msg)}`, !cancelled);
+      if (cancelled) tell('files', `"${displayName}" was cancelled.`);
+      else tell('files', `Could not upload "${displayName}".`, true, neutral(msg));
       return true;
     } finally {
       mySignal?.removeEventListener('abort', onAttachmentAbort);
@@ -1668,6 +1732,8 @@
     const mySignal = activeAttachmentSignal;
     const activeStream = stream;
     const targetShare = shareId !== null ? (sharedFolders.find((f) => f.id === shareId) ?? null) : null;
+    if (shareList !== 'ready' || controlLost || (shareId !== null && !targetShare)) return;
+    const generation = shareGeneration;
     const destination = resolveWorkUploadDestination({
       filesWrite: Boolean(effectiveCaps?.filesWrite),
       clipboardWrite: Boolean(effectiveCaps?.clipboardWrite && grant?.permissions.clipboardWrite),
@@ -1680,8 +1746,10 @@
       return;
     }
     const batch = `drop-${localTransferSeq + 1}`;
+    const startSignal = destination.shareId === null ? undefined : shareSelection.signal;
     for (const file of files) {
-      if (!isAttachmentCurrent(myId, mySignal) || stream !== activeStream || phase !== 'streaming') {
+      if (startSignal?.aborted || generation !== shareGeneration || controlLost || transfersFull ||
+          !isAttachmentCurrent(myId, mySignal) || stream !== activeStream || phase !== 'streaming') {
         break;
       }
       const keepGoing = await uploadSingleFile(
@@ -1692,17 +1760,10 @@
         destination.shareId,
         destination.path,
         batch,
+        startSignal,
       );
       if (!keepGoing) break;
     }
-  }
-
-  async function handleFileSelected(event: Event & { currentTarget: HTMLInputElement }) {
-    const input = event.currentTarget;
-    const files = input.files ? Array.from(input.files) : [];
-    input.value = '';
-    if (!files.length) return;
-    await handleUploadFiles(files, activeShareId, folderListing?.path ?? '');
   }
 
   async function handleHandoff() {
@@ -1742,9 +1803,9 @@
     if (result.confirmed) {
       say('You’re in control.');
     } else if (result.rejected) {
-      say(result.message || 'The PC refused to give you control.', true);
+      say('The PC refused to give you control.', true, null, result.message);
     } else {
-      say('Asked for control. The PC has not answered yet.', true);
+      say('The private desktop did not answer the request in time.', true);
     }
   }
 
@@ -1758,7 +1819,7 @@
   }
 
   function onGlobalKeyDown(event: KeyboardEvent) {
-    if (phase !== 'streaming') return;
+    if (phase !== 'streaming' || controlLost) return;
     if (isInputReleaseShortcut(event)) {
       event.preventDefault();
       event.stopPropagation();
@@ -1767,6 +1828,7 @@
   }
 
   function onSurfaceKey(event: KeyboardEvent, down: boolean) {
+    if (controlLost) return;
     if (down && isInputReleaseShortcut(event)) {
       event.preventDefault();
       releaseLocalInput();
@@ -2029,16 +2091,25 @@
 
       {#if !barVisible && !barPinned}
         <button type="button" class="handle" aria-label="Show controls" onclick={wakeToolbar}><span aria-hidden="true"></span></button>
-      {:else if appView && effectiveCaps.control && grant.presentations.some((p) => p.id === 'desktop')}
+      {:else if !controlLost && appView && effectiveCaps.control && grant.presentations.some((p) => p.id === 'desktop')}
         <p class="escape-hint">Choose Desktop to use the keyboard and mouse.</p>
       {:else if inputCaptured}
         <p class="escape-hint">{INPUT_RELEASE_SHORTCUT_LABEL} gives the keyboard back to this page</p>
       {/if}
 
-      {#if notice}
+      {#if notice && !controlLost}
         <div class="live-notice" role={noticeStays ? 'alert' : 'status'}>
-          <span>{notice}</span>
-          <WorkButton variant="ghost" icon="x" label="Dismiss" onclick={() => (notice = '')} />
+          {#if noticeDetail}
+            <FailureText title={notice} detail={noticeDetail} />
+          {:else}
+            <span>{notice}</span>
+          {/if}
+          <WorkButton variant="ghost" icon="x" label="Dismiss" onclick={() => say('')} />
+        </div>
+      {:else if controlLost && !activeDrawer}
+        <div class="live-notice" role="status">
+          <span>Work lost the control connection. Leave and enter a new code to reconnect.</span>
+          <WorkButton onclick={handleDisconnect}>Leave</WorkButton>
         </div>
       {/if}
       <div class="visually-hidden" role="status">{spoken}</div>
@@ -2123,6 +2194,7 @@
               display={activeDisplay}
               applying={applyingDisplay}
               errorMessage={displayError}
+              ondismiss={() => (displayError = '')}
               onapply={handleConfigureDisplay}
               onclose={() => {
                 displayError = '';
@@ -2138,10 +2210,12 @@
               receivedText={receivedClipboardText}
               receivedImage={receivedClipboardImage}
               statusMessage={clipboardStatus}
+              {controlFailure}
               onsendtext={handleSendClipboardText}
               onsendimage={handleSendClipboardImage}
               onrequesttext={handleRequestClipboardText}
               onrequestimage={handleRequestClipboardImage}
+              onlatefailure={(title, detail) => say(title, true, null, detail)}
               onclose={() => (activeDrawer = null)}
             />
           {:else if activeDrawer === 'files' && (effectiveCaps.filesRead || effectiveCaps.filesWrite)}
@@ -2152,9 +2226,14 @@
               listing={folderListing}
               {loadingFolder}
               loadingMore={loadingMoreFolder}
-              {folderError}
+              folderError={controlFailure ?? folderError}
+              reconnect={controlLost}
+              sharesReady={shareList === 'ready'}
+              {earlierFailures}
+              ondismissearlier={() => (earlierFailures = 0)}
               offers={fileOffers}
               {transfers}
+              {transfersFull}
               onselectshare={handleSelectShare}
               onbrowse={handleBrowseFolder}
               onloadmore={handleLoadMoreFolder}
@@ -2164,6 +2243,7 @@
               ondeclineoffer={handleDeclineOffer}
               onuploadfiles={(files, shareId, path) => void handleUploadFiles(files, shareId, path)}
               oncanceltransfer={handleCancelTransfer}
+              ondismissfailure={id => (transfers = transfers.filter(t => t.transferId !== id))}
               onclose={() => (activeDrawer = null)}
             />
           {:else if activeDrawer === 'audience'}
@@ -2190,15 +2270,6 @@
         </div>
       {/if}
 
-      <input
-        bind:this={fileInput}
-        class="visually-hidden"
-        type="file"
-        multiple
-        tabindex="-1"
-        aria-label="Files to upload"
-        onchange={handleFileSelected}
-      />
     </section>
   {/if}
 </main>

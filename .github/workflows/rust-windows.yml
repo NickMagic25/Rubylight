@@ -30,6 +30,10 @@ on:
         description: Only rewrite the published release's text from rust/RELEASE_NOTES.md on main; no build
         type: boolean
         default: false
+env:
+  # Ordinary builds exercise SDKs off. Both host package jobs override this for every ref.
+  RUBYLIGHT_NETWORK_SDKS: '0'
+
 concurrency:
   # A release run is never cancelled by a later push to main.
   group: butterpollo-rust-${{ github.ref }}-${{ inputs.publish && 'publish' || inputs.notes && 'notes' || github.event_name == 'schedule' && 'weekly' || 'ci' }}
@@ -554,6 +558,7 @@ jobs:
       contents: read
     env:
       RUBYLIGHT_CARGO_JOBS: 4
+      RUBYLIGHT_NETWORK_SDKS: '1'
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
@@ -573,11 +578,24 @@ jobs:
         with: &linux-codecs
           path: ${{ runner.temp }}/package-cache/codecs
           key: linux-codecs-${{ hashFiles('rust/tools/build_codecs_linux.sh', 'client/protocol/desktop-media/ffmpeg-deps-linux.sh') }}
+      - name: Install Go for the private network SDKs
+        uses: actions/setup-go@44694675825211faa026b3c33043df3e48a5fa00 # v6.0.0
+        with:
+          go-version: '1.27.5'
+          cache: false
+      - name: Check native network SDK tools
+        if: env.RUBYLIGHT_NETWORK_SDKS == '1'
+        run: |
+          gcc --version
+          g++ --version
+          cmake --version
       - name: Build the packages
         env:
           RUBYLIGHT_TARGET_POOL: ${{ runner.temp }}/pool
           RUBYLIGHT_PACKAGE_CACHE: ${{ runner.temp }}/package-cache
         run: packaging/linux/package.sh "$PWD/dist"
+      - name: Check both network providers in every Linux package
+        run: packaging/linux/check-networks.sh dist
       - name: Install, start and remove them on clean systems
         run: |
           check() {
@@ -585,7 +603,7 @@ jobs:
               docker pull -q "$1" && break
               sleep 20
             done
-            docker run --rm -v "$PWD:/check:ro" "$1" bash /check/packaging/linux/check-package.sh /check/dist > "$2.log" 2>&1
+            docker run --rm -e RUBYLIGHT_NETWORK_SDKS -v "$PWD:/check:ro" "$1" bash /check/packaging/linux/check-package.sh /check/dist > "$2.log" 2>&1
           }
           images=(ubuntu:24.04 debian:13 fedora:latest opensuse/tumbleweed:latest archlinux:latest)
           jobs=()
@@ -595,6 +613,10 @@ jobs:
             if wait "${jobs[i]}"; then tail -n 1 "$i.log"; else failed=1; echo "::error::${images[i]}"; tail -n 60 "$i.log"; fi
           done
           exit $failed
+      - name: Collect matching SDK sources for Windows and Linux hosts
+        run: |
+          python3 client/protocol/traverse/network_sources.py dist/rubylight-network-sdk-sources.tar.gz
+          python3 client/protocol/traverse/test_network_sources.py dist/rubylight-network-sdk-sources.tar.gz
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
           name: rubylight-linux-x86_64
@@ -619,6 +641,7 @@ jobs:
       contents: read
       actions: read
     env:
+      RUBYLIGHT_NETWORK_SDKS: '1'
       # Only release runs sign, and only once SignPath is configured: the
       # SignPath Foundation's release policy needs a manual approval for every
       # signing request, so main's pushes and pull requests stay unsigned.
@@ -703,6 +726,18 @@ jobs:
           $raw | python -c "import json, sys; pages = json.load(sys.stdin.buffer); json.dump([r for p in pages for r in p if not r.get('prerelease') or any(a.get('name', '').endswith('-windows-x64.zip') for a in r.get('assets', []))], open(sys.argv[1], 'w', encoding='utf-8'))" "$env:RUNNER_TEMP\releases.json"
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           "BUTTERPOLLO_RELEASES_JSON=$env:RUNNER_TEMP\releases.json" >> $env:GITHUB_ENV
+      - name: Install Go for the private network SDKs
+        uses: actions/setup-go@44694675825211faa026b3c33043df3e48a5fa00 # v6.0.0
+        with:
+          go-version: '1.27.5'
+          cache: false
+      - name: Select MinGW for cgo and native Visual Studio CMake for libzt
+        if: env.RUBYLIGHT_NETWORK_SDKS == '1'
+        shell: pwsh
+        env:
+          MSYS_ROOT: ${{ steps.msys.outputs.msys2-location }}
+          NETWORK_CC: ucrt64\bin\gcc.exe
+        run: python client/scripts/windows_network_tools.py
       - name: Build and package Rust
         # Any build of main, by a push or by hand, can be signed and promoted by tag. Only disposable
         # packages can use parallel codegen. Set it after restoring main's dependency cache.
@@ -718,6 +753,16 @@ jobs:
         with:
           path: *iddcx-path
           key: ${{ steps.iddcx-cache.outputs.cache-primary-key }}
+      - name: Verify the private network libraries and notices in the host zip
+        if: env.RUBYLIGHT_NETWORK_SDKS == '1'
+        run: python client/protocol/traverse/verify_networks.py host "$env:RUNNER_TEMP\butterpollo-rust-target\butterpollo-rust-release.zip"
+      - name: Load both private network libraries from the Windows host distribution
+        if: env.RUBYLIGHT_NETWORK_SDKS == '1'
+        run: |
+          $dist = Join-Path $env:RUNNER_TEMP 'butterpollo-rust-target\butterpollo-rust-release'
+          $env:PATH = "$env:WINDIR\System32;$env:WINDIR"
+          $probe = Start-Process (Join-Path $dist 'butterpollo.exe') -ArgumentList '--check-private-networks' -WorkingDirectory $dist -Wait -PassThru
+          if ($probe.ExitCode -ne 0) { throw "Windows host failed to load both private network libraries (exit $($probe.ExitCode))" }
       # SignPath signs a file only when its version information names
       # Rubylight and the release; every build checks that it would.
       - name: Check release binary metadata
@@ -831,6 +876,9 @@ jobs:
         run: |
           $target = "$env:RUNNER_TEMP\butterpollo-rust-target"
           .\rust\release\package.ps1 -Distribution "$target\butterpollo-rust-release" -TargetDirectory $target -Stub "$target\release\butterpollo-setup.exe" -Version $env:RELEASE_VERSION
+      - name: Verify the repackaged SDK payload
+        if: env.SIGNPATH_ENABLED == 'true'
+        run: python client/protocol/traverse/verify_networks.py host "$env:RUNNER_TEMP\butterpollo-rust-target\butterpollo-rust-release.zip"
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         if: env.SIGNPATH_ENABLED == 'true'
         id: unsigned-installer
@@ -1053,6 +1101,15 @@ jobs:
           mv build/butterpollo-setup-*.exe "out/rubylight-rc-setup-$VERSION.exe"
           mv build/butterpollo-rust-release.zip "out/rubylight-rc-$VERSION-x64.zip"
           gh run download "$GITHUB_RUN_ID" -n rubylight-linux-x86_64 -D linux
+          if ! command -v bsdtar >/dev/null; then
+            apt="-o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o DPkg::Lock::Timeout=300"
+            sudo apt-get $apt update -q
+            sudo apt-get $apt -y --no-install-recommends install libarchive-tools
+          fi
+          packaging/linux/check-networks.sh linux
+          mv linux/rubylight-network-sdk-sources.tar.gz out/
+          python3 client/protocol/traverse/test_network_sources.py out/rubylight-network-sdk-sources.tar.gz
+          python3 client/protocol/traverse/verify_networks.py host "out/rubylight-rc-$VERSION-x64.zip"
           for file in linux/*; do mv "$file" "out/rubylight-rc-$VERSION-linux-x86_64.${file#*-linux-x86_64.}"; done
           (cd out && sha256sum * > SHA256SUMS)
           gh release create "$TAG" --target "$GITHUB_SHA" --title "Rubylight $VERSION" --notes-file body.md \
@@ -1091,6 +1148,8 @@ jobs:
         run: python rust/release/signed_files.py take --build $env:BUILD --commit $env:GITHUB_SHA --version $env:VERSION --out signed
       - name: Check the signatures
         run: |
+          python client/protocol/traverse/verify_networks.py host "signed\rubylight-$env:VERSION-windows-x64.zip"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           Expand-Archive "signed\rubylight-$env:VERSION-windows-x64.zip" -DestinationPath target
           Copy-Item "signed\rubylight-setup-$env:VERSION.exe" "target\butterpollo-setup-$env:VERSION.exe"
           .\rust\release\sign-artifacts.ps1 -Phase CheckSigned -TargetDirectory target -Version $env:VERSION
@@ -1100,6 +1159,14 @@ jobs:
           path: signed/
           if-no-files-found: error
           retention-days: 7
+  # The optional Linux Gamescope packages are built with the release and attached
+  # afterwards, so a failed build never delays the release itself.
+  gamescope:
+    needs: [tag]
+    if: ${{ !cancelled() && !inputs.notes && needs.tag.result == 'success' && !contains(needs.tag.outputs.version, '-') && (startsWith(github.ref, 'refs/tags/') || (inputs.publish && github.ref == 'refs/heads/main')) }}
+    permissions:
+      contents: read
+    uses: ./.github/workflows/linux-gamescope.yml
   publish:
     needs: [tag, checks, windows, linux-package, installed, certum]
     # With CERTUM_SIGNING nothing is published but the signed files certum took.
@@ -1143,6 +1210,14 @@ jobs:
           # The Linux packages with a list of their own: SHA256SUMS is what the signed Windows files were tested with.
           gh run download "$BUILD" -n rubylight-linux-x86_64 -D linux
           for format in deb rpm pkg.tar.zst; do test -f "linux/rubylight-$VERSION-linux-x86_64.$format"; done
+          if ! command -v bsdtar >/dev/null; then
+            apt="-o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o DPkg::Lock::Timeout=300"
+            sudo apt-get $apt update -q
+            sudo apt-get $apt -y --no-install-recommends install libarchive-tools
+          fi
+          packaging/linux/check-networks.sh linux
+          python3 client/protocol/traverse/test_network_sources.py linux/rubylight-network-sdk-sources.tar.gz
+          python3 client/protocol/traverse/verify_networks.py host "out/rubylight-$VERSION-windows-x64.zip"
           (cd linux && sha256sum * > SHA256SUMS-linux)
           mv linux/* out/
           flags=()
@@ -1211,6 +1286,74 @@ jobs:
           (cd out && sha256sum * > SHA256SUMS-nvidia)
           gh release upload "$RELEASE" -R "$GITHUB_REPOSITORY" --clobber out/*
           echo "::notice::attached the NVIDIA component to $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/tag/$RELEASE"
+  # Attaches the optional Linux Gamescope packages to the release publish made.
+  # The release never waits for them: a failed or missing package leaves this
+  # job red, and re-running failed jobs builds and attaches only what is missing.
+  gamescope-assets:
+    needs: [tag, gamescope, publish]
+    if: ${{ !cancelled() && needs.publish.result == 'success' && !contains(needs.tag.outputs.version, '-') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      actions: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      VERSION: ${{ needs.tag.outputs.version }}
+      TAG: ${{ needs.tag.outputs.tag }}
+    steps:
+      - name: Find the release
+        id: release
+        run: |
+          # The release publish made may take a moment to show; an older one
+          # published under the bare version is found the same way.
+          for attempt in 1 2 3 4 5 6 7 8 9 10; do
+            for name in "$TAG" "$VERSION"; do
+              if gh release view "$name" -R "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+                echo "name=$name" >> "$GITHUB_OUTPUT"
+                exit 0
+              fi
+            done
+            sleep 30
+          done
+          echo "::error::no release $TAG to attach the Gamescope packages to"
+          exit 1
+      - name: Attach the Gamescope packages
+        env:
+          RELEASE: ${{ steps.release.outputs.name }}
+        run: |
+          mkdir -p out
+          missing=()
+          for distro in ubuntu debian fedora opensuse arch; do
+            dir="gamescope/$distro"
+            mkdir -p "$dir"
+            if ! gh run download "$GITHUB_RUN_ID" -R "$GITHUB_REPOSITORY" -n "rubylight-gamescope-$distro-x86_64" -D "$dir"; then
+              missing+=("$distro")
+              continue
+            fi
+            mapfile -t packages < <(find "$dir" -maxdepth 1 -type f -name 'rubylight-gamescope-*-x86_64.*' ! -name '*.sha256' -print)
+            if [[ ${#packages[@]} -ne 1 ]]; then
+              echo "::error::Optional Linux Gamescope package for $distro is missing or has unexpected files"
+              find "$dir" -maxdepth 1 -type f -print >&2
+              missing+=("$distro")
+              continue
+            fi
+            if ! (cd "$dir" && sha256sum --strict --quiet -c ./*.sha256); then
+              echo "::error::Optional Linux Gamescope package checksum failed for $distro"
+              missing+=("$distro")
+              continue
+            fi
+            cp "${packages[0]}" out/
+          done
+          if compgen -G "out/rubylight-gamescope-*-x86_64.*" > /dev/null; then
+            (cd out && sha256sum rubylight-gamescope-*-x86_64.* > SHA256SUMS-gamescope)
+            gh release upload "$RELEASE" -R "$GITHUB_REPOSITORY" --clobber out/*
+            echo "::notice::attached the available Gamescope packages to $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/tag/$RELEASE"
+          fi
+          if [[ ${#missing[@]} -ne 0 ]]; then
+            echo "::error::Optional Linux Gamescope packages missing or damaged: ${missing[*]}"
+            exit 1
+          fi
   # Corrects a published release's text after the fact, keeping its assets
   # and its link to the run that built it.
   notes:

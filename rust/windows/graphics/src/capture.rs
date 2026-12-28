@@ -60,8 +60,8 @@ pub use adapters::{
 };
 pub(crate) use adapters::{adapter_pnp_id, display_rect, window_client, window_cursor};
 use adapters::{
-    hardware_adapter, headless_candidate, preference_orders, require_encoding_duplication,
-    select_display,
+    check_owned_window, hardware_adapter, headless_candidate, preference_orders,
+    require_encoding_duplication, select_display,
 };
 #[cfg(test)]
 use adapters::{headless_gpu, next_switch, orders_by_luid, pinned_choice};
@@ -89,6 +89,7 @@ pub use pool::{DxgiPixel, GpuImage, Image, Pixel, PointerShape, read_texture};
 use pool::{GPU_SNAPSHOT_CAPACITY, snapshot_capacity};
 use pool::{acquire_snapshot_frame, snapshot_publication_deadline};
 pub use rows::Rows;
+pub use rubylight_vdisplay_proto::control::DirectRgb;
 pub use ten_bit::{TEN_BIT_WARNING, TenBitCheck};
 pub use wgc::*;
 pub use window::WindowTarget;
@@ -247,6 +248,26 @@ impl Capture {
             session.set_hardware_cursor(enabled);
         }
     }
+    /// What became of direct conversion in this capture.
+    pub fn conversion(&self) -> butterpollo_media_policy::display_conversion::State {
+        match self {
+            Self::IddPush(session) => session.conversion(),
+            _ => Default::default(),
+        }
+    }
+    /// Whether this capture can act on a direct conversion request or withdrawal.
+    pub fn direct_rgb_available(&self) -> bool {
+        matches!(self, Self::IddPush(session) if session.direct_rgb_available())
+    }
+
+    /// Ask an eligible display driver to convert future pictures. A request can be
+    /// declined. Each returned image identifies its own conversion, if any.
+    pub fn set_direct_rgb(&mut self, requested: Option<DirectRgb>) -> Result<()> {
+        if let Self::IddPush(session) = self {
+            session.set_direct_rgb(requested)?;
+        }
+        Ok(())
+    }
     pub fn backend(&self) -> &'static str {
         match self {
             Self::Wgc(_) | Self::WgcWorker(_) => "wgc",
@@ -373,7 +394,7 @@ impl Capture {
             window::refuse_backend(kind)?;
             window::require_capture(crate::process_info::windows_build())?;
             // Refused before a helper starts; the capture checks again.
-            window::check(target.handle())?;
+            check_owned_window(target)?;
         }
         let window = target.as_ref().map(WindowTarget::handle);
         let client = target.as_ref().is_some_and(|target| target.client);

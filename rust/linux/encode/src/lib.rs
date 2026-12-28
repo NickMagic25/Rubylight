@@ -85,12 +85,15 @@ pub struct Nvenc {
     /// 0: the driver decides, 1: split over the GPU's encoders, 2 to 4: into so many strips,
     /// 15: never.
     pub split: u32,
+    /// Spatial adaptive quantization; enabled in balanced/reference and off in lowest latency.
+    pub spatial_aq: bool,
 }
 impl Default for Nvenc {
     fn default() -> Self {
         Self {
             multipass: 1,
             split: 0,
+            spatial_aq: true,
         }
     }
 }
@@ -438,6 +441,7 @@ impl Encoder {
             whole_frames: s.whole_frames.into(),
             multipass: int(s.nvenc.multipass),
             split: int(s.nvenc.split),
+            spatial_aq: s.nvenc.spatial_aq.into(),
             primaries: s.colour.primaries.into(),
             transfer: s.colour.transfer.into(),
             matrix: s.colour.matrix.into(),
@@ -755,4 +759,14 @@ impl Drop for Encoder {
             }
         }
     }
+}
+
+/// Entry point for the packaged Linux worker, which owns its Vulkan device.
+#[doc(hidden)]
+pub fn run_worker() -> ! {
+    unsafe extern "C" {
+        fn rl_worker_main() -> i32;
+    }
+    // SAFETY: the C entry point validates the inherited socket and its peer.
+    std::process::exit(unsafe { rl_worker_main() })
 }

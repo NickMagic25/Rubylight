@@ -99,6 +99,7 @@ pub struct Gamepads {
     profiles: BTreeMap<u16, u16>,
     arrivals: BTreeMap<u16, (u8, u16)>,
     states: BTreeMap<u16, (Event, butterpollo_input_policy::input_policy::BackButton)>,
+    stick_touch: BTreeMap<u16, steam_pad::StickTouch>,
     /// Last controller state successfully submitted to the VHF backend per slot,
     /// used to suppress identical repeats on `VHF_STEAM_CONTROLLER` (nightjar#395).
     last_submitted_state: BTreeMap<u16, steam_pad::ControllerState>,
@@ -326,6 +327,8 @@ impl Gamepads {
         policy: butterpollo_input_policy::input_policy::Policy,
     ) -> Result<()> {
         self.reconciled = None;
+        let touch_changed =
+            self.policy.steam_stick_touch_threshold != policy.steam_stick_touch_threshold;
         let was_steam = self.policy.steam_app;
         self.policy = super::mouse_removal::for_this_pc(policy);
         if !was_steam && self.policy.steam_app {
@@ -340,6 +343,13 @@ impl Gamepads {
             if let Err(error) = self.ensure_and_seed(id) {
                 failure.get_or_insert(error);
                 continue;
+            }
+            if touch_changed
+                && self.profiles.get(&id) == Some(&VHF_STEAM_CONTROLLER)
+                && self.states.contains_key(&id)
+                && let Err(error) = self.submit_guide_target(id)
+            {
+                failure.get_or_insert(error);
             }
             if let Some(&(kind, capabilities)) = self.arrivals.get(&id) {
                 let pad = if self.dualsenses.contains_key(&id) {
@@ -378,6 +388,7 @@ impl Gamepads {
             profiles: BTreeMap::new(),
             arrivals: BTreeMap::new(),
             states: BTreeMap::new(),
+            stick_touch: BTreeMap::new(),
             last_submitted_state: BTreeMap::new(),
             policy,
             started: std::time::Instant::now(),
@@ -857,7 +868,15 @@ impl Gamepads {
                 // chooses its pad again.
                 let prev = self.identities.insert(id, new);
                 let changed = prev != Some(new);
-                if prev.is_some_and(|old| old != new) {
+                if (self.switch2s.contains_key(&id)
+                    || self
+                        .attaching
+                        .contains_key(&(attach::AttachKind::Switch2, id)))
+                    && !butterpollo_input_policy::input_policy::wants_switch2(
+                        self.profile,
+                        Some(new),
+                    )
+                {
                     if let Some(pad) = self.switch2s.remove(&id) {
                         self.detach_usb_pad(id, pad);
                     }
@@ -906,9 +925,12 @@ impl Gamepads {
                     && !self.switch2s.contains_key(&id)
                     && !self.dualsenses.contains_key(&id)
                 {
-                    // Reconcile an already-plugged VHF pad if ControllerIdentity arrived late or
+                    // Reconcile an already-plugged pad if ControllerIdentity arrived late or
                     // changed (e.g. Joy-Con combining/uncombining), seeding held inputs onto it.
-                    self.ensure_and_seed(id)?;
+                    // A new Switch 2 identity starts its USB/IP attach first, as Arrival does.
+                    if !self.ensure_switch2(id)? {
+                        self.ensure_and_seed(id)?;
+                    }
                 }
             }
             _ => {}

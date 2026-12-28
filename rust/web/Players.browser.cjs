@@ -22,7 +22,7 @@ before(async () => {
 after(async () => { await browser?.close(); await server?.close(); });
 
 /** A page on `path` whose host is in `state` (see scripts/fake-stream.cjs). */
-async function open(t, path, state, { viewport = DESKTOP, stress = '', ...options } = {}) {
+async function open(t, path, state, { viewport = DESKTOP, stress = '', pad = '', platform, ...options } = {}) {
   const page = await browser.newPage({ viewport, ...options });
   page.setDefaultTimeout(10000);
   const errors = [];
@@ -32,7 +32,8 @@ async function open(t, path, state, { viewport = DESKTOP, stress = '', ...option
     assert.deepEqual(errors, []);
   });
   await page.route('**/*', route => new URL(route.request().url()).origin === base ? route.continue() : route.abort());
-  await page.addInitScript(install, { state, pad: '', stress });
+  await page.addInitScript(install, { state, pad, stress });
+  if (platform) await page.addInitScript(value => Object.defineProperty(navigator, 'platform', { value }), platform);
   await page.goto(base + path);
   return page;
 }
@@ -88,14 +89,87 @@ test('The games of a paired browser fit every window and open with the keyboard'
   await page.getByRole('button', { name: 'Stream menu' }).waitFor();
 });
 
+/** Record exactly which keys reach the fake host when focus moves between the menu and game. */
+async function recordGameKeys(page) {
+  await page.evaluate(() => {
+    const create = RTCPeerConnection.prototype.createDataChannel;
+    window.gameKeys = [];
+    RTCPeerConnection.prototype.createDataChannel = function (...args) {
+      const channel = create.apply(this, args);
+      if (channel.label === 'input') channel.send = data => {
+        const message = JSON.parse(data);
+        if (message.type === 'key') window.gameKeys.push([message.code, message.down]);
+      };
+      return channel;
+    };
+  });
+}
+
 test('Holding Escape opens the stream menu on "Back to game", and OK goes back', async t => {
   const page = await open(t, '/play/', 'stream');
+  await recordGameKeys(page);
   const menu = await openMenu(page);
   await menu.getByRole('heading', { name: 'Skybound' }).waitFor();
   assert.equal(await page.evaluate(() => document.activeElement.textContent.trim()), 'Back to game');
-  await page.keyboard.press('Enter');
+  await page.evaluate(() => { window.gameKeys.length = 0; });
+  await page.keyboard.down('Enter');
   await menu.waitFor({ state: 'hidden' });
   assert.equal(await page.evaluate(() => document.activeElement.getAttribute('role')), 'application', 'the keyboard is the game’s again');
+  await page.keyboard.down('Enter'); // repeat while still held
+  await page.keyboard.press('a');
+  await page.keyboard.up('Enter');
+  await page.keyboard.press('Enter');
+  assert.deepEqual(await page.evaluate(() => window.gameKeys), [['KeyA', true], ['KeyA', false], ['Enter', true], ['Enter', false]]);
+
+  // Escape in the text field closes its own panel before the page handles the key.
+  await page.getByRole('button', { name: 'Stream menu' }).click();
+  await menu.getByRole('button', { name: 'Type text' }).click();
+  const field = page.getByRole('textbox', { name: 'Text for the PC' });
+  await field.press('Escape');
+  await field.waitFor({ state: 'detached' });
+  assert.equal(await page.evaluate(() => document.activeElement.getAttribute('role')), 'application');
+  assert.equal(await page.evaluate(() => window.gameKeys.length), 4, 'closing the panel sends no Escape to the game');
+});
+
+for (const [platform, held, gameKey] of [['Win32', 'ShiftRight', 'ShiftLeft'], ['MacIntel', 'MetaLeft', 'KeyC']]) {
+  test(`Releasing ${held} from the menu releases the game's ${gameKey} on ${platform}`, async t => {
+    const page = await open(t, '/play/', 'stream', { platform });
+    await recordGameKeys(page);
+    await page.getByRole('button', { name: /, running$/ }).click();
+    const game = page.locator('[role="application"]:focus');
+    await game.waitFor();
+    await page.getByRole('button', { name: 'Stream menu' }).click();
+    const back = page.getByRole('button', { name: 'Back to game', exact: true });
+    const modifier = { shiftKey: held === 'ShiftRight', metaKey: held === 'MetaLeft' };
+    await back.dispatchEvent('keydown', { code: held, ...modifier });
+    await back.click();
+    await game.dispatchEvent('keydown', { code: gameKey, ...modifier });
+    // Both platforms can omit the game's keyup and report only the menu modifier's release.
+    await game.dispatchEvent('keyup', { code: held });
+    assert.deepEqual(await page.evaluate(() => window.gameKeys), [[gameKey, true], [gameKey, false]]);
+  });
+}
+
+test('A controller can open the stream menu and resume on Back to game', async t => {
+  const page = await open(t, '/play/', 'stream', { pad: 'xbox' });
+  await page.getByRole('button', { name: /, running$/ }).click();
+  await page.getByRole('button', { name: 'Stream menu' }).waitFor();
+  const menu = page.getByRole('dialog', { name: 'Stream menu' });
+  // Change the pad on distinct input frames. The menu ignores buttons held when it opens.
+  const button = (index, pressed) => page.evaluate(([index, pressed]) => new Promise(resolve => {
+    requestAnimationFrame(() => {
+      Object.assign(navigator.getGamepads()[0].buttons[index], { pressed, value: Number(pressed) });
+      resolve();
+    });
+  }), [index, pressed]);
+  await button(8, true); // hold Select
+  await menu.waitFor();
+  await button(8, false);
+  assert.equal(await page.evaluate(() => document.activeElement.textContent.trim()), 'Back to game');
+  await button(0, true); // A
+  await menu.waitFor({ state: 'hidden' });
+  assert.equal(await page.evaluate(() => document.activeElement.getAttribute('role')), 'application');
+  await button(0, false);
 });
 
 test('The stream menu’s switches and choices say what is on', async t => {

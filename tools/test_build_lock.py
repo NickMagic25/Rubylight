@@ -310,6 +310,10 @@ class Lanes(unittest.TestCase):
         self.assertEqual(build_lock.cargo_jobs(self.root, cpus=4, active=1), 4)
         self.assertEqual(build_lock.nextest_threads(16), 14)
         self.assertEqual(build_lock.nextest_threads(4), 4)
+        self.assertEqual(build_lock.nextest_threads(16, active=2), 7)
+        self.assertEqual(build_lock.nextest_threads(16, active=4), 3)
+        self.assertEqual(build_lock.nextest_threads(2, active=3), 1)
+        self.assertEqual(build_lock.nextest_threads(4, active=0), 4)
         os.environ[build_lock.RESERVED_THREADS_ENV] = '1'
         try:
             self.assertEqual(build_lock.cargo_jobs(self.root, cpus=16, active=1), 15)
@@ -601,6 +605,20 @@ try { 'acquired' } finally { Exit-CheckLocks $held -NoPause }
                 self.assertEqual(build_lock.gradle_lane(), expected / 'gradle-lane')
             self.assertEqual(build_lock.pool_directory(build_lock.DEFAULT_DIRECTORY), build_lock.DEFAULT_POOL)
 
+    @unittest.skipUnless(sys.platform == 'linux', 'Linux build scratch directory')
+    def test_linux_build_scratch_uses_the_cache_unless_overridden(self):
+        xdg = self.root / 'cache with spaces'
+        with mock.patch.dict(os.environ, {'XDG_CACHE_HOME': str(xdg)}):
+            os.environ.pop('TMPDIR', None)
+            scratch = xdg / 'rubylight-build' / 'tmp'
+            for _ in range(2):
+                self.assertEqual(build_lock.build_env()['TMPDIR'], str(scratch.resolve()))
+            self.assertTrue(scratch.is_dir())
+            self.assertEqual(scratch.stat().st_mode & 0o077, 0)
+            self.assertNotIn('TMPDIR', os.environ)
+            os.environ['TMPDIR'] = str(self.root)
+            self.assertEqual(build_lock.build_env()['TMPDIR'], str(self.root))
+
     def test_non_windows_defaults_use_user_cache_dir_and_respect_xdg_and_env_overrides(self):
         if sys.platform == 'win32':
             self.skipTest('non-Windows cache defaults only')
@@ -726,6 +744,20 @@ try { 'acquired' } finally { Exit-CheckLocks $held -NoPause }
         self.assertTrue(newest.exists())
         self.assertTrue((pool / '2.owner').exists())
         self.assertEqual(len(notes), 2)
+
+    def test_prune_spares_before_the_only_warm_slot_for_a_workload(self):
+        pool = self.root / 'target-pool'
+        client = self._make_pool_slot(pool, 'client-1', 1000)
+        gradle = self._make_pool_slot(pool, 'gradle-rust', 2000)
+        spare = self._make_pool_slot(pool, '1', 3000)
+        latest = self._make_pool_slot(pool, '2', 4000)
+        gb = 2 ** 30
+        usage = [shutil._ntuple_diskusage(500 * gb, (500 - n) * gb, n * gb) for n in (10, 30, 45)]
+        with mock.patch.object(shutil, 'disk_usage', side_effect=usage):
+            pruned = build_lock.prune_pool(pool=pool, min_free_gb=40, keep=latest)
+        self.assertEqual(pruned, [spare.resolve(), client.resolve()])
+        self.assertTrue(gradle.exists())
+        self.assertTrue(latest.exists())
 
     def test_prune_pool_never_deletes_busy_or_kept_slots(self):
         pool = self.root / 'target-pool'

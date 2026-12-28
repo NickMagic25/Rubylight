@@ -111,6 +111,13 @@ pub(super) fn guide_hold_name(ms: u32) -> String {
     trf("{} s", &[&seconds])
 }
 
+pub(super) fn sound_buffer_name(choice: nightjar_policy::audio_reserve::SoundBuffer) -> String {
+    match choice.floor_ms() {
+        0 => tr("Automatic").to_owned(),
+        ms => trf("{} ms", &[&ms]),
+    }
+}
+
 pub(super) fn audio_name(channels: AudioChannels) -> &'static str {
     match channels {
         AudioChannels::Stereo => tr("Stereo"),
@@ -231,6 +238,7 @@ pub(in crate::ui) fn value_text_for(
         "graphics_card" => tr(s.graphics_card.label()).to_owned(),
         "display_output" => tr(s.display_output.label()).to_owned(),
         "pyrowave_decoder" => tr(s.pyrowave_decoder.label()).to_owned(),
+        "native_decoding" => tr(s.native_decoding.label()).to_owned(),
         "window_mode" => window_name(s.window_mode).to_owned(),
         "video_scaling" => tr(s.video_scaling.label()).to_owned(),
         "host_display" => tr(display_choice_name(display_choice(s, true))).to_owned(),
@@ -248,6 +256,11 @@ pub(in crate::ui) fn value_text_for(
         "gamepad_menu_combo" => menu_combo_name(s.gamepad_menu_combo, style),
         "gyro_button" => gyro_button_name(s.gyro_button).to_owned(),
         "disable_rumble" | "rumble_feel" => vibration_name(vibration_choice(s)).to_owned(),
+        "client_command_start" if !s.client_command_start.is_empty() => {
+            s.client_command_start.clone()
+        }
+        "client_command_end" if !s.client_command_end.is_empty() => s.client_command_end.clone(),
+        "client_command_start" | "client_command_end" => tr("Not set").to_owned(),
         "stream_menu_buttons" if s.stream_menu_buttons.is_empty() => tr("Default").to_owned(),
         "stream_menu_buttons" => s
             .stream_menu_buttons
@@ -260,6 +273,7 @@ pub(in crate::ui) fn value_text_for(
         "analog_scrolling" => scrolling_name(s.analog_scrolling).to_owned(),
         "guide_hold_ms" => guide_hold_name(s.guide_hold_ms),
         "audio" => audio_name(super::tv::audio_channels(tv, s.audio)).to_owned(),
+        "sound_buffer" => sound_buffer_name(s.sound_buffer),
         "audio_output_device" if s.audio_output_device.is_empty() => {
             tr("System default").to_owned()
         }
@@ -383,8 +397,6 @@ pub(in crate::ui) const MAIN_KEYS: [(&str, &[&str]); SECTION_COUNT] = [
             "controllers",
             "controller_button_mapping",
             "controller_test",
-            "seekbar_deadzone",
-            "seekbar_trigger_deadzone",
             "list_rumble_feel",
         ],
     ),
@@ -409,13 +421,7 @@ pub(in crate::ui) const MAIN_KEYS: [(&str, &[&str]); SECTION_COUNT] = [
     ),
     (
         "streaming",
-        &[
-            "checkbox_enable_perf_overlay",
-            "performance_overlay_position",
-            "performance_overlay_size",
-            "performance_overlay_panel_opacity",
-            "network_tests",
-        ],
+        &["checkbox_enable_perf_overlay", "network_tests"],
     ),
     (
         "app",
@@ -432,9 +438,6 @@ pub(in crate::ui) const MAIN_KEYS: [(&str, &[&str]); SECTION_COUNT] = [
         "advanced",
         &[
             "video_format",
-            "list_hdr_format",
-            "sharp_color",
-            "checkbox_enable_sdr_10bit",
             "checkbox_phone_performance_hints",
             "list_decoder_cpu_warmup",
             "gpu_driver",
@@ -568,6 +571,7 @@ pub(in crate::ui) const ANDROID_KEYS: &[(&str, &str)] = &[
     ("jumbo_frames", "jumbo_frames"),
     ("wifi_keepawake", "checkbox_wifi_keepawake"),
     ("internet_play", "checkbox_internet_play"),
+    ("private_networks", "private_networks"),
     ("wake_on_lan", "checkbox_wake_on_lan"),
     ("hide_connection_warnings", "checkbox_disable_warnings"),
     ("stream_tips", "stream_tips"),
@@ -620,7 +624,7 @@ pub(in crate::ui) const DESKTOP_MAIN: [&str; 4] = [
 
 /// The action rows: they open a page or run a test and store nothing, so no setting key names them.
 #[cfg_attr(not(test), allow(dead_code))]
-pub(in crate::ui) const ACTION_ROWS: [&str; 30] = [
+pub(in crate::ui) const ACTION_ROWS: [&str; 31] = [
     "mobile_bitrate",
     "hdr_calibration",
     "color_lut",
@@ -633,6 +637,7 @@ pub(in crate::ui) const ACTION_ROWS: [&str; 30] = [
     "keyboard_shortcuts",
     "stream_hotkeys",
     "connection_test",
+    "private_networks",
     "pin_lock",
     "backup_and_sync",
     "backup_restore",
@@ -677,6 +682,13 @@ pub(super) fn page_offers(screen: Screen, key: &str) -> bool {
         screen,
         Screen::HostSettings(_) | Screen::AppSettings(_) | Screen::ProfileSettings(_)
     );
+    if no_effect_here(key, cfg!(target_os = "macos")) {
+        return false;
+    }
+    if nightjar_policy::client_commands::is_key(key) && matches!(screen, Screen::ProfileSettings(_))
+    {
+        return false;
+    }
     let there = match key {
         // The PC is reached and woken before a game of it is chosen, and the background check that
         // reaches it over the internet knows the PC but no profile.
@@ -687,12 +699,32 @@ pub(super) fn page_offers(screen: Screen, key: &str) -> bool {
     !layered || there || !DESKTOP_SETTING_KEYS.contains(&key)
 }
 
+/// Whether the setting `key` does nothing on this system, so its row is left out. A Mac always
+/// decodes with VideoToolbox when it can, whatever Native decoders says.
+fn no_effect_here(key: &str, mac: bool) -> bool {
+    mac && key == "native_decoding"
+}
+
+/// The keys that make up one layered choice: a client command row edits the whole command layer.
+pub(super) fn scope_keys<'a>(keys: &'a [&'static str]) -> &'a [&'static str] {
+    if keys
+        .first()
+        .is_some_and(|key| nightjar_policy::client_commands::is_key(key))
+    {
+        &nightjar_policy::client_commands::KEYS
+    } else {
+        keys
+    }
+}
+
 /// The settings page's rows as it draws them: the open section's while browsing, every row the
 /// search finds while searching, each section's and group's heading over its first row drawn.
 pub(in crate::ui) struct Rows<'a> {
     pub(super) layer: Option<(&'a Settings, &'a mut Overrides)>,
     /// The page the rows are on, which leaves out what holds only elsewhere ([`page_offers`]).
     pub(super) screen: Screen,
+    /// Whether this page offers the desktop-only client commands.
+    pub(super) commands_offered: bool,
     /// Keep and Reset share a focus target for this scope only, even when the row moves.
     pub(super) layer_id: Id,
     /// A PC without display modes shows only its physical/virtual choice.
@@ -954,6 +986,7 @@ impl Rows<'_> {
     pub(super) fn accepts(&self, id: &'static str) -> bool {
         self.shown
             && page_offers(self.screen, id)
+            && !(nightjar_policy::client_commands::is_key(id) && !self.commands_offered)
             // A section the TV leaves out of its list has no rows for the search to find either.
             && !(self.tv && (super::tv::hides(id) || super::tv::hides_section(self.section)))
             && !(self.ios && super::ios::hides(id))
@@ -1389,6 +1422,32 @@ pub(in crate::ui) fn vibration_name(choice: Vibration) -> &'static str {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_mac_leaves_out_the_decoder_choice_it_does_not_follow() {
+        assert!(no_effect_here("native_decoding", true));
+        assert!(!no_effect_here("native_decoding", false));
+        assert!(!no_effect_here("hardware_decoding", true));
+        assert_eq!(
+            page_offers(Screen::Settings, "native_decoding"),
+            !cfg!(target_os = "macos")
+        );
+    }
+
+    #[test]
+    fn client_commands_are_offered_on_pc_and_game_pages_but_never_in_profiles() {
+        for key in nightjar_policy::client_commands::KEYS {
+            assert!(page_offers(Screen::Settings, key), "{key}");
+            assert!(page_offers(Screen::HostSettings(1), key), "{key}");
+            assert!(page_offers(Screen::AppSettings(1), key), "{key}");
+            assert!(!page_offers(Screen::ProfileSettings(1), key), "{key}");
+        }
+        assert_eq!(
+            scope_keys(&["client_command_start"]),
+            &nightjar_policy::client_commands::KEYS
+        );
+        assert_eq!(scope_keys(&["fps"]), &["fps"]);
+    }
+
     /// Regression test (`nightjar#422`): in a section with zero structural main rows (such as
     /// Advanced on macOS or single-GPU Windows), a customized middle row (`pinned = true`) must
     /// never increment `mains` and hide subsequent default rows without a fold button.
@@ -1408,6 +1467,7 @@ mod tests {
                 found: [0; SECTION_COUNT],
                 layer: None,
                 screen: Screen::Settings,
+                commands_offered: true,
                 layer_id: Id::unique("test"),
                 display_modes: true,
                 sources: &[],

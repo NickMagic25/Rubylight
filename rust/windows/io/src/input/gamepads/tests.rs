@@ -559,9 +559,8 @@ fn custom_guide_button_chord_emulates_guide_on_gamepads() {
     // Clear prior controller state so the 100 ms Guide pulse from the earlier scenario does not
     // carry over into these independent assertions.
     pads.states.clear();
-    pads.policy.back_grips[0] = Some(butterpollo_input_policy::input_policy::GripTarget::Buttons(
-        0x1000,
-    ));
+    pads.policy.back_grips[0] =
+        butterpollo_input_policy::input_policy::grip_target("back_grip_r4", "a");
     pads.policy.guide_button_chord =
         butterpollo_input_policy::input_policy::GuideButtonChord::parse("r4").unwrap();
     pads.policy.back_button_timeout = Some(Duration::from_millis(500));
@@ -784,6 +783,83 @@ fn forced_dualsense_still_reports_a_failed_attach() {
     assert!(pads.finish_attaches().is_err());
     assert!(pads.apply(&state(0, 1)).is_err());
     assert!(pads.initial_dualsense_state(0).is_none());
+}
+
+#[test]
+fn a_late_switch2_identity_starts_usbip_attach_and_respects_previous_failure() {
+    use rubylight_protocol::controller_identity::{ControllerIdentity, NINTENDO, SWITCH2_PRO};
+    use std::sync::{Arc, Mutex};
+    let late_identity = Event::ControllerIdentity(ControllerIdentity {
+        controller: 0,
+        vendor: NINTENDO,
+        product: SWITCH2_PRO,
+    });
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&calls);
+    let mut pads = scripted_pads();
+    pads.profile = 0;
+    pads.test_attach_hook = Some(Arc::new(move |kind, id| {
+        assert_eq!(kind, attach::AttachKind::Switch2);
+        seen.lock().unwrap().push(id);
+        anyhow::bail!("no usbip in test")
+    }));
+    // Arrival came first, without identity, so the slot has a temporary VHF pad.
+    pads.apply(&Event::Arrival {
+        id: 0,
+        kind: 3,
+        capabilities: 0x30,
+        buttons: 0,
+    })
+    .unwrap();
+    assert!(pads.active.contains_key(&0));
+    assert!(
+        !pads
+            .attaching
+            .contains_key(&(attach::AttachKind::Switch2, 0))
+    );
+
+    // The late Switch 2 identity starts the USBIP attach and keeps one pad for the slot.
+    pads.apply(&late_identity).unwrap();
+    assert!(
+        pads.attaching
+            .contains_key(&(attach::AttachKind::Switch2, 0))
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !pads.attach_ready() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    pads.finish_attaches().unwrap();
+    pads.apply(&state(0, 1)).unwrap();
+    assert_eq!(*calls.lock().unwrap(), [0], "one attach, no second one");
+    assert!(pads.switch2_failed.contains(&0));
+    assert!(pads.active.contains_key(&0), "the VHF fallback stayed");
+
+    // A slot whose attach already failed does not retry it on another late identity.
+    let retries = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&retries);
+    let mut failed = scripted_pads();
+    failed.profile = 0;
+    failed.test_attach_hook = Some(Arc::new(move |_, id| {
+        seen.lock().unwrap().push(id);
+        anyhow::bail!("must not attach")
+    }));
+    failed
+        .apply(&Event::Arrival {
+            id: 0,
+            kind: 3,
+            capabilities: 0x30,
+            buttons: 0,
+        })
+        .unwrap();
+    failed.switch2_failed.insert(0);
+    failed.apply(&late_identity).unwrap();
+    assert!(retries.lock().unwrap().is_empty());
+    assert!(
+        !failed
+            .attaching
+            .contains_key(&(attach::AttachKind::Switch2, 0))
+    );
+    assert!(failed.active.contains_key(&0));
 }
 
 #[test]

@@ -47,7 +47,7 @@ test('every row is a setting the catalog lets a layer override, and the #140 key
   for (const key of ['dd_resolution_option', 'dd_refresh_rate_option', 'dd_hdr_option', 'virtual_display_refresh', 'dd_activate_virtual_display',
     'hdr_peak_brightness', 'rtx_hdr', 'rtx_hdr_sdr_brightness', 'rtx_hdr_contrast', 'rtx_hdr_saturation', 'rtx_hdr_middle_gray',
     'max_bitrate', 'fec_percentage', 'hevc_mode', 'av1_mode', 'phase_lock', 'frame_limiter_enable', 'frame_limiter_fps_limit',
-    'virtual_sink', 'audio_capture_mode', 'stream_mic', 'mouse_mode', 'controller', 'sdl_gamepad_compatibility', 'steam_account']) {
+    'virtual_sink', 'audio_capture_mode', 'stream_mic', 'mouse_mode', 'controller', 'steam_stick_touch_threshold', 'sdl_gamepad_compatibility', 'steam_account']) {
     assert.ok(lib.CASCADE_KEYS.includes(key), key);
   }
   // A host-wide key gets no row, whatever a page asks for.
@@ -163,6 +163,20 @@ test('the deciding layer is the first that sets a value: game on device, game, d
   assert.equal(lib.resolve(bitrate, layers({ device: { max_bitrate: 1 }, host: null })).unknown, false);
 });
 
+test('a pinned number reads as fixed at any layer, even when it matches the automatic fallback', () => {
+  for (const [key, number, fixed] of [['fec_percentage', 20, '20%'], ['dd_config_revert_delay', 3000, '3 seconds']]) {
+    const setting = lib.cascadeSetting(key);
+    const display = values => lib.shown(setting, lib.resolve(setting, layers(values)).value);
+    assert.equal(display({}), 'Automatic');
+    for (const id of ['pair', 'app', 'device', 'host']) {
+      assert.equal(display({ [id]: { [key]: number } }), fixed);
+    }
+    const cleared = { [key]: lib.storedValue(setting, '') };
+    assert.equal(display({ app: cleared, device: { [key]: number } }), fixed);
+    assert.equal(display({ device: cleared }), 'Automatic');
+  }
+});
+
 test('values read in words, and a control stores what the host reads', () => {
   const hdr = lib.cascadeSetting('dd_hdr_option');
   const lock = lib.cascadeSetting('phase_lock');
@@ -275,6 +289,18 @@ test('each page writes only its own layer, through its own save', () => {
   assert.match(device, /skip=\{DEVICE_CASCADE_SKIP\}/);
 });
 
+test('a device can override the host game limit with zero and reset to inherited', () => {
+  const client = { uuid: 'u', name: 'TV', perm: 0x071f1f00, enabled: true, connected: false };
+  const unlimited = { ...client, config_overrides: { library_limit_total: 0 } };
+  const deviceHtml = render(DeviceEditor, { props: { client: unlimited, sleepUnavailable: null } }).body;
+  assert.equal((deviceHtml.match(/<h4 [^>]*>Total synced games shown<\/h4>/g) ?? []).length, 1);
+  assert.ok(!lib.CASCADE_KEYS.includes('library_limit_total'));
+  const before = device.toDraft(client);
+  const after = device.toDraft(unlimited);
+  assert.deepEqual(device.changes(before, after), { config_overrides: { library_limit_total: 0 } });
+  assert.deepEqual(device.changes(after, before), { config_overrides: null });
+});
+
 test('DeviceEditor does not duplicate play_audio_on_pc and DeviceOverrides surfaces app play-audio-on-pc', () => {
   const deviceHtml = render(DeviceEditor, {
     props: {
@@ -349,5 +375,18 @@ test('older device phase lock survives unrelated edits and cannot come back afte
     delete after.other_overrides.phase_lock;
     assert.deepEqual(changes(before, after), nested === undefined
       ? { phase_lock: null } : { phase_lock: null, config_overrides: { max_bitrate: 40000 } });
+  }
+});
+
+test('each game can bind several buttons and triggers to a back grip', () => {
+  for (const key of ['back_grip_l4', 'back_grip_r4', 'back_grip_l5', 'back_grip_r5']) {
+    assert.ok(lib.CASCADE_KEYS.includes(key));
+    const setting = lib.cascadeSetting(key);
+    assert.equal(lib.storedValue(setting, 'lb+a+rt'), 'lb+a+rt');
+    const html = render(Cards, { props: { id: 'grip', groups: [{ id: 'input', title: 'Input', keys: [key] }],
+      layers: [{ id: 'app', name: 'Game', values: { [key]: 'lb+a+rt' } }, { id: 'host', name: 'Host', values: {} }],
+      onset: () => {} } }).body;
+    assert.equal((html.match(/<select /g) ?? []).length, 4);
+    assert.doesNotMatch(html, /not a choice/);
   }
 });

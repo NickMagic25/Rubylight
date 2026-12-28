@@ -31,6 +31,11 @@ install -Dm644 -t "$work/root/usr/share/polkit-1/actions" packaging/linux/io.git
 mapfile -t programs < <(find "$work/root/usr" -type f \( -perm -u+x -o -name '*.so*' \) -exec sh -c 'readelf -h "$1" >/dev/null 2>&1' _ {} \; -print)
 needed=$(for file in "${programs[@]}"; do readelf -d "$file"; done | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p' | sort -u | xargs)
 expected='ld-linux-x86-64.so.2 libc.so.6 libdrm.so.2 libgcc_s.so.1 libm.so.6 libpipewire-0.3.so.0 libsqlite3.so.0 libstdc++.so.6 libva-drm.so.2 libva.so.2'
+# Ubuntu's --as-needed drops glibc's libresolv from the Go SDK. Other linkers retain it.
+if [[ ${RUBYLIGHT_NETWORK_SDKS:-0} == 1 ]] &&
+   readelf -d "$work/root/usr/lib/rubylight/librltsnet.so" | grep -E '\(NEEDED\).*\[libresolv\.so\.2\]' >/dev/null; then
+  expected=${expected/libsqlite3.so.0/libresolv.so.2 libsqlite3.so.0}
+fi
 [[ $needed == "$expected" ]] || { printf 'error: the programs link\n  %s\nand the packages ask for\n  %s\n' "$needed" "$expected" >&2; exit 1; }
 glibc=$(for file in "${programs[@]}"; do objdump -T "$file"; done | grep -o 'GLIBC_[0-9.]*' | sed 's/GLIBC_//' | sort -uV | tail -n1)
 
@@ -61,15 +66,17 @@ scripts:
 overrides:
   deb:
     depends: ["libc6 (>= $glibc)", libdrm2, libgbm1, libgcc-s1, libopus0, "libpipewire-0.3-0t64 | libpipewire-0.3-0", libsqlite3-0, libstdc++6, libva2, libva-drm2, libvulkan1, libwayland-client0, libxkbcommon0, pipewire, systemd, udev, wireplumber, xdg-utils]
-    recommends: [pipewire-pulse, pkexec, rtkit, "va-driver-all | va-driver", xdg-desktop-portal]
+    recommends: [libcap2-bin, libcap2, pipewire-pulse, pkexec, rtkit, "va-driver-all | va-driver", xdg-desktop-portal]
     suggests: [bubblewrap, dbus-daemon, libei1, openbox, xterm, xvfb, xwayland]
   rpm:
     depends: ["libc.so.6(GLIBC_$glibc)(64bit)", "libdrm.so.2()(64bit)", "libgbm.so.1()(64bit)", "libgcc_s.so.1()(64bit)", "libopus.so.0()(64bit)", "libpipewire-0.3.so.0()(64bit)", "libsqlite3.so.0()(64bit)", "libstdc++.so.6()(64bit)", "libva.so.2()(64bit)", "libva-drm.so.2()(64bit)", "libvulkan.so.1()(64bit)", "libwayland-client.so.0()(64bit)", "libxkbcommon.so.0()(64bit)", pipewire, systemd, wireplumber, xdg-utils]
-    recommends: [pipewire-pulseaudio, polkit, rtkit, xdg-desktop-portal]
+    recommends: ["/usr/sbin/setcap", "libpsx.so.2()(64bit)", pipewire-pulseaudio, polkit, rtkit, xdg-desktop-portal]
     suggests: [bubblewrap, gamescope, openbox, xterm]
   archlinux:
-    depends: [gcc-libs, "glibc>=$glibc", libdrm, libpipewire, libva, libxkbcommon, mesa, opus, pipewire-audio, pipewire-session-manager, polkit, sqlite, systemd, vulkan-icd-loader, wayland, xdg-utils]
+    depends: [libcap, gcc-libs, "glibc>=$glibc", libdrm, libpipewire, libva, libxkbcommon, mesa, opus, pipewire-audio, pipewire-session-manager, polkit, sqlite, systemd, vulkan-icd-loader, wayland, xdg-utils]
 archlinux:
+  scripts:
+    postupgrade: packaging/linux/postinstall.sh
   packager: "RamazanKara <github@r-kara.de>"
 contents:
 YAML

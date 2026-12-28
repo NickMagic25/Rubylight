@@ -29,28 +29,37 @@ fn fresh_secret() -> String {
     hex::encode(butterpollo_crypto::crypto::random::<32>())
 }
 
-/// Applies a staged restore at start; the message for the console when one
-/// failed. Also sweeps leftover support bundle zips from previous runs.
-pub fn apply_staged(directory: &Path) -> std::result::Result<(), String> {
+/// Returns true only when a staged backup was applied, or a console message on failure.
+/// Also sweeps leftover support bundle zips from previous runs.
+pub fn apply_staged(directory: &Path) -> std::result::Result<bool, String> {
     crate::maintenance::sweep_support_bundles_once(directory);
     match core::apply_staged(directory, fresh_secret) {
         Ok(true) => {
             tracing::info!("settings restored from a backup");
-            Ok(())
+            Ok(true)
         }
-        Ok(false) => Ok(()),
+        Ok(false) => Ok(false),
         Err(error) => {
             tracing::error!(error = %format!("{error:#}"), "the staged settings restore failed");
-            if error.downcast_ref::<core::CutOff>().is_some() {
-                return Err(format!(
-                    "The settings restore was cut off and could not be finished, so some settings are the backup's and some are the earlier ones: {error:#}. To go back, restore the newest backups\\before-restore file."
-                ));
-            }
-            Err(format!(
-                "The settings restore failed and the previous settings were kept: {error:#}. The archive was kept as backups\\restore-failed.zip."
-            ))
+            Err(restore_warning(&error))
         }
     }
+}
+
+fn restore_warning(error: &anyhow::Error) -> String {
+    if error.is::<core::CutOff>() {
+        return format!(
+            "The settings restore was cut off and could not be finished, so some settings are the backup's and some are the earlier ones: {error:#}. To go back, restore the newest backups\\before-restore file."
+        );
+    }
+    if error.is::<core::RollbackFailed>() {
+        return format!(
+            "The settings restore failed and some changes could not be undone: {error:#}. To go back, restore the newest backups\\before-restore file."
+        );
+    }
+    format!(
+        "The settings restore failed and the previous settings were kept: {error:#}. The archive was kept as backups\\restore-failed.zip."
+    )
 }
 
 /// The archive's file name, with the date and time (UTC).
@@ -72,42 +81,56 @@ pub fn file_name(secrets: bool) -> String {
     }
 }
 
-/// Removes a temporary export file if writing or promoting it fails.
+/// Removes a file this export created unless it was committed.
 struct TempCleanup(Option<PathBuf>);
+
+impl TempCleanup {
+    fn keep(mut self) -> PathBuf {
+        self.0.take().expect("the export still owns the file")
+    }
+}
 
 impl Drop for TempCleanup {
     fn drop(&mut self) {
-        if let Some(path) = self.0.take() {
-            let _ = std::fs::remove_file(path);
+        if let Some(path) = self.0.take()
+            && let Err(error) = std::fs::remove_file(&path)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(path = %path.display(), %error, "could not remove an abandoned settings backup");
         }
     }
 }
 
-/// Streams the current settings directly to `destination` via a sibling temp file, avoiding
-/// buffering a second full copy of the archive in RAM.
-fn export_to_file(directory: &Path, secrets: bool, destination: &Path) -> Result<()> {
-    let parent = destination
-        .parent()
-        .context("backup destination has no parent folder")?;
-    let temp = parent.join(format!(".export-{}.tmp", uuid::Uuid::new_v4()));
-    let mut cleanup = TempCleanup(Some(temp.clone()));
+/// Only a staged restore gets to keep its snapshot. Finish writing before publishing the name.
+fn save_before_restore(directory: &Path, folder: &Path, stamp: u64) -> Result<TempCleanup> {
+    let temp = folder.join(format!(".export-{}.tmp", uuid::Uuid::new_v4()));
+    let cleanup;
     {
         let mut file = std::fs::OpenOptions::new()
             .create_new(true)
             .write(true)
             .open(&temp)?;
+        cleanup = TempCleanup(Some(temp.clone()));
         core::export(
             directory,
-            secrets,
+            true,
             env!("CARGO_PKG_VERSION"),
             now_unix(),
             &mut file,
         )?;
         file.sync_all()?;
     }
-    std::fs::rename(&temp, destination)?;
-    cleanup.0 = None;
-    Ok(())
+    // Restores can share a second. Reserve a newer name exclusively so even the rename
+    // that publishes the finished ZIP cannot replace a previous recovery point.
+    let stamp = before_restore_files(folder)?
+        .last()
+        .map_or(stamp, |(latest, _)| stamp.max(latest.saturating_add(1)));
+    let before = folder.join(format!("before-restore-{stamp}.zip"));
+    std::fs::File::create_new(&before)?;
+    let snapshot = TempCleanup(Some(before.clone()));
+    std::fs::rename(&temp, before)?;
+    cleanup.keep();
+    Ok(snapshot)
 }
 
 /// The current settings as an archive in memory.
@@ -218,6 +241,10 @@ pub fn inspect(directory: &Path, bytes: &[u8]) -> Result<Value> {
 /// Saves the current state, stages the pending archive and asks for a
 /// restart. Refused while the host is not idle (stream, launch/stop, app, display, or update).
 pub fn restore(h: &Shared, token: &str) -> Result<Value> {
+    restore_at(h, token, now_unix())
+}
+
+fn restore_at(h: &Shared, token: &str, stamp: u64) -> Result<Value> {
     let _idle = crate::power_action::idle(h).ok_or(Busy)?;
     let directory = &h.directory;
     let path = pending(directory, token)?;
@@ -225,11 +252,11 @@ pub fn restore(h: &Shared, token: &str) -> Result<Value> {
     core::verify(std::io::BufReader::new(std::fs::File::open(&path)?))
         .context("the uploaded backup can no longer be read")?;
     let folder = ensure_backups_dir(directory)?;
-    let before = folder.join(format!("before-restore-{}.zip", now_unix()));
-    export_to_file(directory, true, &before)
+    let snapshot = save_before_restore(directory, &folder, stamp)
         .context("the current settings could not be saved first, so nothing was restored")?;
-    prune_before_restore(directory);
     std::fs::rename(&path, folder.join(core::STAGED)).context("the backup could not be staged")?;
+    let before = snapshot.keep();
+    prune_before_restore(directory);
     remove_pending(directory, None);
     tracing::info!(saved = %before.display(), "settings restore staged; restarting");
     h.request_stop("settings_restore_restart", true);
@@ -238,22 +265,30 @@ pub fn restore(h: &Shared, token: &str) -> Result<Value> {
     )
 }
 
+fn before_restore_files(folder: &Path) -> std::io::Result<Vec<(u64, PathBuf)>> {
+    let mut saved = Vec::new();
+    for entry in std::fs::read_dir(folder)? {
+        let entry = entry?;
+        if let Some(stamp) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.strip_prefix("before-restore-")?.strip_suffix(".zip"))
+            .and_then(|stamp| stamp.parse::<u64>().ok())
+            && entry.file_type()?.is_file()
+        {
+            saved.push((stamp, entry.path()));
+        }
+    }
+    saved.sort_unstable_by_key(|(stamp, _)| *stamp);
+    Ok(saved)
+}
+
 fn prune_before_restore(directory: &Path) {
-    let Ok(entries) = std::fs::read_dir(backups(directory)) else {
+    let Ok(saved) = before_restore_files(&backups(directory)) else {
         return;
     };
-    let mut saved: Vec<PathBuf> = entries
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| {
-            p.file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.starts_with("before-restore-") && n.ends_with(".zip"))
-        })
-        .collect();
-    saved.sort();
     let excess = saved.len().saturating_sub(KEEP_BEFORE_RESTORE);
-    for path in saved.into_iter().take(excess) {
+    for (_, path) in saved.into_iter().take(excess) {
         let _ = std::fs::remove_file(path);
     }
 }
@@ -347,6 +382,58 @@ mod tests {
     }
 
     #[test]
+    fn settings_backup_incomplete_first_rollback_points_to_the_snapshot() {
+        let target = tempdir();
+        let root = target.path();
+        let config = root.join("sunshine.conf");
+        let folder = backups(root);
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(
+            &config,
+            "sunshine_name = Den\nwebhooks = [{\"url\":\"https://example.invalid/a\",\"events\":[\"stream_started\"]}]\n",
+        )
+        .unwrap();
+        std::fs::write(folder.join(core::STAGED), export(root, false).unwrap()).unwrap();
+        std::fs::write(&config, "sunshine_name = Study\n").unwrap();
+        let before = save_before_restore(root, &folder, 1).unwrap().keep();
+        let webhook = butterpollo_session::webhook::secrets_path(root);
+
+        let error = core::apply_staged(root, || {
+            // A new webhook asks for a secret after the config changed. Block its write
+            // and then the restoration of the earlier config, even when running as root.
+            assert!(std::fs::read_to_string(&config).unwrap().contains("Den"));
+            std::fs::create_dir_all(&webhook).unwrap();
+            std::fs::remove_file(&config).unwrap();
+            std::fs::create_dir(&config).unwrap();
+            "fresh".to_owned()
+        })
+        .unwrap_err();
+        assert!(error.is::<core::RollbackFailed>());
+        assert!(!error.is::<core::CutOff>());
+        let warning = restore_warning(&error);
+        assert!(warning.contains("webhook_secrets.json"), "{warning}");
+        assert!(
+            warning.contains("rolling back ") && warning.contains("sunshine.conf"),
+            "{warning}"
+        );
+        assert!(
+            warning.contains("some changes could not be undone"),
+            "{warning}"
+        );
+        assert!(warning.contains(r"restore the newest backups\before-restore file"));
+        assert!(!warning.contains("previous settings were kept"));
+        assert!(folder.join("restore-failed.zip").is_file());
+        assert!(!core::apply_staged(root, String::new).unwrap());
+
+        // Once the blocked paths are clear the snapshot named in the notice still works.
+        std::fs::remove_dir(&webhook).unwrap();
+        std::fs::remove_dir(&config).unwrap();
+        std::fs::copy(&before, folder.join(core::STAGED)).unwrap();
+        assert!(apply_staged(root).unwrap());
+        assert!(std::fs::read_to_string(&config).unwrap().contains("Study"));
+    }
+
+    #[test]
     fn settings_backup_inspect_keeps_one_pending_archive_and_restore_needs_its_token() {
         let source = tempdir();
         std::fs::write(source.path().join("sunshine.conf"), "sunshine_name = Den\n").unwrap();
@@ -366,6 +453,124 @@ mod tests {
                 && c["detail"].as_str().unwrap().contains("sunshine_name"))
         );
         assert!(inspect(target.path(), b"not a zip").is_err());
+    }
+
+    // The next second also changes the width of the timestamp, so names must sort numerically.
+    const SNAPSHOT_TIME: u64 = 999_999_999;
+
+    fn blocked_restore() -> (crate::state::test_support::Fixture, String, Vec<u8>) {
+        let fixture = crate::state::test_support::Fixture::new();
+        let root = &fixture.host.directory;
+        let folder = ensure_backups_dir(root).unwrap();
+        let config = root.join("sunshine.conf");
+        std::fs::write(&config, "sunshine_name = Original\n").unwrap();
+        let archive = export(root, true).unwrap();
+        let original = folder.join(format!("before-restore-{SNAPSHOT_TIME}.zip"));
+        std::fs::write(original, &archive).unwrap();
+        std::fs::write(&config, "sunshine_name = Mixed\n").unwrap();
+        let upload = inspect(root, &archive).unwrap();
+        std::fs::create_dir(folder.join(core::STAGED)).unwrap();
+        (
+            fixture,
+            upload["token"].as_str().unwrap().to_owned(),
+            archive,
+        )
+    }
+
+    #[test]
+    fn rejected_restores_do_not_rotate_or_replace_the_recovery_snapshot() {
+        let (fixture, token, archive) = blocked_restore();
+        let host = &fixture.host;
+        let root = &host.directory;
+        let folder = backups(root);
+        let original = folder.join(format!("before-restore-{SNAPSHOT_TIME}.zip"));
+        let advice = r"restore the newest backups\before-restore file";
+        crate::host_warnings::notice(root, &host.warnings, "settings_restore", advice);
+        std::fs::write(folder.join(".export-other.tmp"), "unrelated").unwrap();
+        let entries = || {
+            std::fs::read_dir(&folder)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect::<std::collections::BTreeSet<_>>()
+        };
+        let initial = entries();
+        for offset in 1..=KEEP_BEFORE_RESTORE as u64 {
+            let error = restore_at(host, &token, SNAPSHOT_TIME + offset).unwrap_err();
+            assert!(
+                error.to_string().contains("could not be staged"),
+                "{error:#}"
+            );
+            assert_eq!(entries(), initial);
+        }
+        assert_eq!(std::fs::read(&original).unwrap(), archive);
+        assert_eq!(
+            std::fs::read(pending(root, &token).unwrap()).unwrap(),
+            archive
+        );
+        assert!(host.stop_reason().is_none());
+        assert!(
+            crate::host_warnings::visible(root, &host.warnings)
+                .iter()
+                .any(|w| w.code == "settings_restore" && w.message == advice)
+        );
+    }
+
+    #[test]
+    fn restore_in_the_same_second_keeps_the_first_snapshot_even_on_rejection() {
+        let (fixture, token, archive) = blocked_restore();
+        let host = &fixture.host;
+        let folder = backups(&host.directory);
+        let oldest = SNAPSHOT_TIME - (KEEP_BEFORE_RESTORE as u64 - 1);
+        for time in oldest..SNAPSHOT_TIME {
+            std::fs::write(folder.join(format!("before-restore-{time}.zip")), "old").unwrap();
+        }
+        let original = folder.join(format!("before-restore-{SNAPSHOT_TIME}.zip"));
+        let staged = folder.join(core::STAGED);
+        assert!(restore_at(host, &token, SNAPSHOT_TIME).is_err());
+        assert_eq!(std::fs::read(&original).unwrap(), archive);
+        assert!(folder.join(format!("before-restore-{oldest}.zip")).exists());
+        assert!(host.stop_reason().is_none());
+
+        std::fs::remove_dir(&staged).unwrap();
+        let answer = restore_at(host, &token, SNAPSHOT_TIME).unwrap();
+        let saved = folder.join(answer["saved"].as_str().unwrap());
+        assert_eq!(
+            saved,
+            folder.join(format!("before-restore-{}.zip", SNAPSHOT_TIME + 1))
+        );
+        assert_eq!(std::fs::read(original).unwrap(), archive);
+        assert!(!folder.join(format!("before-restore-{oldest}.zip")).exists());
+        assert_eq!(std::fs::read(staged).unwrap(), archive);
+        assert!(pending(&host.directory, &token).is_err());
+        assert_eq!(host.stop_reason(), Some("settings_restore_restart"));
+        assert!(host.restart.load(std::sync::atomic::Ordering::Acquire));
+
+        let snapshot = core::read(std::fs::File::open(saved).unwrap()).unwrap();
+        assert!(snapshot.manifest.secrets);
+        let target = tempdir();
+        core::apply(&snapshot, target.path(), String::new).unwrap();
+        assert!(
+            std::fs::read_to_string(target.path().join("sunshine.conf"))
+                .unwrap()
+                .contains("Mixed")
+        );
+    }
+
+    #[test]
+    fn failed_snapshot_reservation_cleans_only_its_own_export() {
+        let dir = tempdir();
+        let folder = ensure_backups_dir(dir.path()).unwrap();
+        let previous = folder.join(format!("before-restore-{}.zip", u64::MAX));
+        std::fs::write(&previous, "previous").unwrap();
+        let Err(error) = save_before_restore(dir.path(), &folder, u64::MAX) else {
+            panic!("a name still in use must not be overwritten");
+        };
+        assert_eq!(
+            error.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(std::fs::read_to_string(&previous).unwrap(), "previous");
+        assert_eq!(std::fs::read_dir(folder).unwrap().count(), 1);
     }
 
     #[test]

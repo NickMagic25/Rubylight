@@ -220,6 +220,8 @@ impl Source {
     }
 
     pub(super) fn remove_consumer(&self, consumer: &Arc<capture::Consumer>) {
+        #[cfg(windows)]
+        self.require_rgb();
         self.cursor_policies.remove(consumer);
         self.claim_grids.update(&self.grid, consumer, None);
     }
@@ -594,6 +596,7 @@ impl Media {
                                     tracing::warn!(%error, "the pointer appears once it moves or changes");
                                 }
                                 *worker_active_output.write().unwrap() = opened_output;
+                                worker.reopened();
                                 tracing::info!(release_ms, elapsed_ms=recovery_started.elapsed().as_millis(), backend=recovered.backend(), "capture reopened after resource release");
                                 return Ok((recovered, on == ReopenOn::Primary, next, rev));
                             }
@@ -916,10 +919,17 @@ impl Media {
                     let captured = (|| {
                         #[cfg(debug_assertions)]
                         crate::soak_fault::check("DXGI_ERROR_ACCESS_LOST")?;
-                        active_capture
-                            .as_mut()
-                            .expect("active capture")
-                            .next_gpu(publication)
+                        let capture = active_capture.as_mut().expect("active capture");
+                        #[cfg(windows)]
+                        if capture.direct_rgb_available() {
+                            capture.set_direct_rgb(worker.direct_rgb())?;
+                        }
+                        let image = capture.next_gpu(publication);
+                        #[cfg(windows)]
+                        {
+                            *worker.conversion.lock().unwrap() = capture.conversion();
+                        }
+                        image
                     })();
                     match captured {
                         Ok(Some(image)) => {
@@ -935,6 +945,17 @@ impl Media {
                                 .as_ref()
                                 .expect("active capture")
                                 .backend();
+                            #[cfg(windows)]
+                            if let Some(conversion) = image.direct_rgb() {
+                                worker.publish_direct(image, captured, focus, desktop_updated, conversion)?;
+                                continue;
+                            }
+                            #[cfg(windows)]
+                            worker.direct_available.store(
+                                active_capture.as_ref().is_some_and(Capture::direct_rgb_available)
+                                    && !ten_bit.borrow().needs_rgb(&image),
+                                Ordering::Release,
+                            );
                             let check = (ten_bit.borrow().wants(&image, backend, last_frame)
                                 && !butterpollo_win_graphics::capture::WindowTarget::parse(
                                     &target.0,

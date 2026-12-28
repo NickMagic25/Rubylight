@@ -222,11 +222,11 @@ impl SessionThread<'_> {
         let mut converting_on_compute = encoder
             .as_ref()
             .is_some_and(|encoder| encoder.converts_on_compute());
-        // Whether that compute conversion was NVENC's D3D12 session, the
-        // unverified path that a failed session leaves for good.
-        let mut nvenc_on_compute = encoder
-            .as_ref()
-            .is_some_and(|encoder| encoder.converts_on_compute() && encoder.backend() == "nvenc");
+        // Whether that compute conversion was a backend whose demotion lasts
+        // for the rest of the stream (NVENC D3D12 or Intel Quick Sync).
+        let mut sticky_compute = encoder.as_ref().is_some_and(|encoder| {
+            encoder.converts_on_compute() && sticky_compute_backend(encoder.backend())
+        });
         let mut base_config = c.clone();
         let mut runtime_config = c.clone();
         s.phase_sync
@@ -342,6 +342,9 @@ impl SessionThread<'_> {
                 latest
                     .latest
                     .device_lost(loss, &latest.warnings, Instant::now())?;
+                if let Some(active) = encoder.as_ref() {
+                    recovery.compute_fell_back |= active.compute_fell_back();
+                }
                 *encoder = None;
             }
             #[cfg(target_os = "linux")]
@@ -459,6 +462,7 @@ impl SessionThread<'_> {
                 }
                 release_capture_resources(
                     encoder,
+                    &mut recovery,
                     &mut last_image,
                     &mut enhancer,
                     &mut frame_warp,
@@ -577,6 +581,7 @@ impl SessionThread<'_> {
                 }
                 release_capture_resources(
                     encoder,
+                    &mut recovery,
                     &mut last_image,
                     &mut enhancer,
                     &mut frame_warp,
@@ -589,6 +594,25 @@ impl SessionThread<'_> {
                 );
                 continue;
             };
+            #[cfg(windows)]
+            if let Some(tag) = raw_image.direct_rgb()
+                && (latest.direct_rgb() != Some(tag)
+                    || encoder.is_none()
+                    || rebuild_encoder
+                    || s.frame_warp.enabled())
+            {
+                latest.require_rgb();
+                // Keep the encoder and pending repairs during the switch.
+                // A stale direct frame is neither an RGB picture nor a GPU reset.
+                latest.wait_if_current_or(
+                    &timer,
+                    &capture_wake,
+                    &raw_image,
+                    Instant::now() + HELD_WAIT,
+                    None,
+                )?;
+                continue;
+            }
             recovery.shown.follow(raw_image.copied_from);
             if raw_image.desktop_updated {
                 progress.picture(raw_image.captured);
@@ -743,6 +767,13 @@ impl SessionThread<'_> {
                 runtime_config = tuned;
                 runtime_revision = runtime_revision.wrapping_add(1);
             }
+            #[cfg(windows)]
+            if !is_rgb(&raw_image)
+                && enhancer.needs_rgb(s, &runtime_config, runtime_revision, &raw_image)
+            {
+                latest.require_rgb();
+                continue;
+            }
             if enhancer.will_change(&s, &runtime_config, runtime_revision, &raw_image) {
                 // One-time NGX model/shader initialization can take >150 ms; mark
                 // EncoderCreate so live toggles do not fire a false Phase::Picture stall.
@@ -793,6 +824,13 @@ impl SessionThread<'_> {
             }
             let rebuilt = rebuild_encoder;
             if rebuild_encoder {
+                #[cfg(windows)]
+                {
+                    latest.require_rgb();
+                    if !is_rgb(&raw_image) {
+                        continue;
+                    }
+                }
                 match rebuild_encoder_now(
                     self,
                     encoder,
@@ -808,7 +846,7 @@ impl SessionThread<'_> {
                     &mut counted_failures,
                     &mut compute_demotion,
                     &mut converting_on_compute,
-                    &mut nvenc_on_compute,
+                    &mut sticky_compute,
                     &inline_sender,
                     &mut focus,
                     &mut enhancer,
@@ -1051,8 +1089,15 @@ impl SessionThread<'_> {
             // than RTX-enhanced `image` so Frame Warp does not wait on RTX D3D11 fences or silently
             // skip when RTX Video falls back to a non-shared surface pool. A dropped picture
             // never reached the client, so no warp pass runs for it.
-            if submitted {
-                frame_warp.frame(h, s, &raw_image, fresh, (stream.width, stream.height));
+            if submitted && is_rgb(&raw_image) {
+                frame_warp.frame(
+                    h,
+                    s,
+                    &runtime_config,
+                    &raw_image,
+                    fresh,
+                    (stream.width, stream.height),
+                );
             }
         }
         Ok(())
@@ -1079,6 +1124,7 @@ fn release_waits<T>(
 #[allow(clippy::too_many_arguments)]
 fn release_capture_resources(
     encoder: &mut Option<Encoder>,
+    recovery: &mut EncoderRecovery,
     last_image: &mut Option<std::sync::Weak<GpuImage>>,
     enhancer: &mut crate::nvidia_enhance::Enhancer,
     frame_warp: &mut crate::stream::frame_warp::VideoFrameWarp,
@@ -1090,6 +1136,7 @@ fn release_capture_resources(
     backend_due: &mut bool,
 ) {
     if let Some(released) = encoder.take() {
+        recovery.compute_fell_back |= released.compute_fell_back();
         tracing::info!(
             client = %s.launch.client.name,
             in_flight = released.backlog(),

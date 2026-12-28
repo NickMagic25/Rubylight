@@ -89,6 +89,7 @@ async function fixture(t, options = {}) {
     });
     if (url.pathname === '/api/auth/sessions') return reply({ sessions: [] });
     if (url.pathname === '/api/tokens') return reply({ tokens: [] });
+    if (url.pathname === '/api/private-networks') return reply({ enabled: false, tailscale: false, zerotier: false, profiles: [] });
     if (url.pathname === '/api/internet-play') return reply({
       enabled: false, portMapping: false, externalIp: null, rendezvous: null, notes: [],
       mapping: { enabled: false, mapped: [], failed: [], method: null, externalIpv4: null, error: null,
@@ -759,6 +760,43 @@ test('an empty library offers installed imports and manual additions', async t =
   assert.equal(await page.getByRole('link', { name: 'Add games', exact: true }).first().getAttribute('href'), '/library/import');
 });
 
+test('two games on one TV save and reopen as one ordinary library entry', async t => {
+  const apps = [];
+  const first = 'C:\\Games\\First Game.exe', second = 'D:\\Games\\Second.exe';
+  const { page, writes } = await fixture(t, { apps, api(method, path, request) {
+    if (path === '/api/browse') return { json: { path: 'C:\\Games', parent: '', entries: [{ type: 'file', name: 'First Game.exe', path: first }] } };
+    if (path === '/api/apps' && method === 'POST') {
+      apps[0] = { ...request.postDataJSON(), uuid: 'pair' };
+      return { json: { status: true, uuid: 'pair' } };
+    }
+  } });
+  await page.goto(base + '/library');
+  await page.getByRole('link', { name: 'Add games' }).click();
+  await page.getByRole('link', { name: 'Two games on one TV' }).click();
+  const field = name => page.getByLabel(name, { exact: true });
+  const save = page.getByRole('button', { name: 'Save', exact: true });
+  await field('Name').fill('Game night');
+  await page.getByRole('button', { name: 'Browse' }).first().click();
+  await page.getByRole('button', { name: /First Game.exe/ }).click();
+  assert.equal(await field('Left game').inputValue(), first);
+  await field('Right game').fill(first.toLowerCase());
+  assert(await save.isDisabled());
+  await field('Game layout').selectOption('top-bottom');
+  await field('Bottom game').fill(second);
+  await save.click();
+  await page.waitForURL(base + '/library/pair');
+  assert.deepEqual(apps, [{ uuid: 'pair', name: 'Game night', cmd: 'rubylight:split-games', 'working-dir': '', 'prep-cmd': [],
+    'capture-window': 'display', 'split-games': { first, second, layout: 'top-bottom' } }]);
+  await page.getByRole('button', { name: 'Edit game' }).click();
+  assert.equal(await field('Top game').inputValue(), first);
+  assert.equal(await field('Bottom game').inputValue(), second);
+  await field('Game layout').selectOption('side-by-side');
+  await save.click();
+  await save.waitFor({ state: 'hidden' });
+  assert.deepEqual(apps[0]['split-games'], { first, second, layout: 'side-by-side' });
+  assert.deepEqual(writes, ['/api/apps', '/api/apps']);
+});
+
 test('a squeezed Browse button keeps its label on one line', async t => {
   const { page } = await fixture(t);
   await page.goto(base + '/library/new');
@@ -1325,23 +1363,54 @@ test('a closed pairing panel opens at Play games again, whatever was chosen', as
   }
 });
 
+test('the game and device editors warn about speaker changes only for Workstation background games', async t => {
+  const offers = require('../core/session/src/nucleus/offers.json');
+  for (const mode of [undefined, 'workstation', 'coop_helper']) {
+    const { offer } = offers.find(one => one.mode === (mode ?? 'workstation') && one.offer.open);
+    const config = { sunshine_name: 'Fixture host', background_start: offer, ...(mode ? { background_mode: mode } : {}) };
+    const apps = [{ uuid: 'orbit', id: 8, name: 'Orbit', cmd: 'orbit.exe' }];
+    const clients = [{ uuid: 'first', name: 'TV', enabled: true, connected: false, perm: 0x071f1f00 }];
+    const { page, writes } = await fixture(t, { apps, clients, api: (method, path) => method === 'GET' && path === '/api/config'
+      ? { json: config } : null });
+    const check = async () => {
+      const work = mode !== 'coop_helper';
+      await page.getByText(work ? /^Work runs these games/ : /^The co-op helper runs these games/).waitFor();
+      const warning = page.getByText(/change of this PC’s speakers.*Progress the game has not saved is lost/);
+      assert.equal(await warning.count(), work ? 1 : 0, mode ?? 'default Workstation');
+      if (work) assert(await warning.isVisible());
+    };
+    await page.goto(base + '/library/orbit');
+    await page.getByRole('button', { name: 'Stream settings', exact: true }).click();
+    await page.locator('summary', { hasText: /^Behavior/ }).click();
+    await check();
+    await page.goto(base + '/devices');
+    await page.getByRole('button', { name: 'Settings TV', exact: true }).click();
+    await page.locator('summary', { hasText: 'Play in the background' }).click();
+    await check();
+    assert.deepEqual(writes, []);
+  }
+});
+
 test('a background switch opens by itself once the PC has finished checking', async t => {
   const offers = require('../core/session/src/nucleus/offers.json').map(one => one.offer);
   let background_start = offers.find(offer => offer.closed === 'checking');
   const clients = [{ uuid: 'first', name: 'TV', enabled: true, connected: false, perm: 0x071f1f00 }];
   const { page } = await fixture(t, { clients, api: (method, path) => method === 'GET' && path === '/api/config'
-    ? { json: { sunshine_name: 'Fixture host', background_mode: 'workstation', background_start } } : null });
+    ? { json: { sunshine_name: 'Fixture host', background_start } } : null });
   await page.clock.install();
   await page.goto(base + '/devices');
   await page.getByRole('button', { name: 'Settings TV', exact: true }).click();
   await page.locator('summary', { hasText: 'Play in the background' }).click();
   const background = page.getByLabel('Stream in the background');
+  const warning = page.getByText(/change of this PC’s speakers/);
   await page.getByText(background_start.reason).waitFor();
   assert(await background.isDisabled());
+  assert.equal(await warning.count(), 0);
   background_start = offers.find(offer => offer.open);
   await page.clock.runFor(5_100);
   await page.getByText(/^Work runs these games/).waitFor();
   assert(await background.isEnabled());
+  assert.equal(await warning.count(), 1);
 });
 
 test('game access recovery opens the paired list directly, and a real request can still arrive', async t => {

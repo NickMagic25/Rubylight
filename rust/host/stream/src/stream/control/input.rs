@@ -99,22 +99,57 @@ pub(super) fn handle_input_packet(
         apply_guest_release(p, kind);
     }
     match event {
-        // Say once per kind that the device may not
-        // send it: dropped silently, a phone's
-        // controller looked undetected.
-        Ok(event) if !s.launch.client.allows(required_permission(&event)) => {
+        Ok(event) => {
             let permission = required_permission(&event);
-            if p.denied & permission == 0 {
-                p.denied |= permission;
-                let (code, message) = input::denied_warning(&event, &s.launch.client.name);
-                s.launch.warnings.set(&code, message);
+            // Remember setup even when denied. Read the unplug generation before
+            // admission so a later permission change is still seen on the next state.
+            let mut announcements = p
+                .announcements
+                .as_deref_mut()
+                .filter(|_| permission == input::CONTROLLER_PERMISSION);
+            if let Some(cache) = &mut announcements {
+                cache.observe(&event);
+                if matches!(event, input::Input::Controller { .. }) {
+                    let epoch = h.device_guests.controller_epoch(&s.launch);
+                    cache.observe_epoch(epoch);
+                }
             }
-            None
-        }
-        // A guest's input needs its guest permission, and keys and
-        // the mouse go only to their one holder (`multiclient`).
-        Ok(event) if !h.device_guests.admits(s, required_permission(&event)) => None,
-        Ok(mut event) => {
+            // Say once per kind that the device may not
+            // send it: dropped silently, a phone's
+            // controller looked undetected.
+            if !s.launch.client.allows(permission) {
+                if p.denied & permission == 0 {
+                    p.denied |= permission;
+                    let (code, message) = input::denied_warning(&event, &s.launch.client.name);
+                    s.launch.warnings.set(&code, message);
+                }
+                return None;
+            }
+            // A guest's input needs its guest permission, and keys and
+            // the mouse go only to their one holder (`multiclient`).
+            if !h.device_guests.admits(s, permission) {
+                if let Some(cache) = announcements {
+                    cache.require_replay();
+                }
+                return None;
+            }
+            if let Some(cache) = announcements
+                && let input::Input::Controller { active, .. } = &event
+            {
+                for mut remembered in cache.take_replay(*active) {
+                    super::ps_speaker::input(p, &mut remembered, speaker);
+                    p.audio_haptics.input(
+                        &mut remembered,
+                        haptics_negotiated(&s.config, peer_channels),
+                    );
+                    if !p.queue(remembered) {
+                        s.launch.warnings.set("input_overflow", INPUT_OVERFLOW);
+                        s.stop();
+                        return None;
+                    }
+                }
+            }
+            let mut event = event;
             s.note_input(&event, p.seen);
             let notice = reliable_direct_input_notice(&event);
             super::ps_speaker::input(p, &mut event, speaker);
@@ -296,12 +331,28 @@ pub(super) fn ensure_input_ready(
     true
 }
 
+/// A save during acquisition must also reach the newly attached worker.
+fn follow_stick_touch(h: &Shared, p: &mut ControlPeer, s: &Session, version: u64) {
+    if !p.pads_wait.is_waiting()
+        && p.pads_wait.stick_touch_version != Some(version)
+        && let Ok(config) = p.config(h, s)
+    {
+        h.controller_sessions
+            .set_stick_touch(&s.launch, config.steam_stick_touch_threshold());
+        p.pads_wait.stick_touch_version = Some(version);
+    }
+}
+
 /// Before `p`'s input is applied: the keyboard layout follows saves of `keyboard_layout`
 /// and a coalesced report (read here; the injector only takes it), and the injector
 /// follows the stream's display and size. Again in the same pass it changes nothing.
 pub(super) fn follow_session(h: &Shared, p: &mut ControlPeer, s: &Session) {
+    let version = h.config_version.load(Ordering::Acquire);
+    if p.injector.is_some() {
+        follow_stick_touch(h, p, s, version);
+    }
     p.keyboard_layout.follow(
-        h.config_version.load(Ordering::Acquire),
+        version,
         &s.launch.warnings,
         Instant::now(),
         || *s.keyboard_layout.lock().unwrap(),
@@ -612,6 +663,8 @@ pub struct PadsWait {
     /// Last `Session::output_revision` synced into the peer's injector so
     /// `follow_session` skips `s.output.read()` on steady-state 1000 Hz passes.
     output_seen: u64,
+    /// Effective settings revision applied to the attached pad worker.
+    stick_touch_version: Option<u64>,
 }
 
 impl PadsWait {
@@ -784,6 +837,7 @@ impl PadsWait {
         if let Some(result) = self.poll_pending(now) {
             return match result {
                 Ok(pads) => {
+                    self.stick_touch_version = None;
                     attach_pads(injector, pads, announced);
                     if std::mem::take(&mut self.warned) {
                         controllers_back(s);

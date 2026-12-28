@@ -181,7 +181,7 @@ fn a_fence_ring_carries_frames_both_ways_without_keyed_mutexes() -> Result<()> {
                 // SAFETY: the fence is opened on this context's device.
                 unsafe { fences.context.Wait(&fences.written11, u64::from(seq))? };
                 let image = pool.copy(&gpu, &ring.slots[index].texture, None)?.unwrap();
-                fences.free(index, seq, false, false)?;
+                fences.free(index, seq, false, false, &[])?;
                 image
             };
             // A D3D11 reader sees the driver's pixels, never an older frame.
@@ -211,6 +211,90 @@ fn claim_image(gpu: &Device, ring: &Ring, consumer: &mut Consumer) -> Result<Gpu
     consumer.consumed(u64::from(seq));
     let (lent, ready) = Lent::new(fences, index, seq);
     lend_fenced(gpu, &ring.slots[index].texture, index, lent, ready)
+}
+
+/// A real converted ring lease, ready for a test to write its YUV input on
+/// the capture compute queue. No driver installation or display is required.
+pub(crate) fn direct_test_image(
+    gpu: &Device,
+    compute: Arc<crate::compute::Compute>,
+    direct: DirectRgb,
+) -> Result<GpuImage> {
+    Ok(direct_test_slot(gpu, compute, direct)?.0)
+}
+
+fn direct_test_slot(
+    gpu: &Device,
+    compute: Arc<crate::compute::Compute>,
+    direct: DirectRgb,
+) -> Result<(GpuImage, Arc<Section>, usize)> {
+    let layout = Layout {
+        kind: Kind::Fence,
+        slot_count: 2,
+        width: direct.width(),
+        height: direct.height(),
+        format: direct.source_format(),
+        generation: 1,
+    };
+    let ring = Ring::with_conversion(
+        gpu,
+        compute,
+        layout,
+        Access::SimultaneousUav,
+        true,
+        None,
+        Some(direct),
+    )?;
+    let header = ring.section.header();
+    assert_eq!(header.layout(), Some(layout));
+    let mut picker = ring::Picker::new(ring.slots.len());
+    let index = picker.claim_fenced(&header, 0).unwrap().slot();
+    let seq = picker.next_seq();
+    // SAFETY: no GPU work precedes this test publication.
+    unsafe { ring.fences.written.Signal(u64::from(seq))? };
+    assert!(picker.publish_fenced(&header, index, seq));
+    assert_eq!(
+        Consumer::new(layout.generation, layout.slot_count).claim_slot(&header, index),
+        Some((index, seq))
+    );
+    let (lent, ready) = Lent::new(&ring.fences, index, seq);
+    let image = lend_fenced_slot(gpu, &ring.slots[index], index, lent, ready);
+    Ok((image, ring.section, index))
+}
+
+#[test]
+#[ignore = "requires shared D3D12 NV12 and P010 textures, no installed driver"]
+fn direct_slots_keep_their_format_and_lease_across_generation_changes() -> Result<()> {
+    let _com = ComGuard::new()?;
+    let gpu = Device::new("")?;
+    let compute = crate::compute::Compute::for_device(&gpu.device)?;
+    for hdr in [false, true] {
+        let (layout, direct) = tests::conversion(hdr);
+        let (image, section, index) = direct_test_slot(&gpu, compute.clone(), direct)?;
+        let repeat = image.clone_for_encode(None, false);
+        drop(image);
+        let texture = compute.open(&repeat.texture)?;
+        // SAFETY: the live lease owns the resource. No pixels are read in this test.
+        let desc = unsafe { texture.GetDesc() };
+        assert_eq!(desc.Format.0 as u32, direct.target_format());
+        assert_eq!(repeat.direct_rgb(), Some(direct));
+        assert_eq!(repeat.pixel.dxgi().0 as u32, layout.format);
+        assert!(!TenBitCheck::default().wants(&repeat, "idd-push", Instant::now()));
+        assert!(repeat.read_as_hdr10().is_none());
+        assert!(repeat.order_d3d11().is_err());
+        assert!(repeat.readback(&mut None).is_err());
+        let header = section.header();
+        assert!(matches!(
+            header.slot_state(index),
+            ring::SlotState::Reading { .. }
+        ));
+        drop(repeat);
+        assert_eq!(
+            header.slot_state(index),
+            ring::SlotState::Free { release: 0 }
+        );
+    }
+    Ok(())
 }
 
 #[test]
@@ -649,5 +733,88 @@ fn fenced_transport_probe() -> Result<()> {
     for pixel in [Pixel::Bgra8, Pixel::RgbaF16] {
         transport_probe(pixel, 1)?;
     }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires native shared GPU fences"]
+fn a_slot_read_beside_the_conversions_returns_behind_that_queue() -> Result<()> {
+    use crate::compute::{Compute, Gate};
+    let _com = ComGuard::new()?;
+    let gpu = Device::new("")?;
+    let compute = Compute::for_device(&gpu.device)?;
+    let ring = |in_place| {
+        Ring::fenced(
+            &gpu,
+            compute.clone(),
+            Layout {
+                kind: Kind::Fence,
+                slot_count: 2,
+                width: 16,
+                height: 16,
+                format: ring::FORMAT_BGRA8,
+                generation: 1,
+            },
+            Access::InTurns,
+            in_place,
+            None,
+        )
+    };
+    let free = |header: &Header<'_>| {
+        (0..2).find_map(|slot| match header.slot_state(slot) {
+            ring::SlotState::Free { release } => Some(release),
+            _ => None,
+        })
+    };
+    let beside = Compute::beside(&compute)?;
+    let in_place = ring(true)?;
+    let mut driver = FakeDriver::open(&in_place)?;
+    let source = solid(&driver.gpu, 40)?;
+    let mut consumer = Consumer::new(1, 2);
+    let header = in_place.section.header();
+    for early in [false, true] {
+        anyhow::ensure!(driver.push(&header, &source.texture)?.is_some());
+        let first = claim_image(&gpu, &in_place, &mut consumer)?;
+        anyhow::ensure!(driver.push(&header, &source.texture)?.is_some());
+        let second = claim_image(&gpu, &in_place, &mut consumer)?;
+        // A ring texture's handle exists already: only the capture's queue finds it.
+        assert_eq!(beside.open(&first.texture)?, compute.open(&first.texture)?);
+        let ready = first.ready.clone().unwrap();
+        beside.wait_ready(&ready)?;
+        let gate = early.then(|| Gate::before(&beside)).transpose()?;
+        let read = beside.signal()?;
+        ready.read_by(&beside, read)?;
+        if !early {
+            beside.wait(read)?;
+        }
+        let before = Instant::now();
+        drop(first);
+        assert!(before.elapsed() < Duration::from_millis(500));
+        let release = free(&header).context("the slot returns")?;
+        if early {
+            // A reader that let go too soon still holds the driver back.
+            assert!(release > driver.released());
+            assert_eq!(driver.push(&header, &source.texture)?, None);
+            drop(gate);
+            until("the read beside", || driver.released() >= release)?;
+        } else {
+            assert_eq!(release, 0, "a finished read needs no signal");
+        }
+        drop(second);
+    }
+    // A ring that is copied has no such readers. One is refused, and its slot stays the host's.
+    let copied = ring(false)?;
+    let mut driver = FakeDriver::open(&copied)?;
+    let header = copied.section.header();
+    anyhow::ensure!(driver.push(&header, &source.texture)?.is_some());
+    let consumer = Consumer::new(1, 2);
+    let (slot, seq) = consumer.claim(&header).context("a frame")?;
+    let read = [(beside.fence.clone(), 1)];
+    assert!(copied.fences.free(slot, seq, false, false, &read).is_err());
+    assert!(copied.fences.failed.load(Ordering::Acquire));
+    assert!(matches!(
+        header.slot_state(slot),
+        ring::SlotState::Reading { .. }
+    ));
     Ok(())
 }

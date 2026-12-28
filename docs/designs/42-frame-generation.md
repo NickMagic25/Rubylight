@@ -48,12 +48,12 @@ The entry point has the pass's name (`main` in OpenGL ES, `nightjar_frame_gen_<p
 | coarse a, b | `B` | no | The search's way from coarse to fine, in the top left corner |
 | found | `B` | no | What a search hands over: `xy` a `Vector`, the rest 0 |
 | cells | `C` | no | |
-| hud | `C` | the last 2 | `x` 1 on the HUD |
+| hud | `C` | the last 2 | `x` marks the HUD, `yz` hold current and preceding mean brightness, `w` excludes cells without a usable history |
 | middle | 1 x 1 | no | `xy` the camera's vector |
-| filled | `B` | the last 2 | `xy` the vectors less strays, without the HUD's |
-| errors, gate | `B` | no | |
+| filled | `B` | the last 2 | `xy` the vectors less strays, without the HUD's, `zw` the middle vector |
+| errors, gate | `B` | no | `errors.w` is zero for a matching pan. `gate.z` is one if the pan matches throughout the 3×3 neighbourhood. |
 | compared | 1 x 1 | read back | `x` the share of blocks that differ from the picture before by more than coding noise, `y` of those its motion explained |
-| motion | `B` | the last 2 | `xy` how far to move in one picture period, in fractions of the picture; `z` how much of it counted |
+| motion | `B` | the last 2 | `xy` ordinary displacement per period in fractions of the picture, `zw` the alternate displacement described below |
 
 **Passes,** in this order, each reading what the one before wrote:
 
@@ -117,7 +117,15 @@ A platform that does not read `compare` back says `FrameGen::motion_asked` alone
 
 ## With Frame Warp
 
-Both know the camera. While Frame Warp's model is locked, it moves the camera and frame generation only adds what moves differently: the blocks' vectors minus the camera's (the middle one of all). With Frame Warp off or still learning, the vectors are used whole. Motion cover takes over when a picture is missing: frame generation stops at `MAX_PHASE`.
+Both know the camera. While Frame Warp's model is locked, it moves the camera and frame generation only adds what moves differently: the blocks' vectors minus the camera's (the middle one of all). With Frame Warp off or still learning, the vectors are used whole. When Motion Cover takes over, the measured camera motion can still be combined with independent object motion from the last decoded pair.
+
+**Motion during a gap.** The draw keeps the normal phase in the scheduler. At the shader boundary, `reprojection::Plan` selects camera alone (zero), ordinary flow (up to one) or camera-relative flow (two plus the weighted phase). The last choice requires an active search with valid vectors, a known camera step into the held picture and a measured target step. Strong perspective changes in the decoded pair make the median translation unreliable. In that case the camera moves alone. The extra prediction eases out between 33 and 67 ms and remains capped at one period. The normal scheduling limits may end it earlier.
+
+An integer pan can leave small errors in the block search. When the estimate lies within 1/32 pixel of a whole pixel on both axes and rounds to at least two pixels on one axis, `errors` checks eight staggered samples per block against the previous luma at the rounded offset. If all eight probes see one shade in both pictures while the block changes beyond coding noise, stripes can hide independent motion. When the rounded local motion disagrees with a pan on the four-pixel sampling grid, a full block can compare a different row and column using two samples already read inside the block. The extra comparison must exceed the same coding noise limit to overturn the pan match. It ignores newly exposed pixels. Where all overlapping samples in the neighbourhood match to half a luma code, `finish` zeros only the camera-relative vector.
+
+`finish` writes both vectors into the existing motion texture. Normally `zw` holds the camera-relative vector. When flag 2 already puts that vector in `xy`, `zw` holds the full vector clamped to ±0.125, multiplied by 16 and offset by (4, 0). This keeps the layout identifiable under linear filtering. The search estimates relative depth at a boundary from differences in coherent translation or radial motion. It corrects a mixed block only when supported by neighbouring blocks on both sides. No game depth buffer or new control message is required.
+
+The Android Vulkan and Direct3D 11 draws see both the Warp transform and the motion textures. For a newly exposed strip they check the preceding picture's overlap brightness at two points and reject HUD cells and independent motion. The previous cell's brightness can then correct the reflected edge by up to 0.1. Chroma comes from the existing edge fill. Renderers that generate planes before applying Frame Warp retain the original fill.
 
 ## Timing and cost
 

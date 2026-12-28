@@ -1,8 +1,9 @@
 //! Durable display restoration after an abort, crash or service termination.
+use crate::display::{Guard, Snapshot, Topology, timing_matches_exact};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     sync::{
         OnceLock,
@@ -43,12 +44,15 @@ struct Entry {
     mode: Option<(Mode, Mode)>,
     #[serde(default)]
     mode_rate: Option<(Mode, Mode)>,
-    /// The recorded `mode_rate` applied value is the mode requested before the
-    /// apply, not the one the display actually took. Recovery restores the
-    /// original regardless for such an entry: after a crash it cannot tell
-    /// which mode actually landed.
+    /// Before readback, only combinations of the source and requested timing
+    /// belong to this transition. Older journals start at the desktop timing.
     #[serde(default)]
     mode_rate_requested: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mode_from: Option<Mode>,
+    /// Reference orientation for physical timings, independent of rotation ownership.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mode_rotation: Option<u32>,
     hdr: Option<(bool, bool)>,
     #[serde(default)]
     position: Option<(
@@ -118,6 +122,15 @@ struct Entry {
     /// absent (see [`restore::expired_absent`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     absent_since_unix_ms: Option<u64>,
+    /// Follow the current desktop for these settings once their individual
+    /// leases are gone. A layout can outlive a successful restore or a manual edit.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    manual_turns: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    manual_timings: BTreeSet<String>,
+    /// A partial layout committed, but its effect on this display is still unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    unverified: Option<LayoutTarget>,
     /// How the passes over this entry's saved layout went, so that they end.
     #[serde(default, skip_serializing_if = "passes::Passes::none")]
     passes: passes::Passes,
@@ -126,34 +139,29 @@ fn is_false(value: &bool) -> bool {
     !*value
 }
 impl Entry {
-    /// What recovery keeps until each restore succeeds. The arrangement is
-    /// restored before this copy is taken and re-added only if it failed.
-    fn display_settings(&self) -> Self {
-        Self {
-            output: self.output.clone(),
-            profile: self.profile.clone(),
+    fn pending_settings(&self) -> Pending {
+        Pending {
             hdr: self.hdr,
-            mode: self.mode,
-            mode_rate: self.mode_rate,
-            mode_rate_requested: self.mode_rate_requested,
-            position: self.position,
-            external: self.external,
-            audio: self.audio,
-            microphone: self.microphone,
-            baseline: self.baseline.clone(),
-            activation: self.activation.clone(),
+            mode: self.mode_rate,
+            mode_requested: self.mode_rate_requested,
+            mode_from: self.mode_from,
+            mode_rotation: self.mode_rotation,
+            profile: self
+                .profile
+                .as_ref()
+                .map(|(original, applied, _)| (original.clone(), applied.clone())),
             rotation: self.rotation,
             scale: self.scale,
             scale_requested: self.scale_requested,
-            dpi_baseline: self.dpi_baseline.clone(),
-            virtual_display: self.virtual_display,
-            absent_since_unix_ms: self.absent_since_unix_ms,
-            profile_stale: self.profile_stale,
-            position_stale: self.position_stale,
-            passes: self.passes.clone(),
-            ..Default::default()
         }
     }
+    fn clear_timing(&mut self) {
+        self.mode_rate = None;
+        self.mode_rate_requested = false;
+        self.mode_from = None;
+        self.mode_rotation = None;
+    }
+
     fn mark_all_stale(&mut self) {
         self.stale = true;
         self.profile_stale = Some(self.profile.is_some());
@@ -170,16 +178,18 @@ impl Entry {
             || (self.profile.is_some() && !self.is_profile_stale())
             || (self.position.is_some() && !self.is_position_stale())
     }
+    fn layout_pending(&self) -> bool {
+        self.arrangement.is_some() || self.baseline.is_some() || self.activation.is_some()
+    }
     fn guard_pending(&self) -> bool {
-        self.mode.is_some()
+        self.unverified.is_some()
+            || self.mode.is_some()
             || self.hdr.is_some()
             || self.mode_rate.is_some()
             || self.external
             || self.audio
             || self.microphone
-            || self.arrangement.is_some()
-            || self.baseline.is_some()
-            || self.activation.is_some()
+            || self.layout_pending()
             || self.rotation.is_some()
             || self.scale.is_some()
             || self.dpi_baseline.as_ref().is_some_and(|b| !b.is_empty())
@@ -188,20 +198,23 @@ impl Entry {
         (self.stale && self.guard_pending()) || self.is_profile_stale() || self.is_position_stale()
     }
     fn pending(&self) -> bool {
-        self.mode.is_some()
-            || self.hdr.is_some()
-            || self.mode_rate.is_some()
-            || self.position.is_some()
-            || self.profile.is_some()
-            || self.external
-            || self.audio
-            || self.microphone
-            || self.arrangement.is_some()
-            || self.baseline.is_some()
-            || self.activation.is_some()
-            || self.rotation.is_some()
-            || self.scale.is_some()
-            || self.dpi_baseline.as_ref().is_some_and(|b| !b.is_empty())
+        self.guard_pending() || self.profile.is_some() || self.position.is_some()
+    }
+}
+
+/// Keep the final turn for every later layout, including a successful
+/// individual restore that outlives a failed arrangement.
+pub(crate) fn restore_turn(
+    previous: u32,
+    applied: u32,
+    current: u32,
+    set: impl FnOnce(u32) -> Result<()>,
+) -> Result<(u32, u32)> {
+    if current == applied {
+        set(previous)?;
+        Ok((previous, previous))
+    } else {
+        Ok((previous, current))
     }
 }
 
@@ -412,16 +425,18 @@ fn recover_pending_at_with(
 }
 
 fn change(id: &str, output: &str, update: impl FnOnce(&mut Entry)) -> Result<()> {
-    change_journal(|journal| {
-        let entry = journal.entries.entry(id.into()).or_default();
-        entry.output = output.into();
-        entry.stale = false;
-        // Recording a change for a display that is here now ends any
-        // absent-everywhere window recovery had counted against it.
-        entry.absent_since_unix_ms = None;
-        entry.passes = Default::default();
-        update(entry);
-    })
+    change_journal(|journal| update(live_entry(journal, id, output)))
+}
+
+fn live_entry<'a>(journal: &'a mut Journal, id: &str, output: &str) -> &'a mut Entry {
+    let entry = journal.entries.entry(id.into()).or_default();
+    entry.output = output.into();
+    entry.stale = false;
+    // Recording a change for a display that is here now ends any
+    // absent-everywhere window recovery had counted against it.
+    entry.absent_since_unix_ms = None;
+    entry.passes = Default::default();
+    entry
 }
 
 /// Take over the entry an earlier stream left for `id`, before a new stream changes the
@@ -429,10 +444,164 @@ fn change(id: &str, output: &str, update: impl FnOnce(&mut Entry)) -> Result<()>
 /// `found` only what is `left` stays. A setting somebody changed since is theirs, and as
 /// an entry's original wins over a newer one, it would come back over that change.
 pub fn adopt(id: &str, output: &str, found: &Pending, left: &Pending) -> Result<()> {
+    adopt_observed(id, output, found, left, None, None)
+}
+
+/// As `adopt`, with the latest physical rotation and any timing read with it.
+pub(crate) fn adopt_observed(
+    id: &str,
+    output: &str,
+    found: &Pending,
+    left: &Pending,
+    rotation: Option<u32>,
+    mode: Option<Mode>,
+) -> Result<()> {
     if PATH.get().is_none() {
         return Ok(());
     }
-    change(id, output, |e| forget_changed(e, found, left))
+    change_journal(|journal| adopt_in(journal, id, output, found, left, rotation, mode))
+}
+
+fn adopt_in(
+    journal: &mut Journal,
+    id: &str,
+    output: &str,
+    found: &Pending,
+    left: &Pending,
+    rotation: Option<u32>,
+    mode: Option<Mode>,
+) {
+    forget_changed(live_entry(journal, id, output), found, left);
+    let manual = ManualDisplay::observed(found, left, rotation, mode);
+    if manual.changed() {
+        manual.remember(journal, id, false);
+    }
+}
+
+/// Desktop settings to keep after a manual edit or a completed restore.
+/// Any remaining layout must agree with the individual display.
+#[derive(Default)]
+pub(crate) struct ManualDisplay {
+    /// Original and final Windows rotations.
+    pub turn: Option<(u32, u32)>,
+    /// Final timing and the orientation its dimensions are expressed in.
+    pub timing: Option<(Mode, Option<u32>)>,
+}
+
+impl ManualDisplay {
+    fn observed(
+        found: &Pending,
+        left: &Pending,
+        rotation: Option<u32>,
+        mode: Option<Mode>,
+    ) -> Self {
+        Self {
+            turn: found
+                .rotation
+                .filter(|_| left.rotation.is_none())
+                .map(|r| r.0)
+                .zip(rotation),
+            timing: mode
+                .filter(|_| found.mode.is_some() && left.mode.is_none())
+                .map(|m| (m, rotation)),
+        }
+    }
+
+    fn changed(&self) -> bool {
+        self.turn.is_some() || self.timing.is_some()
+    }
+
+    pub(crate) fn save(&self, id: &str) -> Result<()> {
+        if self.changed() {
+            change_journal(|journal| {
+                self.remember(journal, id, false);
+            })?;
+        }
+        Ok(())
+    }
+
+    fn remember(&self, journal: &mut Journal, id: &str, stale_only: bool) -> bool {
+        let mut changed = false;
+        let mut turn = self.turn;
+        let mut timing = self.timing;
+        if let Some(entry) = journal.entries.get_mut(id) {
+            if let Some((original, _)) = self.turn {
+                if entry.mode_rate.is_some() {
+                    changed |= entry.mode_rotation.is_none();
+                    entry.mode_rotation.get_or_insert(original);
+                }
+                changed |= entry.rotation.take().is_some();
+            }
+            if self.timing.is_some() {
+                changed |= entry.mode_rate.is_some();
+                entry.clear_timing();
+            }
+            // The guard can be the first reader after a partial layout. Its
+            // old applied value cannot distinguish a fallback from an edit.
+            if let Some(mut target) = entry.unverified {
+                let observed = target.differences(
+                    self.turn.map(|(_, actual)| actual),
+                    self.timing.map(|(mode, reference)| {
+                        crate::display::before_turn(mode, target.reference.zip(reference))
+                    }),
+                );
+                if self.turn.is_some() {
+                    changed |= target.rotation.take().is_some();
+                }
+                if self.timing.is_some() {
+                    changed |= target.timing.take().is_some();
+                }
+                entry.record_fallback(Fallback::Observed(observed));
+                entry.unverified =
+                    (target.rotation.is_some() || target.timing.is_some()).then_some(target);
+            }
+            // A layout retry must agree with the individual restore, even
+            // when only the individual write succeeded on the last pass.
+            if let Some((original, _)) = entry.rotation {
+                turn = Some((original, original));
+            }
+            if let Some((original, _)) = entry.mode_rate {
+                timing = Some((
+                    original,
+                    entry.mode_rotation.or(entry.rotation.map(|r| r.0)),
+                ));
+            }
+        }
+        if turn.is_none() && timing.is_none() {
+            return changed;
+        }
+        for entry in journal
+            .entries
+            .values_mut()
+            .filter(|e| !stale_only || e.stale)
+        {
+            for before in [
+                entry.arrangement.as_mut().map(|(before, _)| before),
+                entry.activation.as_mut().map(|(before, _)| before),
+                entry.baseline.as_mut().map(|(before, _)| before),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if !before.nodes.iter().any(|node| node.device_id == id) {
+                    continue;
+                }
+                // A timing can be the last record of a relinquished turn,
+                // including when this display woke after the first snapshot.
+                if turn.is_some() || timing.is_some_and(|(_, reference)| reference.is_some()) {
+                    changed |= entry.manual_turns.insert(id.to_owned());
+                }
+                if let Some((original, current)) = turn {
+                    changed |= before.remember_rotation(id, original, current);
+                }
+                if let Some((mode, reference)) = timing {
+                    changed |= entry.manual_timings.insert(id.to_owned());
+                    changed |= before.remember_timing(id, mode, reference);
+                }
+            }
+        }
+        changed
+    }
 }
 
 fn forget_changed(e: &mut Entry, found: &Pending, left: &Pending) {
@@ -440,8 +609,9 @@ fn forget_changed(e: &mut Entry, found: &Pending, left: &Pending) {
         e.hdr = None;
     }
     if found.mode != left.mode {
-        e.mode_rate = None;
-        e.mode_rate_requested = false;
+        e.clear_timing();
+    } else if found.mode_rotation != left.mode_rotation {
+        e.mode_rotation = left.mode_rotation;
     }
     if found.rotation != left.rotation {
         e.rotation = None;
@@ -542,31 +712,55 @@ pub fn mode(id: &str, output: &str, before: Mode, applied: Mode) -> Result<()> {
     })
 }
 
-pub fn mode_rate(id: &str, output: &str, before: Mode, applied: Mode) -> Result<()> {
+/// Keep the manual baseline and the arrangement consistent across a crash.
+/// A failed journal write stops the layout before Windows can replace it.
+pub(crate) fn manual_mode(id: &str, mode: Mode, reference: Option<u32>) -> Result<()> {
+    ManualDisplay {
+        timing: Some((mode, reference)),
+        ..Default::default()
+    }
+    .save(id)
+}
+
+fn saved_arrangement(journal: &mut Journal) -> Option<&mut crate::display::Snapshot> {
+    journal
+        .entries
+        .get_mut("display-arrangement")?
+        .arrangement
+        .as_mut()
+        .map(|(before, _)| before)
+}
+
+pub(crate) fn record_mode(
+    id: &str,
+    output: &str,
+    before: Mode,
+    applied: Mode,
+    pending_from: Option<Mode>,
+    reference: Option<u32>,
+) -> Result<()> {
     change(id, output, |e| {
-        e.mode_rate = Some((
-            e.mode_rate.map_or(before, |(original, _)| original),
-            applied,
-        ));
-        e.mode_rate_requested = false;
+        note_mode(e, before, applied, pending_from, reference)
     })
 }
 
-/// Journal the mode a stream is about to apply, before the apply. A crash
-/// after this but before the mode the display actually took is recorded
-/// leaves this requested value behind; recovery restores the original then
-/// rather than requiring an exact match, which it cannot.
-pub fn mode_rate_requested(id: &str, output: &str, before: Mode, requested: Mode) -> Result<()> {
-    change(id, output, |e| {
-        e.mode_rate = Some((
-            e.mode_rate.map_or(before, |(original, _)| original),
-            requested,
-        ));
-        e.mode_rate_requested = true;
-    })
+fn note_mode(
+    e: &mut Entry,
+    before: Mode,
+    applied: Mode,
+    pending_from: Option<Mode>,
+    reference: Option<u32>,
+) {
+    e.mode_rate = Some((
+        e.mode_rate.map_or(before, |(original, _)| original),
+        applied,
+    ));
+    e.mode_rate_requested = pending_from.is_some();
+    e.mode_from = pending_from.filter(|from| *from != before);
+    e.mode_rotation = reference;
 }
 
-/// [`mode_rate_requested`], or [`mode_rate`] once the mode landed, for a virtual display. The
+/// Like [`record_mode`] for a virtual display. The
 /// entry carries its mark ([`mark_virtual`]) from the first write on, so a host that dies in
 /// between never leaves it waiting for a display that departed with the host.
 pub fn virtual_mode(
@@ -588,6 +782,8 @@ fn note_virtual_mode(e: &mut Entry, before: Mode, applied: Mode, requested: bool
         applied,
     ));
     e.mode_rate_requested = requested;
+    e.mode_from = None;
+    e.mode_rotation = None;
 }
 
 pub fn hdr(id: &str, output: &str, before: bool, applied: bool) -> Result<()> {
@@ -658,6 +854,235 @@ pub fn arrangement(
     change("display-arrangement", "", |e| e.arrangement = value)
 }
 
+/// A watch can finish after the final guard. Retire only work observed
+/// complete on that display. A sleeping display keeps its individual entry.
+pub(crate) fn finish_watched_arrangement() -> Result<Option<Snapshot>> {
+    let mut latest = None;
+    change_journal(|journal| {
+        let shown = Snapshot::capture_for_recovery().ok();
+        latest = journal.finish_arrangement(shown.as_ref());
+    })?;
+    Ok(latest)
+}
+
+/// Check ownership immediately before each write. A guard may have
+/// finished or a person edited the desktop while a retry waited.
+pub(crate) fn restore_arrangement_with(
+    write: impl FnOnce(&Snapshot, &Snapshot) -> Result<()>,
+) -> Result<()> {
+    let path = PATH.get().context("display recovery is not initialized")?;
+    let (before, shown) = {
+        // A guard writes its completed settings under this same lock. Never
+        // pair an older desktop with the journal it wrote after that capture.
+        let _guard = lock(path)?;
+        let shown = Snapshot::capture_for_recovery()?;
+        let Some(before) = prepare_arrangement_at(path, &shown, Guard::holds_timing)? else {
+            return Ok(());
+        };
+        (before, shown)
+    };
+    let writes = Topology::layout_writes();
+    let result = write(&before, &shown);
+    if let Some(after) =
+        restore::after_partial_layout(writes, &result, Snapshot::capture_for_recovery)
+    {
+        change_journal(|journal| {
+            let Some(layout) = journal.entries.get_mut("display-arrangement") else {
+                return;
+            };
+            if let Some((_, applied)) = &mut layout.arrangement {
+                applied.clear();
+            }
+            let changes = layout.fallbacks(&before, &shown, after.as_ref().ok());
+            journal.record_fallbacks(changes, false);
+            journal.sync_guards();
+        })?;
+    }
+    result
+}
+
+fn prepare_arrangement_at(
+    path: &Path,
+    shown: &Snapshot,
+    held: impl Fn(&str) -> bool,
+) -> Result<Option<Snapshot>> {
+    let mut journal = read_journal(path)?;
+    if saved_arrangement(&mut journal).is_none() {
+        return Ok(None);
+    }
+    if restore::protect_layout(&mut journal, false, shown, held)? {
+        butterpollo_session::state::write_json(path, &journal)?;
+    }
+    journal.sync_guards();
+    Ok(journal
+        .entries
+        .remove("display-arrangement")
+        .and_then(|entry| entry.arrangement)
+        .map(|(before, _)| before))
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+struct LayoutTarget {
+    rotation: Option<u32>,
+    timing: Option<Mode>,
+    reference: Option<u32>,
+}
+
+enum Fallback {
+    Unverified(LayoutTarget),
+    Observed(Pending),
+}
+
+impl LayoutTarget {
+    fn observe(self, id: &str, after: Option<&Snapshot>) -> Fallback {
+        let Some(after) = after.filter(|s| matches!(s.rotation.get(id), Some(1..=4))) else {
+            return Fallback::Unverified(self);
+        };
+        let Some(actual) = after.timing_in(id, self.reference) else {
+            return Fallback::Unverified(self);
+        };
+        Fallback::Observed(self.differences(after.rotation.get(id).copied(), Some(actual)))
+    }
+
+    fn differences(self, rotation: Option<u32>, timing: Option<Mode>) -> Pending {
+        Pending {
+            rotation: self
+                .rotation
+                .zip(rotation)
+                .filter(|(wanted, actual)| wanted != actual),
+            mode: self
+                .timing
+                .zip(timing)
+                .filter(|(wanted, actual)| !timing_matches_exact(*wanted, *actual)),
+            mode_rotation: self.reference,
+            ..Default::default()
+        }
+    }
+}
+
+impl Entry {
+    /// The preflight decided which settings this layout owns. After a
+    /// confirmed partial write, what still differs from its target remains
+    /// owed, even if Windows recalled the stream mode a guard just removed.
+    fn fallbacks(
+        &self,
+        target: &Snapshot,
+        shown: &Snapshot,
+        after: Option<&Snapshot>,
+    ) -> Vec<(String, Fallback)> {
+        let mut changes = Vec::new();
+        for id in self.manual_turns.union(&self.manual_timings) {
+            if !shown.rotation.contains_key(id)
+                || !target.nodes.iter().any(|n| n.active && &n.device_id == id)
+            {
+                continue;
+            }
+            let reference = target.rotation.get(id).copied();
+            let wanted = LayoutTarget {
+                rotation: reference.filter(|_| self.manual_turns.contains(id)),
+                timing: target
+                    .timing_in(id, reference)
+                    .filter(|_| self.manual_timings.contains(id)),
+                reference,
+            };
+            if wanted.rotation.is_none() && wanted.timing.is_none() {
+                continue;
+            }
+            let change = wanted.observe(id, after);
+            if !matches!(&change, Fallback::Observed(p) if p.mode.is_none() && p.rotation.is_none())
+            {
+                changes.push((id.clone(), change));
+            }
+        }
+        changes
+    }
+}
+
+impl Journal {
+    fn finish_arrangement(&mut self, shown: Option<&Snapshot>) -> Option<Snapshot> {
+        if let Some(shown) = shown {
+            self.verify_fallbacks(shown, false);
+            let layout = self.entries.get("display-arrangement")?;
+            let ids: Vec<_> = layout
+                .manual_turns
+                .union(&layout.manual_timings)
+                .cloned()
+                .collect();
+            for id in ids {
+                if let Some(&turn @ 1..=4) = shown.rotation.get(&id) {
+                    restore::protect_display(self, false, shown, &id, turn, false);
+                }
+            }
+        }
+        let (before, _) = self
+            .entries
+            .get_mut("display-arrangement")?
+            .arrangement
+            .take()?;
+        Some(before)
+    }
+
+    fn sync_guards(&self) {
+        let Some(layout) = self.entries.get("display-arrangement") else {
+            return;
+        };
+        for id in layout.manual_turns.union(&layout.manual_timings) {
+            let pending = self
+                .entries
+                .get(id)
+                .map(Entry::pending_settings)
+                .unwrap_or_default();
+            Guard::follow_layout(id, pending);
+        }
+    }
+
+    fn record_fallbacks(&mut self, changes: Vec<(String, Fallback)>, stale_only: bool) {
+        for (id, change) in changes {
+            let entry = self.entries.entry(id).or_insert_with(|| Entry {
+                stale: stale_only,
+                ..Default::default()
+            });
+            if entry.virtual_display || (stale_only && !entry.stale) {
+                continue;
+            }
+            entry.record_fallback(change);
+        }
+    }
+
+    // The first readable desktop is our only evidence of what Windows applied.
+    // An edit before that read is indistinguishable from a driver fallback.
+    fn verify_fallbacks(&mut self, live: &Snapshot, stale_only: bool) -> bool {
+        let mut changed = false;
+        for (id, entry) in &mut self.entries {
+            if (!stale_only || entry.stale)
+                && !entry.virtual_display
+                && let Some(target) = entry.unverified
+            {
+                entry.record_fallback(target.observe(id, Some(live)));
+                changed |= entry.unverified.is_none();
+            }
+        }
+        changed
+    }
+}
+
+impl Entry {
+    fn record_fallback(&mut self, change: Fallback) {
+        match change {
+            Fallback::Unverified(target) => self.unverified = Some(target),
+            Fallback::Observed(change) => {
+                self.unverified = None;
+                if let Some(mode) = change.mode {
+                    self.clear_timing();
+                    self.mode_rate = Some(mode);
+                    self.mode_rotation = change.mode_rotation;
+                }
+                self.rotation = change.rotation.or(self.rotation);
+            }
+        }
+    }
+}
+
 /// Adopt an unfinished arrangement before another stream journals its layout.
 /// Otherwise a failed restore becomes the next stream's apparent baseline.
 pub fn pending_arrangement() -> Result<Option<crate::display::Snapshot>> {
@@ -668,7 +1093,7 @@ pub fn pending_arrangement() -> Result<Option<crate::display::Snapshot>> {
     read_pending_arrangement(path)
 }
 
-fn read_pending_arrangement(path: &Path) -> Result<Option<crate::display::Snapshot>> {
+pub(crate) fn read_pending_arrangement(path: &Path) -> Result<Option<crate::display::Snapshot>> {
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -743,6 +1168,9 @@ pub struct Pending {
     pub mode: Option<(Mode, Mode)>,
     /// Whether `mode`'s applied value was recorded before `set_mode_rate` finished.
     pub mode_requested: bool,
+    /// A takeover or repair can start at a different timing from the original desktop.
+    pub mode_from: Option<Mode>,
+    pub mode_rotation: Option<u32>,
     pub profile: Option<(Option<String>, String)>,
     /// `DISPLAYCONFIG_ROTATION`s.
     pub rotation: Option<(u32, u32)>,
@@ -773,27 +1201,20 @@ pub(crate) fn pending_in(path: &Path, id: &str) -> Result<Pending> {
     Ok(journal
         .entries
         .get(id)
-        .map(|entry| Pending {
-            hdr: entry.hdr,
-            mode: entry.mode_rate,
-            mode_requested: entry.mode_rate_requested,
-            profile: entry
-                .profile
-                .as_ref()
-                .map(|(original, applied, _)| (original.clone(), applied.clone())),
-            rotation: entry.rotation,
-            scale: entry.scale,
-            scale_requested: entry.scale_requested,
-        })
+        .map(Entry::pending_settings)
         .unwrap_or_default())
 }
 
 pub fn release(id: &str) -> Result<()> {
+    release_with(id, &ManualDisplay::default())
+}
+
+pub(crate) fn release_with(id: &str, completed: &ManualDisplay) -> Result<()> {
     let Some(path) = PATH.get().filter(|p| p.exists()) else {
         return Ok(());
     };
     let guard = lock(path)?;
-    let journal = release_in_journal(path, id)?;
+    let journal = release_in_journal(path, id, completed)?;
     PENDING_STARTUP.store(
         has_pending_recovery_entries(&journal, std::process::id()),
         Ordering::Release,
@@ -808,20 +1229,23 @@ pub fn release(id: &str) -> Result<()> {
 
 #[cfg(test)]
 pub(crate) fn release_in(path: &Path, id: &str) -> Result<()> {
-    release_in_journal(path, id).map(|_| ())
+    release_in_journal(path, id, &ManualDisplay::default()).map(|_| ())
 }
 
-fn release_in_journal(path: &Path, id: &str) -> Result<Journal> {
+fn release_in_journal(path: &Path, id: &str, completed: &ManualDisplay) -> Result<Journal> {
     let mut journal: Journal = serde_json::from_slice(&std::fs::read(path)?)?;
     if let Some(entry) = journal.entries.get_mut(id) {
         entry.mode = None;
-        entry.mode_rate = None;
-        entry.mode_rate_requested = false;
+        entry.clear_timing();
         entry.hdr = None;
         entry.rotation = None;
         entry.scale = None;
         entry.scale_requested = false;
         entry.stale = false;
+    }
+    // Release the old lease before recording any newly verified fallback.
+    if completed.changed() {
+        completed.remember(&mut journal, id, false);
     }
     journal.entries.retain(|_, e| e.pending());
     butterpollo_session::state::write_json(path, &journal)?;
@@ -931,3 +1355,5 @@ pub fn release_profile(id: &str) -> Result<()> {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::{adopt_mode_in, replay_turned_mode};

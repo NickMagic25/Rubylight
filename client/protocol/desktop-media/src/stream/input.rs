@@ -143,6 +143,9 @@ pub(super) fn audio_only_handles(kind: SDL_EventType) -> bool {
             | SDL_EVENT_AUDIO_DEVICE_ADDED
             | SDL_EVENT_AUDIO_DEVICE_REMOVED
             | SDL_EVENT_AUDIO_DEVICE_FORMAT_CHANGED
+            // Controllers still stay on this device, but their shared list must follow hotplug.
+            | SDL_EVENT_GAMEPAD_ADDED
+            | SDL_EVENT_GAMEPAD_REMOVED
             // For Nightjar's own chords only (audio_only_chord); no key goes to the PC.
             | SDL_EVENT_KEY_DOWN
             | SDL_EVENT_KEY_UP
@@ -283,6 +286,11 @@ impl Streaming {
                 && (pads_focused || self.settings.background_controllers),
             pads_local_actions: local_controller_action_allowed(pads_focused),
             stick_points: self.stick_may_point(),
+            right_drag: self.camera_drag_enabled()
+                && self.mouse_auto.as_ref().is_some_and(|auto| {
+                    auto.policy.locked().is_none()
+                        && (self.absolute || auto.camera != mouse_mode::CameraDrag::Idle)
+                }),
         }
     }
 
@@ -296,10 +304,10 @@ impl Streaming {
             || self.radial_wheel_visible
             || self.floating_button_enabled()
             || self.lens_reads_texture();
-        let auto_acts = self
-            .mouse_auto
-            .as_ref()
-            .is_some_and(|auto| auto.policy.awaiting_relative(recovery::now_ms()));
+        let auto_acts = self.mouse_auto.as_ref().is_some_and(|auto| {
+            auto.camera != mouse_mode::CameraDrag::Idle
+                || auto.policy.awaiting_relative(recovery::now_ms())
+        });
         // iOS reads clicks for its text fields as well.
         if cfg!(target_os = "ios")
             || ours_under_it
@@ -317,6 +325,7 @@ impl Streaming {
     /// starts the hidraw reader on Steam Deck announce independently of motion settings,
     /// and flushes any pending back-grip/pad-click button transitions.
     pub fn sync_deck_imu(&self, window: *mut SDL_Window, pads: &mut Gamepads) {
+        pads.set_feedback_allowed(self.rumble_allowed());
         let sending = self.direct_rules(window).pads && !self.quick_suspend.paused();
         pads.set_deck_imu_sending(sending);
         if sending {
@@ -485,12 +494,17 @@ impl Streaming {
                         self.mask_lone_modifier();
                     }
                     self.audio_follows_focus(false);
-                    self.raise_all_keys_with_pad_mask(pads.active_mask());
-                    self.controllers_lost(pads);
-                    if self.captured {
-                        self.set_capture(window, false);
-                        self.captured = true; // recapture on focus
-                    }
+                    automatic_mouse::release_on_focus_loss(
+                        self.mouse_auto.as_ref().map(|auto| auto.camera),
+                        || {
+                            self.raise_all_keys_with_pad_mask(pads.active_mask());
+                            self.controllers_lost(pads);
+                            if self.captured {
+                                self.set_capture(window, false);
+                                self.captured = true; // recapture on focus
+                            }
+                        },
+                    );
                 }
                 SDL_EVENT_WINDOW_MINIMIZED | SDL_EVENT_WINDOW_HIDDEN
                     if cfg!(any(target_os = "macos", target_os = "tvos")) =>
@@ -525,19 +539,38 @@ impl Streaming {
                         SDL_ShowCursor();
                     }
                     // The filter sent a marked one (`direct_motion`): its position is out already.
-                    if !pointer_goes_out(self.captured, self.focused) || direct_motion::sent(event)
+                    if direct_motion::sent(event) {
+                        return;
+                    }
+                    let to_pc = pointer_goes_out(self.captured, self.focused);
+                    if to_pc {
+                        self.direct_motion.note_human_motion();
+                        if self.absolute {
+                            if self.start_camera_drag(window, &m) {
+                                return;
+                            }
+                            if self.motion_switches_to_relative(m.which) {
+                                self.switch_on_motion(window, (m.xrel, m.yrel));
+                                return;
+                            }
+                        }
+                    }
+                    // Replay a saved movement only at its turn. A shortcut can
+                    // read the pointer before an earlier click. After release,
+                    // the move stays local and only in this focused window.
+                    if direct_motion::preserved_motion(&m)
+                        && self.absolute
+                        && self.focused
+                        && !self.menu_visible
+                        && !self.agent_approval_holds_cursor
+                        && (self.captured || SDL_GetMouseFocus() == window)
                     {
+                        self.warp_pointer(window, m.x, m.y);
+                    }
+                    if !to_pc {
                         return;
                     }
                     if self.absolute {
-                        self.direct_motion.note_human_motion();
-                        // The PC hid, locked or keeps re-centring its cursor: relative input
-                        // starts before this motion goes, and it goes as relative motion, with
-                        // what SDL had queued (relative mode flushes that).
-                        if self.motion_switches_to_relative(m.which) {
-                            self.switch_on_motion(window, (m.xrel, m.yrel));
-                            return;
-                        }
                         let map = self.pointer_map(window, renderer);
                         #[cfg(target_os = "ios")]
                         if self.follows_pointer() {
@@ -545,7 +578,6 @@ impl Streaming {
                         }
                         self.send_absolute_position(map.reference(m.x, m.y));
                     } else {
-                        self.direct_motion.note_human_motion();
                         self.direct_motion
                             .send(m.xrel, m.yrel, self.settings.mouse_speed);
                     }
@@ -663,6 +695,21 @@ impl Streaming {
                         self.session.input(|q| {
                             let _ = q.send_mouse_button(button, b.down);
                         });
+                    }
+                    if button == mouse_button::RIGHT
+                        && !matches!(b.which, SDL_TOUCH_MOUSEID | SDL_PEN_MOUSEID)
+                        && self.camera_drag_enabled()
+                    {
+                        if b.down {
+                            if let Some(auto) = self.mouse_auto.as_mut() {
+                                auto.press_right(mouse_mode::CameraPress {
+                                    window: b.windowID.0,
+                                    origin: (b.x, b.y),
+                                });
+                            }
+                        } else {
+                            self.end_camera_drag(window);
+                        }
                     }
                     // The release reaches the PC before any switch it allows.
                     self.mouse_buttons_changed(window);
@@ -1020,6 +1067,9 @@ impl Streaming {
                     if let Err(why) = pads.added(event.gdevice.which) {
                         self.show_toast(why.message());
                     }
+                    if self.audio_only() {
+                        return;
+                    }
                     if self.controller_audio_available() {
                         pads.auto_audio();
                     }
@@ -1035,8 +1085,10 @@ impl Streaming {
                 SDL_EVENT_GAMEPAD_REMOVED => {
                     // Release simulated mouse/touchpad state under the input lock, then close the
                     // gamepad outside it so joining the Deck IMU worker cannot deadlock on `input`.
-                    self.session
-                        .input(|q| pads.release_mouse(event.gdevice.which, q));
+                    if !self.audio_only() {
+                        self.session
+                            .input(|q| pads.release_mouse(event.gdevice.which, q));
+                    }
                     let removed = pads.removed(event.gdevice.which);
                     if let Some(index) = removed
                         && self.sends_controllers()
@@ -1603,6 +1655,30 @@ mod mic_only_tests {
         assert!(
             audio_only_handles(SDL_EVENT_KEY_DOWN) && !audio_only_handles(SDL_EVENT_MOUSE_MOTION)
         );
+        assert!(
+            audio_only_handles(SDL_EVENT_GAMEPAD_ADDED)
+                && audio_only_handles(SDL_EVENT_GAMEPAD_REMOVED)
+                && audio_only_handles(SDL_EVENT_AUDIO_DEVICE_ADDED)
+                && audio_only_handles(SDL_EVENT_AUDIO_DEVICE_REMOVED),
+            "hotplug keeps the local controller list and audio routing current"
+        );
+    }
+
+    #[test]
+    fn audio_only_sends_no_controller_input_or_feedback_to_the_pc() {
+        let settings = crate::config::Settings {
+            controllers: true,
+            controller_audio: true,
+            ..Default::default()
+        };
+        for role in [AppRole::Stream, AppRole::InputOnly] {
+            assert!(!super::super::controls::sends_controllers_to_host(
+                true, &settings, role
+            ));
+            assert!(super::super::controls::sends_controllers_to_host(
+                false, &settings, role
+            ));
+        }
     }
 
     #[test]

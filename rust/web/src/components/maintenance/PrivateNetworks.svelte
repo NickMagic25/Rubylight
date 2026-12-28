@@ -1,0 +1,176 @@
+<script lang="ts">
+  import { onDestroy, onMount } from 'svelte';
+  import { api, ApiError, type PrivateNetworks } from '../../lib/api';
+  import { hostText } from '../../lib/i18n';
+  import { poll } from '../../lib/format';
+  import Panel from '../Panel.svelte';
+  import { removeNetwork, type NetworkProfile } from './private-networks';
+  import { reason } from './util';
+
+  // Undefined until the first read, null when this browser cannot manage networks.
+  let snapshot = $state<PrivateNetworks | null>();
+  let localOnly = $state(false);
+  let supported = $derived(snapshot?.tailscale || snapshot?.zerotier);
+  let visible = $derived(supported || snapshot?.profiles.length || snapshot?.error);
+  let provider = $state('tailscale');
+  let network = $state('');
+  let acceptRoutes = $state(false);
+  let busy = $state(false);
+  let problem = $state('');
+  let refreshProblem = $state('');
+  let sequence = 0;
+  let alive = true;
+  onDestroy(() => (alive = false));
+
+  async function refresh() {
+    if (busy) return;
+    const current = ++sequence;
+    try {
+      const result = await api.health.networks();
+      if (current !== sequence) return;
+      if (!snapshot && !result.tailscale) provider = 'zerotier';
+      snapshot = result;
+      localOnly = false;
+      refreshProblem = '';
+    } catch (error) {
+      if (current !== sequence) return;
+      if (error instanceof ApiError && error.status === 403) {
+        snapshot = null;
+        localOnly = true;
+      } else if (error instanceof ApiError && error.status === 401) {
+        snapshot = null;
+        localOnly = false;
+      } else {
+        refreshProblem = hostText(reason(error));
+      }
+    }
+  }
+
+  async function mutate(task: () => Promise<PrivateNetworks>, resetForm: boolean) {
+    if (busy || !alive) return;
+    busy = true;
+    ++sequence;
+    problem = '';
+    try {
+      const next = await task();
+      if (!alive) return;
+      snapshot = next;
+      refreshProblem = '';
+      if (resetForm) {
+        network = '';
+        acceptRoutes = false;
+      }
+    } catch (error) {
+      if (!alive) return;
+      problem = hostText(reason(error));
+    } finally {
+      if (alive) busy = false;
+    }
+  }
+
+  async function add() {
+    await mutate(() => api.health.changeNetwork({ provider, network, acceptRoutes }), true);
+  }
+
+  async function remove(profile: NetworkProfile) {
+    if (busy) return;
+    await removeNetwork(profile, (task) => mutate(task, false));
+  }
+
+  async function signIn(id: string) {
+    if (busy) return;
+    busy = true;
+    ++sequence;
+    problem = '';
+    const opened = window.open('', '_blank');
+    try {
+      snapshot = await api.health.changeNetwork({login: id});
+      refreshProblem = '';
+      const link = snapshot.profiles.find((profile) => profile.id === id)?.detail ?? '';
+      if (link.startsWith('https://')) {
+        if (opened) {
+          opened.opener = null;
+          opened.location.replace(link);
+        } else {
+          window.location.assign(link);
+        }
+      } else {
+        opened?.close();
+        problem = 'Could not open the link';
+      }
+    } catch (error) {
+      opened?.close();
+      problem = hostText(reason(error));
+    } finally {
+      busy = false;
+    }
+  }
+
+  onMount(() => poll(() => {
+    if (snapshot === undefined || visible) return refresh();
+  }, 2000));
+</script>
+
+{#if snapshot && visible}
+  <Panel title="Private networks" level={3}
+    description="Join the same network in Nightjar. After both devices join, connect once at home so it learns this PC’s address.">
+    <div class="stack">
+      {#if snapshot.error}<p role="alert">{hostText(snapshot.error)}</p>{/if}
+      <p class="muted">One ZeroTier network can be active alongside Tailscale. Removing a network disconnects its streams and deletes this app’s local network identity.</p>
+      {#each snapshot.profiles as profile (profile.id)}
+        <div class="membership">
+          <strong>{profile.provider === 'tailscale' ? 'Tailscale' : 'ZeroTier'}</strong>
+          <span>{profile.network}</span>
+          {#if profile.state === 'login'}
+            {#if profile.detail.startsWith('https://') || profile.again}
+              <button type="button" disabled={busy} onclick={() => signIn(profile.id)}>
+                {profile.again ? 'Sign in again' : 'Sign in to Tailscale'}
+              </button>
+            {:else}
+              <span>Connecting…</span>
+            {/if}
+          {:else if profile.state === 'approve'}
+            <span>Approve this device in your network. {profile.detail}</span>
+          {:else if profile.state === 'online'}
+            <span>Connected · {profile.detail}</span>
+          {:else if profile.state === 'error'}
+            <span>{hostText(profile.detail)}</span>
+          {:else}
+            <span>{profile.detail || 'Connecting…'}</span>
+          {/if}
+          <button type="button" disabled={busy} onclick={() => remove(profile)}>Remove</button>
+        </div>
+      {/each}
+      {#if supported && !snapshot.enabled}
+        <p>Turn on Play over the internet, save and restart Rubylight before adding a network.</p>
+        <button type="button" disabled={busy} onclick={refresh}>Refresh</button>
+      {:else if supported}
+        <label>Network
+          <select bind:value={provider} onchange={() => { network = ''; acceptRoutes = false; }}>
+            {#if snapshot.tailscale}<option value="tailscale">Tailscale</option>{/if}
+            {#if snapshot.zerotier}<option value="zerotier">ZeroTier</option>{/if}
+          </select>
+        </label>
+        <label>{provider === 'zerotier' ? 'Network ID' : 'Coordination server URL (optional)'}
+          <input bind:value={network} spellcheck="false" autocomplete="off"
+            maxlength={provider === 'zerotier' ? 16 : 256} />
+        </label>
+        <label><input type="checkbox" bind:checked={acceptRoutes} /> Accept subnet routes on this network</label>
+        <button type="button" disabled={busy || (provider === 'zerotier' && !network)} onclick={add}>Add network</button>
+      {/if}
+      {#if problem || refreshProblem}<p role="alert">{problem || refreshProblem}</p>{/if}
+    </div>
+  </Panel>
+{:else if localOnly}
+  <Panel title="Private networks" level={3}>
+    <p class="muted">Manage private networks in the console opened on the PC itself.</p>
+  </Panel>
+{/if}
+
+<style>
+  .stack, label { display: grid; gap: .6rem; }
+  .stack { gap: 1rem; }
+  .membership, label:has(input[type='checkbox']) { display: flex; flex-wrap: wrap; align-items: center; gap: .75rem; }
+  .membership span { overflow-wrap: anywhere; }
+  button { justify-self: start; }
+</style>

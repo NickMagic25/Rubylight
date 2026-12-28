@@ -197,9 +197,9 @@ def usable_build_threads(cpus=None):
     return (cpus - 2) if cpus >= 8 else cpus
 
 
-def nextest_threads(cpus=None):
-    """Default test thread cap: leave 1 physical core free on 8+ thread machines."""
-    return max(1, usable_build_threads(cpus))
+def nextest_threads(cpus=None, active=1):
+    """Share the available CPUs with other Cargo stages, including builds in other worktrees."""
+    return max(1, usable_build_threads(cpus) // max(1, active))
 
 
 def cargo_jobs(directory=None, cpus=None, active=None):
@@ -431,6 +431,17 @@ def environ_copy():
         return dict(os.environ)
 
 
+def build_env():
+    """Keep Linux build and test scratch files off small /tmp filesystems."""
+    env = environ_copy()
+    if sys.platform == 'linux' and not env.get('TMPDIR'):
+        # DVR tests need the same free-space reserve as a real recording.
+        scratch = default_directory().resolve() / 'tmp'
+        scratch.mkdir(mode=0o700, parents=True, exist_ok=True)
+        env['TMPDIR'] = str(scratch)
+    return env
+
+
 def own_exclusive(path):
     """This process tree holds BUILD-LOCK at path (a parent took it)."""
     inherited = os.environ.get(OWNER_ENV)
@@ -657,7 +668,7 @@ def _rmtree_reported(target, notify, errors):
 
 
 def prune_pool(pool=None, min_free_gb=None, all_idle=False, directory=None, keep=None, say=None, errors=None):
-    """Remove idle target-pool slots oldest-first until free space meets the floor (or all idle when all_idle)."""
+    """Reclaim spare slots before the last warm slot for each workload. Never take a busy slot."""
     notify = say or (lambda msg: print(msg, file=sys.stderr))
     if directory is not None:
         build = lock_directory(directory) / 'BUILD-LOCK'
@@ -678,10 +689,24 @@ def prune_pool(pool=None, min_free_gb=None, all_idle=False, directory=None, keep
              | {'gradle-rust'} | {p.stem for p in pool.glob('*.lock')})
     candidates = sorted(
         (_slot_mtime(pool, n, pool / n), n, pool / n, pool / f'{n}.lock') for n in names
-        if (pool / n).is_dir() and (pool / n).resolve() not in keep_paths and (pool / f'{n}.lock').resolve() not in keep_paths
+        if (pool / n).is_dir()
     )
+    if not all_idle:
+        # Keep one warm host, client and Gradle target until the other idle slots
+        # are exhausted. Within each group, evict least recently used first.
+        warm = {}
+        for _, name, _, _ in candidates:
+            if name.isdecimal():
+                warm['host'] = name
+            elif name.startswith('client-') and name[7:].isdecimal():
+                warm['client'] = name
+            elif name == 'gradle-rust':
+                warm['gradle'] = name
+        candidates.sort(key=lambda row: row[1] in warm.values())
     pruned = []
     for _, name, target, lock_path in candidates:
+        if target.resolve() in keep_paths or lock_path.resolve() in keep_paths:
+            continue
         slot = HandleSlot(lock_path)
         if not slot.try_take('prune'):
             continue
@@ -803,7 +828,9 @@ class StageLease:
             if holder != last:
                 self.say(f'{self.label} waiting: {holder}', flush=True)
                 last = holder
-            if time.monotonic() >= deadline:
+            now = time.monotonic()
+            if now >= deadline:
+                self.waited = now - start
                 raise TimeoutError(f'{self.label}: still waiting after {self.timeout:g}s: {holder}. No lock removed.')
             time.sleep(self.poll)
         self.waited = time.monotonic() - start
@@ -960,7 +987,7 @@ def main(argv=None):
             return 0
         lease = StageLease(LANE_GROUPS[args.lane](args.lock_directory), args.lock_directory, args.label, args.timeout) if args.lane else BuildLock(args.lock_directory, args.label, args.timeout)
         with lease:
-            return wait_child(subprocess.Popen(command))
+            return wait_child(subprocess.Popen(command, env=build_env()))
     except (OSError, RuntimeError) as error:
         print(str(error), file=sys.stderr)
         return 1

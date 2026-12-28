@@ -1,8 +1,13 @@
 """Run the smallest set of checks for what changed in this worktree.
 
 usage: python tools/dev.py plan [TOPIC ...] [--base REF] [--paths PATH ...] [--json]
-       python tools/dev.py handoff [RUN] [--windows RUN] [--json]
-       python tools/dev.py check [--base REF] [--dry-run] [--fast] [--log-dir DIR]
+       python tools/dev.py handoff [RUN] [--windows RUN [RUN]] [--compact] [--json]
+       python tools/dev.py handoff --worktrees DIR ... [--json]
+       python tools/dev.py team {claim,update,show} BATCH ...
+       python tools/dev.py batch BATCH --expect-head SHA [--base REF] [--windows SUMMARY [SUMMARY] [--dispatch-macs]]
+       python tools/dev.py watch {team,check,release,play} ...
+       python tools/dev.py stats --since YYYY-MM-DD [--until YYYY-MM-DD] [--json]
+       python tools/dev.py check [--base REF] [--expect-head SHA] [--reuse] [--dry-run] [--fast] [--log-dir DIR]
                                  [--target-dir DIR] [--paths PATH ...]
        python tools/dev.py cargo [--client] [--fast] [--label L] -- <cargo args...>   (tools/dev_cargo.py)
        python3 tools/dev.py wincheck [cargo clippy arguments]   (tools/wincheck.py, not on Windows)
@@ -30,7 +35,7 @@ is printed with <=40-line structured failure digests and each check's output in
 Stops queueing new checks after failure unless --keep-going. Exits 1 if any check fails.
 """
 import argparse, ast, concurrent.futures, contextlib, dataclasses, datetime, hashlib, itertools, json, os, pathlib, re, shutil, subprocess, sys, tempfile, threading, time, tomllib, uuid
-import build_lock, code_map, generated_docs, log_digest
+import build_lock, code_map, dev_metrics, generated_docs, log_digest
 from build_lock import StageLease, wait_child
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -151,7 +156,7 @@ RELEASE_INPUTS = ('rust/release/', 'tools/nightjar_notes.py', '.github/workflows
                   '.github/workflows/driver-update.yml') + SERVICE_INPUTS
 # Edits to shared plumbing run the full unittest suite even in --local mode.
 TOOLS_SHARED_PLUMBING = frozenset({
-    'dev.py', 'dev_cargo.py', 'dev.ps1', 'build_lock.py', 'log_digest.py',
+    'dev.py', 'dev_cargo.py', 'dev_metrics.py', 'dev.ps1', 'build_lock.py', 'log_digest.py',
     'release_prep.py', 'requirements-test.txt',
 })
 RELEASE_SHARED_PLUMBING = frozenset({
@@ -593,6 +598,10 @@ def plan(paths, root=ROOT, fast=False, local=False, platform=None):
         if _is_i18n_input(path):
             i18n = True
             hit = True
+        if path == NEXTEST_CONFIG:
+            tools = True
+            tools_paths.append('tools/test_dev.py')
+            hit = True
         if path.startswith('tools/'):
             tools = True
             tools_paths.append(path)
@@ -608,6 +617,10 @@ def plan(paths, root=ROOT, fast=False, local=False, platform=None):
             own = f'tools/test_{pathlib.PurePosixPath(path).stem}.py'
             if (root / own).is_file():
                 tools_paths.append(own)
+            hit = True
+        if path.startswith('packaging/gamescope/'):
+            tools = True
+            tools_paths.append('tools/test_gamescope_patches.py')
             hit = True
         # The metainfo's version list is tested against versionName there.
         if path.startswith('client/scripts/') or path == 'client/app/build.gradle' or path.endswith('.metainfo.xml'):
@@ -848,6 +861,14 @@ def local_packages(root=ROOT):
     return names
 
 
+def checked_build_dir(path):
+    """Validate each Windows build directory before scanning it or removing a unit."""
+    if sys.platform == 'win32':
+        import windows_test_paths
+        windows_test_paths.check_path(path)
+    return path
+
+
 def fingerprint_dirs(target):
     """Where Cargo keeps its build records in a target dir, two layouts: the .fingerprint
     folders (<profile>, <triple>/<profile>, and the same below a nested target such as the
@@ -856,9 +877,20 @@ def fingerprint_dirs(target):
     and outputs inside (the 2026-11-20 CI failure: no .fingerprint exists there)."""
     target = pathlib.Path(target)
     found = []
-    for pattern in ('*/.fingerprint', '*/*/.fingerprint', '*/*/*/.fingerprint',
-                    '*/build', '*/*/build', '*/*/*/build'):
-        found += [p for p in target.glob(pattern) if p.is_dir()]
+
+    def visit(parent, depth):
+        # A multi-level glob can follow a linked profile before we see the result.
+        with os.scandir(checked_build_dir(parent)) as entries:
+            for entry in entries:
+                if not entry.is_dir():
+                    continue
+                if depth and entry.name in ('.fingerprint', 'build'):
+                    found.append(checked_build_dir(pathlib.Path(entry.path)))
+                elif depth < 3:
+                    visit(pathlib.Path(entry.path), depth + 1)
+
+    if target.is_dir():
+        visit(target, 0)
     return found
 
 
@@ -869,8 +901,8 @@ def stale_entries(directory, names):
         return [e for e in directory.iterdir() if e.is_dir() and pattern.match(e.name)]
     # build/<name>/<16 hex>; the older layout's build/<name>-<16 hex> script folders match
     # neither part and stay (Cargo reruns them by their own fingerprints).
-    return [unit for package in directory.iterdir() if package.is_dir() and package.name in names
-            for unit in package.iterdir() if unit.is_dir() and re.fullmatch('[0-9a-f]{16}', unit.name)]
+    return [unit for package in directory.iterdir() if package.name in names and package.is_dir()
+            for unit in checked_build_dir(package).iterdir() if unit.is_dir() and re.fullmatch('[0-9a-f]{16}', unit.name)]
 
 
 def invalidate(target, names):
@@ -882,7 +914,7 @@ def invalidate(target, names):
     removed, left = 0, []
     for directory in fingerprint_dirs(target):
         for entry in stale_entries(directory, names):
-            shutil.rmtree(entry, ignore_errors=True)
+            shutil.rmtree(checked_build_dir(entry), ignore_errors=True)
             if entry.exists():
                 left.append(str(entry))
             else:
@@ -988,14 +1020,21 @@ def stage_groups(check, root, args):
     return []
 
 
-def stage_target(check, taken, root, target_dir=None):
+def preflight_client_target(check, target):
+    if sys.platform == 'win32' and check.kind in ('client', 'interop'):
+        import windows_test_paths
+        windows_test_paths.preflight(target)
+
+
+def stage_target(check, taken, root, target_dir=None, **slot_options):
     """The target dir of a Cargo or Gradle check, claimed for this checkout: its pool slot, else
     --target-dir (the client's and gradle's beside it, the service's inside it). None for other checks."""
     if check.kind not in ('host', 'service', 'client', 'interop', 'gradle'):
         return None
     slot = taken.get('host target') or taken.get('client target') or taken.get('gradle target')
     if slot is not None:
-        return claim_slot(slot.path, root)
+        preflight_client_target(check, slot.path.with_suffix(''))
+        return claim_slot(slot.path, root, **slot_options)
     if target_dir is None:
         return None
     target = pathlib.Path(target_dir)
@@ -1003,16 +1042,19 @@ def stage_target(check, taken, root, target_dir=None):
         target = pathlib.Path(f'{target}-client')
     elif check.kind == 'gradle':
         target = pathlib.Path(f'{target}-gradle')
+    preflight_client_target(check, target)
     claim_target(target, root)
     return target
 
 
-def claim_slot(lock, root=ROOT):
+def claim_slot(lock, root=ROOT, metrics=None):
     """Claim the pool slot of lock (<pool>\\<n>.lock, held by the caller) for this checkout and
     return its folder. C:\\src\\rl-env.ps1's Enter-RlSlot calls this too (`dev.py claim-slot`)."""
     lock = pathlib.Path(lock)
     owner_file = lock.with_suffix('.owner')
     previous = build_lock.read(owner_file) if owner_file.exists() else None
+    if metrics is not None and previous and previous.strip():
+        metrics['slot_affinity'] = int(same_path(previous, root))
     since = owner_file.stat().st_mtime if owner_file.exists() else None
     target = lock.with_suffix('')
     owner_file.write_text(os.path.normpath(str(pathlib.Path(root).resolve())), encoding='utf-8')
@@ -1082,7 +1124,7 @@ def _python_dir(env):
 
 
 def tool_env(fast=False, lock_directory=None):
-    env = build_lock.environ_copy()
+    env = build_lock.build_env()
     env['PATH'] = prepend_path(env.get('PATH', ''), [_python_dir(env)])
     if fast:
         env['NIGHTJAR_ALLOW_UNTRANSLATED'] = '1'
@@ -1146,16 +1188,12 @@ def _ensure_sccache_server(wrapper, env):
         pass
 
 
-def _is_sccache_wrapper(value):
-    return bool(value) and pathlib.PureWindowsPath(value.replace('/', '\\')).stem.lower() == 'sccache'
-
-
 def apply_sccache(env, start_server=False, incremental=False):
     """Enable sccache automatically when available on PATH, unless incremental or disabled."""
     if incremental or env.get('RUBYLIGHT_INCREMENTAL', '').strip() == '1':
         env['CARGO_INCREMENTAL'] = '1'
         for key in ('RUSTC_WRAPPER', 'CARGO_BUILD_RUSTC_WRAPPER'):
-            if _is_sccache_wrapper(env.get(key)):
+            if dev_metrics.is_sccache_wrapper(env.get(key)):
                 env.pop(key, None)
         return env
     if env.get('RUBYLIGHT_NO_SCCACHE', '').strip() == '1':
@@ -1197,6 +1235,12 @@ def _pyrowave_dir(env):
     return base / 'ButterpolloRust' / 'sdk' / 'pyrowave-a32b05e0'
 
 
+def _test_threads(env, lock_directory):
+    threads = str(build_lock.nextest_threads(active=build_lock.busy_cargo_lanes(lock_directory)))
+    for key in ('NEXTEST_TEST_THREADS', 'RUST_TEST_THREADS'):
+        env[key] = os.environ.get(key, threads)
+
+
 def host_env(target, lock_directory=None, fast=False, set_target_dir_env=False, incremental=False):
     env = _strip_target_dir_env(tool_env(fast=fast, lock_directory=lock_directory))
     sys_exe_dir = _python_dir(env)
@@ -1227,9 +1271,7 @@ def host_env(target, lock_directory=None, fast=False, set_target_dir_env=False, 
     if set_target_dir_env and target is not None:
         env['CARGO_TARGET_DIR'] = str(target)
     env['CARGO_BUILD_JOBS'] = str(build_lock.cargo_jobs(lock_directory))
-    threads = str(build_lock.nextest_threads())
-    env.setdefault('NEXTEST_TEST_THREADS', threads)
-    env.setdefault('RUST_TEST_THREADS', threads)
+    _test_threads(env, lock_directory)
     env.setdefault('CARGO_PROFILE_DEV_DEBUG', '0')
     if lock_directory is not None or not env.get('RUBYLIGHT_LOCK_DIRECTORY'):
         env['RUBYLIGHT_LOCK_DIRECTORY'] = str(build_lock.lock_directory(lock_directory))
@@ -1251,9 +1293,7 @@ def client_env(target, fast=False, lock_directory=None, set_target_dir_env=False
     if set_target_dir_env and target is not None:
         env['CARGO_TARGET_DIR'] = str(target)
     env['CARGO_BUILD_JOBS'] = str(build_lock.cargo_jobs(lock_directory))
-    threads = str(build_lock.nextest_threads())
-    env.setdefault('NEXTEST_TEST_THREADS', threads)
-    env.setdefault('RUST_TEST_THREADS', threads)
+    _test_threads(env, lock_directory)
     env.setdefault('CARGO_PROFILE_DEV_DEBUG', '0')
     # Nightjar's dev profile aborts on a panic, but tests always unwind: with a program in the same command Cargo
     # would compile all of its 190 dependencies twice.
@@ -1365,6 +1405,15 @@ def default_gradle_test_forks(cpus=None, memory_gb=None):
     if cpus >= 8 and memory_gb >= 24:
         return 4
     return None
+
+
+def _gradle_jar_extracts(app_dir):
+    """Local Linux workers leave JAR entries in each test task's java.io.tmpdir."""
+    if app_dir is None or sys.platform != 'linux':
+        return set()
+    return {path for path in app_dir.glob('tmp/testDebug*UnitTest/jar_extract_*_tmp')
+            if re.fullmatch(r'jar_extract_[0-9]+_tmp', path.name)
+            and path.is_file() and path.resolve() == path}
 
 
 def gradle_command(root, items, test_list_path=None, temp_dir=None, daemon=None, max_workers=None,
@@ -1506,11 +1555,20 @@ def _ensure_gradle_daemon(root, env, temp_dir=None):
         return False
 
 
-def run(command, log, cwd, env=None, shell=False, json_messages=False):
+def run(command, log, cwd, env=None, shell=False, json_messages=False, client_target=None):
     """Run one command of a check into its log, and note there how long it took (step_times())."""
     start = time.monotonic()
-    code = _run(command, log, cwd, env, shell, json_messages)
     words = command.split() if isinstance(command, str) else [str(word) for word in command]
+    with contextlib.ExitStack() as cleanup:
+        # A small Linux /tmp can trip the DVR's real disk-space floor. Give test
+        # processes their own scratch space on the build volume, including on failure.
+        if (sys.platform == 'linux' and not shell and env is not None and not env.get('TMPDIR')
+                and (words[:2] == ['cargo', 'test'] or words[:3] == ['cargo', 'nextest', 'run'])):
+            base = build_lock.lock_directory(env.get('RUBYLIGHT_LOCK_DIRECTORY'))
+            base.mkdir(parents=True, exist_ok=True)
+            scratch = cleanup.enter_context(tempfile.TemporaryDirectory(dir=base, prefix='test-'))
+            env = dict(env, TMPDIR=scratch)
+        code = _run(command, log, cwd, env, shell, json_messages, client_target)
     step = ' '.join([pathlib.PurePath(words[0]).name, *itertools.takewhile(lambda word: not word.startswith('-'), words[1:4])])
     with open(log, 'a', encoding='utf-8', errors='replace') as f:
         f.write(f'\n== took {time.monotonic() - start:.0f} s: {step}{" --no-run" if "--no-run" in words else ""}\n')
@@ -1530,7 +1588,7 @@ def step_times(log_text, least=10):
     return ', '.join(steps)
 
 
-def _run(command, log, cwd, env, shell, json_messages):
+def _run(command, log, cwd, env, shell, json_messages, client_target=None):
     with open(log, 'a', encoding='utf-8', errors='replace') as f:
         f.write(f'\n== {command if isinstance(command, str) else " ".join(map(str, command))}\n')
         f.flush()
@@ -1541,6 +1599,14 @@ def _run(command, log, cwd, env, shell, json_messages):
                 f.write(f'{command[0]} is not on PATH\n')
                 return 127
             command = [program, *command[1:]]
+        if sys.platform == 'win32' and client_target and not shell:
+            # A staging error stops the whole client check. Only a command's exit
+            # status should let --local collect more diagnostics in the same slot.
+            import windows_test_paths
+            pair = windows_test_paths.commands(command)
+            if pair:
+                return windows_test_paths.run_tests(pair, cwd, env, client_target, f)
+            windows_test_paths.preflight(client_target)
         try:
             if not json_messages:
                 return wait_child(subprocess.Popen(command, cwd=cwd, env=env, shell=shell, stdout=f, stderr=subprocess.STDOUT))
@@ -1734,63 +1800,72 @@ def run_unittest_parallel(root, start_dir, patterns, log, env):
         return all(run([py, '-m', 'unittest', 'discover', '-s', start_dir, '-p', pat],
                        log, root, env=env) == 0 for pat in patterns)
     workers = min(len(targets), max(2, min(4, (os.cpu_count() or 4) // 2)))
-    child_env = dict(env)
-    child_env['PYTHONPATH'] = prepend_path(child_env.get('PYTHONPATH', ''), [str(root / start_dir)])
-    log_lock = threading.Lock()
-
-    def run_target(target):
-        names = [target] if isinstance(target, str) else list(target)
-        cmd = [py, '-m', 'unittest', *names]
-        proc = subprocess.Popen(cmd, cwd=root, env=child_env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                text=True, encoding='utf-8', errors='replace')
-        build_lock.lower_handle_priority(getattr(proc, '_handle', None))
-        out, _ = proc.communicate()
-        with log_lock, open(log, 'a', encoding='utf-8', errors='replace') as f:
-            f.write(f'\n== {" ".join(cmd)}\n')
-            if out:
-                f.write(out)
-                if not out.endswith('\n'):
-                    f.write('\n')
-        return proc.returncode == 0
-
-    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
-        results = list(pool.map(run_target, targets))
-    return all(results)
+    return _run_unittest_targets(root, start_dir, py, env, targets, workers, log)
 
 
 def run_test_suite_cli(root, start_dir, pattern='test_*.py', jobs=None):
     """Run a unittest suite in parallel (for CI and local tooling runs), streaming a concise summary."""
-    py = preferred_python(os.environ)
-    env = dict(os.environ)
+    env = build_lock.build_env()
+    py = preferred_python(env)
     targets = None if env.get('RUBYLIGHT_SERIAL_PYTEST', '').strip() == '1' else _discover_unittest_targets(root, start_dir, [pattern], env)
     if targets is None or len(targets) <= 1:
         res = subprocess.run([py, '-m', 'unittest', 'discover', '-s', start_dir, '-p', pattern, '-v'], cwd=root, env=env)
         return res.returncode
     workers = jobs if jobs and jobs > 0 else min(len(targets), max(2, min(8, os.cpu_count() or 4)))
+    return 0 if _run_unittest_targets(root, start_dir, py, env, targets, workers) else 1
+
+
+def _unittest_batches(targets, workers):
+    """Share interpreter and import costs within one module. Keep small suites parallel."""
+    width = 2 if len(targets) >= 2 * workers else 1
+
+    def module(target):
+        return target.rsplit('.', 1)[0] if isinstance(target, str) else target[0].rsplit('.', 2)[0]
+
+    for _, group in itertools.groupby(targets, module):
+        while batch := list(itertools.islice(group, width)):
+            yield [name for unit in batch for name in ([unit] if isinstance(unit, str) else unit)]
+
+
+def _run_unittest_targets(root, start_dir, py, env, targets, workers, log=None):
     child_env = dict(env)
     child_env['PYTHONPATH'] = prepend_path(child_env.get('PYTHONPATH', ''), [str(root / start_dir)])
     started = time.monotonic()
+    log_lock = threading.Lock()
 
-    def run_target(target):
-        names = [target] if isinstance(target, str) else list(target)
+    def run_target(names):
         cmd = [py, '-m', 'unittest', *names]
         t0 = time.monotonic()
         proc = subprocess.Popen(cmd, cwd=root, env=child_env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                 text=True, encoding='utf-8', errors='replace')
         build_lock.lower_handle_priority(getattr(proc, '_handle', None))
         out, _ = proc.communicate()
-        label = target if isinstance(target, str) else f'{names[0].rsplit(".", 1)[0]}[{len(names)}]'
-        return proc.returncode == 0, label, time.monotonic() - t0, out
+        took = time.monotonic() - t0
+        if log is not None:
+            with log_lock, open(log, 'a', encoding='utf-8', errors='replace') as f:
+                f.write(f'\n== {" ".join(cmd)}\n{out}')
+                if out and not out.endswith('\n'):
+                    f.write('\n')
+        elif proc.returncode:
+            with log_lock:
+                print(f'FAIL {" ".join(names)} ({took:.1f}s)\n{out}', flush=True)
+        return proc.returncode == 0
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
-        results = list(pool.map(run_target, targets))
-    failed = [r for r in results if not r[0]]
-    for ok, label, took, out in results:
-        if not ok:
-            print(f'FAIL {label} ({took:.1f}s)\n{out}', flush=True)
-    elapsed = time.monotonic() - started
-    print(f'{start_dir}: {len(results) - len(failed)}/{len(results)} units passed in {elapsed:.1f}s ({workers} workers)', flush=True)
-    return 1 if failed else 0
+        results = list(pool.map(run_target, _unittest_batches(targets, workers)))
+    if log is None:
+        elapsed = time.monotonic() - started
+        print(f'{start_dir}: {sum(results)}/{len(results)} units passed in {elapsed:.1f}s ({workers} workers)', flush=True)
+    return all(results)
+
+
+def npm_config_files(web, env):
+    """npm accepts mixed-case variables and resolves relative paths from its working directory."""
+    yield web / '.npmrc'
+    yield pathlib.Path.home() / '.npmrc'
+    for key, value in sorted(env.items()):
+        if key.lower() in ('npm_config_userconfig', 'npm_config_globalconfig') and value:
+            yield web / pathlib.Path(value).expanduser()
 
 
 def web_dependencies(web, log, refresh=False, env=None):
@@ -1804,15 +1879,13 @@ def web_dependencies(web, log, refresh=False, env=None):
         versions[program] = result.stdout.strip()
     inputs = {name: hashlib.sha256((web / name).read_bytes()).hexdigest()
               for name in ('package.json', 'package-lock.json')}
-    environ = build_lock.environ_copy()
+    environ = env if env is not None else build_lock.environ_copy()
     config = {k: v for k, v in environ.items() if k.lower().startswith('npm_config_')}
     receipt = dict(inputs=inputs, versions=versions, platform=sys.platform,
                    node_env=environ.get('NODE_ENV'),
                    npm_config=hashlib.sha256(json.dumps(config, sort_keys=True).encode()).hexdigest())
-    configs = [web / '.npmrc', pathlib.Path.home() / '.npmrc']
-    if environ.get('NPM_CONFIG_USERCONFIG'):
-        configs.append(pathlib.Path(environ['NPM_CONFIG_USERCONFIG']))
-    receipt['npmrc'] = [hashlib.sha256(p.read_bytes()).hexdigest() if p.exists() else None for p in configs]
+    receipt['npmrc'] = [hashlib.sha256(p.read_bytes()).hexdigest() if p.is_file() else None
+                        for p in npm_config_files(web, environ)]
     installed = web / 'node_modules/.package-lock.json'
     receipt['installed'] = hashlib.sha256(installed.read_bytes()).hexdigest() if installed.exists() else None
     try:
@@ -1828,14 +1901,23 @@ def web_dependencies(web, log, refresh=False, env=None):
     return True
 
 
+def skip_javascript(check, log, reason):
+    """Keep the Python result, but leave the combined suite outstanding."""
+    check.skip = f'Python passed, skipping {reason}'
+    with log.open('a', encoding='utf-8') as out:
+        out.write(f'== {check.skip}\n')
+    return True
+
+
 def execute(check, root, log, target, fresh_dependencies=False, fast=False, lock_directory=None,
-            local=False, incremental=False):
+            local=False, incremental=False, sample_cache=lambda env: None):
     if not log.exists():
         log.write_text('', encoding='utf-8')
     incr = bool(incremental)
     profile = 'local' if local else None
     if check.kind == 'host':
         env = host_env(target, lock_directory=lock_directory, fast=fast, incremental=incr)
+        sample_cache(env)
         jobs = str(build_lock.cargo_jobs(lock_directory))
         p_args = [a for c in check.items for a in ('-p', c)]
         features = ['--features', ','.join(check.features)] if check.features else []
@@ -1865,6 +1947,8 @@ def execute(check, root, log, target, fresh_dependencies=False, fast=False, lock
         # Only the Windows idle monitor needs compilation outside the measured interval.
         if sys.platform == 'win32' and run([*test_cmd, '--no-run'], log, root, env) != 0:
             return False
+        # Other Cargo stages can start or finish while the host compiles.
+        _test_threads(env, lock_directory)
         mark = start_user_idle(root, env)
         try:
             ok = run(test_cmd, log, root, env) == 0
@@ -1878,7 +1962,9 @@ def execute(check, root, log, target, fresh_dependencies=False, fast=False, lock
         finally:
             end_user_idle(root, env, mark)
     if check.kind == 'client':
+        preflight_client_target(check, target)
         env = client_env(target, fast=fast, lock_directory=lock_directory, incremental=incr)
+        sample_cache(env)
         jobs = str(build_lock.cargo_jobs(lock_directory))
         if fast:
             args = [a for crate in check.items for a in ('-p', crate)]
@@ -1888,7 +1974,7 @@ def execute(check, root, log, target, fresh_dependencies=False, fast=False, lock
         ok = True
         for command in client_commands(root, check.items, use_nextest=has_nextest(env), jobs=int(jobs),
                                        target=target, local=local, check_only=check.check_only):
-            if run(command, log, root / CLIENT_WORKSPACE, env,
+            if run(command, log, root / CLIENT_WORKSPACE, env, client_target=target,
                    json_messages='--message-format=json' in command) != 0:
                 ok = False
                 # Before a push one failed test must not hide what Clippy has to say.
@@ -1921,6 +2007,7 @@ def execute(check, root, log, target, fresh_dependencies=False, fast=False, lock
                    for command in commands)
     if check.kind == 'interop':
         env = interop_env(target, fast=fast, lock_directory=lock_directory, incremental=incr)
+        sample_cache(env)
         td = ['--target-dir', str(target)]
         jobs = str(build_lock.cargo_jobs(lock_directory))
         manifest = ['--manifest-path', str(root / 'tests/interop/Cargo.toml')]
@@ -1933,18 +2020,23 @@ def execute(check, root, log, target, fresh_dependencies=False, fast=False, lock
     if check.kind == 'gradle':
         before = os.environ.get('TEMP'), os.environ.get('TMP')
         env = gradle_env(fast=fast, lock_directory=lock_directory, target=target)
+        sample_cache(env)
         normalized = env.get('TEMP') if os.name == 'nt' and env.get('TEMP') and (env.get('TEMP'), env.get('TMP')) != before else None
+        if sys.platform == 'linux':
+            normalized = env.get('TMPDIR')
         # Javac tracks incremental changes per checkout. A shared classes directory
         # can retain tests that only exist in the previous checkout, even under a lock.
         app_dir = None
         if local and target and not env.get('CI'):
             app_dir = pathlib.Path(target).resolve() / f'app-{checkout_digest(root)}'
         list_path = None
+        previous_extracts = _gradle_jar_extracts(app_dir)
         try:
             try:
                 command = gradle_command(root, check.items, temp_dir=normalized, app_build_dir=app_dir)
             except ValueError:
-                fd, raw = tempfile.mkstemp(prefix='rubylight-tests-', suffix='.txt', dir=env.get('TEMP') or env.get('TMPDIR'))
+                temp_dir = normalized or env.get('TEMP') or env.get('TMPDIR')
+                fd, raw = tempfile.mkstemp(prefix='rubylight-tests-', suffix='.txt', dir=temp_dir)
                 os.close(fd)
                 list_path = pathlib.Path(raw)
                 command = gradle_command(root, check.items, test_list_path=list_path,
@@ -1959,6 +2051,9 @@ def execute(check, root, log, target, fresh_dependencies=False, fast=False, lock
         finally:
             if list_path is not None:
                 list_path.unlink(missing_ok=True)
+            # The Gradle lane still owns this checkout's output until the stage returns.
+            for path in _gradle_jar_extracts(app_dir) - previous_extracts:
+                path.unlink(missing_ok=True)
     if check.kind == 'web':
         folder, *commands = NPM_CHECKS[check.name]
         web = root / folder
@@ -1981,31 +2076,29 @@ def execute(check, root, log, target, fresh_dependencies=False, fast=False, lock
         if not run_unittest_parallel(root, 'client/scripts', ['test_*.py'], log, env):
             return False
         mjs_tests = sorted(p.relative_to(root).as_posix() for p in (root / 'client/scripts').glob('*.test.mjs'))
-        if mjs_tests and shutil.which('node', path=env.get('PATH')):
-            if run(['node', '--test', *mjs_tests], log, root, env=env) != 0:
-                return False
-        return True
+        if not mjs_tests:
+            return skip_javascript(check, log, 'client/scripts/*.test.mjs: no tests found')
+        if not shutil.which('node', path=env.get('PATH')):
+            return skip_javascript(check, log, 'client/scripts/*.test.mjs: Node not found')
+        return run(['node', '--test', *mjs_tests], log, root, env=env) == 0
     if check.kind == 'decky':
         env = tool_env(fast=fast, lock_directory=lock_directory)
         if not run_unittest_parallel(root, 'client/decky/tests', ['test_*.py'], log, env):
             return False
         steam_test = root / 'client/decky/tests/steam.test.mjs'
+        if not steam_test.is_file():
+            return skip_javascript(check, log, f'{steam_test.name}: file missing')
         node_bin = shutil.which('node', path=env.get('PATH'))
-        if steam_test.is_file() and node_bin:
-            ver = subprocess.run([node_bin, '--version'], capture_output=True, text=True, env=env)
-            m = re.match(r'^v(\d+)\.(\d+)', (ver.stdout or '').strip())
-            node_ver = (int(m.group(1)), int(m.group(2))) if m else (0, 0)
-            if (node_ver[0] == 22 and node_ver[1] >= 18) or node_ver >= (23, 6):
-                node_cmd = [node_bin, '--test', str(steam_test)]
-            elif (node_ver[0] == 22 and node_ver[1] >= 6) or (node_ver[0] == 23 and node_ver[1] < 6):
-                node_cmd = [node_bin, '--experimental-strip-types', '--test', str(steam_test)]
-            else:
-                node_cmd = None
-                with log.open('a', encoding='utf-8') as out:
-                    out.write(f'== skipping {steam_test.name}: Node {ver.stdout.strip()} < 22.6 (needs native TS stripping)\n')
-            if node_cmd and run(node_cmd, log, root, env=env) != 0:
-                return False
-        return True
+        if not node_bin:
+            return skip_javascript(check, log, f'{steam_test.name}: Node not found')
+        ver = subprocess.run([node_bin, '--version'], capture_output=True, text=True, env=env)
+        version = (ver.stdout or '').strip()
+        m = re.match(r'^v(\d+)\.(\d+)', version)
+        node_ver = (int(m.group(1)), int(m.group(2))) if m else (0, 0)
+        if node_ver < (22, 6):
+            return skip_javascript(check, log, f'{steam_test.name}: Node {version} needs native TS stripping (22.6+)')
+        flags = ['--experimental-strip-types'] if node_ver < (22, 18) or (23, 0) <= node_ver < (23, 6) else []
+        return run([node_bin, *flags, '--test', str(steam_test)], log, root, env=env) == 0
     if check.kind == 'generated':
         env = tool_env(fast=fast, lock_directory=lock_directory)
         py = preferred_python(env)
@@ -2093,8 +2186,12 @@ def format_failure_digest(failed_items, max_lines=DIGEST_MAX_LINES):
     )
 
 
+def check_half(check):
+    return 'rust' if check.kind in ('host', 'client', 'service', 'interop') else 'rest'
+
+
 def check_lane(check):
-    if check.kind in ('host', 'client', 'service', 'interop'):
+    if check_half(check) == 'rust':
         return 'cargo'
     if check.kind in ('python', 'tools', 'client_scripts', 'decky'):
         return 'python'
@@ -2109,6 +2206,18 @@ def main(argv=None):
     if argv[:1] == ['handoff']:
         import dev_handoff
         return dev_handoff.main(argv[1:])
+    if argv[:1] == ['batch']:
+        import dev_batch
+        return dev_batch.main(argv[1:])
+    if argv[:1] == ['team']:
+        import dev_team
+        return dev_team.main(argv[1:])
+    if argv[:1] == ['watch']:
+        import dev_watch
+        return dev_watch.main(argv[1:])
+    if argv[:1] == ['stats']:
+        import dev_stats
+        return dev_stats.main(argv[1:])
     if argv[:1] == ['cargo']:
         import dev_cargo  # it imports this module
         return dev_cargo.main(argv[1:])
@@ -2119,13 +2228,17 @@ def main(argv=None):
         import maccheck
         return maccheck.main(argv[1:])
     parser = argparse.ArgumentParser(description=__doc__.split('\n')[0],
-                                     epilog='See also: plan [topic], handoff [run], cargo, wincheck, maccheck.')
+                                     epilog='See also: plan [topic], handoff [run], team, batch, watch, stats, cargo, wincheck, maccheck.')
     parser.add_argument('command', choices=['check', 'claim-slot', 'test-suite'])
     parser.add_argument('suite_dir', nargs='?', help='test-suite: directory containing unittest files (e.g. tools, rust/release)')
     parser.add_argument('--pattern', default='test_*.py', help='test-suite: unittest filename glob (default: test_*.py)')
     parser.add_argument('--jobs', type=int, help='test-suite: parallel worker count')
     parser.add_argument('--slot', type=pathlib.Path, help="claim-slot: the slot's lock file, which the caller holds")
     parser.add_argument('--base', default='origin/main', help='compare against the merge base with this ref')
+    parser.add_argument('--expect-head', type=str.lower, metavar='SHA',
+                        help='check only a clean checkout at this full commit SHA')
+    parser.add_argument('--reuse', action='store_true',
+                        help='share a verified combined --local --expect-head check in this worktree')
     parser.add_argument('--dry-run', action='store_true', help='print the plan only')
     parser.add_argument('--fast', action='store_true',
                         help='run static checks, cargo check --tests, and svelte-check only')
@@ -2137,6 +2250,7 @@ def main(argv=None):
     parser.add_argument('--target-dir', type=pathlib.Path)
     parser.add_argument('--paths', nargs='*', help='check these files or directories relative to the repository root')
     parser.add_argument('--keep-going', action='store_true', help='run remaining independent checks after a failure')
+    parser.add_argument('--half', choices=('rust', 'rest'), help='run only Cargo checks or only the other checks')
     parser.add_argument('--elsewhere', nargs='+', default=[], metavar='CHECK',
                         help='checks another run of the same commit makes, such as host; listed as SKIP')
     parser.add_argument('--fresh-dependencies', action='store_true', help='force npm ci for web checks')
@@ -2145,6 +2259,17 @@ def main(argv=None):
     parser.add_argument('--pool', type=pathlib.Path,
                         help='warm target pool (default: machine pool with the machine locks, else beside them)')
     args = parser.parse_args(argv)
+    if args.half and (args.command != 'check' or args.elsewhere or args.reuse):
+        parser.error('--half requires check without --elsewhere or --reuse')
+    if args.expect_head is not None and (args.command != 'check' or not re.fullmatch('[a-f0-9]{40}', args.expect_head)):
+        parser.error('--expect-head requires check and a full 40-character commit SHA')
+    if args.reuse:
+        if not (args.expect_head and args.local) or args.paths is not None or any((
+                args.elsewhere, args.dry_run, args.fast, args.fresh_dependencies, args.log_dir,
+                args.lock_directory, args.target_dir, args.pool)):
+            parser.error('--reuse needs check --local --expect-head SHA on the detected diff with default directories')
+        if not 0 <= args.lock_timeout < float('inf'):
+            parser.error('--reuse needs a finite, nonnegative --lock-timeout')
     if args.lock_timeout < 0:
         parser.error('--lock-timeout must be nonnegative')
     root = ROOT
@@ -2161,21 +2286,29 @@ def main(argv=None):
     import dev_handoff
     if not args.dry_run:
         build_lock.end_children_with_me()
+    if not args.dry_run or args.expect_head:
         # A file added while we select checks was never part of that selection.
         before = dev_handoff.snapshot(root, args.paths)
+        if args.expect_head and not dev_handoff.clean_candidate(root, args.expect_head, before):
+            print(f'--expect-head requires a clean checkout at {args.expect_head}.', file=sys.stderr)
+            return 1
+    if args.reuse:
+        args.base_commit = dev_handoff.base_commit(root, args.base)
     if args.paths is None:
-        merge_base, paths = changed(args.base, root)
+        merge_base, paths = changed(args.base_commit if args.reuse else args.base, root)
         print(f'{len(paths)} changed files against {args.base} (merge base {merge_base[:9]})')
     else:
         paths = explicit_paths(args.paths, root)
     checks, unchecked = plan(paths, root, fast=args.fast, local=args.local)
+    if args.half:
+        args.elsewhere = [c.name for c in checks if check_half(c) != args.half]
     unknown = set(args.elsewhere) - {check.name for check in checks}
     if unknown:
         parser.error(f'--elsewhere: not planned here: {", ".join(sorted(unknown))}')
     for check in checks:
         if check.name in args.elsewhere:
             check.skip = check.skip or 'made by another run of this commit'
-    if args.elsewhere and all(check.skip for check in checks):
+    if not args.half and args.elsewhere and all(check.skip for check in checks):
         parser.error('--elsewhere: nothing is left to run here')
     slot = 'a checkout-pinned incremental slot' if use_incremental(args) else 'a warm slot'
     where = str(args.target_dir) if args.target_dir else f'{slot} of {args.pool or build_lock.pool_directory(args.lock_directory)}'
@@ -2187,9 +2320,20 @@ def main(argv=None):
     if unchecked:
         shown = ', '.join(unchecked[:8]) + (f' and {len(unchecked) - 8} more' if len(unchecked) > 8 else '')
         print(f'No check for {len(unchecked)} files (docs and the like): {shown}')
-    if not checks:
-        print('Nothing to check.')
-        return 0
+    if args.expect_head and (not checks or args.dry_run):
+        now = dev_handoff.snapshot(root, args.paths)
+        if now != before or not dev_handoff.clean_candidate(root, args.expect_head, now):
+            print('Checkout changed while planning checks.', file=sys.stderr)
+            return 1
+    if not checks and not args.half:
+        print('Nothing to check. No verified pass for --reuse.' if args.reuse else 'Nothing to check.')
+        return int(args.reuse)
+    empty_half = args.half and all(c.skip for c in checks)
+    if empty_half:
+        # Remote runners recognize "Nothing to check." as a skipped whole run.
+        print('All checks belong to the other half.' if checks else 'Nothing to check.')
+        if args.dry_run:
+            return 0
     if args.dry_run:
         print(f'Plan (Cargo target: {where}; logs in {log_dir}):')
         for check in checks:
@@ -2197,39 +2341,70 @@ def main(argv=None):
             if check.check_only:
                 print(f'  {"":<16} check {", ".join(check.check_only)}')
         return 0
-    log_dir.mkdir(parents=True, exist_ok=True)
-    report = dev_handoff.Report(root, log_dir, before, checks, paths, unchecked, args,
-                                merge_base if args.paths is None else None)
+
+    def run_checks(verify_inputs=None):
+        log_dir.mkdir(parents=True, exist_ok=True)
+        report = dev_handoff.Report(root, log_dir, before, checks, paths, unchecked, args,
+                                    merge_base if args.paths is None else None, verify_inputs)
+        if empty_half:
+            summary = report.finish({})
+            print(f'Logs: {log_dir}')
+            return summary
+        return execute_plan(root, args, log_dir, checks, report)
+
+    if args.reuse:
+        import dev_reuse
+        return dev_reuse.combined(root, args, log_dir, merge_base, paths, run_checks)
+    return int(run_checks()['status'] in ('failed', 'stale'))
+
+
+def execute_plan(root, args, log_dir, checks, report):
+    """Execute independent lanes and return the finished summary."""
     targets = {}
     print_lock = threading.Lock()
     targets_lock = threading.Lock()
     stop_event = threading.Event()
-    cargo_limit = max(1, build_lock.cargo_slots())
-    cargo_sem = threading.Semaphore(cargo_limit)
+    # Share one post-selection check across all the lightweight stages.
+    if not report.revalidate():
+        stop_event.set()
+    build_limit = max(1, build_lock.cargo_slots())
+    build_sem = threading.Semaphore(build_limit)
 
     def safe_say(*a, **k):
         with print_lock:
             print(*a, **k)
 
-    def run_one(idx, check):
+    def run_one(idx, check, queued=False):
         log = log_dir / f'{check.name}.log'
         if stop_event.is_set():
             return
         safe_say(f'-- {check.name}: {check.describe()}', flush=True)
         log.write_text('', encoding='utf-8')
-        waited, start = 0.0, time.monotonic()
+        wait, start = '', time.monotonic()
+        metrics, cache = {}, dev_metrics.CacheWindow()
+        target = None
+        waiting = None
         try:
             # Each stage takes its own lanes; pure Python/static suites take none.
             groups = stage_groups(check, root, args)
-            stage = StageLease(groups, args.lock_directory, f'dev {check.name} {root}',
-                               args.lock_timeout, say=safe_say) if groups else contextlib.nullcontext()
-            with stage as lease:
-                target = None
+            if groups:
+                waiting = StageLease(groups, args.lock_directory, f'dev {check.name} {root}',
+                                     args.lock_timeout, say=safe_say)
+            with waiting or contextlib.nullcontext() as lease:
+                waiting = None
+                if lease and lease.waited >= 1:
+                    # Preserve time in the queue even when this stage cannot start.
+                    wait = f'{lease.waited:.0f} s'
+                    report.record(idx, 'PENDING', '', wait, '')
+                if stop_event.is_set():
+                    return
+                # Check after acquiring build lanes or waiting behind another suite.
+                if (lease or queued) and not report.revalidate():
+                    stop_event.set()
+                    return
                 if lease:
-                    if stop_event.is_set():
-                        return
-                    waited, start = lease.waited, time.monotonic()
-                    target = stage_target(check, lease.taken, root, args.target_dir)
+                    start = time.monotonic()
+                    target = stage_target(check, lease.taken, root, args.target_dir, metrics=metrics)
                     if target is not None:
                         with targets_lock:
                             targets[check.name] = str(target)
@@ -2237,39 +2412,66 @@ def main(argv=None):
                             out.write(f'== target {target}\n')
                 ok = execute(check, root, log, target, args.fresh_dependencies,
                              fast=args.fast, lock_directory=args.lock_directory,
-                             local=args.local, incremental=use_incremental(args))
+                             local=args.local, incremental=use_incremental(args), sample_cache=cache.start)
+                if ok and args.reuse and check.kind == 'web':
+                    import dev_reuse
+                    report.web_install(idx, dev_reuse.npm_lock(root, check.name))
         except (OSError, RuntimeError) as error:
+            if waiting is not None and isinstance(error, TimeoutError):
+                wait = f'{waiting.waited:.0f} s' if waiting.waited >= 1 else ''
+                start = time.monotonic()  # No check ran while waiting for the lane.
             with log.open('a', encoding='utf-8') as out:
                 out.write(str(error) + '\n')
             ok = False
         if not ok and not args.keep_going:
             stop_event.set()
-        report.record(idx, 'PASS' if ok else 'FAIL', f'{time.monotonic() - start:.0f} s',
-                      f'{waited:.0f} s' if waited >= 1 else '', check.describe() if ok else str(log))
+        result = 'FAIL' if not ok else 'SKIP' if check.skip else 'PASS'
+        took = f'{time.monotonic() - start:.0f} s'
+        if target is not None:
+            metrics.update(cache.delta())
+            metrics.update(dev_metrics.log_metrics(log))
+        report.record(idx, result, took, wait, check.describe() if ok else str(log), metrics=metrics)
 
-    def run_cargo(idx, check):
-        with cargo_sem:
+    def run_build(idx, check):
+        with build_sem:
             run_one(idx, check)
+            if check is interactive_host:
+                for client_idx, client in deferred_clients:
+                    run_one(client_idx, client, queued=True)
 
     def run_lane(items):
-        for idx, check in items:
-            run_one(idx, check)
+        for position, (idx, check) in enumerate(items):
+            run_one(idx, check, queued=position > 0)
 
-    cargo_items = []
+    build_items = []
     lane_queues = {}
     for idx, check in enumerate(checks):
         if check.skip:
             continue
         lane = check_lane(check)
-        if lane == 'cargo':
-            cargo_items.append((idx, check))
+        # A Windows Gradle stage can start four 2 GB test JVMs plus a Rust build.
+        # Share the local build concurrency limit, but keep the independent Gradle
+        # lock and target. On a 32 GB laptop start host and client builds first.
+        if lane == 'cargo' or (lane == 'gradle' and args.local and sys.platform == 'win32'):
+            build_items.append((idx, check))
         else:
             lane_queues.setdefault(lane, []).append((idx, check))
 
-    workers = max(1, len(lane_queues) + min(len(cargo_items), cargo_limit))
+    # Windows firewall prompts from client tests can obscure the host's click tests.
+    # Queue the client on that host worker so waiting never consumes a build slot.
+    interactive_host = None
+    deferred_clients = []
+    if sys.platform == 'win32' and not args.fast:
+        interactive_host = next((c for _, c in build_items if c.kind == 'host' and not c.binary
+                                 and (not c.items or 'butterpollo-win-io' in c.items)), None)
+        if interactive_host is not None:
+            deferred_clients = [(i, c) for i, c in build_items if c.kind == 'client']
+            build_items = [(i, c) for i, c in build_items if c.kind != 'client']
+
+    workers = max(1, len(lane_queues) + min(len(build_items), build_limit))
     with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
         futures = [pool.submit(run_lane, items) for items in lane_queues.values()]
-        futures += [pool.submit(run_cargo, idx, check) for idx, check in cargo_items]
+        futures += [pool.submit(run_build, idx, check) for idx, check in build_items]
         for future in futures:
             future.result()
 
@@ -2296,7 +2498,7 @@ def main(argv=None):
         print(f'Not run here, another run of this commit has to show it: {", ".join(sorted(set(args.elsewhere)))}')
     if summary['status'] != 'passed':
         print(f"Next: {summary['next']}")
-    return int(summary['status'] in ('failed', 'stale'))
+    return summary
 
 
 if __name__ == '__main__':

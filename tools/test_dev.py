@@ -821,6 +821,27 @@ class EnvironmentAndNextest(unittest.TestCase):
                         }):
                     self.assertTrue(dev.same_path(dev.preferred_python(), alt_py))
 
+    def test_linux_cargo_checks_clean_their_scratch_and_respect_explicit_tmpdir(self):
+        root = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        env = {'RUBYLIGHT_LOCK_DIRECTORY': str(root / 'build')}
+        seen = []
+
+        def fake_run(command, log, cwd, child, shell, json_messages, client_target):
+            self.assertIsNone(client_target)
+            folder = pathlib.Path(child['TMPDIR'])
+            (folder / 'test-output').touch()
+            seen.append(folder)
+            return 1
+
+        with mock.patch.object(dev.sys, 'platform', 'linux'), mock.patch.object(dev, '_run', fake_run):
+            for command in (['cargo', 'nextest', 'run'], ['cargo', 'test']):
+                self.assertEqual(dev.run(command, root / 'log', root, env), 1)
+                self.assertEqual(seen[-1].parent, root / 'build')
+                self.assertFalse(seen[-1].exists())
+                self.assertNotIn('TMPDIR', env)
+            dev.run(['cargo', 'test'], root / 'log', root, dict(env, TMPDIR=str(root)))
+            self.assertTrue((root / 'test-output').exists())
+
     def test_programs_come_from_the_env_path_and_a_missing_one_fails_in_its_log(self):
         with tempfile.TemporaryDirectory() as directory:
             bin_dir = pathlib.Path(directory, 'bin')
@@ -867,7 +888,11 @@ class EnvironmentAndNextest(unittest.TestCase):
             def fake_run(cmd, log_path, cwd, env=None, shell=False, json_messages=False):
                 calls.append((cmd, json_messages))
                 return 1 if cmd[:3] == ['cargo', 'nextest', 'run'] and '--no-run' not in cmd else 0
-            with mock.patch.object(dev, 'host_env', return_value={'PATH': ''}), \
+            # A second Cargo stage starts while the host compiles.
+            with mock.patch.dict(os.environ, {'RUST_TEST_THREADS': '3'}, clear=True), \
+                    mock.patch.object(dev.build_lock.os, 'cpu_count', return_value=16), \
+                    mock.patch.object(dev.build_lock, 'busy_cargo_lanes', return_value=2), \
+                    mock.patch.object(dev, 'host_env', return_value={'PATH': '', 'NEXTEST_TEST_THREADS': '14'}), \
                     mock.patch.object(dev, 'has_nextest', return_value=True), \
                     mock.patch.object(dev.sys, 'platform', 'win32'), \
                     mock.patch.object(dev, 'run', side_effect=fake_run), \
@@ -875,8 +900,9 @@ class EnvironmentAndNextest(unittest.TestCase):
                     mock.patch.object(dev, 'end_user_idle') as idle_end:
                 ok = dev.execute(dev.Check('host', 'host', ['butterpollo-core']), ROOT, log, target)
             self.assertFalse(ok)
-            idle_begin.assert_called_once()
-            idle_end.assert_called_once_with(ROOT, {'PATH': ''}, ('100.0', '50.0'))
+            expected = {'PATH': '', 'NEXTEST_TEST_THREADS': '7', 'RUST_TEST_THREADS': '3'}
+            idle_begin.assert_called_once_with(ROOT, expected)
+            idle_end.assert_called_once_with(ROOT, expected, ('100.0', '50.0'))
             self.assertEqual([c[0][:2] for c in calls], [
                 ['cargo', 'fmt'],
                 ['cargo', 'clippy'],
@@ -941,6 +967,25 @@ class EnvironmentAndNextest(unittest.TestCase):
         period_s = int(ci_timeout['period'].rstrip('s'))
         self.assertGreaterEqual(period_s * ci_timeout['terminate-after'], 180)
 
+    def test_local_and_slow_filters_partition_existing_tests(self):
+        profiles = dev.tomllib.loads((ROOT / dev.NEXTEST_CONFIG).read_text(encoding='utf-8'))['profile']
+        slow = profiles['slow']['default-filter']
+        self.assertEqual(profiles['local']['default-filter'].split(), ['not', '(', *slow.split(), ')'])
+        # Nextest silently accepts stale test names. Check just the named modules,
+        # without compiling either workspace or scanning the whole source tree.
+        roots = ('client/protocol/desktop-media/src', 'client/protocol/desktop-ui/src',
+                 'client/protocol/client/tests/control_loopback', 'client/protocol/client/tests/golden_media',
+                 'rust/core/media-policy/src', 'rust/core/session/src')
+        for item in slow.split('|'):
+            with self.subTest(selector=item):
+                match = re.fullmatch(r'test\(=([\w:]+)::(\w+)\)', item.strip())
+                self.assertIsNotNone(match)
+                module, name = match.groups()
+                paths = [ROOT / root / (module.replace('::', '/') + '.rs') for root in roots]
+                definition = re.compile(rf'^\s*#\[test\]\s+fn\s+{name}\s*\(', re.MULTILINE)
+                self.assertTrue(any(definition.search(path.read_text(encoding='utf-8'))
+                                    for path in paths if path.is_file()), f'No Rust test found for {item.strip()}')
+
 
 class Execution(unittest.TestCase):
     def test_failed_client_tests_do_not_start_clippy(self):
@@ -991,6 +1036,71 @@ class Execution(unittest.TestCase):
             self.assertEqual(code, 0, out.getvalue())
             summary = json.loads(next(pathlib.Path(directory).glob('*/summary.json')).read_text())
             self.assertEqual([c['name'] for c in summary['checks']], ['web', 'generated-docs', 'code-map'])
+
+    def test_windows_interactive_host_finishes_before_client_tests(self):
+        for slots, skip, fail, keep in [(1, False, False, False), (2, False, False, False),
+                                       (2, True, False, False), (1, False, True, True),
+                                       (2, False, True, False)]:
+            with self.subTest(slots=slots, skip=skip, fail=fail, keep=keep):
+                # Reversed to expose a client waiting on the only build slot.
+                checks_list = [dev.Check('client-protocol', 'client', ['nightjar-core']),
+                               dev.Check('host', 'host', ['butterpollo-win-io'], skip='elsewhere' if skip else '')]
+                finished = []
+
+                def execute(check, *args, **kwargs):
+                    if check.kind == 'client' and not skip:
+                        self.assertEqual(finished, ['host'])
+                    finished.append(check.kind)
+                    return not (fail and check.kind == 'host')
+
+                with tempfile.TemporaryDirectory() as directory, \
+                        mock.patch.object(dev.sys, 'platform', 'win32'), \
+                        mock.patch.object(dev.build_lock, 'cargo_slots', return_value=slots), \
+                        mock.patch.object(dev, 'plan', return_value=(checks_list, [])), \
+                        mock.patch.object(dev, 'stage_groups', return_value=[]), \
+                        mock.patch.object(dev, 'execute', side_effect=execute), \
+                        mock.patch.object(dev, 'git', return_value='deadbeef\n'), \
+                        contextlib.redirect_stdout(io.StringIO()):
+                    extra = ['--keep-going'] if keep else []
+                    code = dev.main(['check', '--paths', 'tools/dev.py', '--log-dir', directory, *extra])
+                self.assertEqual(code, int(fail))
+                expected = [] if skip else ['host']
+                if keep or not fail:
+                    expected.append('client')
+                self.assertEqual(finished, expected)
+
+    def test_windows_local_gradle_shares_the_build_limit_with_host_and_client(self):
+        for host, extra in [
+            (dev.Check('host', 'host', ['butterpollo-session'], check_only=['butterpollo-win-io']), []),
+            (dev.Check('host', 'host', ['butterpollo-win-io']), ['--fast']),
+        ]:
+            with self.subTest(extra=extra):
+                self.check_parallel_build_limit(host, extra)
+
+    def check_parallel_build_limit(self, host, extra):
+        checks_list = [host, dev.Check('client', 'client', ['nightjar-core']), dev.Check('gradle', 'gradle')]
+        pair = threading.Barrier(2, timeout=5)
+        finished = []
+
+        def execute(check, *args, **kwargs):
+            if check.kind == 'gradle':
+                self.assertTrue(finished, 'both Cargo builds still running')
+            else:
+                pair.wait()
+            finished.append(check.kind)
+            return True
+
+        with tempfile.TemporaryDirectory() as directory, \
+                mock.patch.object(dev.sys, 'platform', 'win32'), \
+                mock.patch.object(dev.build_lock, 'cargo_slots', return_value=2), \
+                mock.patch.object(dev, 'plan', return_value=(checks_list, [])), \
+                mock.patch.object(dev, 'stage_groups', return_value=[]), \
+                mock.patch.object(dev, 'execute', side_effect=execute), \
+                mock.patch.object(dev, 'git', return_value='deadbeef\n'), \
+                contextlib.redirect_stdout(io.StringIO()):
+            code = dev.main(['check', '--local', *extra, '--paths', 'tools/dev.py', '--log-dir', directory])
+        self.assertEqual(code, 0)
+        self.assertCountEqual(finished, ['host', 'client', 'gradle'])
 
     def test_fast_mode_plan_and_env_gating(self):
         planned, _ = dev.plan([
@@ -1078,12 +1188,54 @@ class Execution(unittest.TestCase):
             (root / 'client/decky/tests').mkdir(parents=True)
             (root / 'client/decky/tests/steam.test.mjs').write_text('', encoding='utf-8')
             log = root / 'decky.log'
+            check = dev.Check('decky', 'decky')
             with mock.patch.object(dev, 'tool_env', return_value={'PATH': ''}), \
                     mock.patch.object(dev, 'run_unittest_parallel', return_value=True), \
                     mock.patch.object(dev.shutil, 'which', return_value='node'), \
                     mock.patch.object(dev.subprocess, 'run', return_value=mock.Mock(stdout='v20.1.0\n')):
-                self.assertTrue(dev.execute(dev.Check('decky', 'decky'), root, log, None))
+                self.assertTrue(dev.execute(check, root, log, None))
+            self.assertIn('skipping steam.test.mjs: Node v20.1.0', check.skip)
             self.assertIn('skipping steam.test.mjs: Node v20.1.0', log.read_text(encoding='utf-8'))
+
+    def test_missing_node_keeps_python_results_but_both_script_suites_remain_partial(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory).resolve()
+            for name in ('client/decky/tests/steam.test.mjs', 'client/scripts/one.test.mjs'):
+                (root / name).parent.mkdir(parents=True)
+                (root / name).touch()
+            planned = [dev.Check('decky', 'decky'), dev.Check('client-scripts', 'client_scripts')]
+            with mock.patch.object(dev, 'ROOT', root), mock.patch.object(dev, 'git', return_value='abc123\n'), \
+                    mock.patch.object(dev, 'plan', return_value=(planned, [])), \
+                    mock.patch.object(dev, 'tool_env', return_value={'PATH': ''}), \
+                    mock.patch.object(dev, 'run_unittest_parallel', return_value=True) as python, \
+                    mock.patch.object(dev.shutil, 'which', return_value=None), contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(dev.main(['check', '--local', '--log-dir', directory]), 0)
+            self.assertEqual(python.call_count, 2)
+            data = json.loads(next(root.glob('*/summary.json')).read_text(encoding='utf-8'))
+            self.assertEqual(data['status'], 'partial')
+            self.assertEqual(data['remaining'], ['decky', 'client-scripts'])
+            for row in data['checks']:
+                self.assertEqual(row['result'], 'SKIP')
+                self.assertIn('Python passed', row['detail'])
+                self.assertIn('Node not found', row['detail'])
+
+    def test_supported_node_runs_decky_and_respects_the_script_result(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            script = root / 'client/decky/tests/steam.test.mjs'
+            script.parent.mkdir(parents=True)
+            script.touch()
+            for version, flag, code in [('v22.6', True, 0), ('v22.18', False, 0), ('v23.5', True, 0), ('v23.6', False, 1)]:
+                check = dev.Check('decky', 'decky')
+                with self.subTest(version=version), mock.patch.object(dev, 'tool_env', return_value={}), \
+                        mock.patch.object(dev, 'run_unittest_parallel', return_value=True), \
+                        mock.patch.object(dev.shutil, 'which', return_value='node'), \
+                        mock.patch.object(dev.subprocess, 'run', return_value=mock.Mock(stdout=version)), \
+                        mock.patch.object(dev, 'run', return_value=code) as run:
+                    self.assertEqual(dev.execute(check, root, root / 'decky.log', None), code == 0)
+                    flags = ['--experimental-strip-types'] if flag else []
+                    self.assertEqual(run.call_args.args[0], ['node', *flags, '--test', str(script)])
+                    self.assertFalse(check.skip)
 
     def test_extract_failure_lines_preserves_windows_drive_letter_paths(self):
         host_log = (
@@ -1130,6 +1282,12 @@ class Execution(unittest.TestCase):
                 (web / 'node_modules/.package-lock.json').unlink()
                 self.assertTrue(dev.web_dependencies(web, web / 'log'))
                 self.assertEqual(len(installs), 4)
+                config = web / 'custom.npmrc'
+                env = {'npm_config_userconfig': config.name}
+                for value in ('one', 'one', 'two'):
+                    config.write_text(value)
+                    self.assertTrue(dev.web_dependencies(web, web / 'log', env=env))
+                self.assertEqual(len(installs), 6)
                 with mock.patch.object(dev, 'run', return_value=1):
                     self.assertFalse(dev.web_dependencies(web, web / 'log', refresh=True))
                 self.assertFalse((web / 'node_modules/.rubylight-dependencies.json').exists())
@@ -1234,6 +1392,44 @@ class Execution(unittest.TestCase):
             self.assertEqual(ok, exit_code == 0)
             self.assertEqual(seen_lines, many)
             self.assertFalse(seen_path.exists())
+
+    @unittest.skipUnless(sys.platform == 'linux', 'local Linux test workers')
+    def test_local_gradle_removes_only_its_own_jar_extracts(self):
+        with tempfile.TemporaryDirectory() as directory, \
+                mock.patch.object(dev, 'gradle_env', return_value={}), \
+                mock.patch.object(dev, '_ensure_gradle_daemon', return_value=True):
+            root = pathlib.Path(directory).resolve()
+            tmp = root / f'app-{dev.checkout_digest(root)}' / 'tmp'
+            task = tmp / 'testDebugUnitTest'
+            task.mkdir(parents=True)
+            old = task / 'jar_extract_1_tmp'
+            old.touch()
+            (tmp / 'testDebugPureUnitTest').symlink_to(root, target_is_directory=True)
+            for code in (0, 1):
+                def worker(*args, **kwargs):
+                    (task / 'jar_extract_2_tmp').touch()
+                    (task / 'other.tmp').touch()
+                    (root / 'jar_extract_3_tmp').touch()
+                    return code
+                with mock.patch.object(dev, 'run', side_effect=worker):
+                    ok = dev.execute(dev.Check('app', 'gradle', []), root, root / 'check.log', root, local=True)
+                self.assertEqual(ok, code == 0)
+                self.assertFalse((task / 'jar_extract_2_tmp').exists())
+                self.assertTrue(old.exists() and (task / 'other.tmp').exists() and (root / 'jar_extract_3_tmp').exists())
+
+    @unittest.skipUnless(sys.platform == 'linux', 'Linux build scratch directory')
+    def test_gradle_and_native_tools_use_the_same_linux_scratch_directory(self):
+        with tempfile.TemporaryDirectory() as directory, \
+                mock.patch.dict(os.environ, {'XDG_CACHE_HOME': directory}), \
+                mock.patch.object(dev, 'apply_sccache'), \
+                mock.patch.object(dev, 'run', return_value=0) as run:
+            os.environ.pop('TMPDIR', None)
+            base = pathlib.Path(directory).resolve()
+            scratch = str(base / 'rubylight-build' / 'tmp')
+            self.assertEqual(dev.tool_env()['TMPDIR'], scratch)
+            self.assertTrue(dev.execute(dev.Check('app', 'gradle', ['example.GameTest']), ROOT,
+                                        base / 'gradle.log', base / 'target'))
+            self.assertIn(f'-Djava.io.tmpdir={scratch}', run.call_args.args[0])
 
     def test_gradle_lane_normalizes_long_windows_temp_and_passes_java_io_tmpdir(self):
         if os.name != 'nt':
@@ -1581,6 +1777,8 @@ class HandRunCargo(unittest.TestCase):
         self.assertEqual(next(c for c in hw_local if c.name == 'tools-py').items, ['test_hw.py'])
         test_only, _ = dev.plan(['tools/test_i18n.py'], ROOT, local=True, platform='linux')
         self.assertEqual(next(c for c in test_only if c.name == 'tools-py').items, ['test_i18n.py'])
+        nextest, _ = dev.plan([dev.NEXTEST_CONFIG], ROOT, local=True, platform='linux')
+        self.assertEqual(next(c for c in nextest if c.name == 'tools-py').items, ['test_dev.py'])
 
         # Shared plumbing under tools/ runs the full suite even in --local mode.
         for plumbing in ('tools/dev.py', 'tools/build_lock.py', 'tools/release_prep.py', 'tools/requirements-test.txt'):
@@ -1678,6 +1876,15 @@ class HandRunCargo(unittest.TestCase):
         self.assertIn('local', cfg['profile'])
         self.assertIn('default-filter', cfg['profile']['local'])
 
+    def test_unittest_batches_keep_modules_separate_and_run_every_target_once(self):
+        names = [f'pkg.first.Large.test_{i}' for i in range(7)]
+        targets = [names[:5], names[5:], 'pkg.first.Small', 'pkg.second.One', 'pkg.second.Two']
+        self.assertEqual(list(dev._unittest_batches(targets, 2)),
+                         [names, ['pkg.first.Small'], ['pkg.second.One', 'pkg.second.Two']])
+        self.assertEqual(list(dev._unittest_batches(targets, 4)),
+                         [*targets[:2], *([t] for t in targets[2:])])
+
+    @mock.patch.dict(os.environ, RUBYLIGHT_SERIAL_PYTEST='0')
     def test_test_suite_cli_runs_discovered_unittest_directory(self):
         with tempfile.TemporaryDirectory() as td:
             root = pathlib.Path(td)
@@ -1700,6 +1907,20 @@ class HandRunCargo(unittest.TestCase):
                 code2 = dev.run_test_suite_cli(root, 'mini', jobs=2)
             self.assertEqual(code2, 1, out2.getvalue())
             self.assertIn('boom', out2.getvalue())
+
+    @mock.patch.dict(os.environ, RUBYLIGHT_SERIAL_PYTEST='0')
+    def test_grouped_suite_reports_failure_in_second_class_and_runs_both(self):
+        root = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        suite = root / 'mini'
+        suite.mkdir()
+        (suite / 'test_group.py').write_text(
+            'import unittest\n'
+            'class A(unittest.TestCase):\n    def test_one(self): pass\n'
+            'class B(unittest.TestCase):\n    def test_two(self): self.fail("second class")\n')
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(dev.run_test_suite_cli(root, 'mini', jobs=1), 1)
+        self.assertIn('Ran 2 tests', out.getvalue())
+        self.assertIn('second class', out.getvalue())
 
 
 class LinuxTier0(unittest.TestCase):

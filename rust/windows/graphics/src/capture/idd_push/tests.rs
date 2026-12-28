@@ -1,6 +1,149 @@
 use super::*;
 use rubylight_vdisplay_proto::control::{CAP_COMPUTE_COPY, MONITOR_D3D12, MONITOR_SWAP_CHAIN};
 
+pub(super) fn conversion(hdr: bool) -> (Layout, DirectRgb) {
+    let mode = u32::from(hdr);
+    let mut values = [0; 20];
+    values[..9].copy_from_slice(&[64, 64, 64, 64, mode, mode, 1 + mode, 0, mode]);
+    values[9] = 1.25f32.to_bits();
+    values[10] = 1f32.to_bits();
+    values[19] = 10f32.to_bits();
+    let direct = DirectRgb::new(values).unwrap();
+    (
+        Layout {
+            kind: Kind::Fence,
+            slot_count: 2,
+            width: 64,
+            height: 64,
+            format: direct.source_format(),
+            generation: 1,
+        },
+        direct,
+    )
+}
+
+#[test]
+fn only_the_direct_choice_lets_the_driver_convert() {
+    let offer = Offer {
+        vendor: 0x1002,
+        d3d12: true,
+        driver: true,
+        in_place: true,
+    };
+    for (word, chosen) in [
+        ("", false),
+        ("auto", false),
+        ("enabled", false),
+        ("true", false),
+        ("disabled", false),
+        ("enable", true),
+        ("direct", true),
+    ] {
+        let text = if word.is_empty() {
+            String::new()
+        } else {
+            format!("virtual_display_d3d12 = {word}\n")
+        };
+        let config = butterpollo_config::config::Config::parse(&text).unwrap();
+        let state = State::at_start(Choice::of(&config).converts(), offer);
+        assert_eq!(state == State::Ready && state.allows(), chosen, "{word:?}");
+    }
+}
+
+#[test]
+fn a_conversion_must_have_the_shape_of_the_ring() {
+    for hdr in [false, true] {
+        let (layout, direct) = conversion(hdr);
+        assert!(direct::fits(layout, direct));
+        assert!(!direct::fits(
+            Layout {
+                width: 128,
+                ..layout
+            },
+            direct
+        ));
+        assert!(!direct::fits(
+            Layout {
+                height: 128,
+                ..layout
+            },
+            direct
+        ));
+        assert!(!direct::fits(layout, conversion(!hdr).1));
+    }
+}
+
+#[test]
+fn direct_refusal_and_timeout_restore_rgb_without_masking_device_loss() {
+    let (layout, _) = conversion(false);
+    let same = (layout.width, layout.height, layout.format);
+    for (status, expected) in [
+        (ring::STATUS_DIRECT_UNAVAILABLE, Why::Refused),
+        (ring::STATUS_OPEN_FAILED, Why::Refused),
+        (ring::STATUS_SIZE_MISMATCH, Why::Changed),
+        (ring::STATUS_FORMAT_MISMATCH, Why::Changed),
+    ] {
+        for started in [false, true] {
+            assert_eq!(
+                direct::refusal(status, same, layout, started, Duration::ZERO),
+                Some(expected)
+            );
+        }
+    }
+    // Mid-stream resolution or SDR/HDR format changes report Why::Changed even if the
+    // driver signaled STATUS_DIRECT_UNAVAILABLE, and pick the new valid RGB layout directly.
+    let resized = (2560, 1440, layout.format);
+    let hdr = (layout.width, layout.height, ring::FORMAT_RGBA16F);
+    for changed in [resized, hdr] {
+        assert_eq!(
+            direct::refusal(
+                ring::STATUS_DIRECT_UNAVAILABLE,
+                changed,
+                layout,
+                true,
+                Duration::ZERO
+            ),
+            Some(Why::Changed)
+        );
+        let next = direct::rgb_layout_after_refusal(layout, Why::Changed, changed);
+        assert_eq!((next.width, next.height, next.format), changed);
+    }
+    assert_eq!(
+        direct::refusal(
+            ring::STATUS_DIRECT_UNAVAILABLE,
+            (0, 0, 0),
+            layout,
+            true,
+            Duration::ZERO
+        ),
+        Some(Why::Refused)
+    );
+    // Unsupported or zero surface shape falls back to the previous ring layout.
+    assert_eq!(
+        direct::rgb_layout_after_refusal(layout, Why::Changed, (2560, 1440, 24)),
+        layout
+    );
+    assert_eq!(
+        direct::rgb_layout_after_refusal(layout, Why::Refused, resized),
+        layout
+    );
+    for status in [ring::STATUS_STREAMING, ring::STATUS_WAITING] {
+        assert!(direct::refusal(status, same, layout, false, Duration::ZERO).is_none());
+        assert_eq!(
+            direct::refusal(status, same, layout, false, FENCE_HANDOFF_TIMEOUT),
+            Some(Why::NoPicture)
+        );
+        assert!(direct::refusal(status, same, layout, true, FIRST_FRAME_TIMEOUT).is_none());
+    }
+    for status in [
+        ring::STATUS_DEVICE_LOST,
+        ring::STATUS_WRONG_ADAPTER,
+        ring::STATUS_RENEW_REQUIRED,
+    ] {
+        assert!(direct::refusal(status, same, layout, false, FIRST_FRAME_TIMEOUT).is_none());
+    }
+}
+
 #[test]
 fn one_capture_per_monitor_registers_a_ring() {
     // Ids no real monitor of the test process has.

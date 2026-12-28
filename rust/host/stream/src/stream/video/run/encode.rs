@@ -289,6 +289,29 @@ pub(super) fn encode_frame(
     let fresh = last_image
         .as_ref()
         .is_none_or(|previous| !std::ptr::eq(previous.as_ptr(), Arc::as_ptr(raw_image)));
+    // Keep the preflight and the subsequent pointer decision on the same
+    // snapshot. A concurrent toggle stays pending for the next picture.
+    let cursor_gen = s.client_cursor.toggle_gen();
+    let client_cursor = s.client_cursor.active();
+    // Read once: the check below and the encoder must not see two values of a change in between.
+    let sdr_white_nits = (stream.hdr
+        || image.pixel != butterpollo_win_graphics::capture::Pixel::Bgra8)
+        .then(|| image.gpu.sdr_white_nits());
+    #[cfg(windows)]
+    if !direct::accepts(
+        s,
+        runtime_config,
+        stream,
+        image,
+        client_cursor && can_leave_pointer_out(backend, image.cursor_separated()),
+        active,
+        menu,
+        focus,
+        sdr_white_nits,
+    ) {
+        latest.require_rgb();
+        return Ok(EncodeStep::Continue);
+    }
     let invalidation = if s.invalidation_pending.load(Ordering::Acquire) {
         let mut pending = s.invalidation.lock().unwrap();
         let taken = pending.take();
@@ -338,10 +361,7 @@ pub(super) fn encode_frame(
     let keyframe = idr || dvr_keyframe;
     // The device may draw a pointer delivered apart from the desktop.
     // Keep an embedded pointer in the video and hide the device's copy.
-    // Snapshot `toggle_gen` before reading `active()` so any concurrent enable/disable
-    // landing mid-pass stays pending for the next tick.
-    let cursor_gen = s.client_cursor.toggle_gen();
-    let leave_pointer_out = s.client_cursor.active()
+    let leave_pointer_out = client_cursor
         && {
             let separated = can_leave_pointer_out(backend, image.cursor_separated());
             let raw_pointer = image.pointer().filter(|_| separated);
@@ -502,13 +522,12 @@ pub(super) fn encode_frame(
     if !fast_repeat {
         // RTX HDR uses its own SDR white and scale; otherwise follow Windows' SDR brightness for HDR
         // and an HDR desktop (FP16, or PQ that an SDR stream tone-maps). Keep whole-frame
-        // `sdrWhiteScale` steady on `image.gpu.sdr_white_nits()` rather than overriding it from a
+        // `sdrWhiteScale` steady on the output's `sdr_white_nits` rather than overriding it from a
         // transient pointer snapshot, since `sdrWhiteScale` also scales SDR-of-FP16 desktops and
         // the Couch Menu overlay and would flash when the cursor hides or shows.
-        let wanted_luminance = enhancer.luminance().or_else(|| {
-            (stream.hdr || image.pixel != butterpollo_win_graphics::capture::Pixel::Bgra8)
-                .then(|| (image.gpu.sdr_white_nits(), 1.0))
-        });
+        let wanted_luminance = enhancer
+            .luminance()
+            .or_else(|| sdr_white_nits.map(|white| (white, 1.0)));
         if let Some((white, scale)) = wanted_luminance
             && (rebuilt || *applied_luminance != Some((white, scale)))
         {
@@ -692,6 +711,21 @@ pub(super) fn encode_frame(
                 }),
                 EncodeOutcome::Shed => Ok(EncodeStep::Shed { output, begin }),
                 EncodeOutcome::Accepted => {
+                    #[cfg(windows)]
+                    direct::offer(
+                        s,
+                        runtime_config,
+                        stream,
+                        latest,
+                        capture_wake,
+                        backend,
+                        raw_image,
+                        image,
+                        presented_image,
+                        active,
+                        menu,
+                        focus,
+                    );
                     share.sent(begin);
                     focus.encoded(begin, || active.focus_stats().map_or(0, |stats| stats.maps));
                     Ok(EncodeStep::Encoded {

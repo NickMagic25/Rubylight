@@ -66,16 +66,26 @@ static CATALOG: Mutex<Catalog> = Mutex::new(Catalog {
     plugins: vec![],
     at: None,
 });
+/// Only a complete snapshot can resolve removals saved by an older host.
+pub(crate) fn with_complete_games<T>(visit: impl FnOnce(&[Game]) -> T) -> Option<T> {
+    let catalog = CATALOG.lock().unwrap_or_else(PoisonError::into_inner);
+    catalog.can_prune.then(|| visit(&catalog.games))
+}
+
 /// One library connection to the plugin at a time: a new one replaces the
 /// plugin's previous connection.
 static CONNECTION: Mutex<()> = Mutex::new(());
 /// Serializes full Playnite sync passes (auto-sync, manual sync, cover updates) so concurrent
 /// syncs never race on cover files or overwrite newer `update_library` state.
 static SYNC: Mutex<()> = Mutex::new(());
+fn library_hello() -> Value {
+    json!({"type":"hello","role":"sunshine","pid":std::process::id()})
+}
+
 /// Ask the plugin for its library.
 fn snapshot() -> Result<()> {
     let _connection = CONNECTION.lock().unwrap_or_else(PoisonError::into_inner);
-    let pipe = Pipe::connect(&json!({"type":"hello","role":"sunshine","pid":std::process::id()}))
+    let pipe = Pipe::connect(&library_hello())
         .context("connecting to the Playnite plugin for library sync")?;
     let mut can_prune = false;
     let mut games = vec![];
@@ -141,6 +151,11 @@ fn snapshot() -> Result<()> {
         elapsed_ms = opened.elapsed().as_millis(),
         "Playnite library snapshot received"
     );
+    playnite::identify_steam(&mut games, || {
+        butterpollo_win_io::library::in_background(|| {
+            butterpollo_session::steam::discover_checked(&butterpollo_win_io::steam::roots())
+        })
+    });
     *CATALOG.lock().unwrap_or_else(PoisonError::into_inner) = Catalog {
         can_prune,
         games,
@@ -172,9 +187,7 @@ pub fn set_cover(h: &Shared, id: &str, key: &str) -> Result<PathBuf> {
     );
     {
         let _connection = CONNECTION.lock().unwrap();
-        let pipe =
-            Pipe::connect(&json!({"type":"hello","role":"sunshine","pid":std::process::id()}))
-                .context("connecting to the Playnite plugin")?;
+        let pipe = Pipe::connect(&library_hello()).context("connecting to the Playnite plugin")?;
         let request = format!("cover-{}", uuid::Uuid::new_v4());
         pipe.send(
             &json!({"type":"command","command":"set-cover","requestId":request,
@@ -321,7 +334,7 @@ pub fn sync(h: &Shared) -> Result<Outcome> {
         bail!("Playnite is not running");
     }
     snapshot()?;
-    let (games, can_prune) = {
+    let (mut games, can_prune) = {
         let catalog = CATALOG.lock().unwrap_or_else(PoisonError::into_inner);
         (catalog.games.clone(), catalog.can_prune)
     };
@@ -401,19 +414,7 @@ pub fn sync(h: &Shared) -> Result<Outcome> {
             Some((id, (cover, icon)))
         })
         .collect();
-    let changed = crate::steam::update_library(h, |apps, document| {
-        let dismissed = crate::library::dismissed(document);
-        let mode = if !settings.auto_sync {
-            playnite::SyncMode::Refresh
-        } else if can_prune {
-            playnite::SyncMode::Full
-        } else {
-            playnite::SyncMode::AddOnly
-        };
-        let synced =
-            playnite::reconcile(apps, &games, &settings, now(), &artwork, mode, &dismissed);
-        playnite::fullscreen_entry(apps, settings.fullscreen_entry) | synced
-    })?;
+    let changed = apply_catalog(h, &mut games, can_prune, &settings, &artwork)?;
     if changed {
         tracing::info!(games = games.len(), "Playnite library synced");
     }
@@ -421,6 +422,40 @@ pub fn sync(h: &Shared) -> Result<Outcome> {
         changed,
         games: games.len(),
         covers_waiting: budget.more(),
+    })
+}
+pub(crate) fn apply_catalog(
+    h: &Shared,
+    games: &mut [Game],
+    can_prune: bool,
+    settings: &Settings,
+    artwork: &Artwork,
+) -> Result<bool> {
+    crate::steam::update_library_with_apps(h, |apps, document, current| {
+        crate::library::resolve_steam(document, games);
+        let (dismissed, resolved) = crate::library::playnite_dismissals(document, games, can_prune);
+        let stopped = can_prune
+            && crate::library::can_prune(h, current, |app| {
+                app.extra.contains_key("playnite-id")
+                    || app
+                        .extra
+                        .contains_key(butterpollo_session::library::PLAYNITE_FILL)
+            });
+        let mode = if !settings.auto_sync {
+            playnite::SyncMode::Refresh
+        } else if stopped {
+            playnite::SyncMode::Full
+        } else {
+            playnite::SyncMode::AddOnly
+        };
+        let profile = playnite::Profile {
+            dismissed: &dismissed,
+            saved_steam: &|app| crate::library::saved_tile_steam(document, app),
+        };
+        let synced =
+            playnite::reconcile_with_profile(apps, games, settings, now(), artwork, mode, profile);
+        let linked = can_prune && crate::library::remember_steam(document, apps, games);
+        playnite::fullscreen_entry(apps, settings.fullscreen_entry) | synced | resolved | linked
     })
 }
 struct Watch {

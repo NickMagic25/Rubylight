@@ -14,7 +14,21 @@ port=int(os.environ.get('BUTTERPOLLO_TEST_PORT','48123'))
 host=os.environ.get('BUTTERPOLLO_TEST_HOST','127.0.0.1')
 address=f'[{host}]' if ':' in host else host
 web=f'https://{address}:{port+1}';http=f'http://{address}:{port}';https=f'https://{address}:{port-5}'
-session=requests.Session();session.verify=False
+soak_host = soak_child = process = None
+session_type, pair_http = requests.Session, requests
+if os.environ.get('BUTTERPOLLO_TEST_SOAK') == '1':
+    sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / 'release'))
+    import soak_manifest
+    soak_host = soak_manifest.pairing_host(artifact, os.environ)
+
+    class SoakSession(requests.Session):
+        def send(self, request, **kwargs):
+            soak_manifest.pairing_host(artifact, os.environ, soak_host)
+            soak_manifest.require(request.url.startswith((http+'/', https+'/', web+'/')), 'unexpected pairing route')
+            return super().send(request, **kwargs)
+
+    session_type, pair_http = SoakSession, SoakSession()
+session=session_type();session.verify=False
 anon=session.get(web+'/api/csrf-token',timeout=10);anon.raise_for_status();session.headers['X-CSRF-Token']=anon.json()['csrf_token']
 login=session.post(web+'/api/auth/login',json={'username':'test','password':'rust-smoke-only'},timeout=10);login.raise_for_status();csrf=login.json()['csrf_token'];session.headers['X-CSRF-Token']=csrf
 key=rsa.generate_private_key(public_exponent=65537,key_size=2048)
@@ -27,7 +41,7 @@ def ecb(data,encrypt=True):
     c=Cipher(algorithms.AES(aes),modes.ECB());op=c.encryptor() if encrypt else c.decryptor();return op.update(data)+op.finalize()
 uid='rust-probe-'+os.urandom(4).hex()
 def pair(args):
-    r=requests.get(http+'/pair',params={'uniqueid':uid,**args},timeout=20);r.raise_for_status();root=ET.fromstring(r.text);assert root.attrib['status_code']=='200',r.text;assert root.findtext('paired')=='1',r.text;return root
+    r=pair_http.get(http+'/pair',params={'uniqueid':uid,**args},timeout=20);r.raise_for_status();root=ET.fromstring(r.text);assert root.attrib['status_code']=='200',r.text;assert root.findtext('paired')=='1',r.text;return root
 with concurrent.futures.ThreadPoolExecutor() as executor:
     future=executor.submit(pair,{'phrase':'getservercert','salt':salt.hex(),'clientcert':cert_pem.hex(),'devicename':uid})
     deadline=time.monotonic()+10
@@ -54,7 +68,7 @@ print('PAIRING independent RSA/AES proof verified',flush=True)
 # The administrator explicitly grants this fixture permission to launch.
 clients=session.get(web+'/api/clients/list',timeout=10).json()['clients']
 paired=next(c for c in clients if c['name']==uid)
-client=requests.Session();client.verify=False;client.cert=(str(artifact/'client.pem'),str(artifact/'client-key.pem'))
+client=session_type();client.verify=False;client.cert=(str(artifact/'client.pem'),str(artifact/'client-key.pem'))
 # File upload permission must not grant global stream termination. Check both
 # cancellation and the legacy termination tile before granting launch rights.
 session.post(web+'/api/clients/update',json={'uuid':paired['uuid'],'perm':(1<<24)|(1<<18)},timeout=10).raise_for_status()
@@ -107,7 +121,12 @@ try:
     duration=int(sys.argv[6]) if len(sys.argv)>6 else 0
     command=[str(client_exe),url,codec,*sys.argv[3:]]
     samples=[];started=time.monotonic()
+    if soak_host:
+        soak_manifest.check_url(url)
+        soak_manifest.pairing_host(artifact, os.environ, soak_host)
     process=subprocess.Popen(command,env=env,text=True,stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
+    if soak_host:
+        soak_child = soak_manifest.bind_receiver(artifact, soak_host, process, command)
     with concurrent.futures.ThreadPoolExecutor() as executor:
         output_future=executor.submit(process.communicate)
         while not output_future.done():
@@ -139,6 +158,8 @@ except subprocess.TimeoutExpired as error:
     print(output,flush=True);(artifact/'moonlight-interop.log').write_text(output,encoding='utf-8')
     raise
 finally:
+    if soak_host and process is not None:
+        soak_manifest.finish_pairing(artifact, soak_child, process)
     client.get(https+'/cancel',timeout=10)
     if os.environ.get('BUTTERPOLLO_TEST_KEEP_PAIRED') == '1':
         import json

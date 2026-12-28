@@ -1,9 +1,9 @@
 //! Capture from Rubylight's own virtual display driver (rust/drivers/rubylight-vdisplay).
 //!
-//! The driver copies every frame Windows composes for its monitor into textures this session
-//! creates and shares with it, stamps the frame's present QPC beside it and sets an event
-//! (`rubylight_vdisplay_proto::ring`). No WGC and no Desktop Duplication run: a frame is one
-//! GPU copy in the driver.
+//! The driver copies each composed frame into a shared RGB texture or, when the
+//! stream can use the result directly, converts it to YUV on the display GPU.
+//! It stamps the frame's present QPC beside it and sets an event
+//! (`rubylight_vdisplay_proto::ring`).
 //!
 //! Direct driver push uses the GPU fence ring (`CAP_FENCE_RING`): its textures and fences
 //! are created on the capture GPU's D3D12 compute device. The compute conversion reads
@@ -19,12 +19,16 @@
 use super::*;
 use crate::compute::Access;
 use butterpollo_media_policy::WarningSink;
-use butterpollo_media_policy::display_swap_chain::Event;
+use butterpollo_media_policy::display_conversion::{Offer, State, Why};
+use butterpollo_media_policy::display_copy_times::Work;
+use butterpollo_media_policy::display_ring_ahead::Ahead;
+use butterpollo_media_policy::display_swap_chain::{Choice, Event};
 use butterpollo_media_policy::virtual_output::{PushedFrame, PushedFrames};
 #[cfg(test)]
 use rubylight_vdisplay_proto::control::MonitorStatus;
 use rubylight_vdisplay_proto::control::{
-    CAP_FENCE_RING, CAP_SCOPED_CLEAR, SetFenceRingRequest, SetFrameRingRequest,
+    CAP_DIRECT_RGB, CAP_FENCE_RING, CAP_SCOPED_CLEAR, SetDirectRingRequest, SetFenceRingRequest,
+    SetFrameRingRequest,
 };
 #[cfg(test)]
 use rubylight_vdisplay_proto::ring::Header;
@@ -43,6 +47,7 @@ pub use vdd::{VddBridge, VddControl, VddOwned};
 
 mod copy_times;
 pub(crate) mod cursor;
+mod direct;
 mod fences;
 mod frame_ring;
 mod transport;
@@ -67,6 +72,12 @@ pub struct Session {
     wants_handoff: bool,
     /// The compute conversion reads ring textures in place (`idd_push_zero_copy`).
     zero_copy: bool,
+    /// Whether the driver may convert, and what became of it.
+    conversion: State,
+    /// The ring of converted pictures that another thread makes meanwhile.
+    next_ring: Ahead<(Layout, DirectRgb), Result<Ring>>,
+    /// The card needs far too long for the running conversions.
+    slow_conversions: bool,
     frame: Arc<crate::timing::Signal>,
     /// Always-on hardware cursor channel (`CAP_HARDWARE_CURSOR`), attached in `Session::new`
     /// whenever the driver advertises support (matching Desktop Duplication `ddx`); `None`
@@ -86,6 +97,8 @@ pub struct Session {
     copy_times: copy_times::Sampler,
     claim_grid: Option<Arc<Mutex<ClaimGrid>>>,
     last_stream_rate_mhz: u32,
+    /// `W_ACQUIRED` count for which a direct-cadence settle redraw was already nudged.
+    settled_acquired: u64,
     /// Released after `Drop` cleared the ring.
     _exclusive: Exclusive,
 }
@@ -194,7 +207,7 @@ impl Session {
             tracing::info!(output = %name, "the graphics card has no D3D12 for this virtual display, so it uses D3D11");
         }
         tracing::debug!(output = %name, d3d12, ?access, "sharing the frame ring's textures");
-        let ring = Self::make_ring(
+        let ring = Ring::fenced(
             &gpu,
             compute.clone(),
             layout,
@@ -214,6 +227,15 @@ impl Session {
             .lock()
             .unwrap()
             .since(FenceScope::new(&monitor, adapter), now);
+        let conversion = State::at_start(
+            Choice::of(config).converts(),
+            Offer {
+                vendor: gpu.vendor,
+                d3d12,
+                driver: control.caps() & CAP_DIRECT_RGB != 0,
+                in_place: zero_copy,
+            },
+        );
         let mut session = Self {
             gpu,
             control,
@@ -226,6 +248,9 @@ impl Session {
             pool,
             wants_handoff,
             zero_copy,
+            conversion,
+            next_ring: Ahead::default(),
+            slow_conversions: false,
             frame,
             cursor: None,
             last_desktop: None,
@@ -239,6 +264,7 @@ impl Session {
             copy_times,
             claim_grid: None,
             last_stream_rate_mhz: 0,
+            settled_acquired: 0,
             _exclusive: exclusive,
         };
         // Always arm hardware cursor separation before `session.deliver()` whenever the driver
@@ -296,6 +322,8 @@ impl Session {
             .wanted(self.ring.section.header().latest())
             .is_some()
             || self.cursor.as_ref().is_some_and(CursorChannel::pending)
+            || self.direct_refused()
+            || self.direct_settle_due()
     }
 
     pub(super) fn carry_pointer(&self) -> Option<crate::cursor::Carried> {
@@ -317,7 +345,7 @@ impl Session {
 
     pub(super) fn next_gpu(&mut self, origin: u64) -> Result<Option<std::sync::Arc<GpuImage>>> {
         let now = Instant::now();
-        if now >= self.next_check {
+        if now >= self.next_check || self.direct_refused() {
             self.next_check = now + Duration::from_millis(100);
             if let Err(error) = self.check() {
                 let lost = crate::device_loss::DeviceLost::from_error(&error).is_some();
@@ -393,6 +421,11 @@ impl Session {
             return Ok(Some(image));
         }
 
+        if self.direct_settle_due() {
+            self.settled_acquired = self.ring.section.header().counters().acquired;
+            super::window::redraw_all();
+        }
+
         // Static desktop: re-publish the cached desktop when hardware cursor visibility,
         // position, shape, or active state changes (skipping hidden-to-hidden mouse-look).
         if let Some(channel) = &mut self.cursor {
@@ -445,6 +478,16 @@ impl Session {
             .set_consumed(self.consumer.last());
         if !self.started {
             FAILURES.lock().unwrap().delivered(self.monitor.session_id);
+            let direct = self.ring.fences.direct;
+            tracing::info!(
+                generation = self.ring.layout.generation,
+                direct_rgb = direct.is_some(),
+                texture_format = direct.map_or(self.ring.layout.format, |c| c.target_format()),
+                "received the first picture from the virtual display ring"
+            );
+            if direct.is_some() {
+                self.conversion = State::Active;
+            }
             if restored(meta) {
                 tracing::debug!(
                     "the display's kept picture opens the stream; asking Windows for a new one"
@@ -492,14 +535,22 @@ impl Session {
             width: self.ring.layout.width,
             height: self.ring.layout.height,
             format: self.ring.layout.format,
+            converted: fences.direct.map(|conversion| conversion.ten_bit()),
         };
         let run = header.copy_run();
         let drawn = self
             .copy_times
             .picture(fences, shape, run, (seq, meta.acquire_qpc), taken);
-        if self.copy_times.too_slow() {
-            self.control
-                .report(self.monitor.registration, Event::SlowCopies(self.adapter));
+        match self.copy_times.too_slow() {
+            Some(Work::Copy) => self
+                .control
+                .report(self.monitor.registration, Event::SlowCopies(self.adapter)),
+            // RGB first: only its own copies may send the display back to D3D11.
+            Some(Work::Convert) => {
+                self.slow_conversions = true;
+                self.next_check = detected;
+            }
+            None => {}
         }
         let slot = &self.ring.slots[index];
         if self.zero_copy {
@@ -524,7 +575,7 @@ impl Session {
         };
         // The copy is queued on this device (or ordered before it by the compute handoff),
         // so freeing now cannot let the driver overwrite pixels still being read.
-        fences.free(index, seq, false, false)?;
+        fences.free(index, seq, false, false, &[])?;
         let Some(mut image) = image else {
             return Ok(None);
         };
@@ -738,3 +789,5 @@ mod tests;
 
 #[cfg(test)]
 mod fence_tests;
+#[cfg(test)]
+pub(crate) use fence_tests::direct_test_image;

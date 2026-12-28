@@ -1,6 +1,6 @@
 // Generated from rust/core/config/settings.toml by tools/generated_docs.py; do not edit by hand.
 import { type Setting } from '../settings-types';
-import { VIRTUAL_DISPLAY_OS_GATE, on, read, scales, switchWords, virtualDisplayOs } from './rules.gen';
+import { VIRTUAL_DISPLAY_OS_GATE, on, read, scales, swapChainWords, virtualDisplayOs } from './rules.gen';
 
 export const settings: Setting[] = [
   {
@@ -64,15 +64,15 @@ export const settings: Setting[] = [
   {
     key: 'virtual_display_d3d12',
     label: 'D3D12 for virtual displays',
-    description: 'Keeps a stream smoother while a game uses the whole graphics card. Leave it on Automatic unless streams with a virtual display stutter or stay black.',
-    details: 'Automatic turns it on for every graphics card. Off always uses D3D11: try it if 4K HDR feels slower. Needs Windows 11 24H2 or later, and a change applies when the next virtual display is created. If a display fails with it, or the card copies its picture too slowly, Rubylight goes back to D3D11 until it restarts.',
+    description: 'Keeps a stream smoother while a game uses the whole graphics card. If streams with a virtual display stutter or stay black, try D3D12, copy only first, then D3D11.',
+    details: 'Automatic uses D3D12 and copies the picture on every graphics card. With direct conversion, the display driver prepares the picture for the encoder itself, which is meant to save AMD Radeon cards work at high resolutions. It is untested on NVIDIA cards and not available on Intel cards. It needs a single viewer; otherwise the stream uses the copy, and Stream details says why. D3D12 needs Windows 11 24H2 or later. A change applies when the next virtual display is created. If D3D12 has trouble on this PC, Rubylight uses D3D11 until it restarts.',
     category: 'encoders',
     group: 'Capture',
-    control: { kind: 'select', options: [{ value: 'auto', label: 'Automatic' }, { value: 'enabled', label: 'On' }, { value: 'disabled', label: 'Off' }] },
-    aliases: switchWords,
+    control: { kind: 'select', options: [{ value: 'auto', label: 'Automatic' }, { value: 'enable', label: 'D3D12, direct conversion' }, { value: 'enabled', label: 'D3D12, copy only' }, { value: 'disabled', label: 'D3D11' }] },
+    aliases: swapChainWords,
     default: 'auto',
     visibleWhen: virtualDisplayOs,
-    cautionWhen: (values) => (read(values, 'virtual_display_d3d12', 'auto') === 'enabled' ? 'If 4K HDR feels slower, try Off.' : undefined),
+    cautionWhen: (values) => (read(values, 'virtual_display_d3d12', 'auto') === 'enabled' ? 'If 4K HDR feels slower, try D3D11.' : undefined),
     hostGated: VIRTUAL_DISPLAY_OS_GATE,
     advanced: true,
   },
@@ -154,6 +154,7 @@ export const settings: Setting[] = [
     group: 'After a stream',
     control: { kind: 'number', min: 0, max: 2592000000, step: 100, unit: 'ms', presets: [{ value: 0, label: 'Right away' }, { value: 1000, label: '1 second' }, { value: 3000, label: '3 seconds' }, { value: 10000, label: '10 seconds' }, { value: 30000, label: '30 seconds' }] },
     default: 3000,
+    defaultText: 'Automatic',
   },
   {
     key: 'dd_paused_virtual_display_timeout_secs',

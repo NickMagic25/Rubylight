@@ -257,7 +257,10 @@ impl Session {
                 return Ok(index);
             }
             if self.slot_pending(index) {
-                self.drain()?;
+                // Growing a D3D12 READBACK buffer after a bitrate increase may
+                // occur while a heavy game holds the GPU >100 ms; use the full
+                // completion budget so transient spikes never demote D3D12 to D3D11.
+                self.drain_for_new_surface()?;
                 if self.slot_pending(index) {
                     bail!("NVENC D3D12 slot stayed pending while growing its readback buffer");
                 }
@@ -290,6 +293,67 @@ impl Session {
                 _output: Some(buffer),
             }),
         })
+    }
+    /// The input with a compute conversion's texture `key` in it, copied from `shared`. The input
+    /// and its registration stay with the texture, and only the copy is made again.
+    pub(super) fn imported_slot(
+        &mut self,
+        importer: &cuda::compute::Importer,
+        key: usize,
+        shared: cuda::compute::Shared,
+    ) -> Result<usize> {
+        if self.cuda.is_none() || key == 0 {
+            bail!("an imported NVENC input needs a CUDA session and a texture");
+        }
+        self.alive()?;
+        let Some(index) = self.slots.iter().position(|slot| slot.input.key == key) else {
+            let input = importer.input(shared, self.stream.width, self.stream.height)?;
+            return self.slot(Input {
+                key,
+                raw: input.pointer as usize as *mut c_void,
+                kind: _NV_ENC_INPUT_RESOURCE_TYPE_NV_ENC_INPUT_RESOURCE_TYPE_CUDADEVICEPTR,
+                pitch: input.pitch,
+                _texture: None,
+                cuda: Some(input),
+                d3d12: None,
+            });
+        };
+        if self.slot_pending(index) || !self.slots[index].mapped.is_null() {
+            bail!("NVENC input is still in flight");
+        }
+        let input = self.slots[index].input.cuda.as_ref();
+        if let Err(error) = importer.refresh(input.context("not an imported NVENC input")?, shared)
+        {
+            if cuda::compute::still_running(&error) {
+                // Its memory must outlive the copy. The registration goes with the session.
+                std::mem::forget(self.slots[index].input.cuda.take());
+            }
+            return Err(error);
+        }
+        self.surfaces_444.record_hit(key);
+        Ok(index)
+    }
+    /// Wait for an imported slot's queued CUDA copy after a failed `submit_frame`, forgetting the
+    /// slot's CUDA memory if completion cannot be proved.
+    pub(super) fn finish_imported_slot(
+        &mut self,
+        importer: &cuda::compute::Importer,
+        slot: usize,
+    ) -> Result<()> {
+        let Some(input) = self
+            .slots
+            .get(slot)
+            .and_then(|entry| entry.input.cuda.as_ref())
+        else {
+            return Ok(());
+        };
+        if let Err(error) = importer.finish_copy(input) {
+            if cuda::compute::still_running(&error) {
+                std::mem::forget(self.slots[slot].input.cuda.take());
+            }
+            return Err(error);
+        }
+        Ok(())
     }
     pub(super) fn slot_pending(&self, slot: usize) -> bool {
         self.pending.iter().any(|pending| pending.slot == slot)

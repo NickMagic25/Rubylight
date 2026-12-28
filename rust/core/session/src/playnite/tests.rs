@@ -189,6 +189,7 @@ fn a_steam_game_in_the_export_does_not_duplicate_the_steam_app() {
     let mut dota = game("aa", "Dota 2", None);
     dota.plugin_id = "cb91dfc9-b977-43bf-8e70-55f46e410fab".into();
     dota.plugin_name = "Steam".into();
+    dota.steam_id = Some(570);
     let mut apps = vec![
         json!({"name":"Dota 2","cmd":"steam://rungameid/570","steam-id":"570","steam-managed":"auto","synced-by":"steam"}),
     ];
@@ -796,5 +797,185 @@ fn an_absent_playnite_id_is_never_reassigned_to_a_same_named_game() {
     for mode in [SyncMode::AddOnly, SyncMode::Refresh, SyncMode::Full] {
         sync(&mut apps, &games[1..], mode);
         assert_eq!(apps, original);
+    }
+}
+
+#[test]
+fn playnite_catches_up_to_a_renamed_epic_import_without_replacing_it() {
+    let epic = library::epic(include_bytes!("../library/fixtures/epic.item"))
+        .unwrap()
+        .unwrap();
+    let mut apps = vec![];
+    library::reconcile_with_playnite(
+        &mut apps,
+        std::slice::from_ref(&epic),
+        &library::Settings::default(),
+        &[library::Source::Epic],
+        &[],
+        false,
+    );
+    assert_eq!(apps.len(), 1);
+    let mut copy = game("aa", &epic.name, None);
+    copy.plugin_name = "Epic Library".into();
+    let sync = |apps: &mut Vec<Value>| {
+        reconcile(
+            apps,
+            std::slice::from_ref(&copy),
+            &Settings::from_config(&Config::default()),
+            0,
+            &Artwork::new(),
+            SyncMode::Full,
+            &[],
+        )
+    };
+    assert!(!sync(&mut apps));
+    library::hand_over(&mut apps[0], "launcher");
+    apps[0]["name"] = json!("My game");
+    apps[0]["image-path"] = json!("custom.png");
+    apps[0]["cmd"] = json!("custom.exe");
+    let edited = apps.clone();
+    assert!(!sync(&mut apps));
+    assert_eq!(apps, edited);
+}
+
+#[test]
+fn same_title_from_epic_and_playnites_gog_library_survives_either_import_order() {
+    let epic = library::epic(include_bytes!("../library/fixtures/epic.item"))
+        .unwrap()
+        .unwrap();
+    let mut gog = game("aa", &epic.name, None);
+    gog.plugin_name = "GOG Library".into();
+    let sync_epic = |apps: &mut Vec<Value>| {
+        library::reconcile_with_playnite(
+            apps,
+            std::slice::from_ref(&epic),
+            &library::Settings::default(),
+            &[library::Source::Epic],
+            &[],
+            false,
+        );
+    };
+    let sync_playnite = |apps: &mut Vec<Value>| {
+        reconcile(
+            apps,
+            std::slice::from_ref(&gog),
+            &Settings::from_config(&Config::default()),
+            0,
+            &Artwork::new(),
+            SyncMode::Full,
+            &[],
+        );
+    };
+    for epic_first in [true, false] {
+        let mut apps = vec![];
+        if epic_first {
+            sync_epic(&mut apps);
+        }
+        sync_playnite(&mut apps);
+        sync_epic(&mut apps);
+        sync_playnite(&mut apps);
+        assert_eq!(apps.len(), 2);
+        assert!(apps.iter().any(|app| app["launcher-id"] == epic.id));
+        assert!(apps.iter().any(|app| app["playnite-id"] == gog.id));
+    }
+}
+
+#[test]
+fn steam_exports_match_only_the_store_app_id_and_keep_steam_dismissals() {
+    let line = json!({"type":"games","payload":[
+        {"id":"11111111-1111-4111-8111-111111111111","name":"Edited","pluginName":"Steam Library","gameId":"570"},
+        {"id":"22222222-2222-4222-8222-222222222222","name":"Same title","pluginName":"Steam","gameId":730},
+        {"id":"33333333-3333-4333-8333-333333333333","name":"Same title","pluginName":"GOG","gameId":570},
+        {"id":"44444444-4444-4444-8444-444444444444","name":"Dismissed","pluginName":"Steam","gameId":"620"}
+    ]});
+    let Message::Games(games) = parse(&line.to_string()) else {
+        panic!()
+    };
+    let original = json!({"name":"Same title","steam-id":"570","image-path":"mine.png"});
+    for mode in [SyncMode::Full, SyncMode::AddOnly] {
+        let mut apps = vec![original.clone()];
+        let sync = |apps: &mut Vec<Value>| {
+            reconcile(
+                apps,
+                &games,
+                &Settings::from_config(&Config::default()),
+                0,
+                &Artwork::new(),
+                mode,
+                &["steam:620".into()],
+            )
+        };
+        assert!(sync(&mut apps));
+        assert_eq!(apps.len(), 3, "{apps:?}");
+        assert_eq!(apps[0], original);
+        assert_eq!(apps[1]["playnite-id"], games[1].id);
+        assert_eq!(apps[2]["playnite-id"], games[2].id);
+        assert!(!sync(&mut apps));
+    }
+}
+
+#[test]
+fn the_same_title_without_a_steam_id_is_not_a_match() {
+    let mut copy = game("p1", "Same title", None);
+    copy.plugin_name = "Steam Library".into();
+    let mut apps = vec![json!({"name":"Same title", "steam-id":"570"})];
+    assert!(reconcile(
+        &mut apps,
+        &[copy],
+        &Settings::from_config(&Config::default()),
+        0,
+        &Artwork::new(),
+        SyncMode::Full,
+        &[]
+    ));
+    assert_eq!(apps.len(), 2);
+    assert_eq!(apps[1]["playnite-id"], "p1");
+}
+
+#[test]
+fn ambiguous_epic_titles_do_not_merge_in_either_sync_order() {
+    let first = library::epic(include_bytes!("../library/fixtures/epic.item"))
+        .unwrap()
+        .unwrap();
+    let mut second = first.clone();
+    second.id = "other:item:artifact".into();
+    let records = [first, second];
+    let copies = ["a", "b"].map(|id| Game {
+        plugin_name: "Epic Library".into(),
+        ..game(id, &records[0].name, None)
+    });
+    for (launcher_count, playnite_count) in [(1, 2), (2, 1)] {
+        for launcher_first in [true, false] {
+            let mut apps = vec![];
+            let launcher_pass = |apps: &mut Vec<Value>| {
+                library::reconcile_with_playnite(
+                    apps,
+                    &records[..launcher_count],
+                    &Default::default(),
+                    &[library::Source::Epic],
+                    &[],
+                    false,
+                )
+            };
+            let playnite_pass = |apps: &mut Vec<Value>| {
+                reconcile(
+                    apps,
+                    &copies[..playnite_count],
+                    &Settings::from_config(&Config::default()),
+                    0,
+                    &Artwork::new(),
+                    SyncMode::Full,
+                    &[],
+                )
+            };
+            if launcher_first {
+                launcher_pass(&mut apps);
+            }
+            playnite_pass(&mut apps);
+            launcher_pass(&mut apps);
+            assert_eq!(apps.len(), 3);
+            assert!(!playnite_pass(&mut apps));
+            assert!(!launcher_pass(&mut apps).changed());
+        }
     }
 }

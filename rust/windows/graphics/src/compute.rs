@@ -40,10 +40,13 @@ pub use handoff::*;
 #[cfg(test)]
 use retained::RETAINED;
 pub(crate) use retained::RetainedWork;
-use retained::allow_compute_generation;
 pub use retained::drain_retained;
+#[cfg(test)]
+pub(crate) use retained::retained_count;
+use retained::{allow_compute_generation, beside_unfinished_for};
 mod convert;
 mod device;
+pub(crate) mod direct_yuv;
 mod fixed;
 mod focus;
 mod pipeline;
@@ -122,8 +125,8 @@ const TARGET_UAV_BASE: usize = SLOTS * VIEWS;
 impl Converter {
     pub(crate) fn pack_chroma(&mut self) -> Result<()> {
         anyhow::ensure!(
-            self.layout != OutputLayout::Ayuv,
-            "packed 4:4:4 does not use AYUV targets"
+            !matches!(self.layout, OutputLayout::Ayuv | OutputLayout::Planes444),
+            "packed 4:4:4 does not use native 4:4:4 targets"
         );
         anyhow::ensure!(
             self.focus.is_none(),
@@ -138,10 +141,8 @@ impl Converter {
         self.packs_chroma = true;
         Ok(())
     }
-    /// Probe view formats and the actual target allocation before AMF or NVENC
-    /// initializes its D3D12 context, so unsupported devices fall back once.
-    /// PyroWave uses separate R8/R16 planes and does not need this YUV probe.
-    pub(crate) fn prepare_yuv(&mut self) -> Result<()> {
+    /// Verify that the device is active and supports the target texture and typed UAV plane formats.
+    pub(super) fn check_yuv_support(&self) -> Result<()> {
         self.compute.ensure_active()?;
         require_format_support(
             &self.compute.device,
@@ -157,6 +158,13 @@ impl Converter {
                 D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE,
             )?;
         }
+        Ok(())
+    }
+    /// Probe view formats and the actual target allocation before AMF or NVENC
+    /// initializes its D3D12 context, so unsupported devices fall back once.
+    /// PyroWave uses separate R8/R16 planes and does not need this YUV probe.
+    pub(crate) fn prepare_yuv(&mut self) -> Result<()> {
+        self.check_yuv_support()?;
         let _ = self.target()?;
         if self.layout == OutputLayout::Ayuv {
             // `target()` created the R8G8B8A8_UINT UAV on DXGI_FORMAT_AYUV;
@@ -179,6 +187,22 @@ impl Converter {
             InitialPipeline::Yuv,
         )
     }
+    /// A compute converter for packed 4:4:4 on NV12/P010: compiles only
+    /// `chroma_pack_cs` upfront instead of compiling and discarding `yuv420_cs`.
+    pub fn new_packed(
+        compute: Arc<Compute>,
+        width: u32,
+        height: u32,
+        ten_bit: bool,
+    ) -> Result<Self> {
+        Self::new_with_pipeline(
+            compute,
+            width,
+            height,
+            OutputLayout::for_420(ten_bit),
+            InitialPipeline::PackedYuv,
+        )
+    }
     fn new_with_pipeline(
         compute: Arc<Compute>,
         width: u32,
@@ -198,7 +222,10 @@ impl Converter {
             let root = root_signature(device, first_uav, uav_count)?;
             let pso = pipeline(device, &root, initial.shader_entry())?;
             let (yuv, planar) = match initial {
-                InitialPipeline::Yuv | InitialPipeline::Ayuv => (Some((root, pso)), None),
+                InitialPipeline::Yuv
+                | InitialPipeline::PackedYuv
+                | InitialPipeline::Ayuv
+                | InitialPipeline::Planes444 => (Some((root, pso)), None),
                 InitialPipeline::Planar => (None, Some((root, pso))),
             };
             let heap: ID3D12DescriptorHeap =
@@ -274,7 +301,7 @@ impl Converter {
                 pointer_uploads: UploadRing::default(),
                 pending_pointers: Vec::new(),
                 focus: None,
-                packs_chroma: false,
+                packs_chroma: initial == InitialPipeline::PackedYuv,
                 menu: Default::default(),
                 hdr_stats: None,
                 hdr_stats_stopped: false,
@@ -439,6 +466,33 @@ pub use planar::Planes;
 mod access_tests;
 #[cfg(test)]
 mod ayuv_tests;
+/// A closed gate makes a queue as slow as a test needs, whatever the card. Dropping it, also after a
+/// failed assertion, lets the queue go on.
+#[cfg(test)]
+pub(crate) struct Gate(ID3D12Fence);
+#[cfg(test)]
+impl Gate {
+    pub(crate) fn before(compute: &Compute) -> Result<Self> {
+        // SAFETY: The new fence and the queue belong to the same live device.
+        unsafe {
+            let gate = Self(compute.device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?);
+            compute.queue.Wait(&gate.0, 1)?;
+            Ok(gate)
+        }
+    }
+}
+#[cfg(test)]
+impl Drop for Gate {
+    fn drop(&mut self) {
+        // SAFETY: Only this test signals its live fence.
+        let _ = unsafe { self.0.Signal(1) };
+    }
+}
+#[cfg(test)]
+#[path = "compute/tests/direct.rs"]
+mod direct_tests;
+#[cfg(test)]
+mod planes_tests;
 #[cfg(test)]
 pub(crate) mod readback;
 #[cfg(test)]

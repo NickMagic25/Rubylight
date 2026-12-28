@@ -1,7 +1,9 @@
 //! Journal replay and per-display restoration after a host crash or interrupted session.
 
-use super::{Entry, Journal, Mode, dpi, hooks, put_back};
+use super::{Entry, Journal, ManualDisplay, Mode, RecoveryHooks, dpi, hooks};
+use crate::display::{Monitor, RecoveryListing, Snapshot, Topology};
 use anyhow::{Context, Result, bail};
+use butterpollo_media_policy::topology::Node;
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
@@ -59,6 +61,7 @@ fn is_display_entry(entry: &Entry) -> bool {
     entry.profile.is_some()
         || entry.hdr.is_some()
         || entry.mode.is_some()
+        || entry.unverified.is_some()
         || entry.mode_rate.is_some()
         || entry.position.is_some()
         || entry.rotation.is_some()
@@ -124,131 +127,210 @@ pub(super) fn recover_with_scope(path: &Path, scope: RecoverScope) -> Result<()>
     crate::desktop::on_input_desktop(|| recover_inline(path, scope))
 }
 
+/// A startup pass reads the desktop on both sides of the layout change.
+/// Keep the observations distinct: restoring an arrangement can wake displays.
+pub(super) struct Replay<'a> {
+    pub hooks: RecoveryHooks,
+    pub capture: &'a dyn Fn() -> Result<Snapshot>,
+    pub arrange: &'a dyn Fn(&Snapshot, &[Node]) -> Result<()>,
+    pub active: &'a dyn Fn() -> Result<RecoveryListing>,
+    pub available: &'a dyn Fn() -> Result<RecoveryListing>,
+    pub rotation: &'a dyn Fn(&str) -> Result<u32>,
+    pub set_rotation: &'a dyn Fn(&str, u32) -> Result<()>,
+    pub timing: &'a RestoreTiming<'a>,
+    pub hdr: &'a dyn Fn(&Monitor, bool) -> Result<()>,
+    pub scale: &'a dyn Fn(&Monitor) -> Result<u32>,
+    pub set_scale: &'a dyn Fn(&Monitor, u32) -> Result<()>,
+}
+
+type RestoreTiming<'a> =
+    dyn Fn(&str, Mode, Mode, bool, Option<Mode>, Option<u32>) -> Result<Option<Mode>> + 'a;
+
 fn recover_inline(path: &Path, scope: RecoverScope) -> Result<()> {
+    replay(
+        path,
+        scope,
+        Replay {
+            hooks: RecoveryHooks {
+                limiter: hooks::limiter,
+                audio: hooks::audio,
+                microphone: hooks::microphone,
+            },
+            capture: &Snapshot::capture_for_recovery,
+            arrange: &crate::display_arrangement::restore_arrangement,
+            active: &|| Ok(Topology::query()?.recovery_monitors()),
+            available: &|| Ok(Topology::query_all()?.available_for_recovery()),
+            rotation: &crate::display::rotation,
+            set_rotation: &crate::display::set_rotation,
+            timing: &crate::display::restore_recorded_mode,
+            hdr: &crate::display::set_hdr,
+            scale: &crate::display::dpi_scale,
+            set_scale: &crate::display::set_dpi_scale,
+        },
+    )
+}
+
+/// A query failure before the first CCD commit left nothing to adopt.
+/// A refused setting after the rest of the layout landed can also be GDI.
+pub(super) fn after_partial_layout(
+    writes: u64,
+    result: &Result<()>,
+    capture: impl Fn() -> Result<Snapshot>,
+) -> Option<Result<Snapshot>> {
+    let error = result.as_ref().err()?;
+    if Topology::layout_writes() == writes && !crate::display::restore_was_refused(error) {
+        return None;
+    }
+    Some(capture().or_else(|_| capture()).inspect_err(|error| {
+        tracing::warn!(%error, "could not verify the desktop after a partial layout");
+    }))
+}
+
+pub(super) fn replay(path: &Path, scope: RecoverScope, desktop: Replay<'_>) -> Result<()> {
     if !path.exists() {
         return Ok(());
     }
-    let journal: Journal = serde_json::from_slice(&std::fs::read(path)?)?;
+    let mut journal: Journal = serde_json::from_slice(&std::fs::read(path)?)?;
     let current_pid = std::process::id();
     let stale_only = matches!(scope, RecoverScope::StaleOnlyIfOwned) && journal.pid == current_pid;
     let forget = matches!(scope, RecoverScope::All);
     let directory = path.parent().context("journal directory missing")?;
-    // Before the first step, as what a step moves must not look like a person's change.
-    let found = if journal.entries.values().any(|e| !e.passes.none()) {
-        shown()
-    } else {
-        None
-    };
-    let found = || found.clone();
     let mut failures = Vec::new();
     let mut step = |what: &str, result: Result<()>| {
         if let Err(error) = result {
             failures.push(format!("{what}: {error:#}"));
         }
     };
-    let mut kept = Journal {
-        pid: if stale_only { current_pid } else { 0 },
-        started: if stale_only { journal.started } else { 0 },
-        entries: journal
-            .entries
-            .iter()
-            .map(|(id, entry)| {
-                if stale_only && !entry.stale {
-                    (id.clone(), entry.clone())
-                } else {
-                    let mut copied = entry.display_settings();
-                    copied.stale = entry.stale;
-                    (id.clone(), copied)
-                }
-            })
-            .collect(),
-    };
-    if journal
-        .entries
-        .values()
-        .any(|e| (!stale_only || e.stale) && e.external)
-    {
-        step(
+    // A failed display read must not block or repeat unrelated restoration.
+    let mut recovered_hook = false;
+    for (what, flag, restore) in [
+        (
             "frame limiter",
-            restored_all(
-                &mut kept,
-                stale_only,
-                |e| &mut e.external,
-                hooks::limiter(directory),
-            ),
-        );
-    }
-    if journal
-        .entries
-        .values()
-        .any(|e| (!stale_only || e.stale) && e.audio)
-    {
-        step(
-            "audio routing",
-            restored_all(
-                &mut kept,
-                stale_only,
-                |e| &mut e.audio,
-                hooks::audio(directory),
-            ),
-        );
-    }
-    let mut pending_arrangements = BTreeMap::new();
-    for (id, entry) in journal
-        .entries
-        .iter()
-        .filter(|(_, e)| !stale_only || e.stale)
-    {
-        if let Some((before, applied)) = &entry.arrangement {
-            let mut passes = entry.passes.clone();
-            let result = passes.run(before, forget, found, || {
-                crate::display_arrangement::restore_arrangement(before, applied)
-            });
-            if result.is_err() {
-                pending_arrangements
-                    .insert(id.clone(), (entry.arrangement.clone(), entry.stale, passes));
-            }
-            step("display arrangement", result);
+            (|e: &mut Entry| &mut e.external) as fn(&mut Entry) -> &mut bool,
+            desktop.hooks.limiter,
+        ),
+        ("audio routing", |e| &mut e.audio, desktop.hooks.audio),
+        (
+            "microphone routing",
+            |e| &mut e.microphone,
+            desktop.hooks.microphone,
+        ),
+    ] {
+        if journal
+            .entries
+            .values_mut()
+            .any(|e| (!stale_only || e.stale) && *flag(e))
+        {
+            let result = restored_all(&mut journal, stale_only, flag, restore(directory));
+            recovered_hook |= result.is_ok();
+            step(what, result);
         }
     }
-    let monitors = crate::display::monitors().unwrap_or_else(|error| {
-        step("display list", Err(error));
-        Vec::new()
-    });
-    // Every available target (connected, switched off or not), so a display
-    // that is merely off keeps its entry while one gone from all targets
-    // can expire. A failed query expires nothing this round.
-    let available_ids: Option<BTreeSet<String>> =
-        crate::display::Topology::query_all().ok().map(|topology| {
-            topology
-                .available_basic_monitors()
-                .into_iter()
-                .map(|monitor| monitor.device_id)
-                .collect()
-        });
+
+    if !journal.entries.values().any(|e| {
+        (!stale_only || e.has_stale_pending())
+            && (is_display_entry(e) || e.layout_pending() || e.dpi_baseline.is_some())
+    }) {
+        return finish(path, journal, stale_only, forget, failures);
+    }
+
+    // Before any display write, as what a step moves must not look like a person's change.
+    let shown = match before_layout_replay(path, &mut journal, stale_only, desktop.capture) {
+        Ok(found) => found,
+        Err(error) => {
+            step("display snapshot", Err(error));
+            if !forget && !recovered_hook {
+                bail!("display recovery incomplete: {}", failures.join("; "));
+            }
+            return finish(path, journal, stale_only, false, failures);
+        }
+    };
+    let found = || shown.clone();
+    let fallbacks = |entry: &Entry, target: &Snapshot, writes, result: &Result<()>| {
+        if let Some(live) = &shown
+            && let Some(after) = after_partial_layout(writes, result, desktop.capture)
+        {
+            entry.fallbacks(target, live, after.as_ref().ok())
+        } else {
+            Vec::new()
+        }
+    };
+    let mut changes = Vec::new();
+    let mut has_pending_arrangements = false;
+    let mut layout_incomplete = false;
+    let mut journal_updated = false;
+    for entry in journal
+        .entries
+        .values_mut()
+        .filter(|e| !stale_only || e.stale)
+    {
+        if let Some((before, applied)) = &entry.arrangement {
+            let writes = Topology::layout_writes();
+            let result = entry
+                .passes
+                .run(before, forget, found, || (desktop.arrange)(before, applied));
+            let partial_write = match &result {
+                Ok(()) => false,
+                Err(error) => {
+                    layout_incomplete |= crate::display::restore_was_incomplete(error);
+                    Topology::layout_writes() != writes
+                        || crate::display::restore_was_refused(error)
+                }
+            };
+            has_pending_arrangements |= result.is_err();
+            changes.extend(fallbacks(entry, before, writes, &result));
+            if partial_write
+                && let Some((_, applied)) = &mut entry.arrangement
+                && !applied.is_empty()
+            {
+                // A partial restore moved displays off `applied`; later retries
+                // (including once the missing display returns) must restore
+                // `before` instead of treating the shifted layout as user-edited.
+                applied.clear();
+                journal_updated = true;
+            }
+            step(
+                "display arrangement",
+                restored(&mut entry.arrangement, result),
+            );
+        }
+    }
+    if !changes.is_empty() || journal_updated {
+        if !changes.is_empty() {
+            journal.record_fallbacks(changes, stale_only);
+        }
+        butterpollo_session::state::write_json(path, &journal)?;
+    }
+    let mut kept = journal.clone();
+    // A failed or incomplete active list is not evidence that any display is
+    // absent. A failed available-target query still lets known active displays recover.
+    let (monitors, active_complete, active_failed) = match (desktop.active)() {
+        Ok(listing) => (listing.monitors, listing.complete, false),
+        Err(error) => {
+            step("display list", Err(error));
+            (Vec::new(), false, true)
+        }
+    };
+    let active_unreadable = active_failed || (monitors.is_empty() && !active_complete);
+    let available_ids = if active_complete {
+        match (desktop.available)() {
+            Ok(listing) if listing.complete => Some(
+                listing
+                    .monitors
+                    .into_iter()
+                    .map(|m| m.device_id)
+                    .collect::<BTreeSet<_>>(),
+            ),
+            _ => None,
+        }
+    } else {
+        None
+    };
     // Entries expired this round, quarantined aside below instead of
     // silently vanishing from the rewritten journal.
     let mut expired: Vec<(String, Entry)> = Vec::new();
     // Scales put back below, checked once the layout is restored.
     let mut scales = BTreeMap::new();
-    let has_pending_arrangements = !pending_arrangements.is_empty();
-    for (id, (arrangement, stale, passes)) in pending_arrangements {
-        let kept_entry = kept.entries.entry(id).or_default();
-        kept_entry.arrangement = arrangement;
-        kept_entry.stale = stale;
-        kept_entry.passes = passes;
-    }
-    for entry in kept
-        .entries
-        .values_mut()
-        .filter(|entry| (!stale_only || entry.stale) && entry.microphone)
-    {
-        let result = hooks::microphone(directory);
-        // An unplugged original microphone must remain recoverable after a
-        // later restart, just like a display that is temporarily unavailable.
-        entry.microphone = result.is_err();
-        step("microphone routing", result);
-    }
     for (id, entry) in journal
         .entries
         .iter()
@@ -325,7 +407,7 @@ fn recover_inline(path: &Path, scope: RecoverScope) -> Result<()> {
                     requested = m.hdr_requested,
                     "restoring HDR after a stream"
                 );
-                crate::display::set_hdr(m, previous)
+                (desktop.hdr)(m, previous)
             } else {
                 tracing::info!(
                     output = %m.display_name,
@@ -339,49 +421,42 @@ fn recover_inline(path: &Path, scope: RecoverScope) -> Result<()> {
             };
             step(&what("HDR"), restored(&mut pending.hdr, result));
         }
+        let mut completed = ManualDisplay::default();
         restore_turned(
             entry,
             pending,
             |previous, applied| {
-                put_back(
-                    crate::display::rotation(id),
+                completed.turn = Some(super::restore_turn(
                     previous,
                     applied,
-                    |previous| crate::display::set_rotation(id, previous),
-                )
+                    (desktop.rotation)(id)?,
+                    |turn| (desktop.set_rotation)(id, turn),
+                )?);
+                Ok(())
             },
             |previous, applied| {
-                let current = crate::display::mode(&m.display_name)?;
+                let name = crate::display::Topology::current_name(id)?;
+                let current = crate::display::mode(&name)?;
                 if (
                     current.dmPelsWidth,
                     current.dmPelsHeight,
                     current.dmDisplayFrequency,
                 ) == applied
                 {
-                    crate::display::set_mode(&m.display_name, previous.0, previous.1, previous.2)?;
+                    crate::display::set_mode(&name, previous.0, previous.1, previous.2)?;
                 }
                 Ok(())
             },
-            |previous, applied| {
-                let current = crate::display::mode(&m.display_name)?;
-                let rate = crate::display::Topology::query()?.refresh(id)?;
-                let now = (current.dmPelsWidth, current.dmPelsHeight, rate.0);
-                // A stream that ended cleanly recorded the mode the
-                // display actually took, so it is put back only while
-                // the display still has it: a change the user made
-                // since stays. After a crash the recorded mode may be
-                // the one requested before the apply, which the display
-                // may have taken only in part: the original comes back
-                // while the display shows nothing but requested or
-                // original values.
-                if restore_mode_needed(entry.mode_rate_requested, now, applied, previous) {
-                    crate::display::Topology::set_mode_rate_exact(
-                        id,
-                        previous.0,
-                        previous.1,
-                        butterpollo_media_policy::framegen::Rate(previous.2),
-                    )?;
-                }
+            |previous, applied, reference| {
+                let manual = (desktop.timing)(
+                    id,
+                    previous,
+                    applied,
+                    entry.mode_rate_requested,
+                    entry.mode_from,
+                    reference,
+                )?;
+                completed.timing = Some((manual.unwrap_or(previous), reference));
                 Ok(())
             },
             |setting, result| step(&what(setting), result),
@@ -391,22 +466,34 @@ fn recover_inline(path: &Path, scope: RecoverScope) -> Result<()> {
                 &what("scale"),
                 restored(
                     &mut pending.scale,
-                    crate::display::dpi_scale(m).and_then(|current| {
+                    (desktop.scale)(m).and_then(|current| {
                         if !restore_scale_needed(entry.scale_requested, current, applied, previous)
                         {
                             return Ok(());
                         }
-                        crate::display::set_dpi_scale(m, previous)?;
+                        (desktop.set_scale)(m, previous)?;
                         scales.insert(id.clone(), previous);
                         Ok(())
                     }),
                 ),
             );
         }
+        // A failed arrangement can still wake a display that was absent
+        // from the first snapshot. Carry its result into any remaining layout.
+        if !entry.virtual_display && completed.changed() {
+            completed.remember(&mut kept, id, stale_only);
+        }
     }
     step(
         "display positions",
         (|| {
+            if active_unreadable
+                || !journal.entries.values().any(|entry| {
+                    entry.position.is_some() && (!stale_only || entry.is_position_stale())
+                })
+            {
+                return Ok(());
+            }
             let mut topology = crate::display::Topology::query()?;
             let nodes = topology.nodes()?;
             let positions = journal
@@ -435,42 +522,49 @@ fn recover_inline(path: &Path, scope: RecoverScope) -> Result<()> {
             Ok(())
         })(),
     );
-    for (id, entry) in journal
-        .entries
-        .iter()
-        .filter(|(_, e)| !stale_only || e.stale)
-    {
-        // An entry expired above is no longer kept; its activation/baseline
-        // steps are not replayed for a display that is gone for good.
-        let Some(pending) = kept.entries.get_mut(id) else {
-            continue;
-        };
-        if let Some((before, applied)) = &entry.activation {
+    let mut changes = Vec::new();
+    for pending in kept.entries.values_mut().filter(|e| !stale_only || e.stale) {
+        if let Some((before, applied)) = &pending.activation {
+            let writes = Topology::layout_writes();
+            let result = pending.passes.run(before, forget, found, || {
+                crate::display_arrangement::restore_activation(before, applied)
+            });
+            let partial_write = match &result {
+                Ok(()) => false,
+                Err(error) => {
+                    layout_incomplete |= crate::display::restore_was_incomplete(error);
+                    Topology::layout_writes() != writes
+                        || crate::display::restore_was_refused(error)
+                }
+            };
+            changes.extend(fallbacks(pending, before, writes, &result));
+            if partial_write
+                && let Some((_, applied)) = &mut pending.activation
+                && !applied.is_empty()
+            {
+                applied.clear();
+            }
             step(
                 "display activation",
-                restored(
-                    &mut pending.activation,
-                    pending.passes.run(before, forget, found, || {
-                        if applied.is_empty() || crate::display_arrangement::unchanged(applied)? {
-                            before.restore()?;
-                        }
-                        Ok(())
-                    }),
-                ),
+                restored(&mut pending.activation, result),
             );
         }
-        if let Some((snapshot, excluded)) = &entry.baseline {
+        if let Some((snapshot, excluded)) = &pending.baseline {
+            let writes = Topology::layout_writes();
+            let result = pending.passes.run(snapshot, forget, found, || {
+                snapshot.restore_excluding(excluded)
+            });
+            if let Err(error) = &result {
+                layout_incomplete |= crate::display::restore_was_incomplete(error);
+            }
+            changes.extend(fallbacks(pending, snapshot, writes, &result));
             step(
                 "saved display layout",
-                restored(
-                    &mut pending.baseline,
-                    pending.passes.run(snapshot, forget, found, || {
-                        snapshot.restore_excluding(excluded)
-                    }),
-                ),
+                restored(&mut pending.baseline, result),
             );
         }
     }
+    kept.record_fallbacks(changes, stale_only);
     // Last, as every step above can make Windows move a scale: the physical
     // baseline from before a virtual display, and the scales put back above.
     for entry in journal.entries.values().filter(|e| !stale_only || e.stale) {
@@ -480,7 +574,7 @@ fn recover_inline(path: &Path, scope: RecoverScope) -> Result<()> {
             }
         }
     }
-    if !scales.is_empty() {
+    if !scales.is_empty() && !active_unreadable {
         if !stale_only {
             // The dead host's virtual display can still be listed for a few
             // seconds, and Windows can move a scale again as it leaves.
@@ -533,6 +627,74 @@ fn recover_inline(path: &Path, scope: RecoverScope) -> Result<()> {
             );
         }
     }
+    // After the last step, as each of them can move a display.
+    let mut pending_layouts = kept
+        .entries
+        .values_mut()
+        .filter(|e| (!stale_only || e.stale) && e.layout_pending() && !e.passes.none())
+        .peekable();
+    if !forget && pending_layouts.peek().is_some() {
+        let left = (desktop.capture)().ok();
+        for entry in pending_layouts {
+            entry.passes.note_left(left.clone());
+        }
+        if let Some(live) = left {
+            kept.verify_fallbacks(&live, stale_only);
+        }
+    }
+    // Quarantine expired entries beside the journal, as corrupt journals
+    // are, instead of losing them with the rewrite. If the copy cannot be
+    // written the entries stay in the journal for a later recovery.
+    if !expired.is_empty() {
+        let aside = directory.join("display-recovery.expired.json");
+        let quarantined: BTreeMap<String, Entry> = expired.iter().cloned().collect();
+        match butterpollo_session::state::write_json(&aside, &quarantined) {
+            Ok(()) => tracing::warn!(
+                quarantined = %aside.display(),
+                displays = expired.len(),
+                "expired display recovery entries quarantined"
+            ),
+            Err(error) => {
+                tracing::warn!(error = %format!("{error:#}"), "could not quarantine expired display recovery entries; keeping them in the journal");
+                for (id, entry) in expired {
+                    kept.entries.entry(id).or_insert(entry);
+                }
+            }
+        }
+    }
+    let has_pending_display = kept.entries.values().any(|e| {
+        (!stale_only || e.has_stale_pending())
+            && (is_display_entry(e) || e.layout_pending() || e.dpi_baseline.is_some())
+    });
+    let listing_incomplete = active_failed || !active_complete || layout_incomplete;
+    // A reset that could not read the complete display listing while display
+    // restoration is still pending must keep the recovery journal intact and
+    // report an error instead of wiping it.
+    let keep_unreadable =
+        forget && listing_incomplete && (has_pending_display || layout_incomplete);
+    if keep_unreadable && failures.is_empty() {
+        failures.push(if active_unreadable {
+            "display list: display listing is incomplete and no active display was identified"
+                .to_string()
+        } else {
+            "display list: display listing is incomplete and a saved display could not be verified; keeping the restore record"
+                .to_string()
+        });
+    }
+    finish(path, kept, stale_only, forget && !keep_unreadable, failures)
+}
+
+fn finish(
+    path: &Path,
+    mut kept: Journal,
+    stale_only: bool,
+    forget: bool,
+    failures: Vec<String>,
+) -> Result<()> {
+    if !stale_only {
+        kept.pid = 0;
+        kept.started = 0;
+    }
     if forget {
         for entry in kept.entries.values_mut() {
             *entry = Entry {
@@ -567,33 +729,6 @@ fn recover_inline(path: &Path, scope: RecoverScope) -> Result<()> {
             }
         }
     }
-    // After the last step, as each of them can move a display.
-    if kept.entries.values().any(|entry| !entry.passes.none()) {
-        let left = shown();
-        for entry in kept.entries.values_mut() {
-            entry.passes.note_left(left.clone());
-        }
-    }
-    // Quarantine expired entries beside the journal, as corrupt journals
-    // are, instead of losing them with the rewrite. If the copy cannot be
-    // written the entries stay in the journal for a later recovery.
-    if !expired.is_empty() {
-        let aside = directory.join("display-recovery.expired.json");
-        let quarantined: BTreeMap<String, Entry> = expired.iter().cloned().collect();
-        match butterpollo_session::state::write_json(&aside, &quarantined) {
-            Ok(()) => tracing::warn!(
-                quarantined = %aside.display(),
-                displays = expired.len(),
-                "expired display recovery entries quarantined"
-            ),
-            Err(error) => {
-                tracing::warn!(error = %format!("{error:#}"), "could not quarantine expired display recovery entries; keeping them in the journal");
-                for (id, entry) in expired {
-                    kept.entries.entry(id).or_insert(entry);
-                }
-            }
-        }
-    }
     butterpollo_session::state::write_json(path, &kept)?;
     if !failures.is_empty() {
         let failures = failures.join("; ");
@@ -606,6 +741,83 @@ fn recover_inline(path: &Path, scope: RecoverScope) -> Result<()> {
     Ok(())
 }
 
+/// An exclusive layout can replace a manual turn or timing before the
+/// individual entry sees it. Persist the decision before the first write
+/// so an interrupted replay uses the same desktop on the next attempt.
+pub(super) fn before_layout_replay(
+    path: &Path,
+    journal: &mut Journal,
+    stale_only: bool,
+    capture: impl FnOnce() -> Result<crate::display::Snapshot>,
+) -> Result<Option<crate::display::Snapshot>> {
+    if !journal
+        .entries
+        .values()
+        .any(|e| (!stale_only || e.stale) && (e.layout_pending() || e.unverified.is_some()))
+    {
+        return Ok(None);
+    }
+    let live = capture()?;
+    if protect_layout(journal, stale_only, &live, |_| false)? {
+        butterpollo_session::state::write_json(path, journal)?;
+    }
+    Ok(Some(live))
+}
+
+/// Decide ownership from the last desktop visible before the layout write.
+/// A retry can outlive the guard, so this also updates the durable target.
+pub(super) fn protect_layout(
+    journal: &mut Journal,
+    stale_only: bool,
+    live: &Snapshot,
+    held: impl Fn(&str) -> bool,
+) -> Result<bool> {
+    if live
+        .nodes
+        .iter()
+        .any(|n| n.active && !matches!(live.rotation.get(&n.device_id), Some(1..=4)))
+    {
+        bail!("active display rotation unavailable");
+    }
+    let mut changed = journal.verify_fallbacks(live, stale_only);
+    for (id, &turn) in &live.rotation {
+        changed |= protect_display(journal, stale_only, live, id, turn, held(id));
+    }
+    Ok(changed)
+}
+
+pub(super) fn protect_display(
+    journal: &mut Journal,
+    stale_only: bool,
+    live: &Snapshot,
+    id: &str,
+    turn: u32,
+    held: bool,
+) -> bool {
+    let entry = journal.entries.get(id);
+    if entry.is_some_and(|e| e.virtual_display || (stale_only && !e.stale)) {
+        return false;
+    }
+    let found = entry.map(Entry::pending_settings).unwrap_or_default();
+    let mut left = found.clone();
+    let mode = live.observe_pending(id, &mut left);
+    let mut manual = ManualDisplay::observed(&found, &left, Some(turn), mode);
+    // A previous attempt can already have relinquished the turn. The
+    // mode still has a reference, but it does not own the current turn.
+    let mut layouts = journal.entries.values().filter(|e| !stale_only || e.stale);
+    if found.rotation.is_none()
+        && (held
+            || found.mode_rotation.is_some()
+            || layouts.clone().any(|e| e.manual_turns.contains(id)))
+    {
+        manual.turn = Some((found.mode_rotation.unwrap_or(turn), turn));
+    }
+    if found.mode.is_none() && (held || layouts.any(|e| e.manual_timings.contains(id))) {
+        manual.timing = mode.map(|timing| (timing, Some(turn)));
+    }
+    manual.remember(journal, id, stale_only)
+}
+
 /// Turn a display back, then set its mode back, which was recorded in the shape the display
 /// had before it turned. While it cannot be turned back, the mode waits with it: in the turned
 /// shape it looks like one somebody set since, and the original would be forgotten.
@@ -614,9 +826,17 @@ pub(super) fn restore_turned(
     pending: &mut Entry,
     turn_back: impl FnOnce(u32, u32) -> Result<()>,
     mode_back: impl FnOnce(Mode, Mode) -> Result<()>,
-    mode_rate_back: impl FnOnce(Mode, Mode) -> Result<()>,
+    mode_rate_back: impl FnOnce(Mode, Mode, Option<u32>) -> Result<()>,
     mut step: impl FnMut(&str, Result<()>),
 ) {
+    if entry.unverified.is_some() {
+        return;
+    }
+    // Older journals recorded the mode's orientation only in the turn.
+    // A manual turn ends that lease even if the mode read needs a retry.
+    if entry.mode_rate.is_some() {
+        pending.mode_rotation = entry.mode_rotation.or(entry.rotation.map(|r| r.0));
+    }
     if let Some((previous, applied)) = entry.rotation {
         let result = restored(&mut pending.rotation, turn_back(previous, applied));
         let turned = result.is_ok();
@@ -630,14 +850,14 @@ pub(super) fn restore_turned(
         step("mode", restored(&mut pending.mode, result));
     }
     if let Some((previous, applied)) = entry.mode_rate {
-        let result = mode_rate_back(previous, applied);
+        let result = mode_rate_back(previous, applied, pending.mode_rotation);
+        if result.is_ok() {
+            pending.mode_from = None;
+            pending.mode_rotation = None;
+            pending.mode_rate_requested = false;
+        }
         step("mode and refresh", restored(&mut pending.mode_rate, result));
     }
-}
-
-/// What the displays show now.
-fn shown() -> Option<crate::display::Snapshot> {
-    crate::display::Snapshot::capture().ok()
 }
 
 /// Whether the scale a stream left on a display is put back. A clean end
@@ -660,7 +880,7 @@ pub(crate) fn restore_scale_needed(
 /// put back only while the display still has it. A crash inside the apply
 /// leaves the requested mode, and the display may have taken only part of it
 /// (a TV takes the resolution and keeps its old rate): every part of its mode
-/// is then the requested or the original one, so the original comes back only
+/// is then the requested or the pre-write one, so the original comes back only
 /// when the resolution and the refresh each are. Any other mode, such as one
 /// the user set by hand after the crash, stays.
 pub(crate) fn restore_mode_needed(

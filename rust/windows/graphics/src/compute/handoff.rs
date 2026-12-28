@@ -120,11 +120,58 @@ pub(crate) enum Access {
     /// Any of them at any time. The texture stays in the common layout, which can keep the card
     /// from compressing it.
     Simultaneous,
+    /// Like [`Access::Simultaneous`], plus unordered-access writes so a compute shader (such as
+    /// the virtual display driver's direct YUV converter) can write both planes of a YUV ring.
+    SimultaneousUav,
     /// The one that writes brings it back to `COMMON` before the fence that hands it over, and has
     /// it to itself until then. Readers may overlap, on several queues and devices, as long as they
     /// record no transition of it: reading promotes from `COMMON` without a change of the layout,
     /// and ends there again. Cheaper to write and to read in HDR.
     InTurns,
+}
+
+impl Access {
+    /// D3D12 resource flags for a shared texture opened on both D3D12 and D3D11.
+    ///
+    /// D3D11 opens a D3D12 texture only if it may be a render target: without the flag
+    /// `OpenSharedResource1` fails with `E_INVALIDARG` (RX 7900 XT, October 16).
+    pub(crate) fn resource_flags(self) -> D3D12_RESOURCE_FLAGS {
+        match self {
+            Self::Simultaneous => {
+                D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET
+                    | D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS
+            }
+            Self::SimultaneousUav => {
+                D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET
+                    | D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS
+                    | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
+            }
+            Self::InTurns => D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        }
+    }
+}
+
+fn shared_texture_desc(
+    width: u32,
+    height: u32,
+    format: DXGI_FORMAT,
+    access: Access,
+) -> D3D12_RESOURCE_DESC {
+    D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Width: u64::from(width),
+        Height: height,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: format,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+        Flags: access.resource_flags(),
+        Alignment: 0,
+    }
 }
 
 impl Compute {
@@ -167,29 +214,7 @@ impl Compute {
         access: Access,
     ) -> Result<(ID3D11Texture2D, std::os::windows::io::OwnedHandle)> {
         use std::os::windows::io::{AsRawHandle, FromRawHandle};
-        let desc = D3D12_RESOURCE_DESC {
-            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-            Width: u64::from(width),
-            Height: height,
-            DepthOrArraySize: 1,
-            MipLevels: 1,
-            Format: format,
-            SampleDesc: DXGI_SAMPLE_DESC {
-                Count: 1,
-                Quality: 0,
-            },
-            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
-            // D3D11 opens a D3D12 texture only if it may be a render target: without the flag
-            // OpenSharedResource1 fails with E_INVALIDARG (RX 7900 XT, October 16).
-            Flags: match access {
-                Access::Simultaneous => {
-                    D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET
-                        | D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS
-                }
-                Access::InTurns => D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
-            },
-            Alignment: 0,
-        };
+        let desc = shared_texture_desc(width, height, format, access);
         // SAFETY: `desc` describes a plain single-sample 2D texture on the live `self.device`; the
         // NT handle is owned at once and `device` only borrows it.
         unsafe {
@@ -217,10 +242,77 @@ impl Compute {
             Ok((texture, handle))
         }
     }
+
+    /// Like [`Self::share_texture`], but also enables `D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS`
+    /// so compute shaders can write directly into the shared texture without a staging copy.
+    /// Returns both the D3D11 texture and D3D12 resource without inserting into `foreign`.
+    pub(crate) fn share_texture_uav(
+        &self,
+        device: &windows::Win32::Graphics::Direct3D11::ID3D11Device1,
+        width: u32,
+        height: u32,
+        format: DXGI_FORMAT,
+        access: Access,
+    ) -> Result<(
+        ID3D11Texture2D,
+        ID3D12Resource,
+        std::os::windows::io::OwnedHandle,
+    )> {
+        use std::os::windows::io::{AsRawHandle, FromRawHandle};
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: u64::from(width),
+            Height: height,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: format,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            Flags: match access {
+                Access::Simultaneous | Access::SimultaneousUav => {
+                    D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET
+                        | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
+                        | D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS
+                }
+                Access::InTurns => {
+                    D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET
+                        | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
+                }
+            },
+            Alignment: 0,
+        };
+        // SAFETY: `desc` describes a plain single-sample 2D texture on the live `self.device`; the
+        // NT handle is owned at once and `device` only borrows it.
+        unsafe {
+            let mut resource: Option<ID3D12Resource> = None;
+            self.device.CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES {
+                    Type: D3D12_HEAP_TYPE_DEFAULT,
+                    ..Default::default()
+                },
+                D3D12_HEAP_FLAG_SHARED,
+                &desc,
+                D3D12_RESOURCE_STATE_COMMON,
+                None,
+                &mut resource,
+            )?;
+            let resource = resource.context("no shared UAV texture")?;
+            let handle = self
+                .device
+                .CreateSharedHandle(&resource, None, GENERIC_ALL.0, None)?;
+            let handle = std::os::windows::io::OwnedHandle::from_raw_handle(handle.0);
+            let texture: ID3D11Texture2D = device
+                .OpenSharedResource1(HANDLE(handle.as_raw_handle()))
+                .context("opening a shared UAV D3D12 texture on the capture device")?;
+            Ok((texture, resource, handle))
+        }
+    }
     /// Order this queue after `ready` and record that compute work is reading its
     /// capture texture.
     pub(crate) fn wait_ready(&self, ready: &Ready) -> Result<()> {
-        ready.mark_compute_read();
         if ready.device == self.device.as_raw() as usize {
             if matches!(ready.compute_read, Some(ComputeRead::Ring(_))) {
                 // The driver publishes increasing sequences on one written fence. A
@@ -229,6 +321,7 @@ impl Compute {
                 let done = completed_value(unsafe { ready.fence.GetCompletedValue() })
                     .inspect_err(|_| self.retire())?;
                 if done >= ready.value {
+                    ready.mark_compute_read();
                     return Ok(());
                 }
             }
@@ -242,8 +335,50 @@ impl Compute {
         } else {
             ready.wait()?;
         }
+        // A failed wait queues no read, so only a successful wait marks the read pending.
+        ready.mark_compute_read();
         Ok(())
     }
+}
+
+/// Reads on queues beside the capture's own ([`Compute::beside`]), each by its queue's fence and
+/// value. A reader keeps its capture until its list has run, so the gates below normally find
+/// them all finished. They wait for the rest on the GPU, never on the CPU.
+#[derive(Default)]
+pub(crate) struct ReadsBeside(Mutex<Vec<(ID3D12Fence, u64)>>);
+
+impl ReadsBeside {
+    fn record(&self, fence: &ID3D12Fence, value: u64) {
+        let mut reads = self.0.lock().unwrap();
+        reads.retain(|read| !finished(read));
+        match reads.iter_mut().find(|(known, _)| known == fence) {
+            Some((_, last)) => *last = (*last).max(value),
+            None => reads.push((fence.clone(), value)),
+        }
+    }
+    /// The reads not proved finished. A removed device proves nothing.
+    pub(crate) fn pending(&self) -> Vec<(ID3D12Fence, u64)> {
+        let mut reads = self.0.lock().unwrap();
+        reads.retain(|read| !finished(read));
+        reads.clone()
+    }
+}
+
+fn finished((fence, value): &(ID3D12Fence, u64)) -> bool {
+    // SAFETY: The fence is live; GetCompletedValue only reads it.
+    completed_value(unsafe { fence.GetCompletedValue() }).is_ok_and(|done| done >= *value)
+}
+
+/// Make `queue` wait for `reads` before what is submitted to it next. After an error the order is
+/// unknown, and the caller must not hand the texture back.
+pub(crate) fn wait_for_reads(
+    queue: &ID3D12CommandQueue,
+    reads: &[(ID3D12Fence, u64)],
+) -> windows::core::Result<()> {
+    reads.iter().try_for_each(|(fence, value)| {
+        // SAFETY: The fences belong to the queue's device ([`Compute::beside`]) and are live.
+        unsafe { queue.Wait(fence, *value) }
+    })
 }
 
 /// A ring slot can have several concurrent conversions. Only a submitted read
@@ -252,6 +387,7 @@ impl Compute {
 pub(crate) struct RingReads {
     pending: AtomicU64,
     through: AtomicU64,
+    pub(crate) beside: ReadsBeside,
 }
 
 impl RingReads {
@@ -264,9 +400,31 @@ impl RingReads {
     }
 }
 
+/// The reads of a texture lent under a keyed mutex: whether there was any, which drains the
+/// capture's own queue, and those beside it.
+#[derive(Default)]
+pub(crate) struct KeyedReads {
+    any: AtomicBool,
+    beside: ReadsBeside,
+}
+
+/// The reads of a pooled copy, which the next copy into it waits for.
+#[derive(Default)]
+pub(crate) struct PoolReads {
+    through: AtomicU64,
+    beside: ReadsBeside,
+}
+
+impl PoolReads {
+    /// The last read on the capture's own conversion queue.
+    pub(crate) fn through(&self) -> u64 {
+        self.through.load(Ordering::Acquire)
+    }
+}
+
 #[derive(Clone)]
 pub(crate) enum ComputeRead {
-    Keyed(Arc<AtomicBool>),
+    Keyed(Arc<KeyedReads>),
     Ring(Arc<RingReads>),
 }
 
@@ -277,7 +435,7 @@ pub struct Ready {
     pub(crate) value: u64,
     /// The D3D12 device whose queues can wait for the fence.
     pub(super) device: usize,
-    pub(super) readers: Option<Arc<AtomicU64>>,
+    pub(super) readers: Option<Arc<PoolReads>>,
     /// The exact conversion timeline the capture copy queue waits for. A
     /// replacement queue can share the same D3D12 device, but never its values.
     pub(super) reader_fence: Option<ID3D12Fence>,
@@ -285,11 +443,11 @@ pub struct Ready {
     /// queued, so dropping an unread frame skips the compute release Signal.
     pub(crate) compute_read: Option<ComputeRead>,
 }
-// Fences are free-threaded.
-// SAFETY: `fence` is a free-threaded ID3D12Fence, and `device` is an address compared, never
-// dereferenced.
+// SAFETY: Every fence here, those in the read records included, is a free-threaded ID3D12Fence, and
+// `device` is an address compared, never dereferenced.
 unsafe impl Send for Ready {}
-// SAFETY: Shared use only reads `value` and calls free-threaded methods on the fence.
+// SAFETY: Shared use reads `value` and `device`, calls free-threaded methods on the fences, and
+// changes the read records only through atomics and `ReadsBeside`'s mutex.
 unsafe impl Sync for Ready {}
 impl Ready {
     /// Work on `compute`'s queues waits for `fence`, one of its device's, to reach `value`.
@@ -312,7 +470,7 @@ impl Ready {
     /// Record that a D3D12 compute reader is about to read this texture.
     pub(crate) fn mark_compute_read(&self) {
         match &self.compute_read {
-            Some(ComputeRead::Keyed(read)) => read.store(true, Ordering::Release),
+            Some(ComputeRead::Keyed(reads)) => reads.any.store(true, Ordering::Release),
             Some(ComputeRead::Ring(reads)) => {
                 reads.pending.fetch_add(1, Ordering::Relaxed);
             }
@@ -327,25 +485,35 @@ impl Ready {
     pub(super) fn accepts_reader(&self, compute: &Compute) -> bool {
         self.reader_fence
             .as_ref()
-            .is_none_or(|fence| fence == &compute.fence)
+            .is_none_or(|fence| fence == &compute.fence || compute.is_beside(fence))
     }
-    pub(super) fn read_by(&self, compute: &Compute, value: u64) -> Result<()> {
-        let readers = match &self.compute_read {
-            Some(ComputeRead::Ring(reads)) => Some(&reads.through),
-            Some(ComputeRead::Keyed(read)) => {
-                read.store(true, Ordering::Release);
-                None
+    pub(crate) fn read_by(&self, compute: &Compute, value: u64) -> Result<()> {
+        let (through, beside) = match &self.compute_read {
+            Some(ComputeRead::Ring(reads)) => (Some(&reads.through), Some(&reads.beside)),
+            Some(ComputeRead::Keyed(reads)) => {
+                reads.any.store(true, Ordering::Release);
+                (None, Some(&reads.beside))
             }
-            None => self.readers.as_deref(),
+            None => match &self.readers {
+                Some(reads) => (Some(&reads.through), Some(&reads.beside)),
+                None => (None, None),
+            },
         };
-        if let Some(readers) = readers {
-            if self.reader_fence.as_ref() == Some(&compute.fence) {
-                readers.fetch_max(value, Ordering::Release);
-            } else {
+        if let Some(beside) = beside {
+            match &self.reader_fence {
+                Some(fence) if compute.is_beside(fence) => beside.record(&compute.fence, value),
+                Some(fence) if fence == &compute.fence => {
+                    // The keyed hand-back drains this whole queue and needs no value.
+                    if let Some(through) = through {
+                        through.fetch_max(value, Ordering::Release);
+                    }
+                }
+                None if through.is_none() => {}
                 // A different queue's value means nothing on the capture's
-                // reader fence. Finish the exceptional cross-queue read before
+                // reader fence, and the keyed hand-back drains only the queue that
+                // created the lease. Finish the exceptional cross-queue read before
                 // handing ownership back instead of publishing a false value.
-                compute.wait(value)?;
+                _ => compute.wait(value)?,
             }
         }
         if let Some(ComputeRead::Ring(reads)) = &self.compute_read {
@@ -452,7 +620,7 @@ impl Returns {
     }
     /// The D3D11 device has just taken a texture's keyed mutex: when compute
     /// work may read it, and a shared flag marked if any compute read runs.
-    pub(crate) fn acquired(&mut self) -> Result<(Ready, Arc<AtomicBool>)> {
+    pub(crate) fn acquired(&mut self) -> Result<(Ready, Arc<KeyedReads>)> {
         self.compute.ensure_active()?;
         self.value += 1;
         // SAFETY: The fence was opened on this context's device, which is multithread-protected.
@@ -462,14 +630,14 @@ impl Returns {
                 .inspect_err(|_| self.compute.retire())?;
             self.context.Flush();
         }
-        let compute_read = Arc::new(AtomicBool::new(false));
+        let compute_read = Arc::new(KeyedReads::default());
         Ok((
             Ready {
                 fence: self.acquired.0.clone(),
                 value: self.value,
                 device: self.compute.device.as_raw() as usize,
                 readers: None,
-                reader_fence: None,
+                reader_fence: Some(self.compute.fence.clone()),
                 compute_read: Some(ComputeRead::Keyed(compute_read.clone())),
             },
             compute_read,
@@ -478,7 +646,7 @@ impl Returns {
     pub(crate) fn is_stuck(&self) -> bool {
         self.compute.is_stuck()
     }
-    /// Release `mutex` with `key`. When `compute_read` is true, waits for all
+    /// Release `mutex` with `key`. After a compute read, waits for all
     /// compute work submitted so far before releasing; otherwise no compute
     /// work read the texture, so D3D11 releases the mutex without queueing a
     /// compute-queue `Signal` and D3D11 `Wait`.
@@ -486,9 +654,9 @@ impl Returns {
         &mut self,
         mutex: &IDXGIKeyedMutex,
         key: u64,
-        compute_read: bool,
+        reads: &KeyedReads,
     ) -> Result<()> {
-        if !compute_read {
+        if !reads.any.load(Ordering::Acquire) {
             // SAFETY: The caller holds `mutex` and releases it only here; no
             // compute work read this texture, and `context` is live and
             // multithread-protected.
@@ -510,9 +678,8 @@ impl Returns {
                 // before ordering the context wait; a failed Signal retires the compute queue.
                 self.value += 1;
                 let value = self.value;
-                self.compute
-                    .queue
-                    .Signal(&self.drained.0, value)
+                wait_for_reads(&self.compute.queue, &reads.beside.pending())
+                    .and_then(|()| self.compute.queue.Signal(&self.drained.0, value))
                     .and_then(|()| self.context.Wait(&self.drained.1, value))
                     .context("order shared texture return after GPU readers")
             },
@@ -537,14 +704,14 @@ impl Returns {
 pub(crate) struct KeyedLease {
     mutex: IDXGIKeyedMutex,
     returns: Arc<Mutex<Returns>>,
-    compute_read: Arc<AtomicBool>,
+    compute_read: Arc<KeyedReads>,
     key: u64,
 }
 impl KeyedLease {
     pub(crate) fn new(
         mutex: IDXGIKeyedMutex,
         returns: Arc<Mutex<Returns>>,
-        compute_read: Arc<AtomicBool>,
+        compute_read: Arc<KeyedReads>,
         key: u64,
     ) -> Self {
         Self {
@@ -555,11 +722,10 @@ impl KeyedLease {
         }
     }
     pub(crate) fn hand_back(&self) -> Result<()> {
-        let read = self.compute_read.load(Ordering::Acquire);
         self.returns
             .lock()
             .unwrap()
-            .hand_back(&self.mutex, self.key, read)
+            .hand_back(&self.mutex, self.key, &self.compute_read)
     }
 }
 impl Drop for Returns {
@@ -668,7 +834,7 @@ pub struct Handoff {
     /// Releasing a helper must release its imported resources immediately.
     imported: HashMap<usize, (ID3D11Texture2D, ID3D12Resource)>,
     opened: HashSet<usize>,
-    pub(super) readers: HashMap<usize, (ID3D11Texture2D, Arc<AtomicU64>)>,
+    pub(super) readers: HashMap<usize, (ID3D11Texture2D, Arc<PoolReads>)>,
 }
 // The context is only used by the capture that owns this, under the D3D11
 // device's multithread protection; D3D12 objects are free-threaded.
@@ -760,7 +926,7 @@ impl Handoff {
         let readers = self
             .readers
             .entry(destination.as_raw() as usize)
-            .or_insert_with(|| (destination.clone(), Arc::new(AtomicU64::new(0))))
+            .or_insert_with(|| (destination.clone(), Arc::default()))
             .1
             .clone();
         let destination = self.open(destination)?;
@@ -823,8 +989,8 @@ impl Handoff {
                 self.context.Flush();
                 self.queue.Wait(&self.acquired.0, value)?;
                 // A conversion may still read the pool texture being reused.
-                self.queue
-                    .Wait(&self.compute.fence, readers.load(Ordering::Acquire))?;
+                self.queue.Wait(&self.compute.fence, readers.through())?;
+                wait_for_reads(&self.queue, &readers.beside.pending())?;
                 let commands = ID3D12CommandList::clone(commands);
                 // Once submitted, a failed signal must not leave the list
                 // looking idle (or waiting for an ordinary, never-sent value).
@@ -922,14 +1088,29 @@ impl Drop for Handoff {
 }
 
 #[cfg(test)]
+#[path = "beside_tests.rs"]
+mod beside_tests;
+
+#[cfg(test)]
 mod tests {
     use super::{
-        OPENED_KEYS_PRUNE_BOUND, OpenedCache, forget_local_key, prune_opened_keys, take_opened_keys,
+        Access, OPENED_KEYS_PRUNE_BOUND, OpenedCache, forget_local_key, prune_opened_keys,
+        shared_texture_desc, take_opened_keys,
     };
     use std::collections::{HashMap, HashSet};
     use std::sync::{
         Arc, Mutex,
         atomic::{AtomicU64, AtomicUsize, Ordering},
+    };
+    use windows::Win32::Graphics::{
+        Direct3D12::{
+            D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        },
+        Dxgi::Common::{
+            DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_FORMAT_P010,
+            DXGI_FORMAT_R16G16B16A16_FLOAT,
+        },
     };
 
     #[test]
@@ -1025,5 +1206,54 @@ mod tests {
         assert_eq!(rest.len(), 1);
         drop(rest);
         assert_eq!(drops.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn shared_texture_uav_flag_is_explicit_opt_in() {
+        for format in [
+            DXGI_FORMAT_NV12,
+            DXGI_FORMAT_P010,
+            DXGI_FORMAT_B8G8R8A8_UNORM,
+            DXGI_FORMAT_R16G16B16A16_FLOAT,
+        ] {
+            let simultaneous = shared_texture_desc(1920, 1080, format, Access::Simultaneous);
+            assert!(
+                simultaneous
+                    .Flags
+                    .contains(D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)
+            );
+            assert!(
+                simultaneous
+                    .Flags
+                    .contains(D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS)
+            );
+            assert!(
+                !simultaneous
+                    .Flags
+                    .contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),
+                "Access::Simultaneous must omit ALLOW_UNORDERED_ACCESS for {format:?}"
+            );
+
+            let simultaneous_uav = shared_texture_desc(1920, 1080, format, Access::SimultaneousUav);
+            assert!(
+                simultaneous_uav
+                    .Flags
+                    .contains(D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)
+            );
+            assert!(
+                simultaneous_uav
+                    .Flags
+                    .contains(D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS)
+            );
+            assert!(
+                simultaneous_uav
+                    .Flags
+                    .contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),
+                "Access::SimultaneousUav must set ALLOW_UNORDERED_ACCESS for {format:?}"
+            );
+
+            let in_turns = shared_texture_desc(1920, 1080, format, Access::InTurns);
+            assert_eq!(in_turns.Flags, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+        }
     }
 }

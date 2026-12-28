@@ -32,11 +32,12 @@ pub use downloads::downloading;
 #[cfg(target_os = "linux")]
 pub use downloads::downloads_idle;
 pub use launch::{Launch, LibraryApp, game_executable, library_app, valve_anti_cheat};
+pub(crate) use sync::unchanged_import;
 pub use sync::{
-    FALLBACK_IMAGE, Settings, app_id_of, canonical_uuid, command_is_shortcut, game_of, id_names,
-    importable, is_excluded, is_shortcut_app, launch_command, launch_command_for, launch_uri,
-    launched_through_steam, prune_uninstalled, reconcile, reconcile_checked, select,
-    shortcut_rungameid, update_uri,
+    FALLBACK_IMAGE, Settings, add_missing, app_id_of, canonical_uuid, command_is_shortcut, game_of,
+    id_names, importable, is_excluded, is_shortcut_app, launch_command, launch_command_for,
+    launch_uri, launched_through_steam, library_id, prune_uninstalled, reconcile,
+    reconcile_checked, represented, select, shortcut_rungameid, update_uri,
 };
 pub use tracker::{Process, Tracked, Tracker};
 pub use updates::{add_updates, apps_of, updates};
@@ -67,29 +68,47 @@ impl Discovery {
         if is_shortcut_app(app) {
             return !self.unreadable_shortcuts;
         }
-        let install_dir = app
-            .get("steam-install-dir")
-            .and_then(serde_json::Value::as_str)
-            .map(str::trim)
-            .unwrap_or("");
-        if !install_dir.is_empty() {
-            if self
+        let install = app["steam-install-dir"].as_str().unwrap_or("").trim();
+        if !install.is_empty()
+            && self
                 .unreadable_libraries
                 .iter()
-                .any(|lib| dir_in_library(install_dir, lib))
-            {
-                return false;
-            }
-            if self
-                .readable_libraries
-                .iter()
-                .any(|lib| dir_in_library(install_dir, lib))
-            {
-                return true;
-            }
+                .any(|lib| dir_in_library(install, lib))
+        {
+            return false;
         }
-        !self.incomplete && self.unreadable_libraries.is_empty() && self.unreadable_apps.is_empty()
+        library_read(
+            &self.readable_libraries,
+            install,
+            app["steam-library-path"].as_str(),
+        )
+        .unwrap_or(
+            !self.incomplete
+                && self.unreadable_libraries.is_empty()
+                && self.unreadable_apps.is_empty(),
+        )
     }
+}
+
+/// A drive can disappear from libraryfolders.vdf. Use the same evidence for
+/// cleanup and native status. Legacy apps without a location use scan health.
+pub(crate) fn library_read(
+    readable: &[PathBuf],
+    install: &str,
+    root: Option<&str>,
+) -> Option<bool> {
+    if readable.is_empty() {
+        return None;
+    }
+    if !install.is_empty() {
+        return Some(readable.iter().any(|lib| dir_in_library(install, lib)));
+    }
+    let root = root.filter(|path| !path.is_empty())?;
+    Some(
+        readable
+            .iter()
+            .any(|lib| lib.parent().is_some_and(|p| same_path(p, Path::new(root)))),
+    )
 }
 
 fn dir_in_library(install_dir: &str, steamapps: &Path) -> bool {

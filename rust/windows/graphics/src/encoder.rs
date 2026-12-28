@@ -211,7 +211,11 @@ impl Encoder {
         warnings: &std::sync::Arc<dyn WarningSink>,
         allow_compute: bool,
     ) -> Result<Self> {
-        warnings.clear("encoder_conversion");
+        // Keep the existing conversion-fallback reason when compute was already demoted for
+        // this stream; clear it only when this encoder is allowed to try compute fresh.
+        if allow_compute {
+            warnings.clear("encoder_conversion");
+        }
         warnings.clear("encoder_frame_size");
         // A replacement encoder establishes its own refresh policy. Discard
         // the previous AMF fallback before merging fresh startup warnings,
@@ -300,15 +304,21 @@ impl Encoder {
                             if compute.is_some() && !encoder.converts_on_compute() {
                                 encoder.mark_compute_fallback();
                             }
+                            encoder.convert_beside(tuning, allow_compute);
                             Self::Nvenc(Box::new(encoder))
                         }
                         Err(error) => return Err(nvenc_failed(error, &image.gpu.display.adapter)),
                     }
                 }
                 "qsv" => {
-                    let encoder =
-                        crate::qsv::Encoder::new_device_options(config, image.gpu.clone(), tuning)
-                            .map_err(|error| qsv_failed(error, &image.gpu.display.adapter))?;
+                    let encoder = crate::qsv::Encoder::new_gpu_reported(
+                        config,
+                        image.gpu.clone(),
+                        tuning,
+                        warnings,
+                        allow_compute,
+                    )
+                    .map_err(|error| qsv_failed(error, &image.gpu.display.adapter))?;
                     Self::Qsv(Box::new(encoder))
                 }
                 "amf" => {
@@ -371,12 +381,40 @@ impl Encoder {
         }
         Ok(created)
     }
+    /// The exact RGB conversion the virtual display driver can do for this encoder.
+    /// The stream also checks for other consumers of the original RGB picture.
+    pub fn direct_rgb(&self, image: &GpuImage) -> Option<crate::capture::DirectRgb> {
+        match self {
+            Self::Amf(e) => e.direct_rgb(image),
+            Self::Nvenc(e) => e.direct_rgb(image),
+            Self::Qsv(_) | Self::Pyrowave(_) => None,
+        }
+    }
+
+    /// Whether HDR dynamic metadata statistics prevent direct conversion on this
+    /// encoder's GPU (only when the device lacks P010 plane SRV shader loads).
+    pub fn hdr_stats_blocks_direct(&self) -> bool {
+        match self {
+            Self::Amf(e) => e.hdr_stats_blocks_direct(),
+            Self::Nvenc(e) => e.hdr_stats_blocks_direct(),
+            Self::Qsv(_) | Self::Pyrowave(_) => false,
+        }
+    }
+
     pub fn encode_gpu(
         &mut self,
         image: &GpuImage,
         idr: bool,
         bitrate: u32,
     ) -> Result<Vec<Encoded>> {
+        // Check before the repeat caches too. A changed stream must get a fresh RGB
+        // picture, never reinterpret an old YUV ring slot as the original desktop.
+        if let Some(request) = image.direct_rgb() {
+            anyhow::ensure!(
+                self.direct_rgb(image) == Some(request),
+                "the encoder no longer accepts this virtual display conversion"
+            );
+        }
         match self {
             Self::Amf(e) => e.encode_gpu(image, idr, bitrate),
             Self::Nvenc(e) => e.encode_gpu(image, idr, bitrate),
@@ -389,7 +427,7 @@ impl Encoder {
         match self {
             Self::Amf(e) => e.converts_on_compute(),
             Self::Nvenc(e) => e.converts_on_compute(),
-            Self::Qsv(_) => false,
+            Self::Qsv(e) => e.converts_on_compute(),
             Self::Pyrowave(e) => e.converts_on_compute(),
         }
     }
@@ -403,10 +441,14 @@ impl Encoder {
             Self::Qsv(_) | Self::Pyrowave(_) => None,
         }
     }
-    /// Whether NVENC fell back from its D3D12 session to the graphics queue
-    /// on this creation.
+    /// Whether this encoder fell back from compute conversion to the graphics queue
+    /// (at creation or during encoding).
     pub fn compute_fell_back(&self) -> bool {
-        matches!(self, Self::Nvenc(e) if e.compute_fell_back())
+        match self {
+            Self::Nvenc(e) => e.compute_fell_back(),
+            Self::Qsv(e) => e.compute_fell_back(),
+            _ => false,
+        }
     }
     pub fn accepts_gpu_device(&self, image: &GpuImage) -> bool {
         match self {

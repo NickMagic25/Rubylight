@@ -1,3 +1,10 @@
+<script module lang="ts">
+  /** Failures can arrive above the visible part of a scrolled panel. Keep keyboard focus in place. */
+  export function revealFailure(element: HTMLElement) {
+    element.scrollIntoView({ block: 'nearest' });
+  }
+</script>
+
 <script lang="ts">
   /**
    * The frame every panel of the browser desktop shares: a sheet at the side of a wide window, from
@@ -119,6 +126,9 @@
     border-top: 1px solid var(--line);
   }
   /* What the panels are made of: a titled part, its list of rows, a row's name and its muted facts. */
+  .content :global(.notice:has(> .failure-text)) {
+    flex-wrap: wrap;
+  }
   .content :global(section) {
     display: grid;
     grid-template-columns: minmax(0, 1fr);

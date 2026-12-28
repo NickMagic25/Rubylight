@@ -4,7 +4,7 @@
 //! drains the compute queue on drop so a final `Signal` queued by [`Lent::drop`]
 //! completes before the fences, context or imported ring textures are freed.
 
-use super::{Consumer, Device, Remote, Section};
+use super::{Consumer, Device, DirectRgb, Remote, Section};
 use anyhow::{Context, Result};
 use rubylight_vdisplay_proto::ring::{Header, MAX_SLOTS, SlotState};
 use std::{
@@ -27,6 +27,8 @@ use windows::{
 /// the ring hold it, so a slot is freed even after the session closed.
 pub(super) struct Fences {
     section: Arc<Section>,
+    /// What this generation stores, retained until its last lent image drops.
+    pub(super) direct: Option<DirectRgb>,
     pub(super) compute: Arc<crate::compute::Compute>,
     remote: Option<Arc<Remote>>,
     skip_drop_wait: AtomicBool,
@@ -91,6 +93,7 @@ impl Fences {
         section: Arc<Section>,
         read_in_place: bool,
         remote: Option<Arc<Remote>>,
+        direct: Option<DirectRgb>,
     ) -> Result<Self> {
         let device: ID3D11Device5 = gpu.device.cast()?;
         let (written, written11, written_handle) = compute.share_fence(&device)?;
@@ -98,6 +101,7 @@ impl Fences {
         let (bridge, bridge11, _) = compute.share_fence(&device)?;
         Ok(Self {
             section,
+            direct,
             compute,
             remote,
             skip_drop_wait: AtomicBool::new(false),
@@ -117,7 +121,8 @@ impl Fences {
 
     /// Free `slot`, claimed for frame `seq`, behind every read of it submitted so far: on the
     /// compute queue for a ring read in place (and on the D3D11 device too when `d3d11_read`),
-    /// else on the D3D11 device. No signal is needed for an unread slot or one
+    /// else on the D3D11 device. `beside` are the reads on other compute queues not yet
+    /// finished, which only a ring read in place has. No signal is needed for an unread slot or one
     /// whose only readers have already finished on the compute queue.
     pub(super) fn free(
         &self,
@@ -125,13 +130,19 @@ impl Fences {
         seq: u32,
         d3d11_read: bool,
         compute_pending: bool,
+        beside: &[(ID3D12Fence, u64)],
     ) -> Result<()> {
         let mut values = self.values.lock().unwrap();
         anyhow::ensure!(
             !self.failed.load(Ordering::Acquire),
             "frame ring ordering failed"
         );
-        let release = if self.on_compute && !compute_pending && !d3d11_read {
+        if !self.on_compute && !beside.is_empty() {
+            // The D3D11 device cannot wait for them, and waiting here would hold up the capture.
+            self.fail_ordering();
+            anyhow::bail!("a copied frame ring slot has a reader on another compute queue");
+        }
+        let release = if self.on_compute && !compute_pending && !d3d11_read && beside.is_empty() {
             // The driver's `claim_fenced` treats release 0 as already complete.
             0
         } else {
@@ -150,7 +161,9 @@ impl Fences {
                     } else {
                         Ok(())
                     };
-                    bridged.and_then(|()| self.compute.queue.Signal(&self.released, release))
+                    bridged
+                        .and_then(|()| crate::compute::wait_for_reads(&self.compute.queue, beside))
+                        .and_then(|()| self.compute.queue.Signal(&self.released, release))
                 } else {
                     self.context
                         .Signal(&self.released11, release)
@@ -325,6 +338,10 @@ pub(crate) struct Lent {
 }
 
 impl Lent {
+    pub(in crate::capture) fn direct_rgb(&self) -> Option<DirectRgb> {
+        self.fences.direct
+    }
+
     pub(super) fn new(
         fences: &Arc<Fences>,
         slot: usize,
@@ -353,6 +370,10 @@ impl Lent {
     /// Make the capture's D3D11 device wait for the driver's copy before any D3D11 read of
     /// the texture. Only readers other than the compute conversion need it.
     pub(crate) fn order_d3d11(&self) -> Result<()> {
+        anyhow::ensure!(
+            self.fences.direct.is_none(),
+            "a driver-converted picture has no RGB texture"
+        );
         let mut waited = self.d3d11.lock().unwrap();
         if !*waited {
             self.fences.order_d3d11(self.seq)?;
@@ -366,7 +387,11 @@ impl Drop for Lent {
     fn drop(&mut self) {
         let d3d11 = *self.d3d11.lock().unwrap();
         let compute = !d3d11 && self.reads.needs_signal(&self.fences.compute);
-        if let Err(error) = self.fences.free(self.slot, self.seq, d3d11, compute) {
+        let beside = self.reads.beside.pending();
+        if let Err(error) = self
+            .fences
+            .free(self.slot, self.seq, d3d11, compute, &beside)
+        {
             tracing::debug!(error = %format!("{error:#}"), slot = self.slot, "Rubylight frame ring slot retained after a GPU ordering error");
         }
     }

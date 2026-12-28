@@ -13,6 +13,7 @@ pub use clients::pairing_qr;
 mod config;
 mod displays;
 pub(crate) mod dvr;
+mod folder_status;
 mod gamepad_driver;
 mod graphics_check;
 mod guests;
@@ -194,6 +195,23 @@ async fn guard(State(h): State<Shared>, request: Request, next: Next) -> Respons
     }
     let fresh_password = path == "/api/password" && h.credentials.read().unwrap().is_none();
     let api_token = token_authenticated(&h, request.headers(), path, method.as_str());
+    if path == "/api/private-networks" {
+        if api_token
+            || !request.extensions().get::<Connection>().is_some_and(|c| {
+                butterpollo_stream::network::browser_on_this_pc(c.peer, c.local, request.headers())
+            })
+        {
+            return error(
+                StatusCode::FORBIDDEN,
+                "Manage networks in the console on this PC",
+            );
+        }
+        // Enrollment exposes sign-in links. Require a session for authenticated()
+        // below to validate, so it cannot fall back to Basic credentials.
+        if access(request.headers()).is_none() {
+            return error(StatusCode::UNAUTHORIZED, "console session required");
+        }
+    }
     // Work grants are private console state. Automation scopes must never
     // confer workstation administration, even through a future wildcard.
     if api_token && path.starts_with(workstations::PATH) {
@@ -531,6 +549,9 @@ pub(crate) async fn api(
     if method == Method::GET && path == "/api/radeon" {
         return radeon::read(&h).await;
     }
+    if method == Method::POST && path == "/api/config/folder-status" {
+        return Json(folder_status::check(&h, &data).await).into_response();
+    }
     if method == Method::GET && path == "/api/browse" {
         return apps::browse(&uri).await;
     }
@@ -611,6 +632,12 @@ pub(crate) async fn api(
             | ("GET", "/api/clients/display-layout")
             | ("PUT", "/api/clients/display-layout") => {
                 displays::handle(&h, method.as_str(), &uri, &data)?
+            }
+            ("GET" | "POST", "/api/private-networks") => {
+                butterpollo_stream::internet_play::networks(
+                    &h,
+                    (method == Method::POST).then_some(&data),
+                )?
             }
             ("GET", "/api/internet-play") => butterpollo_stream::internet_play::console_status(&h)?,
             ("GET", "/api/wake-relay")

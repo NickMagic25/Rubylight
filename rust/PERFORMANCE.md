@@ -798,12 +798,45 @@ that, half the rate per report, and the encoder ended at 2.6 Mbps; the rate
 came back in 8.2 s at the median and 30 s (the cap of that measure) at worst,
 because it cannot grow while little is sent. A stream that sends less than two
 thirds of its rate is now cut only when a queue of 10 ms or more stood through
-the whole 500 ms window (`Congestion::application_limited`). In the
+the whole 500 ms window (since December 22 `Congestion::queue_stands`). In the
 controller's link model, 21 s of a 33 Mbps stream whose picture needs 1.4 Mbps
 over a link that slows for 120 ms every 3 s: 30 cuts before, none after, and a
 stream sending 25 of 50 Mbps into a 20 Mbps link still comes down below the
-link (`rust/core/src/congestion/tests.rs`). Not measured: a device run with
-the new rule.
+link (`rust/core/src/congestion/tests.rs`). The device runs are below.
+
+**Delay-based bitrate control over real Wi-Fi (December 22).** The A/B that
+decides whether `bitrate_adaptation = delay` becomes the default: a Retroid
+Pocket 6 on 5 GHz Wi-Fi (-42 dBm), the RX 7900 XT host on wired Ethernet,
+1080p60 HEVC, `motion_probe` noise at 60 fps so the encoder fills its bitrate,
+40 s legs in mirrored order, the first 6 s left out. Latency is capture to the
+planned display time (this decoder reports no measured one). "Default" is the
+default controller with `BUTTERPOLLO_CONGESTION_SHADOW=1`. The download is four
+TCP flows to the Retroid itself. Each cell lists the legs.
+
+| Case | Controller | Cuts | Encoder, Mbps | Latency p50, ms | p95, ms | Frames lost |
+|---|---|---|---|---|---|---|
+| 40 Mbps, clean | default | 0, 0 | 31.0, 31.0 | 27.2, 27.0 | 39.0, 39.4 | 0, 0 |
+| | `delay`, 8.0.1 | 3, 10 | 28.6, 19.2 | 28.4, 28.7 | 37.7, 36.7 | 0, 0 |
+| | `delay`, fixed | 0, 0 | 31.0, 31.0 | 27.7, 30.0 | 32.9, 40.6 | 0, 0 |
+| 40 Mbps, download | `delay`, 8.0.1 | 15, 18 | 12.9, 8.9 | 36.0, 34.8 | 44.9, 42.5 | 0, 0 |
+| | `delay`, fixed | 0, 0 | 31.0, 31.0 | 30.7, 30.9 | 40.2, 38.2 | 0, 0 |
+| 150 Mbps, download | default | (shadow) | 119, 113, 119 | 35.7, 37.9, 35.0 | 50.4, 51.5, 47.3 | 7, 10, 0 |
+| | `delay`, 8.0.1 | 18, 19 | 58.9, 53.4 | 33.4, 32.9 | 42.9, 42.8 | 0, 0 |
+| | `delay`, fixed | 0, 1, 0 | 119, 114, 119 | 35.1, 35.0, 34.6 | 44.7, 48.2, 47.2 | 0, 0, 0 |
+
+By `rust/release/congestion_ab.py` the fixed controller does not pass: its p50
+and p95 are lower by less than the spread between legs at 150 Mbps, and no
+lower at 40. An earlier build of the same day, the same in these cases, gave
+the missing pair at 40 Mbps beside a download: default 30.4 and 31.3 ms,
+`delay` 32.3 and 33.2. So the default stays `on`. The 8.0.1 controller does
+pass at 150 Mbps beside a download, by giving up half the bitrate, which the
+rule does not weigh; on clean Wi-Fi it cut a stream the link carried with ease
+and fails. What it cut on were stalls: even on clean Wi-Fi the Retroid's
+packets pause for 40 to 64 ms about every two seconds. The low rates beside the
+download also come from its pacing, which followed the few packet groups Wi-Fi
+delivers slowly: 7.4 to 7.7 ms for a frame to arrive instead of 1.3 to 1.4.
+Not measured: the 780M laptop, weak Wi-Fi, a link narrower than the stream, and
+a game slower than the stream (simulator only, `abr_sim`).
 
 **The default bitrate controller on a calm picture.** `link_rate_adaptation`
 (on by default) cuts on three unrecoverable frames within two seconds, to 0.85
@@ -1166,6 +1199,20 @@ The overlay cost 2.2 to 2.7 ms of the render engine and 31 to 42 MiB of memory t
 The picture is the decoder's reference for the next frame, and the renderer needs it in another layout, so the next decode waits on the GPU until the frame that draws the picture has run: a whole 4K frame on this GPU, where the copy gives the picture back after one blit. FFmpeg's send then waits for that decode a frame later (`send 9.34 / 9.94` in the decode stages, against the usual fraction of a millisecond). The render engine's time for a picture did not fall (its share holds gamescope's composite, spread over the pictures shown, so runs at different rates compare loosely), and memory traffic fell by 6 to 8 MiB a picture against the run at 112.7. The copy stays and the experiment was not merged, not as a setting either: the wait is the cost of drawing a frame, the copy at most that of reading the picture once more, so a slow GPU loses more than it saves and a fast one has nothing to save. A decoder with separate output and reference images would not wait; FFmpeg uses them only where the driver cannot share one. The experiment's record: its patch and the runs are under `D:\CodexArtifacts\gspq-ab\vks-1`.
 
 An earlier pair had pointed at the copy: VA-API pictures sampled in place took 6.66 and 6.29 ms of the render engine a picture (63.1 and 120.2 shown a second), Vulkan video copied 8.43 and 8.28 ms (82.8 and 113.2). The 1.8 to 2.0 ms between them are not the copy, then; what they are (Vulkan video's own decode on this driver is the candidate) is not separated. Not measured: NVIDIA, where Vulkan video is the route by default, and a Radeon.
+
+## December 22: Nightjar's own VA-API decoder against FFmpeg's
+
+Asked: does native decoding hold its own on two devices (the decode half of gate M4 in [the parity plan](../docs/designs/30-r71-parity.md)). `nightjar --check-decoders`, release build, FFmpeg 9.1: the bundled 1080p clips at 60 pictures a second, FFmpeg, native, native, FFmpeg in turn, from handing over a picture until the GPU has finished it, key frames left out. p50 / p95 / p99 in ms.
+
+| Device | Codec | Native | FFmpeg |
+| --- | --- | ---: | ---: |
+| Iris Plus 655, iHD 25.2.3, idle (460 pictures each) | H.264 | **1.85 / 2.69 / 3.86** | 1.98 / 2.85 / 4.17 |
+| | HEVC | **1.98 / 2.70 / 3.95** | 2.25 / 2.93 / 4.18 |
+| Radeon 780M, Mesa 26.3.2, `lowlatencydec` (median of six runs, 2760 pictures each) | H.264 | **1.23 / 2.59** / 5.14 | 1.29 / 2.74 / **4.37** |
+| | HEVC | **1.59 / 3.34 / 5.19** | 1.65 / 3.41 / 5.53 |
+| | AV1 | **1.67 / 3.52 / 6.41** | 1.70 / 3.76 / 6.96 |
+
+The Radeon's PC was building at a load of 48 to 110 during the runs, which shows in the tails: over ten runs its H.264 p99 was better natively in five. AV1 waits for a second GPU that decodes it. Not measured: a whole stream, 4K, 120 pictures a second, 10-bit.
 
 ## November 11: what a full optimization review left
 

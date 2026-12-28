@@ -27,7 +27,10 @@ param(
     [string] $Pool,
     [ValidateRange(0, 86400)][int] $LockTimeout = 1800,
     [string] $Dispatch,
-    [switch] $NoWait
+    [switch] $NoWait,
+    [string] $ExpectHead,
+    [switch] $Resume,
+    [switch] $Reuse
 )
 function Resolve-RubylightPython {
     $pyLauncher = Get-Command py -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
@@ -58,14 +61,19 @@ function Resolve-RubylightPython {
 $python = Resolve-RubylightPython
 
 if ($Command -eq 'ci') {
+    if ($Reuse) { throw '-Reuse is only for check' }
     if (-not $Branch) { $Branch = (git -C $PSScriptRoot rev-parse --abbrev-ref HEAD).Trim() }
     $py = @("$PSScriptRoot\ci.py", $Branch)
     if ($Dispatch) { $py += @('--dispatch', $Dispatch) }
     if ($NoWait) { $py += '--no-wait' }
+    if ($Resume) { $py += '--resume' }
+    if ($PSBoundParameters.ContainsKey('ExpectHead')) { $py += @('--expect-head', $ExpectHead) }
     & $python @py
     exit $LASTEXITCODE
 }
+if ($Resume) { throw '-Resume is only for ci' }
 $py = @("$PSScriptRoot\dev.py", $Command, '--base', $Base)
+if ($PSBoundParameters.ContainsKey('ExpectHead')) { $py += @('--expect-head', $ExpectHead) }
 if ($LogDir) { $py += @('--log-dir', $LogDir) }
 if ($TargetDir) { $py += @('--target-dir', $TargetDir) }
 if ($Paths) {
@@ -75,6 +83,7 @@ if ($Paths) {
 if ($DryRun) { $py += '--dry-run' }
 if ($Fast) { $py += '--fast' }
 if ($Local) { $py += '--local' }
+if ($Reuse) { $py += '--reuse' }
 if ($Incremental) { $py += '--incremental' }
 if ($KeepGoing) { $py += '--keep-going' }
 if ($FreshDependencies) { $py += '--fresh-dependencies' }

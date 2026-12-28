@@ -191,6 +191,8 @@ export interface WorkFileDownloaded {
 export interface WorkFileSendOptions {
   shareId?: number;
   path?: string;
+  /** A refresh can retire a selection while its file is being read, before the first frame. */
+  startSignal?: AbortSignal;
   /** For the clipboard: files with the same batch are on it together. */
   batch?: string;
   transferId?: string;
@@ -1562,7 +1564,8 @@ export interface WorkStreamCallbacks {
   onMedia: (stream: MediaStream) => void;
   onAudioStream?: (stream: MediaStream, track: MediaStreamTrack) => void;
   onStateChange?: (state: string) => void;
-  onControlReady?: (ready: boolean) => void;
+  /** A failed ordered request makes this channel unusable until the next attachment. */
+  onControlReady?: (ready: boolean, failure?: Error) => void;
   onTransportSuspended?: (suspended: boolean) => void;
   onApproved?: (grantPatch: Partial<WorkAuthGrant>) => void;
   onGrantUpdated?: (patch: Partial<WorkAuthGrant>) => void;
@@ -1576,7 +1579,7 @@ export interface WorkStreamCallbacks {
   onFileOffer?: (offer: WorkFileOffer) => void;
   onFileTransferUpdate?: (update: WorkFileTransferUpdate) => void;
   onFileDownloaded?: (file: WorkFileDownloaded) => void;
-  onWorkError?: (error: { transferId?: string; message: string; policyChanged?: boolean }) => void;
+  onWorkError?: (error: { transferId?: string; message: string; policyChanged?: boolean; request?: ControlRpcKind }) => void;
   onEnded?: (ending: WorkEnding) => void;
 }
 
@@ -1934,6 +1937,7 @@ export class WorkStream implements SurfaceInputStream {
   private uploadErrors = new Map<string, string>();
   private activeControlRpc: PendingControlRpc | null = null;
   private queuedControlRpcs: PendingControlRpc[] = [];
+  private nextControlRpcId?: number;
   private drainWaiters = new Set<() => void>();
   private incomingFragments = new Map<string, IncomingFragmentState>();
   private incomingFragmentBytes = 0;
@@ -2328,6 +2332,7 @@ export class WorkStream implements SurfaceInputStream {
         JSON.stringify({
           type: 'work_fragment',
           id,
+          rpc_id: seq === 0 ? payload.rpc_id : undefined,
           seq,
           total,
           data: bytesToBase64(slice),
@@ -2410,7 +2415,7 @@ export class WorkStream implements SurfaceInputStream {
       entry.reject(desyncErr);
     }
     if (wasReady) {
-      this.callbacks.onControlReady?.(false);
+      this.callbacks.onControlReady?.(false, activeError);
     }
   }
 
@@ -2449,13 +2454,16 @@ export class WorkStream implements SurfaceInputStream {
       );
       this.callbacks.onWorkError?.({
         message: 'Work control request timed out and lost synchronization. Reconnect to continue.',
+        request: entry.kind,
       });
     }, entry.timeoutMs);
     try {
+      if (this.nextControlRpcId !== undefined) entry.payload.rpc_id = this.nextControlRpcId++;
       this.sendControlJson(channel, entry.payload);
     } catch (error) {
       this.desyncControlChannel(
-        error instanceof Error ? error : new SignallingError(String(error), 'control-send-failed'),
+        error instanceof SignallingError ? error :
+          new SignallingError(error instanceof Error ? error.message : String(error), 'control-channel-desynced'),
       );
     }
   }
@@ -2630,6 +2638,7 @@ export class WorkStream implements SurfaceInputStream {
 
     if (type === 'work-ready' || type === 'work_ready') {
       if (!this.controlReady && !this.controlDesynced) {
+        if (msg.policy_request_ids === true) this.nextControlRpcId = 1;
         this.controlReady = true;
         this.callbacks.onControlReady?.(true);
       }
@@ -2750,8 +2759,9 @@ export class WorkStream implements SurfaceInputStream {
       }
 
       if (policyChanged) {
-        // Host invalidated staging, offers, downloads, and cursors (`workstation.rs:439-443`).
+        // The host invalidated staging, offers, downloads, cursors and any unsent reply fragments.
         const err = new SignallingError(message, 'policy-changed');
+        for (const id of this.incomingFragments.keys()) this.deleteFragmentState(id);
         this.pendingOffers.clear();
         for (const [id, pending] of this.pendingUploads) {
           clearTimeout(pending.timer);
@@ -2766,17 +2776,26 @@ export class WorkStream implements SurfaceInputStream {
             this.failDownload(id, slot.name, message, false);
           }
         }
-        if (this.activeControlRpc && (this.activeControlRpc.kind === 'files_list' || this.activeControlRpc.kind === 'files_list_shares')) {
-          this.settleActiveControlRpc(undefined, err);
-        }
-        this.callbacks.onWorkError?.({ message, policyChanged: true });
+        // A notice can cross a request still on its way to the host. Only a matching
+        // receipt proves the host discarded the reply. Otherwise keep FIFO order,
+        // including on older hosts that don't send receipts.
+        const active = this.activeControlRpc;
+        const request = active && typeof active.payload.rpc_id === 'number' && msg.last_rpc_id === active.payload.rpc_id
+          ? active.kind : undefined;
+        if (request) this.settleActiveControlRpc(undefined, err);
+        this.callbacks.onWorkError?.({ message, policyChanged: true, request });
         return;
       }
 
+      // Like a late success, a refusal without a transfer ID can no longer be matched after timeout.
+      // Transfer failures and permission changes above must still be handled.
+      if (this.controlDesynced) return;
+      // Capture the failed operation before settling it can dispatch the next one.
+      const request = this.activeControlRpc?.kind;
       if (this.activeControlRpc) {
         this.settleActiveControlRpc(undefined, new SignallingError(message, 'work-error'));
       }
-      this.callbacks.onWorkError?.({ message });
+      this.callbacks.onWorkError?.({ message, request });
       return;
     }
 
@@ -4257,7 +4276,7 @@ export class WorkStream implements SurfaceInputStream {
       }
     };
 
-    if (isCancelled()) {
+    if (isCancelled() || options?.startSignal?.aborted) {
       throw new SignallingError('File transfer was cancelled.', 'transfer-cancelled');
     }
 
@@ -4266,7 +4285,7 @@ export class WorkStream implements SurfaceInputStream {
     if (bytes.byteLength > WORK_FILE_MAX_BYTES) {
       throw new SignallingError('Selected file exceeds the file size limit.', 'file-too-large');
     }
-    if (isCancelled()) {
+    if (isCancelled() || options?.startSignal?.aborted) {
       throw new SignallingError('File transfer was cancelled.', 'transfer-cancelled');
     }
     this.assertNotExpired();

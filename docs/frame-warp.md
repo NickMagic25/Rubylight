@@ -58,6 +58,32 @@ content moved from the previous one (`rust/core/src/frame_warp/motion.rs`): row 
 profiles of a 3×3 grid of cells are correlated, refined to a tenth of a pixel by gradient steps,
 and the median cell wins.
 
+The GPU passes run on the compute queue that converts the capture, after its frame went to the
+encoder, so the next conversion can wait behind them. With `frame_warp_separate_analysis` (a
+[setting outside the console](configuration.md#settings-outside-the-console), off by default,
+Windows only) they run on a normal-priority queue beside it instead:
+
+- The passes keep their capture until they have read it. Its release (a display driver's ring slot,
+  a capture helper's keyed texture or a pooled copy) also waits for their queue's fence, on the GPU.
+- They hold one capture at a time. A capture that arrives while the last one is still being read gets
+  no thumbnail, and the next measured move spans both. A stream offers each captured picture once.
+- When that queue cannot be made, fails or does not finish within 500 ms, the stream shows a warning
+  and the passes return to the shared queue until it ends. Work still running keeps its capture until
+  the card has finished with it. Nothing waits for it on the CPU, no second queue is made meanwhile,
+  and it does not keep a new conversion queue from starting.
+
+In the synthetic 4K `conversion_beside_frame_warp` test on the RX 7900 XT, the colour conversion
+after the passes took 0.08 to 0.22 ms with the separate queue instead of 0.22 to 0.55 ms sharing it.
+Offering pictures faster than the passes finished left 340 of 528 without a thumbnail because one
+capture is held at a time; paced at 120 or 240 Hz none were skipped. In 1920x1080x120 stream
+comparisons on Windows Graphics Capture and Desktop Duplication, idle and under GPU load, off and
+on had no missing pictures and no Frame Warp warning, and at most one of about 2,000 offered
+pictures was skipped under load. Repeated client pictures stayed at zero except one off run with
+144, accuracy was 0.81 to 0.97 with no consistent direction, input delay was 69.5 to 70.5 ms idle and
+74 to 82.5 ms loaded, and the median time to first picture matched idle (within 2 ms) while being
+13 to 15 ms longer under load (one on run 576 ms). The live runs were on one RX 7900 XT; other
+cards and a forced stall during a real stream remain untested.
+
 The HUD found so far ([the HUD mask](#the-hud-mask)) is left out of the profiles, since a wide
 static bar would pull every vertical shift toward zero, and a picture whose textured cells are
 mostly unchanged counts as standing still whatever moves in a corner of it. That mask is the one

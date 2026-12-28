@@ -3,8 +3,11 @@
    * Text and pictures between this device's clipboard and the workstation's. Each move is a press
    * here: the page never reads this device's clipboard by itself.
    */
+  import { onDestroy } from 'svelte';
   import WorkButton from './WorkButton.svelte';
-  import WorkPanel from './WorkPanel.svelte';
+  import WorkPanel, { revealFailure } from './WorkPanel.svelte';
+  import FailureText from '../components/FailureText.svelte';
+  import { errorMessage } from '../lib/errors';
   import {
     ALLOWED_CLIPBOARD_IMAGE_MIMES,
     formatTransferBytes,
@@ -22,10 +25,12 @@
     receivedText = '',
     receivedImage = null,
     statusMessage = '',
+    controlFailure = null,
     onsendtext,
     onsendimage,
     onrequesttext,
     onrequestimage,
+    onlatefailure,
     onclose,
   }: {
     capabilities: EffectiveWorkCapabilities;
@@ -35,10 +40,12 @@
     receivedText?: string;
     receivedImage?: WorkClipboardImage | null;
     statusMessage?: string;
+    controlFailure?: string | null;
     onsendtext: (text: string) => Promise<void> | void;
     onsendimage: (mime: string, bytes: Uint8Array) => Promise<void> | void;
     onrequesttext: () => Promise<void> | void;
     onrequestimage: () => Promise<void> | void;
+    onlatefailure: (title: string, detail?: string) => void;
     onclose: () => void;
   } = $props();
 
@@ -46,9 +53,13 @@
 
   let draftText = $state('');
   let localFeedback = $state('');
-  let localError = $state('');
+  let localError = $state.raw<{ title: string; detail?: string; label: string; localOnly: boolean; recover: () => void } | null>(null);
   let busy = $state(false);
   let imageInput = $state<HTMLInputElement>();
+  let textInput = $state<HTMLTextAreaElement>();
+  let received = $state<HTMLPreElement>();
+  let closed = false;
+  onDestroy(() => (closed = true));
   let syncedToken = -1;
 
   $effect(() => {
@@ -56,7 +67,7 @@
       syncedToken = attachmentToken;
       draftText = '';
       localFeedback = '';
-      localError = '';
+      localError = null;
       busy = false;
     }
   });
@@ -65,7 +76,38 @@
     return token === attachmentToken && !signal?.aborted;
   }
 
-  const canWrite = $derived(capabilities.clipboardWrite);
+  // Keep the draft, never the clipboard contents or a file in a retry callback.
+  function fail(title: string, label: string, action: () => void, error?: unknown) {
+    const token = attachmentToken;
+    const signal = attachmentSignal;
+    const detail = error === undefined ? undefined : errorMessage(error);
+    if (closed) {
+      onlatefailure(title, detail);
+      return;
+    }
+    localError = {
+      title, detail, label, localOnly: action === selectText || action === handleSaveReceivedImage,
+      recover: () => {
+        if (!isTokenActive(token, signal)) return;
+        localError = null;
+        action();
+      },
+    };
+  }
+
+  function editText() {
+    textInput?.focus();
+  }
+
+  function choosePicture() {
+    if (canWrite && canImage) imageInput?.click();
+  }
+
+  function selectText() {
+    if (received) window.getSelection()?.selectAllChildren(received);
+  }
+
+  const canWrite = $derived(capabilities.clipboardWrite && controlFailure === null);
   const canRead = $derived(capabilities.clipboardRead);
   const canImage = $derived(capabilities.clipboardImage === true);
   const receivedImageUrl = $derived(
@@ -75,7 +117,7 @@
   );
 
   async function handleSendDraftText() {
-    localError = '';
+    localError = null;
     localFeedback = '';
     if (!canWrite || !draftText) return;
     const token = attachmentToken;
@@ -88,18 +130,18 @@
       localFeedback = `Sent ${text.length} characters.`;
     } catch (error) {
       if (!isTokenActive(token, signal)) return;
-      localError = error instanceof Error ? error.message : String(error);
+      fail('Work couldn’t send the text.', 'Edit text', editText, error);
     } finally {
       if (isTokenActive(token, signal)) busy = false;
     }
   }
 
   async function handlePasteBrowserText() {
-    localError = '';
+    localError = null;
     localFeedback = '';
     if (!canWrite) return;
     if (typeof navigator === 'undefined' || !navigator.clipboard?.readText) {
-      localError = 'This browser wants you to paste into the box yourself. Press Ctrl+V there.';
+      fail('This browser couldn’t read the clipboard.', 'Edit text', editText);
       return;
     }
     const token = attachmentToken;
@@ -109,78 +151,71 @@
       let text: string;
       try {
         text = await navigator.clipboard.readText();
-      } catch {
+      } catch (error) {
         if (!isTokenActive(token, signal)) return;
-        localError = 'The browser did not allow it. Press Ctrl+V in the box instead.';
+        fail('This browser couldn’t read the clipboard.', 'Edit text', editText, error);
         return;
       }
-      if (!isTokenActive(token, signal)) return;
+      if (closed || !isTokenActive(token, signal) || !canWrite) return;
       draftText = text;
       await onsendtext(text);
       if (!isTokenActive(token, signal)) return;
       localFeedback = 'Sent.';
     } catch (error) {
       if (!isTokenActive(token, signal)) return;
-      localError = error instanceof Error ? error.message : String(error);
+      fail('Work couldn’t send the text.', 'Edit text', editText, error);
     } finally {
       if (isTokenActive(token, signal)) busy = false;
     }
   }
 
   async function sendImageBlob(blob: Blob, token = attachmentToken, signal = attachmentSignal) {
-    localError = '';
+    localError = null;
     localFeedback = '';
     if (!canWrite || !canImage || !isTokenActive(token, signal)) return;
     busy = true;
     try {
       const { bytes } = await transcodeClipboardImageToPng(blob);
-      if (!isTokenActive(token, signal)) return;
+      if (closed || !isTokenActive(token, signal) || !canWrite) return;
       await onsendimage('image/png', bytes);
       if (!isTokenActive(token, signal)) return;
       localFeedback = `Sent the picture (${formatTransferBytes(bytes.byteLength)}).`;
     } catch (error) {
       if (!isTokenActive(token, signal)) return;
-      localError = error instanceof Error ? error.message : String(error);
+      fail('Work couldn’t send the picture.', 'Choose picture…', choosePicture, error);
     } finally {
       if (isTokenActive(token, signal)) busy = false;
     }
   }
 
   async function handlePasteBrowserImage() {
-    localError = '';
+    localError = null;
     localFeedback = '';
     if (!canWrite || !canImage) return;
     if (typeof navigator === 'undefined' || typeof navigator.clipboard?.read !== 'function') {
-      localError = 'This browser cannot do that. Press Ctrl+V in the box, or choose a picture.';
+      fail('This browser couldn’t read the clipboard.', 'Choose picture…', choosePicture);
       return;
     }
     const token = attachmentToken;
     const signal = attachmentSignal;
     busy = true;
     try {
-      let items: ClipboardItems;
-      try {
-        items = await navigator.clipboard.read();
-      } catch {
-        if (!isTokenActive(token, signal)) return;
-        localError = 'The browser did not allow it. Press Ctrl+V in the box, or choose a picture.';
-        return;
-      }
-      if (!isTokenActive(token, signal)) return;
+      const items = await navigator.clipboard.read();
+      if (closed || !isTokenActive(token, signal) || !canWrite) return;
       for (const item of items) {
         const mime = item.types.find((type) => ALLOWED_CLIPBOARD_IMAGE_MIMES.has(type.toLowerCase()));
         if (mime) {
           const blob = await item.getType(mime);
-          if (!isTokenActive(token, signal)) return;
+          if (closed || !isTokenActive(token, signal)) return;
           await sendImageBlob(blob, token, signal);
           return;
         }
       }
       if (!isTokenActive(token, signal)) return;
-      localError = 'There is no PNG, JPEG or WebP picture on your clipboard.';
+      fail('There is no PNG, JPEG or WebP picture on your clipboard.', 'Choose picture…', choosePicture);
     } catch (error) {
       if (!isTokenActive(token, signal)) return;
-      localError = error instanceof Error ? error.message : String(error);
+      fail('This browser couldn’t read the clipboard.', 'Choose picture…', choosePicture, error);
     } finally {
       if (isTokenActive(token, signal)) busy = false;
     }
@@ -213,9 +248,9 @@
   }
 
   async function handleRequestText() {
-    localError = '';
+    localError = null;
     localFeedback = '';
-    if (!canRead) return;
+    if (!canRead || controlFailure !== null) return;
     const token = attachmentToken;
     const signal = attachmentSignal;
     busy = true;
@@ -223,16 +258,16 @@
       await onrequesttext();
     } catch (error) {
       if (!isTokenActive(token, signal)) return;
-      localError = error instanceof Error ? error.message : String(error);
+      fail('Work couldn’t get the text.', 'Try again', handleRequestText, error);
     } finally {
       if (isTokenActive(token, signal)) busy = false;
     }
   }
 
   async function handleRequestImage() {
-    localError = '';
+    localError = null;
     localFeedback = '';
-    if (!canRead || !canImage) return;
+    if (!canRead || !canImage || controlFailure !== null) return;
     const token = attachmentToken;
     const signal = attachmentSignal;
     busy = true;
@@ -240,18 +275,18 @@
       await onrequestimage();
     } catch (error) {
       if (!isTokenActive(token, signal)) return;
-      localError = error instanceof Error ? error.message : String(error);
+      fail('Work couldn’t get the picture.', 'Try again', handleRequestImage, error);
     } finally {
       if (isTokenActive(token, signal)) busy = false;
     }
   }
 
   async function handleCopyReceivedText() {
-    localError = '';
+    localError = null;
     localFeedback = '';
     if (!receivedText) return;
     if (typeof navigator === 'undefined' || !navigator.clipboard?.writeText) {
-      localError = 'This browser cannot do that. Select the text and copy it.';
+      fail('This browser couldn’t copy the text.', 'Select text', selectText);
       return;
     }
     const token = attachmentToken;
@@ -260,14 +295,14 @@
       await navigator.clipboard.writeText(receivedText);
       if (!isTokenActive(token, signal)) return;
       localFeedback = 'Copied to this device.';
-    } catch {
+    } catch (error) {
       if (!isTokenActive(token, signal)) return;
-      localError = 'The browser did not allow it. Select the text and copy it.';
+      fail('This browser couldn’t copy the text.', 'Select text', selectText, error);
     }
   }
 
   async function handleCopyReceivedImage() {
-    localError = '';
+    localError = null;
     localFeedback = '';
     if (!receivedImage || receivedImage.bytes.byteLength === 0) return;
     if (
@@ -275,7 +310,7 @@
       typeof navigator.clipboard?.write !== 'function' ||
       typeof ClipboardItem === 'undefined'
     ) {
-      localError = 'This browser cannot copy pictures. Save it instead.';
+      fail('This browser couldn’t copy the picture.', 'Save', handleSaveReceivedImage);
       return;
     }
     const token = attachmentToken;
@@ -289,14 +324,15 @@
       await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })]);
       if (!isTokenActive(token, signal)) return;
       localFeedback = 'Copied to this device.';
-    } catch {
+    } catch (error) {
       if (!isTokenActive(token, signal)) return;
-      localError = 'The browser did not allow it. Save the picture instead.';
+      fail('This browser couldn’t copy the picture.', 'Save', handleSaveReceivedImage, error);
     }
   }
 
   function handleSaveReceivedImage() {
-    if (!receivedImage || !receivedImageUrl) return;
+    if (!canRead || !canImage || !receivedImage || !receivedImageUrl) return;
+    localError = null;
     const anchor = document.createElement('a');
     anchor.href = receivedImageUrl;
     anchor.download = 'work-clipboard.png';
@@ -306,37 +342,49 @@
 </script>
 
 <WorkPanel title="Clipboard" closeLabel="Close clipboard" lead="Nothing is read or sent until you press a button." {onclose}>
-  {#if localError}
-    <p class="notice danger" role="alert">{localError}</p>
-  {:else if localFeedback || statusMessage}
+  {#if controlFailure !== null}
+    <div class="notice danger" role="alert" {@attach revealFailure}>
+      <FailureText title="Reconnect to Work to use the clipboard again." detail={controlFailure} />
+      <WorkButton onclick={onclose}>Close clipboard</WorkButton>
+    </div>
+  {/if}
+  {#if localError && (controlFailure === null || localError.localOnly)}
+    <div class="notice danger" role="alert" {@attach revealFailure}>
+      <FailureText title={localError.title} detail={localError.detail} />
+      <WorkButton disabled={busy} onclick={localError.recover}>{localError.label}</WorkButton>
+    </div>
+  {:else if localFeedback || (controlFailure === null && statusMessage)}
     <p class="said" role="status">{localFeedback || statusMessage}</p>
   {/if}
 
-  {#if canWrite}
+  {#if canWrite || draftText}
     <section aria-labelledby="{uid}-send">
       <h3 id="{uid}-send">To the private desktop</h3>
       <textarea
+        bind:this={textInput}
         class="textarea"
         rows="3"
         aria-label="Text to send"
         bind:value={draftText}
+        readonly={!canWrite}
         onpaste={handleDraftPaste}
         placeholder={canImage ? 'Type, or paste text or a picture' : 'Type, or paste text'}
       ></textarea>
       <div class="buttons">
-        <WorkButton variant="primary" disabled={busy || !draftText} onclick={() => void handleSendDraftText()}>Send text</WorkButton>
+        <WorkButton variant="primary" disabled={busy || !canWrite || !draftText} onclick={() => void handleSendDraftText()}>Send text</WorkButton>
         {#if browserCaps.clipboardRead}
-          <WorkButton disabled={busy} onclick={() => void handlePasteBrowserText()}>Send copied text</WorkButton>
+          <WorkButton disabled={busy || !canWrite} onclick={() => void handlePasteBrowserText()}>Send copied text</WorkButton>
         {/if}
         {#if canImage}
           {#if browserCaps.clipboardImageRead}
-            <WorkButton disabled={busy} onclick={() => void handlePasteBrowserImage()}>Send copied picture</WorkButton>
+            <WorkButton disabled={busy || !canWrite} onclick={() => void handlePasteBrowserImage()}>Send copied picture</WorkButton>
           {/if}
-          <WorkButton disabled={busy} onclick={() => imageInput?.click()}>Choose picture…</WorkButton>
+          <WorkButton disabled={busy || !canWrite} onclick={choosePicture}>Choose picture…</WorkButton>
           <input
             bind:this={imageInput}
             class="visually-hidden"
             type="file"
+            disabled={!canWrite}
             accept="image/png,image/jpeg,image/webp"
             tabindex="-1"
             aria-label="Picture for the private desktop’s clipboard"
@@ -351,15 +399,15 @@
     <section aria-labelledby="{uid}-recv">
       <h3 id="{uid}-recv">From the private desktop</h3>
       <div class="buttons">
-        <WorkButton disabled={busy} onclick={() => void handleRequestText()}>Get text</WorkButton>
+        <WorkButton disabled={busy || controlFailure !== null} onclick={() => void handleRequestText()}>Get text</WorkButton>
         {#if canImage}
-          <WorkButton disabled={busy} onclick={() => void handleRequestImage()}>Get picture</WorkButton>
+          <WorkButton disabled={busy || controlFailure !== null} onclick={() => void handleRequestImage()}>Get picture</WorkButton>
         {/if}
       </div>
 
       {#if receivedText}
         <figure>
-          <pre>{receivedText}</pre>
+          <pre bind:this={received}>{receivedText}</pre>
           <figcaption>
             <span class="fact">{receivedText.length} characters</span>
             <WorkButton variant="ghost" icon="copy" onclick={() => void handleCopyReceivedText()}>Copy text</WorkButton>

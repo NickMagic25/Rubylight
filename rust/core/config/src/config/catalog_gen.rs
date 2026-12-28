@@ -3,8 +3,8 @@
 
 use super::{
     BitrateAdaptation, Config, DisplayAdjust, MAX_STREAM_RESOLUTION, PrivacyCurtainMode,
-    QuickSuspendMode, RemoveRemoteMonitor, TouchMode, UpdatesMode, invalid, parse_boolean,
-    parse_integer, parse_max_stream_resolution, unquote,
+    QuickSuspendMode, RemoveRemoteMonitor, SwapChainChoice, TouchMode, UpdatesMode, invalid,
+    parse_boolean, parse_integer, parse_max_stream_resolution, unquote,
 };
 use anyhow::{Result, bail};
 use std::path::PathBuf;
@@ -32,6 +32,7 @@ pub const HARDWARE_METRICS: &[&str] = &[
 pub const OVERRIDE_ALLOWED: &[&str] = &[
     "controller",
     "gamepad",
+    "steam_stick_touch_threshold",
     "sdl_gamepad_compatibility",
     "ds4_back_as_touchpad_click",
     "back_button_timeout",
@@ -173,6 +174,7 @@ pub const OVERRIDE_ALLOWED: &[&str] = &[
     "gamescope_steam_profile",
     "steam_big_picture",
     "steam_account",
+    "library_limit_total",
 ];
 
 /// Settings read only when the host starts (`restart_required`).
@@ -321,7 +323,9 @@ pub(super) const CHOICES: &[(&str, bool, &[&str])] = &[
 /// Validate changed settings before saving (`Config::update_with`).
 pub(super) fn validate_changed(next: &Config, changed: &dyn Fn(&str) -> bool) -> Result<()> {
     for (key, _, choices) in CHOICES {
-        if changed(key) && !choices.contains(&unquote(next.values[*key].trim())) {
+        if changed(key)
+            && !super::save::valid_choice(key, unquote(next.values[*key].trim()), choices)
+        {
             let choices = choices.join(", ");
             bail!("{key} must be one of {choices}");
         }
@@ -456,6 +460,12 @@ pub(super) fn validate_changed(next: &Config, changed: &dyn Fn(&str) -> bool) ->
             .is_some_and(|n| (0..=60000).contains(&n))
     {
         bail!("key_repeat_delay must be between 0 and 60000");
+    }
+    if changed("steam_stick_touch_threshold")
+        && !parse_integer(&next.values["steam_stick_touch_threshold"])
+            .is_some_and(|n| (0..=30).contains(&n))
+    {
+        bail!("steam_stick_touch_threshold must be between 0 and 30");
     }
     if changed("back_button_timeout")
         && !parse_integer(&next.values["back_button_timeout"])
@@ -603,7 +613,11 @@ pub(super) fn validate_changed(next: &Config, changed: &dyn Fn(&str) -> bool) ->
     {
         bail!("nvenc_min_qp_av1 must be between 0 and 255");
     }
-    check_tristate("virtual_display_d3d12")?;
+    if changed("virtual_display_d3d12")
+        && SwapChainChoice::parse(&next.values["virtual_display_d3d12"]).is_none()
+    {
+        bail!("virtual_display_d3d12 must be auto, enable, enabled or disabled");
+    }
     if changed("dd_paused_virtual_display_timeout_secs")
         && !parse_integer(&next.values["dd_paused_virtual_display_timeout_secs"])
             .is_some_and(|n| (0..=9223372036854775807).contains(&n))
@@ -681,6 +695,72 @@ pub(super) fn validate_changed(next: &Config, changed: &dyn Fn(&str) -> bool) ->
             .is_some_and(|n| (0..=3650).contains(&n))
     {
         bail!("library_recent_max_age_days must be between 0 and 3650");
+    }
+    if changed("library_limit_total")
+        && !parse_integer(&next.values["library_limit_total"])
+            .is_some_and(|n| (0..=10000).contains(&n))
+    {
+        bail!("library_limit_total must be between 0 and 10000");
+    }
+    if changed("library_limit_steam")
+        && !parse_integer(&next.values["library_limit_steam"])
+            .is_some_and(|n| (0..=10000).contains(&n))
+    {
+        bail!("library_limit_steam must be between 0 and 10000");
+    }
+    if changed("library_limit_epic")
+        && !parse_integer(&next.values["library_limit_epic"])
+            .is_some_and(|n| (0..=10000).contains(&n))
+    {
+        bail!("library_limit_epic must be between 0 and 10000");
+    }
+    if changed("library_limit_battlenet")
+        && !parse_integer(&next.values["library_limit_battlenet"])
+            .is_some_and(|n| (0..=10000).contains(&n))
+    {
+        bail!("library_limit_battlenet must be between 0 and 10000");
+    }
+    if changed("library_limit_ea")
+        && !parse_integer(&next.values["library_limit_ea"])
+            .is_some_and(|n| (0..=10000).contains(&n))
+    {
+        bail!("library_limit_ea must be between 0 and 10000");
+    }
+    if changed("library_limit_ubisoft")
+        && !parse_integer(&next.values["library_limit_ubisoft"])
+            .is_some_and(|n| (0..=10000).contains(&n))
+    {
+        bail!("library_limit_ubisoft must be between 0 and 10000");
+    }
+    if changed("library_limit_gog")
+        && !parse_integer(&next.values["library_limit_gog"])
+            .is_some_and(|n| (0..=10000).contains(&n))
+    {
+        bail!("library_limit_gog must be between 0 and 10000");
+    }
+    if changed("library_limit_microsoft")
+        && !parse_integer(&next.values["library_limit_microsoft"])
+            .is_some_and(|n| (0..=10000).contains(&n))
+    {
+        bail!("library_limit_microsoft must be between 0 and 10000");
+    }
+    if changed("library_limit_local")
+        && !parse_integer(&next.values["library_limit_local"])
+            .is_some_and(|n| (0..=10000).contains(&n))
+    {
+        bail!("library_limit_local must be between 0 and 10000");
+    }
+    if changed("library_limit_rom")
+        && !parse_integer(&next.values["library_limit_rom"])
+            .is_some_and(|n| (0..=10000).contains(&n))
+    {
+        bail!("library_limit_rom must be between 0 and 10000");
+    }
+    if changed("library_limit_playnite")
+        && !parse_integer(&next.values["library_limit_playnite"])
+            .is_some_and(|n| (0..=10000).contains(&n))
+    {
+        bail!("library_limit_playnite must be between 0 and 10000");
     }
     if changed("playnite_autosync_delete_after_days")
         && !parse_integer(&next.values["playnite_autosync_delete_after_days"])
@@ -838,6 +918,15 @@ impl Config {
     /// Send the text around the cursor to the device's keyboard (`text_input_surrounding_text`, off by default).
     pub fn text_input_surrounding_text(&self) -> bool {
         self.boolean("text_input_surrounding_text", false)
+    }
+    /// Stick movement that counts as touch on a virtual Steam Controller, in percent. Zero disables it.
+    pub fn steam_stick_touch_threshold(&self) -> u8 {
+        self.check_range(
+            "steam_stick_touch_threshold",
+            self.integer("steam_stick_touch_threshold", 10),
+            10,
+            0..=30,
+        ) as u8
     }
     /// Whether the DSU motion server listens where other devices on the network can reach it (`dsu_server_lan`, off by default).
     pub fn dsu_server_lan(&self) -> bool {
@@ -1023,5 +1112,9 @@ impl Config {
             4,
             1..=4,
         ) as u32
+    }
+    /// Whether Frame Warp analyses the picture apart from colour conversion (`frame_warp_separate_analysis`, Windows).
+    pub fn frame_warp_separate_analysis(&self) -> bool {
+        self.boolean("frame_warp_separate_analysis", false)
     }
 }

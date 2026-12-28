@@ -400,6 +400,9 @@ pub(crate) enum OutputLayout {
     /// through a single `R8G8B8A8_UINT` UAV (`DXGI_FORMAT_AYUV` itself is
     /// invalid as a UAV view format and removes the D3D12 device).
     Ayuv,
+    /// 10-bit native 4:4:4: Y, U and V below each other in one `R16_UINT` texture, shared
+    /// because CUDA reads it.
+    Planes444,
 }
 
 impl OutputLayout {
@@ -411,6 +414,26 @@ impl OutputLayout {
             Self::Nv12 => DXGI_FORMAT_NV12,
             Self::P010 => DXGI_FORMAT_P010,
             Self::Ayuv => DXGI_FORMAT_AYUV,
+            Self::Planes444 => DXGI_FORMAT_R16_UINT,
+        }
+    }
+    /// The texture's rows for a picture of `height`.
+    pub(crate) const fn rows(self, height: u32) -> u32 {
+        match self {
+            Self::Planes444 => height * 3,
+            Self::Nv12 | Self::P010 | Self::Ayuv => height,
+        }
+    }
+    pub(super) const fn heap_flags(self) -> D3D12_HEAP_FLAGS {
+        match self {
+            Self::Planes444 => D3D12_HEAP_FLAG_SHARED,
+            Self::Nv12 | Self::P010 | Self::Ayuv => D3D12_HEAP_FLAG_NONE,
+        }
+    }
+    pub(super) const fn fence_flags(self) -> D3D12_FENCE_FLAGS {
+        match self {
+            Self::Planes444 => D3D12_FENCE_FLAG_SHARED,
+            Self::Nv12 | Self::P010 | Self::Ayuv => D3D12_FENCE_FLAG_NONE,
         }
     }
     /// View formats for `CreateUnorderedAccessView` on plane 0 (and plane 1 for
@@ -420,6 +443,7 @@ impl OutputLayout {
             Self::Nv12 => &[DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8G8_UNORM],
             Self::P010 => &[DXGI_FORMAT_R16_UNORM, DXGI_FORMAT_R16G16_UNORM],
             Self::Ayuv => &[DXGI_FORMAT_R8G8B8A8_UINT],
+            Self::Planes444 => &[DXGI_FORMAT_R16_UINT],
         }
     }
     pub(crate) const fn uav_count(self) -> u32 {
@@ -429,12 +453,15 @@ impl OutputLayout {
         match self {
             Self::Nv12 | Self::P010 => b"yuv420_cs\0",
             Self::Ayuv => b"yuv444_ayuv_cs\0",
+            Self::Planes444 => b"yuv444_planes_cs\0",
         }
     }
     pub(crate) const fn focus_entry(self) -> &'static [u8] {
         match self {
             Self::Nv12 | Self::P010 => b"yuv420_focus_cs\0",
             Self::Ayuv => b"yuv444_ayuv_focus_cs\0",
+            // `enable_focus` refuses it.
+            Self::Planes444 => b"yuv444_planes_cs\0",
         }
     }
     pub(crate) const fn menu_entry(
@@ -444,6 +471,7 @@ impl OutputLayout {
     ) -> (&'static [u8], [u32; 2]) {
         match (self, packs_chroma, packing) {
             (Self::Ayuv, _, _) => (b"yuv444_ayuv_menu_cs\0", [1, 1]),
+            (Self::Planes444, _, _) => (b"yuv444_planes_menu_cs\0", [1, 1]),
             (_, false, _) => (b"yuv420_menu_cs\0", [2, 2]),
             (_, true, 2) => (b"chroma_pack_menu_cs\0", [2, 2]),
             (_, true, _) => (b"chroma_pack_menu_cs\0", [2, 1]),
@@ -452,7 +480,7 @@ impl OutputLayout {
     pub(crate) const fn dispatch_groups(self, width: u32, height: u32) -> (u32, u32) {
         match self {
             Self::Nv12 | Self::P010 => ((width / 2).div_ceil(8), (height / 2).div_ceil(8)),
-            Self::Ayuv => (width.div_ceil(16), height.div_ceil(16)),
+            Self::Ayuv | Self::Planes444 => (width.div_ceil(16), height.div_ceil(16)),
         }
     }
     /// Dispatch groups accounting for packed 4:4:4 v2, where each thread owns
@@ -555,8 +583,15 @@ pub(super) fn buffer_desc(size: u64) -> D3D12_RESOURCE_DESC {
         Alignment: 0,
     }
 }
-/// A shader-resource view of a whole one-mip 2D texture.
+/// A shader-resource view of a whole one-mip 2D texture (plane 0).
 pub(super) fn texture_srv(format: DXGI_FORMAT) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
+    texture_srv_plane(format, 0)
+}
+/// A shader-resource view of `plane` of a whole one-mip 2D texture.
+pub(super) fn texture_srv_plane(
+    format: DXGI_FORMAT,
+    plane: u32,
+) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
     D3D12_SHADER_RESOURCE_VIEW_DESC {
         Format: format,
         ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
@@ -565,7 +600,7 @@ pub(super) fn texture_srv(format: DXGI_FORMAT) -> D3D12_SHADER_RESOURCE_VIEW_DES
             Texture2D: D3D12_TEX2D_SRV {
                 MostDetailedMip: 0,
                 MipLevels: 1,
-                PlaneSlice: 0,
+                PlaneSlice: plane,
                 ResourceMinLODClamp: 0.,
             },
         },

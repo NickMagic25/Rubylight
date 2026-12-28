@@ -188,17 +188,74 @@ the table names its steps of 10 seconds and more. The Cargo stages build in a wa
 target pool `C:\src\rl-target-pool` (`-Pool` chooses another; `-TargetDir` one folder instead). These are
 development results and may include uncommitted changes.
 
+#### Coordinate a batch
+
+Each builder claims literal files or directories and names a focused test. Claims in the same batch share one local file across worktrees and reject overlap while active or blocked. Use one batch name per integration. For example, from a builder's worktree run
+
+```sh
+python3 tools/dev.py team claim fixes input --owner alex --paths tools/ci.py tools/test_ci_json.py --tests test_ci_json
+python3 -m unittest discover -s tools -p test_ci_json.py
+```
+
+After committing the work, record the actual result. A blocker uses `--status blocked --risks "reason"`. For a successful handoff the commands are
+
+```sh
+python3 tools/dev.py team update fixes input --owner alex --status done --changes "CI resumption and tests" --checks "test_ci_json passed" --risks "Live dispatch untested"
+python3 tools/dev.py team show fixes --json
+```
+
+`show` rechecks completed worktrees. A changed checkout goes stale, including unrelated changes in a shared tree. The page lives under `unified/dev-team` in the local build cache. Owner labels coordinate work and do not authenticate users. Keep secrets out of notes and use `--log` for a path. Ownership ends on completion. To reopen use `--status active`.
+
+Report cumulative task totals with `team update` and any of `--input-tokens`, `--cached-tokens`, `--output-tokens`, `--compactions` and `--messages`. Include cached input in input tokens. Use actual counts from the provider. An update replaces that task's last total for each supplied field. `usage` shows totals and how many tasks reported each metric. Leave unknown counts out. No transcripts are collected.
+
+After integration, freeze the full commit ID once. The integrator runs
+
+```sh
+sha=$(git rev-parse HEAD)
+python3 tools/dev.py batch fixes --expect-head "$sha"
+```
+
+This checks that each builder's clean handoff commit is included and runs the combined local check with reuse. A squash or rebase needs fresh handoffs on the integrated commits. On Linux, resume with `--windows ../windows-summary.json` after the [matching Windows check](#pick-up-a-check-run). The latest local check must still cover this candidate and base. Once the approved push to `wip/fixes` is complete, adding `--dispatch-macs` to that resume command starts missing Apple checks and watches the whole batch. No command here pushes, merges or publishes.
+
+#### Validate a fixed commit
+
+For a combined build, keep the candidate checkout clean and continue edits in a separate worktree. Pass the full commit ID selected for the batch to `python3 tools/dev.py check --local --expect-head <sha>` or `tools\dev.ps1 check -Local -ExpectHead <sha>`. A different commit or uncommitted changes stop the run. Keep logs outside the source tree. Normal development checks still accept local edits. When the checkout or comparison base changes during a run, queued builds can stop before compilation and the result goes stale.
+
+For identical requests in the same worktree add `--reuse` (`-Reuse` in PowerShell) to the pinned local check. Only detected full diffs with the normal log, lock and build directories qualify. One owner runs the checks while followers wait outside the build lanes. The last run must have opted in, finished successfully and still match the worktree, resolved base, platform, environment, tool signatures and check plan. Queue timeout or a failed owner requires investigation. Partial coverage is still visible and returns nonzero. Use the normal check without reuse to investigate external changes such as refreshed dependencies.
+
 #### Pick up a check run
 
 Run `python3 tools/dev.py handoff` for the latest run or pass the folder printed beside `Logs`. Each check saves its result, even if a later check stops. Add `--json` to inspect `scope`, `checks` and `remaining`. Exit 0 covers only the selected scope, including any focus or compile-only limits.
 
 Skips and work assigned with `--elsewhere` give `status: partial` even if `passed` is true. Interrupted runs are `incomplete`. Changes to HEAD, the merge base or dirty files make results `stale`. Dirty submodules can make them `unverified`.
 
+Use `python3 tools/dev.py handoff --compact` for the commit, coverage limits, remaining checks, next step and logs. A lead can read all builders on this machine in one call, with the same shared log directory. For example, from the integration checkout run
+
+```sh
+python3 tools/dev.py handoff --worktrees . ../controller-fix ../android-fix --json
+```
+
+This reads the latest summary per worktree, including failed or interrupted runs. Exit 2 means at least one summary is unavailable. Exit 1 means checks remain or a result is stale or failed. Exit 0 applies to each selected scope only. A focused pass still needs the combined check. Builders sharing a checkout can pass individual run directories to `handoff` instead.
+
+`python3 tools/dev.py stats --since YYYY-MM-DD [--until YYYY-MM-DD] [--json]` reads the default local check summaries for all worktrees by UTC start day, up to but excluding the end date. Status counts include unfinished runs. Durations and wait counts cover finished runs only. Older or unreadable records are counted separately. Parallel stages and runs overlap, so summed waits and stale durations can exceed wall time. Compare similar batches using [release timings](../rust/release/README.md#measure-the-wait) for elapsed time.
+
+The JSON field `build_health` groups measurements from successful stages in finished, passing or partial runs. It reports Cargo build time and repeated crate versions, Gradle tasks restored from cache or already up to date, and how often the slot was last used by the same checkout. A crate can legitimately compile twice with different features or profiles. Rust cache counters cover the whole machine during each stage. Those intervals can overlap, so the report gives a median hit rate across active intervals. Cargo can skip compilation entirely for fresh targets. Missing measurements stay absent and never decide a check result.
+
+For the same platform, check selection and build mode (including incremental or shared targets), the last three runs are compared with five to ten earlier runs. A warning needs a median increase of at least 50% and either 15 seconds or five repeated compilations, or a fall of 20 percentage points in Gradle task reuse with at least ten tasks per sample. Count these as leads for investigation. Use `--json` for the underlying totals and sample counts.
+
 To combine platforms, run `python3 tools/dev.py check --local` on clean Linux and Windows checkouts with the same commit and base. Copy the Windows `summary.json` outside the Linux checkout, then run on Linux
 
 ```sh
 python3 tools/dev.py handoff --windows ../windows-summary.json --json
 ```
+
+For two Windows workers, give both the same clean commit, base and options.
+Run `python tools/dev.py check --local --half rust` on one for host, client,
+service and interop Cargo checks. Use `--half rest` on the other for everything
+else, including Android. Each summary stays partial even if one worker has
+nothing to run. Pass both files to `handoff --windows rust.json rest.json`
+or `batch BATCH --expect-head SHA --windows rust.json rest.json`. Both commands
+verify that every planned check passed on its assigned worker.
 
 Use a trusted worker. The command reconstructs both check lists and rejects mismatched, focused or incomplete runs. It cannot authenticate the file. The report keeps the original Linux results and lists the skips covered by Windows under `windows.covered`. Both files stay unchanged.
 
@@ -227,8 +284,10 @@ The Cargo slot count caps the Cargo stages at once: CPU threads per `-j 4`
 stage and memory above a 16 GB reserve per stage peak (7 GB of commit charge
 measured for a host stage on 2026-11-18), whichever is fewer (for example, 4 on
 a 16-thread / 64 GB desktop and 2 on a 16-thread / 32 GB laptop);
-`RUBYLIGHT_CARGO_SLOTS` overrides it. When fewer Cargo stages are active, Cargo
-scales `-j` up dynamically (up to 12; `RUBYLIGHT_CARGO_JOBS` overrides it).
+`RUBYLIGHT_CARGO_SLOTS` overrides it. Cargo scales `-j` up to 16 as stages finish.
+Set `RUBYLIGHT_CARGO_JOBS` to override it. Rust tests share the available CPU
+threads across active Cargo stages. Explicit `NEXTEST_TEST_THREADS` and
+`RUST_TEST_THREADS` settings take precedence.
 `dev.py` also auto-enables `sccache` when found on `PATH` (starting its server
 detached with `SCCACHE_IDLE_TIMEOUT=3600`, plus `SCCACHE_CACHE_SIZE=40G` by
 default on Linux; `RUBYLIGHT_NO_SCCACHE=1` disables it), defaults
@@ -272,7 +331,10 @@ whose files are older would get the other checkout's build (the
 `MAX_BITRATE_KBPS` failures of 2026-11-18 in the shared `C:\src\rl-target`).
 Registry and git dependencies stay built.
 
+When disk space falls below the configured reserve, pruning tries spare idle slots first. It keeps the most recently used host, client and Gradle slots until other idle slots are exhausted. The space reserve still takes precedence. Pruning never takes a leased target.
+
 The shared directory defaults to `C:\src\butterpollo-release` on Windows (and `$XDG_CACHE_HOME/rubylight-build` or `~/.cache/rubylight-build` on Linux/macOS, with target pool `~/.cache/rubylight-target-pool` so builds use NVMe storage rather than `/tmp` tmpfs).
+On Linux, `tools/dev.py` and `tools/build_lock.py` give build and test processes a private temporary directory under `$XDG_CACHE_HOME/rubylight-build/tmp` (normally `~/.cache/rubylight-build/tmp`). This keeps recording tests clear of the 1 GiB free-space limit on small RAM disks. Set `TMPDIR` to choose another location for a run.
 Set `RUBYLIGHT_LOCK_DIRECTORY` (and `RUBYLIGHT_TARGET_POOL` if needed) consistently for all build callers when using
 another machine directory; pass the same `-LockDirectory` to release checks.
 With a private lock directory (tests), the target pool and the Gradle lane
@@ -300,7 +362,31 @@ Main reuses Nightjar workflows that passed on the same commit. For the host, tes
 
 `tools\dev.ps1 ci wip/<topic>` watches the remote branch until the first failure. Use `python3 tools/ci.py --keep-going` to wait for all jobs. If the last push skipped a workflow you need, use `-Dispatch` with names from `host,android,macos,ios,webos,windows,windows-arm64,tools,www`. A dispatch watches only those workflows. Check the branch separately.
 
+For a finished batch, one integrator can watch the required jobs and both Macs together. Use the commit already checked on the laptop.
+
+```sh
+python3 tools/ci.py wip/my-topic --resume --dispatch macos,ios --expect-head <sha> --json
+```
+
+The PowerShell equivalent is `tools\dev.ps1 ci wip/my-topic -Resume -Dispatch 'macos,ios' -ExpectHead <sha>`. This attaches to existing Mac dispatches on that branch and commit, requires the Intel test, starts missing workflows and leaves failed attempts for investigation. For other workflows, a matching push also counts. Use the same command after interruption. Without `--dispatch`, `--resume` only observes the regular batch and starts no jobs. Keep one owner across machines. Wait for the final verdict and verify the SHA, exit code and `ready` before proceeding.
+
 For a snapshot run `python3 tools/ci.py wip/my-topic --json --no-wait`. Check `sha` and `ready` before advancing. Polling can exit zero while jobs run. Inspect `readiness`, `missing_jobs` and `reused_from` for the reason. Allow log reads to verify reuse. Resolve failures under `optional` too, as they affect `status`. Device checks and release approval remain separate.
+
+#### Wait for changes
+
+Run a single observer as a background command in the agent host. Its output is flushed on changes and the exit wakes the caller. The local lock prevents duplicate observers for the same source. Resume with the same arguments after interruption. Observers read current state and never replay old notifications.
+
+```sh
+python3 tools/dev.py watch team fixes --json
+python3 tools/dev.py watch check --json
+python3 tools/ci.py wip/fixes --expect-head "$sha" --resume --dispatch macos,ios --events
+python3 tools/dev.py watch release --expect-head "$sha" --stage main_ci --evidence ../evidence.json --json
+python3 tools/dev.py watch play 8.1.3 461 --track beta --timeout 86400 --json
+```
+
+`watch check` follows a run directory supplied as an argument or pins the latest here. `watch release` follows the [release flow](../rust/release/README.md#resume-a-release) to the next human action. Select an individual stage to wait for a pending job while other work continues. Play uses the same service account environment and client libraries as the Nightjar Play workflow. It lists releases only, checks both name and bundle code, and never opens an edit. Beta and production are separate tracks. Publication still needs explicit approval.
+
+`watch` exits 0 for an observed completion, 1 for a failure, 2 for a blocker or unavailable evidence, and 3 on timeout. A completed team report or single stage grants no release permission. Defaults are 5 seconds between local checks, 90 for releases and 600 for Play. Set `--interval` and `--timeout` in seconds. Timeout 0 reads once. JSON mode emits one line per change and a final outcome. CI uses its own exit codes and `--events` emits the final `ready` verdict.
 
 #### Review a repository move
 

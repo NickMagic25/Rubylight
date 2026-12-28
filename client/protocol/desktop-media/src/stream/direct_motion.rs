@@ -63,6 +63,17 @@ const QUEUED_PAD: u32 = 0x4E4A_5150;
 /// Marks a window focus/visibility barrier (focus lost, minimized, hidden): holds both motion
 /// (`ordered`) and keys/clicks/controllers (`queued`) until the main loop processes it.
 const BARRIER: u32 = 0x4E4A_4252;
+/// SDL motion already waiting at a camera-mode switch. It predates both
+/// raw activation and any pointer warp made by that switch.
+pub(super) const PRESERVED_MOTION: u32 = 0x4E4A_4243;
+/// The same ordering guarantee for motion originally recorded in relative
+/// mode. Another release in this batch needs to apply its deltas again.
+pub(super) const REBASED_MOTION: u32 = 0x4E4A_524D;
+
+pub(super) fn preserved_motion(m: &SDL_MouseMotionEvent) -> bool {
+    matches!(m.reserved, PRESERVED_MOTION | REBASED_MOTION)
+}
+
 /// Marks a key, click, wheel turn or pointer position the filter sent: the main loop keeps its
 /// state, sends nothing.
 const SENT: u32 = 0x4E4A_534E;
@@ -364,6 +375,8 @@ pub struct Rules {
     pub pads_local_actions: bool,
     /// A controller's stick may move this device's pointer (`Streaming::stick_may_point`).
     pub stick_points: bool,
+    /// Keep a camera drag's edges and the motion behind each on the main loop.
+    pub right_drag: bool,
 }
 
 /// The settings that map a key.
@@ -578,7 +591,7 @@ impl PendingWarps {
                 return false;
             }
             let m = event.motion;
-            self.consume_motion_echo(m.which, m.x, m.y, || now)
+            !preserved_motion(&m) && self.consume_motion_echo(m.which, m.x, m.y, || now)
         }
     }
 }
@@ -597,6 +610,8 @@ struct Shared<I = InputHandle> {
     input: I,
     /// Captured, relative, focused: motion may leave from the filter.
     active: AtomicBool,
+    /// Relative movement belongs to an opt-in right drag until the main loop releases it.
+    camera_drag: AtomicBool,
     speed: AtomicU32,
     /// Touch and pen arrive as mouse events too; with touch on they are not mouse motion.
     touch: bool,
@@ -797,6 +812,15 @@ impl<I: InputSink> Shared<I> {
         }
     }
 
+    fn send_queued(&self, xrel: f32, yrel: f32, mouse_speed: u32) {
+        if self.raw_now() && !lock(&self.other_pointer).moving {
+            self.send_raw_pending();
+            return;
+        }
+        self.send(xrel, yrel, speed_factor(mouse_speed));
+        self.sent_queued.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// The mouse reported its own motion (GameController's queue). A click the main loop has not
     /// sent yet holds it back, as it does SDL's.
     #[cfg(any(target_os = "macos", test))]
@@ -817,6 +841,17 @@ impl<I: InputSink> Shared<I> {
 }
 
 impl<I> Shared<I> {
+    fn set_active(&self, active: bool) {
+        if self.active.swap(active, Ordering::AcqRel) != active {
+            // What the mouse reported before the change belongs to the other mode.
+            *lock(&self.raw_pending) = (0.0, 0.0);
+        }
+    }
+
+    fn dispatched(&self, event: &SDL_Event) {
+        release(&self.ordered, &self.queued, &self.queued_pads, event);
+    }
+
     /// The mouse's position `at` went to the PC: automatic mouse mode will know its report, and a
     /// controller's stick goes on from there.
     fn pointer_sent(&self, at: (i16, i16, i16, i16)) {
@@ -1260,6 +1295,12 @@ unsafe fn route_for_platform<I: InputSink>(
                     && shared.touch
                     && matches!(event.button.which, SDL_TOUCH_MOUSEID | SDL_PEN_MOUSEID));
             let sent = shared.direct(|rules, _| {
+                if rules.right_drag
+                    && kind != SDL_EVENT_MOUSE_WHEEL
+                    && event.button.button == SDL_BUTTON_RIGHT as u8
+                {
+                    return None;
+                }
                 let clicks = direct_click(
                     Some(rules),
                     held,
@@ -1315,6 +1356,10 @@ unsafe fn route_for_platform<I: InputSink>(
                 if sent.is_some() {
                     shared.sent_input.fetch_add(1, Ordering::Relaxed);
                     mark(event, SENT, None);
+                } else if k.down && shared.camera_drag.load(Ordering::Acquire) {
+                    // A shortcut can release the mouse or open the Control Center
+                    // before the next SDL or raw movement reaches the PC.
+                    mark_barrier(event, &shared.ordered, &shared.queued);
                 } else {
                     mark(event, QUEUED, Some(&shared.queued));
                 }
@@ -1961,6 +2006,7 @@ impl DirectMotion {
         let shared = Arc::new(Shared {
             input,
             active: AtomicBool::new(false),
+            camera_drag: AtomicBool::new(false),
             speed: AtomicU32::new(1.0f32.to_bits()),
             touch,
             touchpad: AtomicBool::new(false),
@@ -2134,16 +2180,17 @@ impl DirectMotion {
         }
     }
 
+    pub(super) fn set_camera_drag(&self, active: bool) {
+        self.shared.camera_drag.store(active, Ordering::Release);
+    }
+
     /// Whether motion may leave from the filter: captured, relative and focused.
     pub fn set_active(&self, active: bool, mouse_speed: u32) {
         self.shared
             .speed
             .store(speed_factor(mouse_speed).to_bits(), Ordering::Relaxed);
         let active = active && self.motion_enabled;
-        if self.shared.active.swap(active, Ordering::AcqRel) != active {
-            // What the mouse reported before the change belongs to the other mode.
-            *lock(&self.shared.raw_pending) = (0.0, 0.0);
-        }
+        self.shared.set_active(active);
     }
 
     /// Touchpad contacts go to the PC from now on: the touchpad's pointer moves stay on the main
@@ -2163,12 +2210,7 @@ impl DirectMotion {
 
     /// Relative motion the main loop handles (the filter let it through).
     pub fn send(&self, xrel: f32, yrel: f32, mouse_speed: u32) {
-        if self.shared.raw_now() && !lock(&self.shared.other_pointer).moving {
-            self.shared.send_raw_pending();
-            return;
-        }
-        self.shared.send(xrel, yrel, speed_factor(mouse_speed));
-        self.shared.sent_queued.fetch_add(1, Ordering::Relaxed);
+        self.shared.send_queued(xrel, yrel, mouse_speed);
     }
 
     pub(super) fn is_primary(&self) -> bool {
@@ -2217,12 +2259,7 @@ impl DirectMotion {
 
     /// A click, key or controller event handled by the main loop no longer holds others back.
     pub fn dispatched(&self, event: &SDL_Event) {
-        release(
-            &self.shared.ordered,
-            &self.shared.queued,
-            &self.shared.queued_pads,
-            event,
-        );
+        self.shared.dispatched(event);
     }
 
     /// Lends the controllers until [`Loan::take_back`], around the main loop's present.
@@ -2559,6 +2596,7 @@ mod sc26_warp_echo_tests {
         Shared {
             input: TestInput::new(),
             active: AtomicBool::new(active),
+            camera_drag: AtomicBool::new(false),
             speed: AtomicU32::new(1.0f32.to_bits()),
             touch: true,
             touchpad: AtomicBool::new(false),
@@ -2812,6 +2850,7 @@ mod split_screen_filter_tests {
         let shared = Shared {
             input: Nothing,
             active: AtomicBool::new(false),
+            camera_drag: AtomicBool::new(false),
             speed: AtomicU32::new(1.0f32.to_bits()),
             touch: false,
             touchpad: AtomicBool::new(false),

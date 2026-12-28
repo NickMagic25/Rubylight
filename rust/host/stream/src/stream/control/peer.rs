@@ -2,6 +2,7 @@
 //! scale lookup, and text-focus watcher lifecycle.
 
 use super::super::*;
+use super::announcements::Announcements;
 use super::haptics::RumbleForwarded;
 use super::input::{PadsWait, queue_input};
 use super::socket::ControlSocket;
@@ -36,6 +37,9 @@ pub(in crate::stream) struct ControlPeer {
     pub(super) input_released: bool,
     pub(super) session: Option<Arc<Session>>,
     pub(super) inputs: Vec<input::Input>,
+    /// Only guests can lose their pads to a change of permission. Continue Here
+    /// stops the old streams and gives each returning device a new launch.
+    pub(super) announcements: Option<Box<Announcements>>,
     /// How evenly its pointer moves arrive, for the log.
     pub(super) pointer_gaps: butterpollo_media_policy::arrival_gaps::ArrivalGaps,
     /// The longest injection pass since the last "pointer arrivals" line.
@@ -116,7 +120,6 @@ impl ControlPeer {
         session: Option<Arc<Session>>,
         control_seqs: &super::super::ControlSeqMemory,
     ) -> Self {
-        let _ = h;
         Self {
             #[cfg(any(test, feature = "test-support"))]
             _fixture_input: h.reconnect_fixture().map(|f| f.input()),
@@ -136,6 +139,9 @@ impl ControlPeer {
             input_released: false,
             session,
             inputs: vec![],
+            announcements: launch
+                .guest()
+                .map(|_| Box::new(Announcements::new(h.device_guests.controller_epoch(launch)))),
             pointer_gaps: Default::default(),
             inject_max: Duration::ZERO,
             denied: 0,

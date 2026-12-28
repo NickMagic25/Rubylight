@@ -44,6 +44,9 @@ fn json_bytes(name: &str) -> usize {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Scan {
     installed: BTreeSet<String>,
+    /// An incomplete Steam scan can confirm an installation, never an absence.
+    steam_incomplete: bool,
+    steam_libraries: Vec<std::path::PathBuf>,
     /// Source keys the scan did not read (turned off): their games' state is unknown.
     skipped: BTreeSet<String>,
     /// The game folders the scan read, when it read any: a game folder outside them
@@ -70,8 +73,10 @@ pub struct Scan {
 impl Scan {
     pub fn new(game_ids: impl IntoIterator<Item = String>) -> Self {
         Self {
-            installed: game_ids.into_iter().collect(),
+            installed: BTreeSet::new(),
             skipped: BTreeSet::new(),
+            steam_incomplete: false,
+            steam_libraries: Vec::new(),
             folders: None,
             played: BTreeMap::new(),
             playtime: BTreeMap::new(),
@@ -81,6 +86,26 @@ impl Scan {
             titles: BTreeMap::new(),
             signed_out: BTreeSet::new(),
         }
+        .adding(game_ids)
+    }
+    /// Include Steam even when its launcher imports are disabled.
+    pub fn with_steam(mut self, discovery: &crate::steam::Discovery) -> Self {
+        self.steam_incomplete = discovery.incomplete;
+        self.steam_libraries
+            .clone_from(&discovery.readable_libraries);
+        let installed = discovery.games.iter().filter(|game| game.installed);
+        self.adding(
+            installed
+                .clone()
+                .map(|game| format!("steam:{}", game.appid)),
+        )
+        .titled(installed.map(|game| {
+            (
+                Source::Steam,
+                game.name.clone(),
+                format!("steam:{}", game.appid),
+            )
+        }))
     }
     /// Also known by title: these installed games, each its source, title and `game_id`.
     pub fn titled(mut self, games: impl IntoIterator<Item = (Source, String, String)>) -> Self {
@@ -102,7 +127,7 @@ impl Scan {
     }
     /// The store game a Playnite app stands for: the installed game of the launcher its library
     /// plugin names (`playnite-plugin-name`) with the same title, when exactly one game has it.
-    /// Playnite's connector sends no store ids, so this is how a Playnite copy gets the
+    /// For older connectors without store IDs this is how a Playnite copy gets the
     /// `game_id` another PC's own copy of the game has, and clients show the two as one game.
     pub fn playnite_store(&self, app: &App) -> Option<(Store, String)> {
         let text = |key: &str| {
@@ -113,7 +138,11 @@ impl Scan {
         };
         text("playnite-id")?;
         let source = Source::of_playnite_plugin(text("playnite-plugin-name")?)?;
-        let title = crate::library::name_key(&app.name);
+        let title = crate::library::name_key(if source == Source::Epic {
+            text("playnite-name").unwrap_or(&app.name)
+        } else {
+            &app.name
+        });
         let game_id = self
             .titles
             .get(&(source.key().to_owned(), title))?
@@ -294,7 +323,27 @@ impl Scan {
                     .folders
                     .as_ref()
                     .is_some_and(|settings| !settings.reads_rom(id)));
-        (!unread).then(|| self.contains(game_id))
+        if unread {
+            return None;
+        }
+        let found = self.contains(game_id);
+        (found || source != Source::Steam.key() || !self.steam_incomplete).then_some(found)
+    }
+    /// Only a scan of the app's own Steam library can prove an uninstall.
+    pub fn installed_for(&self, app: &App, game_id: &str) -> Option<bool> {
+        let found = self.installed(game_id)?;
+        if !found && game_id.starts_with("steam:") {
+            let text = |key: &str| app.extra.get(key).and_then(Value::as_str);
+            if crate::steam::library_read(
+                &self.steam_libraries,
+                text("steam-install-dir").unwrap_or("").trim(),
+                text("steam-library-path"),
+            ) == Some(false)
+            {
+                return None;
+            }
+        }
+        Some(found)
     }
     pub fn from_games(games: &[crate::library::Game]) -> Self {
         Self::new(
@@ -308,11 +357,17 @@ impl Scan {
         }))
     }
     pub fn contains(&self, game_id: &str) -> bool {
-        self.installed.contains(game_id)
+        self.installed
+            .contains(crate::library::install_identity(game_id).as_ref())
     }
     /// Also installed: games the launcher scan leaves out, such as Steam tools.
     pub fn adding(mut self, game_ids: impl IntoIterator<Item = String>) -> Self {
-        self.installed.extend(game_ids);
+        self.installed.extend(game_ids.into_iter().map(
+            |id| match crate::library::install_identity(&id) {
+                std::borrow::Cow::Owned(key) => key,
+                std::borrow::Cow::Borrowed(_) => id,
+            },
+        ));
         self
     }
 }
@@ -349,7 +404,7 @@ pub const NOT_INSTALLED: &str = "not-installed";
 pub fn installed(app: &App, scan: &Scan) -> Option<bool> {
     store_of(app)
         .or_else(|| scan.playnite_store(app))
-        .and_then(|(_, game_id)| scan.installed(&game_id))
+        .and_then(|(_, game_id)| scan.installed_for(app, &game_id))
 }
 
 fn steam_app_id(app: &App) -> Option<u32> {
@@ -427,7 +482,9 @@ fn store_of(app: &App) -> Option<(Store, String)> {
             format!("{source}:{id}"),
         ));
     }
-    let id = steam_app_id(app)?.to_string();
+    let id = steam_app_id(app)
+        .or_else(|| text(app, "playnite-steam-id")?.parse().ok())?
+        .to_string();
     Some((
         Store {
             source: Source::Steam.key().into(),
@@ -515,7 +572,7 @@ pub fn library_with_artwork(
             None => (None, None),
         };
         let installed = match (&game_id, scan) {
-            (Some(game_id), Some(scan)) => scan.installed(game_id),
+            (Some(game_id), Some(scan)) => scan.installed_for(app, game_id),
             _ => None,
         };
         let cover_fp = cover(app);

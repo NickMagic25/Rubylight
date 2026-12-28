@@ -41,7 +41,9 @@ pub(crate) mod slices;
 mod video;
 use audio_sink::{AudioPace, AudioSink, GameStreamAudio, WebRtcAudio};
 use butterpollo_media_policy::audio_passthrough::Codec;
-pub(crate) use config::{after_stream_overrides, check_speakers, console_sdl_gamepad, library_app};
+pub(crate) use config::{
+    after_stream_overrides, check_speakers, console_sdl_gamepad, library_app, pair_display,
+};
 #[cfg(test)]
 use config::{apply_overrides, sets_peak};
 pub use config::{
@@ -67,7 +69,7 @@ pub use instance_audio::{InstanceRoutes, Program, instance_routes, plays_on_pc, 
 use video::{
     COMPUTE_FAILURE_WINDOW, COMPUTE_RETRY_QUIET, ComputeDemotion, ENCODER_RECOVERY, EncoderOutput,
     EncoderRecovery, OUTPUT_POLL, QueryTrace, encoder_progress, next_output_poll,
-    observe_foreground_game, poll_fits, wait_for_output,
+    observe_foreground_game, poll_fits, sticky_compute_backend, wait_for_output,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub mod reconnect_harness;

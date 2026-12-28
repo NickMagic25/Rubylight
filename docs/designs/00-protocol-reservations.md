@@ -100,6 +100,8 @@ Every new capability is added in lockstep to `client/protocol/policy/src/http/ca
 
 ## 7. Items Requiring Zero Wire Changes
 
+[Two games on one TV](44-two-games-on-one-tv.md) uses a regular app and the existing, open-ended launch warning code `split_game_controllers` with plain text when fewer than two controller slots are sent. It adds no field, request or capability.
+
 - **Wave 0 (`01`, `02`)**, **Wave 1 (`07`, `21`, `27`, `28`, `29`)**, **Wave 2 (`12`, `24`)**, **Wave 4 (`16`, `17`)**, and **Wave 5 (`18`, `19`, `20`)** require zero new control message IDs or wire protocol changes (`12` reuses existing `0x5532` reconfigure; `24` reuses existing `0x553A` TLS USB tunnel).
 
 ## 8. Vibepollo Interop & Adopted Wire Contracts (`22`, `23`, `25`, `26`)
@@ -187,6 +189,9 @@ All fields are filled from `rust/core/media-policy/src/extensions.rs` (`Offered`
 The private display driver also has `CAP_COPY_PRIORITY = 1 << 8` and the add flag `ADD_FLAG_COPY_PRIORITY = 1 << 2`: the host sends the flag only to a driver with the capability, which a driver that won't raise the priority leaves out, and both protocol versions stay unchanged.
 
 Design 37 also reserves private display driver `CAP_ADD_PAIR = 1 << 7` and `IOCTL_ADD_PAIR = ctl_code(0xB0F)` for one alternate size at monitor arrival. Keep the existing ADD layout and both protocol versions unchanged. No input magic, native API feature or route.
+
+[Direct RGB](47-direct-rgb.md) reserves private display driver `CAP_DIRECT_RGB = 1 << 10`, `IOCTL_SET_DIRECT_RING = ctl_code(0xB10)` and ring `STATUS_DIRECT_UNAVAILABLE = 8`. Only a host that sees the capability may request a converted generation. The existing fence ring, client features and protocol versions stay unchanged.
+For these peers, slot zero's first reserved word (`W_SLOTS + 6`) coordinates shader preparation on the RGB generation. It is zero at initialization. The host writes 1 to request preparation and the driver answers 2 when ready or 3 on refusal. Before retiring RGB the host claims 2 → 4 atomically. The driver can revoke 2 → 3 if the source changes first. The header remains 648 bytes.
 
 ### 10.4 Native API v1 Features & Routes (`client/protocol/native-api/src/`, `rust/host/web/src/native_api/`)
 
@@ -566,3 +571,15 @@ Opt-in gap-filling downlink keep-awake datagrams on the existing video UDP socke
 | Video UDP uplink | `RLKA` followed by 92 zero bytes (`wifi_keepawake::UPLINK_DATAGRAM`) | While active, Nightjar sends one every `12 ms` between ordinary media pings. The host drops both exact forms before session lookup. Earlier v1 hosts ignore the padded form as an unknown ping because it matches neither `PING` nor the session's 16 hexadecimal characters. Neither direction affects the video pacer or bitrate accounting. |
 | Native API `RemedyId` | `wifi_keep_awake` (`RemedyId::WifiKeepAwake`) | Additive v1 remedy on existing `GET /stream/doctor` and `POST /stream/doctor/apply` (apply sets `2` ms live; undo restores `0`). |
 | `HostCapabilities::Feature` | `WifiKeepAwake` / Java `WIFI_KEEP_AWAKE` | Proven by `WifiKeepAwakeVersion >= 1`. |
+
+## 13. Private network transport
+
+Under the existing paired Internet Play v1 capability, optional `networks` in
+`/internet-play/v1` contains up to eight {id,address} objects. id is a profile
+selector, address is an IPv4 socket on that network. No identities or login URLs.
+Only on explicitly enabled provider sockets, UDP 47998, `RLN1` followed by a
+sealed Internet Play client Record requests the current host Record. The reply
+uses the same prefix and echoes the challenge in peer_session. An authenticated
+Close on a provider path can carry the four bytes `RLN1` to request native
+reselection when a membership ends. Native paths ignore this hint. The existing
+tunnel framing, Moonlight protocol and native STUN/DHT messages stay unchanged.

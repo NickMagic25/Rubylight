@@ -4,6 +4,7 @@
 export const OVERRIDE_ALLOWED: readonly string[] = [
   'controller',
   'gamepad',
+  'steam_stick_touch_threshold',
   'sdl_gamepad_compatibility',
   'ds4_back_as_touchpad_click',
   'back_button_timeout',
@@ -145,4 +146,5 @@ export const OVERRIDE_ALLOWED: readonly string[] = [
   'gamescope_steam_profile',
   'steam_big_picture',
   'steam_account',
+  'library_limit_total',
 ];

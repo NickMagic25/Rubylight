@@ -28,11 +28,12 @@ pub use rom::{
 pub use stores::{
     ea, ea_link2ea, epic, epic_cover_key, epic_covers, epic_v2, gog, gog_registry, ubisoft,
 };
-pub(crate) use sync::{AppEdit, PLAYNITE_PREFIX};
+pub(crate) use sync::{AppEdit, PLAYNITE_COVER, PLAYNITE_PREFIX, custom_cover, edited_outside};
 pub use sync::{
-    AppIndex, DISMISSED, LAUNCHER_COMMAND, LAUNCHER_NAME, MANAGED, SYNC_OWNER_VERSION, SYNCED_BY,
-    Stamped, SyncChange, chosen, dismissal_keys, dismissed_key, hand_over, managed_key,
-    playnite_dismissed_key, prune_uninstalled, reconcile, reconcile_at, stamp_synced, synced_by,
+    AppIndex, DISMISSED, LAUNCHER_COMMAND, LAUNCHER_NAME, MANAGED, PLAYNITE_FILL,
+    SYNC_OWNER_VERSION, SYNCED_BY, Stamped, SyncChange, chosen, dismissal_keys, dismissed_key,
+    hand_over, install_identity, managed_key, playnite_dismissed_key, prune_uninstalled, reconcile,
+    reconcile_at, reconcile_with_playnite, stamp_synced, synced_by,
 };
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -49,6 +50,17 @@ pub enum Source {
     Rom,
 }
 impl Source {
+    /// Compare the same Epic namespace/item across legacy and v2 manifests.
+    /// Keep persisted IDs and launch URIs intact, including their different suffixes.
+    pub fn install_key(self, id: &str) -> std::borrow::Cow<'_, str> {
+        if self == Self::Epic
+            && let Some(key) = epic_cover_key(id)
+        {
+            return key.to_ascii_lowercase().into();
+        }
+        id.into()
+    }
+
     pub const ALL: [Self; 9] = [
         Self::Steam,
         Self::Epic,
@@ -219,6 +231,13 @@ impl Options {
                 || same_name(entry_name)
         })
     }
+    fn excludes_game(&self, source: Source, id: &str, name: &str) -> bool {
+        self.excludes(id, name)
+            || (source == Source::Epic
+                && self.exclusions.iter().any(|(entry, _)| {
+                    !entry.is_empty() && source.install_key(entry) == source.install_key(id)
+                }))
+    }
 }
 
 /// Which launchers the scan reads and how the launcher sync keeps each one (`library_*` and
@@ -359,7 +378,7 @@ impl Settings {
 }
 
 /// Letters and digits only, in lower case: "DOOM Eternal™" and "Doom Eternal" are one name.
-pub(crate) fn name_key(name: &str) -> String {
+pub fn name_key(name: &str) -> String {
     name.chars()
         .filter(|c| c.is_alphanumeric())
         .flat_map(char::to_lowercase)
@@ -455,6 +474,9 @@ pub struct Game {
     pub install_dir: String,
     pub unavailable_reason: Option<String>,
     pub already_added: bool,
+    /// Manifest still present but install incomplete or inaccessible. Sync only.
+    #[serde(skip)]
+    pub deferred: bool,
     #[serde(skip)]
     pub launch: Option<Launch>,
     #[serde(skip)]
@@ -470,6 +492,52 @@ pub struct Game {
     #[serde(skip)]
     pub last_played: Option<u64>,
 }
+/// The title Playnite supplied survives a console rename. Only Epic's plugin
+/// can provide a title alias for an Epic manifest.
+pub fn playnite_epic_title(app: &Value) -> Option<String> {
+    app["playnite-id"].as_str().filter(|id| !id.is_empty())?;
+    if Source::of_playnite_plugin(app["playnite-plugin-name"].as_str()?) != Some(Source::Epic) {
+        return None;
+    }
+    let title = app["playnite-name"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .or_else(|| app["name"].as_str())?;
+    let key = name_key(title);
+    (!key.is_empty()).then_some(key)
+}
+
+/// Match a launcher tile by its original Epic title after a console rename.
+pub fn launcher_epic_title(app: &Value) -> Option<String> {
+    if app["launcher-source"] != "epic" {
+        return None;
+    }
+    let title = app[LAUNCHER_NAME]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .or_else(|| app["name"].as_str())?;
+    let key = name_key(title);
+    (!key.is_empty()).then_some(key)
+}
+
+/// A title identifies an installation only when all matching manifests agree.
+pub fn epic_titles(games: &[Game]) -> std::collections::HashMap<String, Option<&str>> {
+    let mut titles = std::collections::HashMap::new();
+    for game in games
+        .iter()
+        .filter(|game| game.source == Source::Epic && !game.name.is_empty())
+    {
+        let id = game.id.as_str();
+        let entry = titles.entry(name_key(&game.name)).or_insert(Some(id));
+        if entry
+            .is_some_and(|other| Source::Epic.install_key(other) != Source::Epic.install_key(id))
+        {
+            *entry = None;
+        }
+    }
+    titles
+}
+
 impl Game {
     pub fn new(
         source: Source,
@@ -487,6 +555,7 @@ impl Game {
                 .is_none()
                 .then(|| "The launcher could not be found.".into()),
             already_added: false,
+            deferred: false,
             launch,
             cover: None,
             working_dir: folder.into(),
@@ -508,10 +577,12 @@ impl Game {
     }
     pub fn matches(&self, app: &Value) -> bool {
         (app["launcher-source"].as_str() == Some(self.source.key())
-            && app["launcher-id"].as_str() == Some(&self.id))
+            && app["launcher-id"]
+                .as_str()
+                .is_some_and(|id| self.source.install_key(id) == self.source.install_key(&self.id)))
             || app["uuid"].as_str() == Some(&self.uuid())
             || (self.source == Source::Steam
-                && crate::steam::game_of(app).is_some_and(|id| id.to_string() == self.id))
+                && crate::steam::library_id(app).is_some_and(|id| id.to_string() == self.id))
             || self.synced_copy(app)
     }
     /// An app Steam or Playnite already keeps for this game, or one that starts
@@ -522,6 +593,14 @@ impl Game {
         let text = |key: &str| app[key].as_str().unwrap_or("");
         let name = name_key(&self.name);
         let same_name = !name.is_empty() && name_key(text("name")) == name;
+        if self.source == Source::Steam {
+            return false;
+        }
+        if self.source == Source::Epic
+            && let Some(original) = playnite_epic_title(app)
+        {
+            return !name.is_empty() && original == name;
+        }
         if same_name && !text("playnite-id").is_empty() {
             let plugin = name_key(text("playnite-plugin-name"));
             let launchers = self.source.playnite_plugins();
@@ -614,7 +693,7 @@ pub fn import(apps: &mut Vec<Value>, games: &[Game], selected: &[Selection]) -> 
     // Each selected game looks up its few candidate apps in the index ([`AppIndex`])
     // instead of trying every app, and an app just added joins the index as a search
     // would find it for the next selection.
-    let mut index = sync::AppIndex::new(apps);
+    let mut index = sync::AppIndex::for_games(apps, games);
     selected
         .iter()
         .map(|selection| {

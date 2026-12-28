@@ -6,8 +6,10 @@
   import { api, type BackupInspection } from '../../lib/api';
   import { confirm, failed, notify } from '../../lib/feedback.svelte';
   import { session } from '../../lib/session.svelte';
-  import { backupFileName, changeLabel, fileProblem, restoreNote } from './backup';
+  import { backupFileName, changeLabel, fileProblem, restoreFailure, restoreNote } from './backup';
   import { backAfterRestart } from './host';
+  import RestartDelay from './RestartDelay.svelte';
+  import FailureText from '../FailureText.svelte';
   import Topic from './Topic.svelte';
   import { reason } from './util';
 
@@ -16,7 +18,9 @@
   let checking = $state(false);
   let restoring = $state(false);
   let late = $state(false);
-  let problem = $state('');
+  let saved: string | undefined;
+  let fileError = $state('');
+  let restoreWarning = $state('');
   let inspection = $state<BackupInspection | null>(null);
   let fileInput = $state<HTMLInputElement>();
   let alive = true;
@@ -58,13 +62,13 @@
     input.value = '';
     if (!file) return;
     inspection = null;
-    problem = fileProblem(file);
-    if (problem) return;
+    fileError = fileProblem(file);
+    if (fileError) return;
     checking = true;
     try {
       inspection = await api.backup.inspect(file);
     } catch (error) {
-      problem = reason(error);
+      fileError = reason(error);
     } finally {
       checking = false;
     }
@@ -80,9 +84,10 @@
     });
     if (!ok) return;
     restoring = true;
-    let saved: string | undefined;
     try {
       saved = (await api.backup.restore(inspection.token)).saved;
+      // The host has just saved a new snapshot. Earlier advice about the newest one is obsolete.
+      restoreWarning = '';
     } catch (error) {
       restoring = false;
       failed('The restore failed', error, 'danger');
@@ -92,17 +97,16 @@
     if (!alive) return;
     restoring = false;
     inspection = null;
-    if (back) {
-      const restoreWarning = session.metadata?.warnings.find((w) => w.code === 'settings_restore');
-      if (restoreWarning) {
-        problem = restoreWarning.message;
-        failed('Settings restore failed', restoreWarning.message, 'danger');
-      } else {
-        // The pre-restore snapshot is the rollback handle if the restored settings misbehave.
-        notify(`Settings restored. Your previous settings were saved as ${saved ?? 'a backup'}.`, 'info');
-      }
-    } else {
-      late = true;
+    if (back) finishRestore();
+    else late = true;
+  }
+
+  function finishRestore() {
+    late = false;
+    restoreWarning = session.metadata?.warnings.find((w) => w.code === 'settings_restore')?.message ?? '';
+    if (!restoreWarning) {
+      // The pre-restore snapshot is the rollback handle if the restored settings misbehave.
+      notify(`Settings restored. Your previous settings were saved as ${saved ?? 'a backup'}.`, 'info');
     }
   }
 </script>
@@ -114,8 +118,10 @@
   text="One file with the settings, apps, covers, each device’s own settings, game settings files and webhooks. Restore it here on this PC or another one."
 >
   {#snippet actions()}
-    <Button icon="download" busy={exporting} disabled={restoring} onclick={download}>Download backup</Button>
-    <Button icon="upload" busy={checking} disabled={restoring || exporting} onclick={() => fileInput?.click()}>Restore from file</Button>
+    {#if !late}
+      <Button icon="download" busy={exporting} disabled={restoring} onclick={download}>Download backup</Button>
+      <Button icon="upload" busy={checking} disabled={restoring || exporting} onclick={() => fileInput?.click()}>Restore from file</Button>
+    {/if}
   {/snippet}
   <Toggle
     bind:checked={secrets}
@@ -135,11 +141,19 @@
     aria-label="Restore from file"
     onchange={check}
   />
-  {#if problem}
-    <Banner tone="danger" title="This file can’t be restored" live>{problem}</Banner>
+  {#if restoreWarning}
+    <!-- A cut-off restore can leave mixed settings. Keep the host's rollback instructions in view. -->
+    <Banner tone="danger" live ondismiss={() => (restoreWarning = '')}>
+      <FailureText {...restoreFailure(restoreWarning)} />
+    </Banner>
+  {/if}
+  {#if fileError}
+    <Banner tone="danger" live ondismiss={() => (fileError = '')}>
+      <FailureText title="This file can’t be restored." detail={fileError} />
+    </Banner>
   {/if}
   {#if late}
-    <Banner tone="warn" live>Rubylight has not come back after 90 seconds. Check the PC, then reload this page.</Banner>
+    <RestartDelay onready={finishRestore} />
   {/if}
   {#if inspection}
     <div class="review" aria-live="polite">

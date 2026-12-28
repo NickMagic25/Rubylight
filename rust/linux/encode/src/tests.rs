@@ -510,6 +510,22 @@ fn every_codec_keeps_up_with_motion() {
         let size = width * height;
         assert_eq!(run.stdout.len(), 40 * size, "{codec:?}");
         let clean = size * 17 / 20;
+        if codec == Codec::H264 {
+            // Every 48-row band moves on every picture. A slice can freeze for
+            // one picture and recover before the final quality check.
+            let pictures = run.stdout.chunks_exact(size);
+            for (i, (prev, now)) in pictures.clone().zip(pictures.skip(1)).enumerate() {
+                let band = 48 * width;
+                for start in (0..=clean - band).step_by(band) {
+                    assert!(
+                        now[start..start + band] != prev[start..start + band],
+                        "H264 froze at row {} on picture {}",
+                        start / width,
+                        i + 2
+                    );
+                }
+            }
+        }
         let last = &run.stdout[39 * size..][..clean];
         let error: f64 = last
             .iter()
@@ -840,5 +856,32 @@ fn nvenc_only_uses_automatic_references_when_the_card_refuses_explicit_counts() 
         assert!(open(3) < 0, "allocation failure");
         assert_eq!(open(4), 0);
         assert!(open(5) < 0, "failure with the driver default");
+    }
+}
+
+#[test]
+fn nvenc_sets_spatial_aq_and_low_delay_keyframe_scale() {
+    unsafe extern "C" {
+        fn rl_test_nvenc_options(
+            codec_name: *const std::ffi::c_char,
+            spatial_aq: i32,
+            out_saq: *mut i32,
+            out_ldkfs: *mut i32,
+        ) -> i32;
+    }
+    for codec in [c"h264_nvenc", c"hevc_nvenc", c"av1_nvenc"] {
+        for spatial_aq in [0, 1] {
+            let (mut out_saq, mut out_ldkfs) = (-1, -1);
+            // SAFETY: Static C string and valid stack locals for the fake-codec call.
+            let ret = unsafe {
+                rl_test_nvenc_options(codec.as_ptr(), spatial_aq, &mut out_saq, &mut out_ldkfs)
+            };
+            assert_eq!(ret, 0, "{codec:?} spatial_aq={spatial_aq}");
+            assert_eq!(
+                (out_saq, out_ldkfs),
+                (spatial_aq, 1),
+                "{codec:?} spatial_aq={spatial_aq}"
+            );
+        }
     }
 }

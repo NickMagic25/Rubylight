@@ -115,20 +115,27 @@ fn fs_path(path: &Path) -> Cow<'_, Path> {
 }
 
 fn files(folder: &Path, errors: &mut Vec<String>) -> Vec<PathBuf> {
+    read_files(folder, errors).unwrap_or_default()
+}
+
+/// Only a successful enumeration distinguishes an empty catalog from a missing one.
+fn read_files(folder: &Path, errors: &mut Vec<String>) -> Option<Vec<PathBuf>> {
     match std::fs::read_dir(fs_path(folder).as_ref()) {
-        Ok(entries) => entries
-            .filter_map(|entry| match entry {
-                Ok(entry) => Some(folder.join(entry.file_name())),
-                Err(error) => {
-                    errors.push(format!("Reading {}: {error}", folder.display()));
-                    None
-                }
-            })
-            .collect(),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => vec![],
+        Ok(entries) => Some(
+            entries
+                .filter_map(|entry| match entry {
+                    Ok(entry) => Some(folder.join(entry.file_name())),
+                    Err(error) => {
+                        errors.push(format!("Reading {}: {error}", folder.display()));
+                        None
+                    }
+                })
+                .collect(),
+        ),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(error) => {
             errors.push(format!("Reading {}: {error}", folder.display()));
-            vec![]
+            None
         }
     }
 }
@@ -141,6 +148,8 @@ fn add(result: Result<Option<Game>>, games: &mut Vec<Game>, errors: &mut Vec<Str
         Ok(Some(game)) => {
             if game.source == Source::Local || on_this_pc(Path::new(&game.install_dir)) {
                 games.extend(game.installed_with_cover());
+            } else if game.source != Source::Steam {
+                games.push(game.defer());
             }
         }
         Ok(None) => {}
@@ -248,7 +257,31 @@ pub fn in_background<T>(work: impl FnOnce() -> T) -> T {
     work()
 }
 
+/// Removable drives can disappear during any part of discovery, including
+/// reads of launcher metadata before the installation folder is checked.
+fn suppress_media_prompts() -> impl Drop {
+    use windows::Win32::System::Diagnostics::Debug::{
+        GetThreadErrorMode, SEM_FAILCRITICALERRORS, SetThreadErrorMode, THREAD_ERROR_MODE,
+    };
+    struct Restore(THREAD_ERROR_MODE);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            // SAFETY: restore the calling thread's original mode, with no output pointer.
+            unsafe {
+                let _ = SetThreadErrorMode(self.0, None);
+            }
+        }
+    }
+    // SAFETY: only changes this scan thread and leaves its other flags intact.
+    unsafe {
+        let mode = THREAD_ERROR_MODE(GetThreadErrorMode());
+        let _ = SetThreadErrorMode(mode | SEM_FAILCRITICALERRORS, None);
+        Restore(mode)
+    }
+}
+
 pub fn discover(settings: &library::Settings) -> Discovery {
+    let _mode = suppress_media_prompts();
     let mut registry_errors = vec![];
     let installs = registry::installed(&mut registry_errors);
     let program_folders = launchers::program_folders();

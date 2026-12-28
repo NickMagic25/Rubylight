@@ -6,7 +6,9 @@
 //! `shaders/color.hlsl`). A capture's
 //! list goes in after its frame went to the encoder, and nothing waits for
 //! one on the CPU: [`FrameWarpGpu::poll`] hands back the passes that have
-//! finished, usually a frame later.
+//! finished, usually a frame later. The passes share the capture's conversion queue or, with
+//! `frame_warp_separate_analysis`, have a normal-priority one beside it
+//! ([`FrameWarpGpu::for_image_beside`]).
 use super::*;
 use crate::capture::GpuImage;
 
@@ -19,6 +21,14 @@ pub use butterpollo_media_policy::frame_warp::compute::{
     HUD_SCORE, Hud, MAX_GRID_EDGE, MaskReadout, Pass, THUMBNAIL_EDGE, ThumbnailReadout, hud_grid,
 };
 use spec::root_signature;
+use std::time::{Duration, Instant};
+
+/// Captures a queue beside the capture's may hold at once. A conversion never waits for it, so
+/// under a full card it can fall behind, and each capture it still reads is one the capture
+/// cannot reuse.
+const HELD_BESIDE: usize = 1;
+/// A pass unfinished for this long means its queue beside the capture's is not to be relied on.
+const STALLED_BESIDE: Duration = Duration::from_millis(500);
 
 struct Slot {
     allocator: ID3D12CommandAllocator,
@@ -31,10 +41,11 @@ struct Slot {
     /// The thumbnail in `readback` once the list has run, not yet polled.
     thumbnail: Option<(u64, (u32, u32))>,
     /// The capture and its D3D12 view of it, kept until the list has run.
-    /// Only a pool copy's reuse waits for this queue on the GPU (`read_by`);
-    /// a keyed or fence-ring lease hands its texture back behind its own
-    /// compute queue, which `can_read` does not prove is this one.
+    /// Every hand-back also waits for this queue on the GPU (`read_by`), but behind a conversion
+    /// queue: letting go early would stall the picture on a slow pass.
     capture: Option<(GpuImage, ID3D12Resource)>,
+    /// When the last list was submitted.
+    submitted: Option<Instant>,
     /// Cached descriptor key `(opened_raw, dxgi_format, cache_epoch)` so steady-state
     /// frames skip redundant `CreateShaderResourceView` calls.
     srv_key: Option<(usize, i32, u64)>,
@@ -84,6 +95,25 @@ fn finish_slot_submit(
     }
 }
 
+fn stalled_text() -> String {
+    format!(
+        "the graphics card did not finish within {} ms",
+        STALLED_BESIDE.as_millis()
+    )
+}
+
+/// The queue whose timeline releases `image`, else its GPU's default one.
+fn capture_queue(image: &GpuImage) -> Result<Arc<Compute>> {
+    match image
+        .ready
+        .as_ref()
+        .and_then(|ready| ready.reader_fence.as_ref())
+    {
+        Some(fence) => Compute::for_fence(&image.gpu.device, fence),
+        None => Compute::for_device(&image.gpu.device),
+    }
+}
+
 /// The passes' GPU objects on one compute queue.
 pub struct FrameWarpGpu {
     compute: Arc<Compute>,
@@ -116,6 +146,9 @@ pub struct FrameWarpGpu {
     retired: Vec<(u64, ID3D12Resource)>,
     /// The fence value of the last list submitted.
     last: u64,
+    /// Captures offered while the passes could read them, and those skipped as every slot was busy.
+    offered: u64,
+    skipped: u64,
 }
 // SAFETY: The D3D12 objects are free-threaded; the mapped pointers are only
 // read through `&mut self`, by whichever thread owns the passes.
@@ -177,6 +210,7 @@ impl FrameWarpGpu {
                     fence: 0,
                     thumbnail: None,
                     capture: None,
+                    submitted: None,
                     srv_key: None,
                 });
             }
@@ -199,15 +233,81 @@ impl FrameWarpGpu {
                 mask_readback: None,
                 retired: Vec::new(),
                 last: 0,
+                offered: 0,
+                skipped: 0,
             })
         }
     }
 
     /// The passes on the compute queue of the GPU `image` was captured on.
     pub fn for_image(image: &GpuImage) -> Result<Self> {
-        let mut passes = Self::new(Compute::for_device(&image.gpu.device)?)?;
+        Self::on(capture_queue(image)?, image)
+    }
+
+    /// The passes on a normal-priority queue of their own beside [`Self::for_image`]'s, so no
+    /// conversion waits for them. An error from [`Self::poll`] or [`Self::submit`] then means
+    /// that queue is not to be used again: [`Self::leave`] it for the shared one. `Ok(None)`
+    /// while passes left earlier still run on this card, to be asked again with a later
+    /// capture; an error once they take too long, so that a hung card is given no more work.
+    pub fn for_image_beside(image: &GpuImage) -> Result<Option<Self>> {
+        Self::beside(&capture_queue(image)?, image)
+    }
+
+    fn beside(queue: &Arc<Compute>, image: &GpuImage) -> Result<Option<Self>> {
+        // SAFETY: Reads the live device.
+        let luid = unsafe { queue.device.GetAdapterLuid() };
+        if let Some(unfinished) = beside_unfinished_for(luid) {
+            anyhow::ensure!(unfinished < STALLED_BESIDE, stalled_text());
+            return Ok(None);
+        }
+        Self::on(Compute::beside(queue)?, image).map(Some)
+    }
+
+    fn on(compute: Arc<Compute>, image: &GpuImage) -> Result<Self> {
+        let mut passes = Self::new(compute)?;
         passes.device = Some(image.gpu.device.clone());
         Ok(passes)
+    }
+
+    /// Whether the passes have a queue of their own ([`Self::for_image_beside`]) and the capture's
+    /// still works, so that one can take over. If it broke too, or the card is lost, the capture
+    /// has to recover first and the passes' queue is not to blame.
+    pub fn runs_beside(&self) -> bool {
+        self.compute
+            .parent
+            .as_ref()
+            .is_some_and(|parent| !parent.is_stuck())
+            && crate::device_loss::DeviceLost::d3d12(&self.compute.device).is_none()
+    }
+
+    /// Drop the passes, and say whether a queue of their own had failed by then, which
+    /// [`Self::poll`] may not have reported yet. What such a queue still runs is retained with its
+    /// capture until it has finished; the thread never waits for it.
+    pub fn leave(self) -> Result<()> {
+        if self.runs_beside() {
+            self.check_beside()?;
+        }
+        Ok(())
+    }
+
+    /// Fail once the passes' own queue broke or holds a capture for too long.
+    fn check_beside(&self) -> Result<()> {
+        if self.compute.parent.is_none() {
+            return Ok(());
+        }
+        self.compute.ensure_active()?;
+        let stalled = self.slots.iter().any(|slot| {
+            slot.capture.is_some()
+                && !self.compute.completed(slot.fence)
+                && slot
+                    .submitted
+                    .is_some_and(|at| at.elapsed() >= STALLED_BESIDE)
+        });
+        if stalled {
+            self.compute.retire();
+            bail!(stalled_text());
+        }
+        Ok(())
     }
 
     /// Whether `image` is on the capture device these passes were made for.
@@ -227,7 +327,8 @@ impl FrameWarpGpu {
     /// takes this queue's fence as the read.
     pub fn can_read(&self, image: &GpuImage) -> bool {
         let device = self.compute.device.as_raw() as usize;
-        shareable(&image.texture)
+        image.direct_rgb().is_none()
+            && shareable(&image.texture)
             && image
                 .ready
                 .as_ref()
@@ -247,10 +348,17 @@ impl FrameWarpGpu {
         self.compute.ensure_active()?;
         self.release_retired();
         let compute = self.compute.clone();
+        self.offered += 1;
+        let held = self.slots.iter().filter(|slot| slot.capture.is_some());
+        if compute.parent.is_some() && held.count() >= HELD_BESIDE {
+            self.skipped += 1;
+            return Ok(None);
+        }
         let Some(index) = (0..SLOTS).find(|&slot| {
             let slot = &self.slots[slot];
             slot.thumbnail.is_none() && (slot.fence == 0 || compute.completed(slot.fence))
         }) else {
+            self.skipped += 1;
             return Ok(None);
         };
         let source = (image.width, image.height);
@@ -314,9 +422,7 @@ impl FrameWarpGpu {
             let srv_key = (
                 opened.as_raw() as usize,
                 dxgi_format.0,
-                compute
-                    .cache_epoch
-                    .load(std::sync::atomic::Ordering::Acquire),
+                compute.cache_epoch(),
             );
             if slot.srv_key != Some(srv_key) {
                 compute.device.CreateShaderResourceView(
@@ -442,6 +548,7 @@ impl FrameWarpGpu {
         // ran and `Signal` fails (retiring `compute`), `poll()` never sees the old
         // fence as completed and drops `slot.capture` while GPU work still reads it.
         self.slots[index].capture = Some((image.clone(), opened));
+        self.slots[index].submitted = Some(Instant::now());
         let previous_fence = self.slots[index].fence;
         self.slots[index].fence = u64::MAX;
         let executed = compute.execute(&self.slots[index].list);
@@ -566,7 +673,8 @@ impl FrameWarpGpu {
     }
 
     /// The thumbnails whose passes finished, oldest first, and the mask
-    /// copy once it finished. Only asks the fence: never waits.
+    /// copy once it finished. Only asks the fence: never waits. Fails when a queue
+    /// beside the capture's stopped finishing them.
     pub fn poll(&mut self) -> Result<(Vec<ThumbnailReadout>, Option<MaskReadout>)> {
         let mut finished = Vec::new();
         for slot in &mut self.slots {
@@ -617,12 +725,56 @@ impl FrameWarpGpu {
             });
         }
         self.release_retired();
+        self.check_beside()?;
         Ok((thumbnails, mask))
     }
 }
 
 impl Drop for FrameWarpGpu {
     fn drop(&mut self) {
+        if self.offered > 0 {
+            if self.compute.parent.is_some() {
+                tracing::info!(
+                    separate = true,
+                    offered = self.offered,
+                    skipped = self.skipped,
+                    "frame warp picture analysis ended"
+                );
+            } else {
+                tracing::debug!(
+                    separate = false,
+                    offered = self.offered,
+                    skipped = self.skipped,
+                    "frame warp picture analysis ended"
+                );
+            }
+        }
+        // Known without a marker, which would itself still be on its way: the thread does not wait
+        // for a queue beside the conversions', and must not take a finished one for a stuck one.
+        let finished = self.compute.parent.is_some()
+            && !self.compute.is_stuck()
+            && self
+                .slots
+                .iter()
+                .all(|slot| slot.fence == 0 || self.compute.completed(slot.fence));
+        if !finished {
+            self.retain_unfinished();
+        }
+        for slot in &self.slots {
+            // SAFETY: Each buffer was mapped once in `new`; nothing reads it after this. Unmap
+            // ends CPU access only; retained GPU work still owns the resource.
+            unsafe { slot.readback.Unmap(0, None) };
+        }
+        if let Some(readback) = &self.mask_readback {
+            // SAFETY: Mapped once in `prepare_mask_readback`; as above.
+            unsafe { readback.buffer.Unmap(0, None) };
+        }
+    }
+}
+
+impl FrameWarpGpu {
+    /// Wait for the shared queue, or not at all for one beside it, and keep what is unfinished.
+    fn retain_unfinished(&mut self) {
         let mut work = RetainedWork::new(&self.compute, &self.compute.queue);
         work.keep(&self.root);
         work.keep(&self.thumb);
@@ -650,15 +802,6 @@ impl Drop for FrameWarpGpu {
             }
         }
         work.finish(&self.compute);
-        for slot in &self.slots {
-            // SAFETY: Each buffer was mapped once in `new`; nothing reads it after this. Unmap
-            // ends CPU access only; retained GPU work still owns the resource.
-            unsafe { slot.readback.Unmap(0, None) };
-        }
-        if let Some(readback) = &self.mask_readback {
-            // SAFETY: Mapped once in `prepare_mask_readback`; as above.
-            unsafe { readback.buffer.Unmap(0, None) };
-        }
     }
 }
 

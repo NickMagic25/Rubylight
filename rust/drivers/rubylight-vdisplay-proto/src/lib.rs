@@ -14,7 +14,8 @@
 //!   with [`control::SetFrameRingRequest`]. Keyed mutexes remain the default transport,
 //!   including for hosts and drivers from before [`control::CAP_FENCE_RING`]. The optional
 //!   [`control::SetFenceRingRequest`] adds written/released fences and per-slot ownership
-//!   words. The driver copies each composed frame into a free texture, stamps its present
+//!   words. [`control::SetDirectRingRequest`] opts a whole generation into NV12 or P010
+//!   output with the same ownership rules. The driver fills a free texture, stamps its present
 //!   QPC and signals the event; the host returns it after all GPU readers finish. Pixels
 //!   never leave the GPU.
 //!
@@ -43,6 +44,12 @@ mod frame_retry;
 #[cfg(test)]
 #[path = "../../rubylight-vdisplay/driver/src/lifecycle.rs"]
 mod lifecycle;
+#[cfg(test)]
+#[path = "../../rubylight-vdisplay/driver/src/copier/runs.rs"]
+mod runs;
+#[cfg(test)]
+#[path = "../../rubylight-vdisplay/driver/src/copier/warmup.rs"]
+mod warmup;
 
 /// Device interface GUID `{5e240e6b-b196-4295-81c3-533c10000c59}` the driver registers and
 /// the host opens. Not libvirtualdisplay's `{5f894d6c-...}` or punktfunk's `{70667664-...}`.

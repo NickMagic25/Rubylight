@@ -3,31 +3,43 @@
 use super::super::*;
 use super::{Monitor, Route, Topology, monitor_id};
 
+type Source = (u32, i32, u32);
+
+fn source_key(path: &DISPLAYCONFIG_PATH_INFO) -> Source {
+    (
+        path.sourceInfo.adapterId.LowPart,
+        path.sourceInfo.adapterId.HighPart,
+        path.sourceInfo.id,
+    )
+}
+
+#[cfg(test)]
 pub(super) fn extended_paths(
     candidates: &[Vec<DISPLAYCONFIG_PATH_INFO>],
 ) -> Result<Vec<DISPLAYCONFIG_PATH_INFO>> {
-    type Source = (u32, i32, u32);
+    extended_paths_avoiding(candidates, &std::collections::BTreeSet::new())
+}
+
+fn extended_paths_avoiding(
+    candidates: &[Vec<DISPLAYCONFIG_PATH_INFO>],
+    reserved: &std::collections::BTreeSet<Source>,
+) -> Result<Vec<DISPLAYCONFIG_PATH_INFO>> {
     fn assign(
         target: usize,
         candidates: &[Vec<DISPLAYCONFIG_PATH_INFO>],
+        reserved: &std::collections::BTreeSet<Source>,
         chosen: &mut [Option<DISPLAYCONFIG_PATH_INFO>],
         occupied: &mut std::collections::BTreeMap<Source, usize>,
         visited: &mut std::collections::BTreeSet<Source>,
     ) -> bool {
         for path in &candidates[target] {
-            let source = (
-                path.sourceInfo.adapterId.LowPart,
-                path.sourceInfo.adapterId.HighPart,
-                path.sourceInfo.id,
-            );
-            if !visited.insert(source) {
+            let source = source_key(path);
+            if reserved.contains(&source) || !visited.insert(source) {
                 continue;
             }
-            if occupied
-                .get(&source)
-                .copied()
-                .is_none_or(|previous| assign(previous, candidates, chosen, occupied, visited))
-            {
+            if occupied.get(&source).copied().is_none_or(|previous| {
+                assign(previous, candidates, reserved, chosen, occupied, visited)
+            }) {
                 occupied.insert(source, target);
                 chosen[target] = Some(*path);
                 return true;
@@ -41,6 +53,7 @@ pub(super) fn extended_paths(
         if !assign(
             target,
             candidates,
+            reserved,
             &mut chosen,
             &mut occupied,
             &mut Default::default(),
@@ -55,8 +68,16 @@ pub(super) fn extended_paths(
 /// Higher-priority targets run last in the augmenting-path matching so they
 /// reclaim their preferred source from unpreferred targets that have an
 /// alternative, without ever blocking a valid assignment.
+#[cfg(test)]
 pub(super) fn extended_paths_preferred(
     targets: &[(Vec<DISPLAYCONFIG_PATH_INFO>, Option<u32>, bool)],
+) -> Result<Vec<DISPLAYCONFIG_PATH_INFO>> {
+    extended_paths_preferred_avoiding(targets, &std::collections::BTreeSet::new())
+}
+
+fn extended_paths_preferred_avoiding(
+    targets: &[(Vec<DISPLAYCONFIG_PATH_INFO>, Option<u32>, bool)],
+    reserved: &std::collections::BTreeSet<Source>,
 ) -> Result<Vec<DISPLAYCONFIG_PATH_INFO>> {
     let mut sorted: Vec<Vec<DISPLAYCONFIG_PATH_INFO>> = targets
         .iter()
@@ -87,7 +108,7 @@ pub(super) fn extended_paths_preferred(
         .iter()
         .map(|&i| std::mem::take(&mut sorted[i]))
         .collect();
-    let assigned = extended_paths(&reordered)?;
+    let assigned = extended_paths_avoiding(&reordered, reserved)?;
     let mut restored = vec![None; targets.len()];
     for (pos, path) in order.into_iter().zip(assigned) {
         restored[pos] = Some(path);
@@ -179,6 +200,81 @@ pub(super) fn keep_active_modes(
         })
         .collect()
 }
+/// Keep active paths whose identity could not be read: one may be the missing
+/// saved display. Identified active paths not asked for are still switched off.
+pub(crate) fn keep_unidentified_active(
+    all: &[DISPLAYCONFIG_PATH_INFO],
+    identified: &[Monitor],
+    paths: &mut Vec<DISPLAYCONFIG_PATH_INFO>,
+) {
+    for path in all
+        .iter()
+        .filter(|p| p.flags & DISPLAYCONFIG_PATH_ACTIVE != 0)
+    {
+        let known = identified
+            .iter()
+            .any(|m| m.adapter == path.targetInfo.adapterId && m.target == path.targetInfo.id);
+        let already = paths.iter().any(|p| {
+            p.targetInfo.adapterId == path.targetInfo.adapterId
+                && p.targetInfo.id == path.targetInfo.id
+        });
+        if !known && !already {
+            paths.push(*path);
+        }
+    }
+}
+
+/// Active paths whose identity could not be read and whose physical target is
+/// not already among the targets being activated.
+fn unidentified_active_paths(
+    all: &[DISPLAYCONFIG_PATH_INFO],
+    identified: &[Monitor],
+    targets: &[(Vec<DISPLAYCONFIG_PATH_INFO>, Option<u32>, bool)],
+) -> Vec<DISPLAYCONFIG_PATH_INFO> {
+    let mut kept: Vec<DISPLAYCONFIG_PATH_INFO> = Vec::new();
+    for path in all
+        .iter()
+        .filter(|p| p.flags & DISPLAYCONFIG_PATH_ACTIVE != 0)
+    {
+        let known = identified
+            .iter()
+            .any(|m| m.adapter == path.targetInfo.adapterId && m.target == path.targetInfo.id);
+        let selected = targets.iter().any(|(candidates, _, _)| {
+            candidates.iter().any(|p| {
+                p.targetInfo.adapterId == path.targetInfo.adapterId
+                    && p.targetInfo.id == path.targetInfo.id
+            })
+        });
+        let already = kept.iter().any(|p| {
+            p.targetInfo.adapterId == path.targetInfo.adapterId
+                && p.targetInfo.id == path.targetInfo.id
+        });
+        if !known && !selected && !already {
+            kept.push(*path);
+        }
+    }
+    kept
+}
+
+/// Assign extended desktop sources for `candidates_by_target` while reserving
+/// every `(adapterId, sourceId)` already held by an unidentified active path
+/// so kept unidentified displays never collide with or clone restored displays.
+pub(crate) fn active_paths_with_unidentified(
+    all: &[DISPLAYCONFIG_PATH_INFO],
+    identified: &[Monitor],
+    candidates_by_target: &[(Vec<DISPLAYCONFIG_PATH_INFO>, Option<u32>, bool)],
+) -> Result<Vec<DISPLAYCONFIG_PATH_INFO>> {
+    let unidentified = unidentified_active_paths(all, identified, candidates_by_target);
+    let reserved: std::collections::BTreeSet<Source> =
+        unidentified.iter().map(source_key).collect();
+    let mut paths = extended_paths_preferred_avoiding(candidates_by_target, &reserved)?;
+    if paths.is_empty() {
+        bail!("no saved display targets are currently connected");
+    }
+    keep_unidentified_active(&unidentified, identified, &mut paths);
+    Ok(paths)
+}
+
 /// The active paths plus one route that switches `target` on, or None while
 /// the target is not connected. Active paths keep their mode indices, so the
 /// other displays keep their timings, positions and clone groups; Windows
@@ -317,6 +413,7 @@ pub(super) fn switch_on(
     let supplied_modes = (!compacted_modes.is_empty()).then_some(compacted_modes.as_slice());
     let kept = apply(&compacted_paths, supplied_modes);
     if kept == 0 {
+        Topology::layout_written();
         return Ok(true);
     }
     // Some drivers refuse supplied modes beside an unspecified one. Letting
@@ -333,6 +430,7 @@ pub(super) fn switch_on(
             std::io::Error::from_raw_os_error(kept)
         )
     })?;
+    Topology::layout_written();
     Ok(false)
 }
 
@@ -431,6 +529,7 @@ impl Topology {
         check(unsafe { SetDisplayConfig(Some(&loose), None, flags) }).with_context(|| {
             format!("Windows refused the cloned layout (saved modes: {exact:#})")
         })?;
+        Self::layout_written();
         super::super::end_trace::committed("clone groups, Windows' modes", false);
         Ok(())
     }
@@ -493,6 +592,7 @@ impl Topology {
         if submit(&paths, &modes, SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG) != 0 {
             return false;
         }
+        Self::layout_written();
         super::super::end_trace::committed("switch off virtual display", false);
         true
     }
@@ -555,10 +655,9 @@ impl Topology {
                 }
             },
         );
-        let paths = extended_paths_preferred(&candidates_by_target)?;
-        if paths.is_empty() {
-            bail!("no saved display targets are currently connected");
-        }
+        let identified = topology.identified_monitors(false).monitors;
+        let paths =
+            active_paths_with_unidentified(&topology.paths, &identified, &candidates_by_target)?;
         let flags = SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES;
         // Displays that stay on their current source keep their timing and
         // position, such as a retained remote monitor that a restore must
@@ -580,6 +679,7 @@ impl Topology {
             -1
         };
         if kept == 0 {
+            Self::layout_written();
             super::super::end_trace::committed("switch on", false);
             return Ok(());
         }
@@ -618,6 +718,7 @@ impl Topology {
                         .context("cannot switch off the displays that change desktop source")?;
                 }
             }
+            Self::layout_written();
             super::super::end_trace::committed("switch off the displays that change source", false);
             return Self::set_active_once(
                 ids,
@@ -637,6 +738,7 @@ impl Topology {
             format!("Windows refused the display layout (with modes: {kept}; routes: {supplied})")
         })?;
         // Issue #129: every position and the primary are Windows' choice now.
+        Self::layout_written();
         super::super::end_trace::committed("switch on, placed by Windows", true);
         Ok(())
     }

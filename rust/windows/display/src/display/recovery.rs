@@ -1,7 +1,7 @@
 //! Saved display layouts and stream settings leases with restoration.
 
 use super::hdr::{HdrAction, hdr_action, hdr_switch, restore_hdr};
-use super::modes::Timing;
+use super::modes::{Observation, Timing};
 use super::*;
 use crate::display_recovery::Pending;
 
@@ -14,7 +14,7 @@ pub use retained::Retained;
 pub use snapshot::Snapshot;
 #[cfg(test)]
 use snapshot::scale_moved;
-pub(crate) use snapshot::{over_if_refused, restore_was_refused};
+pub(crate) use snapshot::{over_if_refused, restore_was_incomplete, restore_was_refused};
 
 type PositionChanges = std::collections::BTreeMap<
     String,
@@ -142,13 +142,19 @@ pub fn restore_positions() -> Result<()> {
 // Every stream holds a settings lease, including streams that inherit an existing
 // HDR mode. Restoration belongs to the last owner, so one client's departure
 // cannot change the display underneath another client.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Settings {
     users: usize,
     /// (previous, applied).
     mode: Option<(Timing, Timing)>,
     /// Whether `mode`'s applied value was recorded before `set_mode_rate` finished.
     mode_requested: bool,
+    /// The exact timing a pending write started from, before rotation.
+    mode_from: Option<Timing>,
+    /// The first stream's mode, superseded by a user's later selection.
+    held: Option<Timing>,
+    /// Orientation in which mode dimensions were acquired, even without a rotation lease.
+    mode_rotation: Option<u32>,
     color: Option<(Monitor, bool, bool)>,
     /// A physical display's `DISPLAYCONFIG_ROTATION`, (previous, applied).
     rotation: Option<(u32, u32)>,
@@ -190,39 +196,343 @@ fn still_left(
     rotation: impl FnOnce() -> Result<u32>,
     scale: impl FnOnce() -> Result<u32>,
 ) -> Pending {
-    use crate::display_recovery::{restore_mode_needed, restore_scale_needed};
-    let turned = found.rotation.filter(|(original, applied)| {
-        original != applied && rotation().map_or(true, |now| now == *applied)
-    });
-    Pending {
+    use crate::display_recovery::restore_scale_needed;
+    let current = (found.rotation.is_some() || found.mode_rotation.is_some())
+        .then(rotation)
+        .and_then(Result::ok);
+    let mut left = Pending {
         hdr: found
             .hdr
             .filter(|(original, applied)| original != applied && hdr == *applied),
-        mode: found.mode.filter(|(original, applied)| {
-            original != applied
-                && mode().map_or(true, |now| {
-                    let now = before_turn(now, turned);
-                    restore_mode_needed(found.mode_requested, now, *applied, *original)
-                })
-        }),
-        rotation: turned,
         scale: found.scale.and_then(|(original, applied)| match scale() {
             Ok(now) => restore_scale_needed(found.scale_requested, now, applied, original)
                 .then_some((original, now)),
             Err(_) => Some((original, applied)),
         }),
         ..found.clone()
+    };
+    retain_timing(&mut left, current, mode);
+    left
+}
+
+/// Recheck ownership whenever a probe succeeds, including the one used to
+/// plan a new stream. A failed earlier probe can leave a manual edit unresolved.
+fn retain_timing(left: &mut Pending, rotation: Option<u32>, mode: impl FnOnce() -> Result<Timing>) {
+    // Older entries used the rotation lease as their only mode reference.
+    // Keep that reference even when a manual turn ends the rotation lease.
+    let reference = left.mode_rotation.or(left.rotation.map(|r| r.0));
+    left.rotation = left.rotation.filter(|(original, applied)| {
+        original != applied && rotation.is_none_or(|now| now == *applied)
+    });
+    let Some((original, applied)) = left.mode else {
+        return;
+    };
+    if left.rotation.is_none() {
+        left.mode_rotation = reference;
     }
+    if original != applied || left.mode_requested {
+        let Ok(now) = mode() else { return };
+        if reference.is_some() && rotation.is_none() {
+            return;
+        }
+        let turn = reference.zip(rotation);
+        if crate::display_recovery::restore_mode_needed(
+            left.mode_requested,
+            before_turn(now, turn),
+            applied,
+            left.mode_from.unwrap_or(original),
+        ) {
+            return;
+        }
+    }
+    left.mode = None;
+    left.mode_requested = false;
+    left.mode_from = None;
+    left.mode_rotation = None;
 }
 /// `mode` in the shape the display had before `turn` (original, applied), in which a lease
 /// records its modes: teardown turns the display back first.
-fn before_turn(mode: Timing, turn: Option<(u32, u32)>) -> Timing {
+pub(crate) fn before_turn(mode: Timing, turn: Option<(u32, u32)>) -> Timing {
     match turn {
         Some((original, applied)) if original.abs_diff(applied) % 2 == 1 => {
             (mode.1, mode.0, mode.2)
         }
         _ => mode,
     }
+}
+/// The mode to set again on a physical display that shows `now` although its first stream
+/// `held` another. `turn`: its rotation (original, current).
+fn recalled(held: Option<Timing>, turn: Option<(u32, u32)>, now: Timing) -> Option<Timing> {
+    held.map(|held| before_turn(held, turn))
+        .filter(|&held| !timing_matches(held, now))
+}
+/// A layout alone can land on a different rational rate accepted by the stream.
+/// Record that observation at the layout boundary, never from a teardown probe.
+fn observe_layout_mode(
+    settings: &mut Settings,
+    held: Timing,
+    now: Timing,
+    turn: Option<(u32, u32)>,
+    journal: impl FnOnce(Timing, Timing) -> Result<()>,
+) -> Result<()> {
+    let (original, applied) = settings.mode.unwrap_or((held, held));
+    let actual = before_turn(now, turn);
+    if !settings.mode_requested && timing_matches_exact(applied, actual) {
+        return Ok(());
+    }
+    settings.mode = Some((original, actual));
+    settings.mode_requested = false;
+    settings.mode_from = None;
+    journal(original, actual)
+}
+
+/// The arrangement is captured *after* acquisition. Only replace a captured
+/// timing owned by the physical lease. At release, preserve a later user mode
+/// instead of replaying the baseline over it, even on an exclusive layout.
+fn arrangement_mode(
+    settings: &Settings,
+    saved: Timing,
+    live: Option<Observation>,
+    saved_rotation: Option<u32>,
+) -> Timing {
+    let Some(held) = settings.held else {
+        return saved;
+    };
+    let original = settings.mode.map_or(held, |(original, _)| original);
+    let turn = settings
+        .mode_rotation
+        .zip(saved_rotation)
+        .or(settings.rotation);
+    let observed = match live {
+        Some((live_turn, now)) => before_turn(now, live_turn),
+        None => before_turn(saved, turn),
+    };
+    if owns_timing(settings, observed) {
+        if live.is_some() {
+            saved
+        } else {
+            before_turn(original, turn)
+        }
+    } else {
+        before_turn(observed, turn)
+    }
+}
+
+impl Snapshot {
+    /// Compare a pending lease with what was visible before restoring any layout.
+    pub(crate) fn observe_pending(&self, id: &str, left: &mut Pending) -> Option<Timing> {
+        let (_, now) = self.observed_mode(id, None).ok()?;
+        retain_timing(left, self.rotation.get(id).copied(), || Ok(now));
+        Some(now)
+    }
+
+    fn observed_mode(&self, id: &str, reference: Option<u32>) -> Result<Observation> {
+        let node = self
+            .nodes
+            .iter()
+            .find(|n| n.active && n.device_id == id)
+            .context("display missing from pre-arrival layout")?;
+        let turn = match reference {
+            Some(original) => Some((
+                original,
+                *self
+                    .rotation
+                    .get(id)
+                    .context("pre-arrival rotation unavailable")?,
+            )),
+            None => None,
+        };
+        Ok((
+            turn,
+            (
+                node.mode.width,
+                node.mode.height,
+                (node.mode.refresh_hz * 1000.).round() as u32,
+            ),
+        ))
+    }
+
+    pub(crate) fn timing_in(&self, id: &str, reference: Option<u32>) -> Option<Timing> {
+        let (turn, timing) = self.observed_mode(id, reference).ok()?;
+        Some(before_turn(timing, turn))
+    }
+
+    pub(crate) fn remember_rotation(&mut self, id: &str, original: u32, rotation: u32) -> bool {
+        if self.rotation.get(id) != Some(&rotation)
+            && let Some(node) = self.nodes.iter_mut().find(|n| n.device_id == id)
+        {
+            let saved = self
+                .rotation
+                .insert(id.into(), rotation)
+                .unwrap_or(original);
+            if saved.abs_diff(rotation) % 2 == 1 {
+                std::mem::swap(&mut node.mode.width, &mut node.mode.height);
+            }
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn remember_timing(
+        &mut self,
+        id: &str,
+        timing: Timing,
+        reference: Option<u32>,
+    ) -> bool {
+        let Some(node) = self.nodes.iter_mut().find(|n| n.device_id == id) else {
+            return false;
+        };
+        let (width, height, rate) =
+            before_turn(timing, reference.zip(self.rotation.get(id).copied()));
+        let mode = &mut node.mode;
+        let refresh = f64::from(rate) / 1000.;
+        let changed = (mode.width, mode.height, mode.refresh_hz) != (width, height, refresh);
+        (mode.width, mode.height, mode.refresh_hz) = (width, height, refresh);
+        changed
+    }
+
+    /// The arrangement is captured after acquisition. Use the same
+    /// snapshot for ownership and orientation until teardown rechecks both.
+    pub(crate) fn physical_lease_modes(&mut self) {
+        for node in self.nodes.iter_mut().filter(|n| n.active) {
+            let id = &node.device_id;
+            let Some(settings) = crate::lock_unpoisoned(&SETTINGS)
+                .get(id)
+                .filter(|s| s.held.is_some())
+                .cloned()
+            else {
+                continue;
+            };
+            let mode = &mut node.mode;
+            let saved = (
+                mode.width,
+                mode.height,
+                (mode.refresh_hz * 1000.).round() as u32,
+            );
+            let wanted = arrangement_mode(&settings, saved, None, self.rotation.get(id).copied());
+            if wanted != saved {
+                mode.width = wanted.0;
+                mode.height = wanted.1;
+                mode.refresh_hz = f64::from(wanted.2) / 1000.;
+            }
+        }
+    }
+}
+
+fn owns_timing(settings: &Settings, upright: Timing) -> bool {
+    let Some(held) = settings.held else {
+        return false;
+    };
+    let (original, applied) = settings.mode.unwrap_or((held, held));
+    crate::display_recovery::restore_mode_needed(
+        settings.mode_requested,
+        upright,
+        applied,
+        settings.mode_from.unwrap_or(original),
+    )
+}
+
+/// A manual edit supersedes both the desktop to restore and the timing
+/// to defend against Windows recall. Commit the new baseline before CCD.
+fn adopt_manual(
+    settings: &mut Settings,
+    observed: Timing,
+    save: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    if !owns_timing(settings, observed) {
+        save()?;
+        settings.held = Some(observed);
+        settings.mode = None;
+        settings.mode_requested = false;
+        settings.mode_from = None;
+    }
+    Ok(())
+}
+
+/// Only an immediate change from a timing we owned can be attributed to
+/// this layout. A later observation may already be a user's edit.
+fn verify_timing(
+    settings: &mut Settings,
+    before: Timing,
+    rollback: bool,
+    mut probe: impl FnMut() -> Result<Observation>,
+    mut journal: impl FnMut(Timing, Timing, Option<Timing>) -> Result<()>,
+    set: impl FnOnce(Timing, Timing) -> Result<()>,
+) -> Result<()> {
+    let Some(held) = settings.held else {
+        return Ok(());
+    };
+    let (turn, now) = probe().or_else(|_| probe()).map_err(|error| {
+        error.context("layout timing uncertain; leaving subsequent display changes alone")
+    })?;
+    if timing_matches_exact(before, before_turn(now, turn)) {
+        return Ok(());
+    }
+    anyhow::ensure!(
+        owns_timing(settings, before),
+        "layout changed a manually selected timing; ownership uncertain"
+    );
+    let Some(wanted) = recalled(Some(held), turn, now).filter(|_| !rollback) else {
+        return observe_layout_mode(settings, held, now, turn, |before, actual| {
+            journal(before, actual, None)
+        });
+    };
+    note_recalled_mode(settings, held, now, turn);
+    let (_, applied) = apply_physical_mode(
+        settings,
+        (turn, now),
+        wanted,
+        journal,
+        || set(now, wanted),
+        probe,
+    )?;
+    applied
+}
+
+/// Windows already changed the timing during the layout. Even if the next
+/// journal write fails and forbids a repair, that change is ours to undo.
+fn note_recalled_mode(
+    settings: &mut Settings,
+    held: Timing,
+    now: Timing,
+    turn: Option<(u32, u32)>,
+) {
+    let original = settings.mode.map_or(held, |(previous, _)| previous);
+    settings.mode = Some((original, before_turn(now, turn)));
+    settings.mode_requested = false;
+    settings.mode_from = None;
+}
+
+/// Acquisition and layout repair both journal before the write and read back even
+/// on failure. Windows can accept the resolution alone or substitute another rate.
+/// The stream target stays fixed, but teardown must compare against the latest result.
+/// On takeover, the desktop to restore and the mode just observed can differ.
+/// Keep both in the recorded orientation in case the write loses the display.
+fn apply_physical_mode(
+    settings: &mut Settings,
+    (turn, current): Observation,
+    wanted: Timing,
+    mut journal: impl FnMut(Timing, Timing, Option<Timing>) -> Result<()>,
+    set: impl FnOnce() -> Result<()>,
+    read: impl FnOnce() -> Result<Observation>,
+) -> Result<(Timing, Result<()>)> {
+    let from = before_turn(current, turn);
+    let original = settings.mode.map_or(from, |(previous, _)| previous);
+    let requested = before_turn(wanted, turn);
+    journal(original, requested, Some(from))?;
+    settings.mode_from = (from != original).then_some(from);
+    settings.mode = Some((original, requested));
+    settings.mode_requested = true;
+    let applied = set();
+    // The write itself can turn the display. Record in the lease's orientation
+    // and report in the request's orientation for nominal refresh matching.
+    let (after, actual) = read()?;
+    let upright = before_turn(actual, after);
+    settings.mode = Some((original, upright));
+    settings.mode_requested = false;
+    settings.mode_from = None;
+    journal(original, upright, None)?;
+    Ok((before_turn(upright, turn), applied))
 }
 /// Take a stream's part in a physical display's rotation or scale: change it
 /// when the stream is its sole user, and record (original, applied) for
@@ -233,16 +543,25 @@ fn lease_setting<T: PartialEq + Copy>(
     slot: &mut Option<(T, T)>,
     current: T,
     requested: T,
-    journal: impl FnOnce(T, T) -> Result<()>,
+    mut journal: impl FnMut(T, T) -> Result<()>,
     set: impl FnOnce(T) -> Result<()>,
 ) -> Result<bool> {
     if plan(users, None, &current, &requested) == Plan::Keep {
         return Ok(false);
     }
+    let recorded = *slot;
     journal(current, requested)?;
-    let original = slot.map_or(current, |(original, _)| original);
+    let original = recorded.map_or(current, |(original, _)| original);
     *slot = Some((original, requested));
-    set(requested)?;
+    if let Err(error) = set(requested) {
+        // Refused over an earlier change: the display keeps that one, and teardown and
+        // recovery must find it to put the original back.
+        if let Some((_, applied)) = recorded {
+            *slot = recorded;
+            journal(applied, applied)?;
+        }
+        return Err(error);
+    }
     Ok(true)
 }
 /// A display's rotation, as `DISPLAYCONFIG_ROTATION` (1 upright to 4, 270°).
@@ -298,7 +617,7 @@ fn lease_hdr(
     chosen: &Monitor,
     requested: Option<bool>,
     left: Option<(bool, bool)>,
-    journal: impl FnOnce(bool, bool) -> Result<()>,
+    mut journal: impl FnMut(bool, bool) -> Result<()>,
     set: impl FnOnce(&Monitor, bool) -> Result<()>,
 ) -> Result<bool> {
     match hdr_action(chosen.hdr_supported, chosen.hdr_enabled, requested) {
@@ -334,13 +653,21 @@ fn lease_hdr(
                         previous,
                         "turned HDR off for the stream"
                     ),
-                    Err(error) => tracing::warn!(
-                        output = %chosen.display_name,
-                        previous,
-                        applied = enabled,
-                        error = %format!("{error:#}"),
-                        "could not change HDR for the stream; it starts with the display as it is, an HDR stream in SDR"
-                    ),
+                    Err(error) => {
+                        if left.is_some() {
+                            // The display keeps what the earlier stream left on it: teardown
+                            // must find that state to put the original back.
+                            settings.color = Some((chosen.clone(), previous, on));
+                            journal(on, on)?;
+                        }
+                        tracing::warn!(
+                            output = %chosen.display_name,
+                            previous,
+                            applied = enabled,
+                            error = %format!("{error:#}"),
+                            "could not change HDR for the stream; it starts with the display as it is, an HDR stream in SDR"
+                        );
+                    }
                 }
                 // Kept for teardown: Windows can still have the request.
                 return Ok(result.is_ok());
@@ -405,6 +732,26 @@ fn switch_hdr(
         }
     }
 }
+/// A disappearing display can prevent teardown after a journal error. Retry
+/// the last observation while we still have it. An unresolved write already
+/// has its source and target on disk and must not become an observation.
+fn finish_journal(
+    settings: &Settings,
+    restored: bool,
+    release: impl FnOnce() -> Result<()>,
+    record: impl FnOnce(Timing, Timing) -> Result<()>,
+) -> Result<()> {
+    if restored {
+        release()
+    } else if settings.held.is_some()
+        && !settings.mode_requested
+        && let Some((original, actual)) = settings.mode
+    {
+        record(original, actual)
+    } else {
+        Ok(())
+    }
+}
 /// Undo what a display's streams changed. False when its journal entry must
 /// stay: a physical display that is gone gets its settings back when it
 /// returns (Windows remembers them per display), and recovery retries a
@@ -464,31 +811,44 @@ fn restore_settings(
     }
     restored
 }
-/// Set the previous mode back if the display still has the one applied (or
-/// partially landed from an interrupted `mode_rate_requested` transition).
-fn restore_mode_rate_with(
-    current_monitors: &[Monitor],
+/// Compare in the recorded orientation, then restore in the orientation
+/// Windows currently shows. A mode lease never grants a rotation lease.
+fn restore_target(
+    (turn, now): Observation,
+    previous: Timing,
+    applied: Timing,
+    requested: bool,
+    from: Option<Timing>,
+) -> Option<Timing> {
+    crate::display_recovery::restore_mode_needed(
+        requested,
+        before_turn(now, turn),
+        applied,
+        from.unwrap_or(previous),
+    )
+    .then(|| before_turn(previous, turn))
+}
+
+pub(crate) fn restore_recorded_mode(
     identity: &str,
     previous: Timing,
     applied: Timing,
     requested: bool,
-) -> Result<()> {
-    let monitor = current_monitors
-        .iter()
-        .find(|m| m.device_id == identity)
-        .context("display is unavailable for its mode")?;
-    let current = mode(&monitor.display_name)?;
-    let refresh = Topology::query()?.refresh(identity)?;
-    let now = (current.dmPelsWidth, current.dmPelsHeight, refresh.0);
-    if crate::display_recovery::restore_mode_needed(requested, now, applied, previous) {
-        Topology::set_mode_rate_exact(
-            identity,
-            previous.0,
-            previous.1,
-            butterpollo_media_policy::framegen::Rate(previous.2),
-        )?;
-    }
-    Ok(())
+    from: Option<Timing>,
+    reference: Option<u32>,
+) -> Result<Option<Timing>> {
+    let observed = super::modes::observed_timing(identity, reference)?;
+    let Some(target) = restore_target(observed, previous, applied, requested, from) else {
+        // A pending layout still needs this manual mode in the recorded orientation.
+        return Ok(Some(before_turn(observed.1, observed.0)));
+    };
+    Topology::set_mode_rate_exact(
+        identity,
+        target.0,
+        target.1,
+        butterpollo_media_policy::framegen::Rate(target.2),
+    )?;
+    Ok(None)
 }
 
 #[cfg(test)]
