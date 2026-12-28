@@ -3479,3 +3479,4 @@
 ["Automatic USB forwarding", "自动 USB 转发"]
 ["Attach devices marked Automatic when the stream starts or you plug them in. Turn this off to keep them here and attach them by hand.", "开始串流或插入设备时，连接标记为“自动”的设备。关闭此选项可将设备保留在本机，手动连接。"]
 ["Remote as mouse", "遥控器当鼠标"]
+["Start each stream with the Siri Remote’s clickpad as the PC’s mouse, on Apple TV. Leave it off unless you want it in every stream; Control Center changes only the current one.", "在 Apple TV 上，每次串流开始时将 Siri Remote 的触控板用作电脑的鼠标。除非每次串流都需要，否则请保持关闭；控制中心只更改当前串流。"]

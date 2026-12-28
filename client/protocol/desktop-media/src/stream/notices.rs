@@ -636,7 +636,11 @@ impl Streaming {
             ControlEvent::CursorShape(shape) => match self.cursor.apply(shape) {
                 Ok(true) => self.needs_redraw = true,
                 Ok(false) => {}
-                Err(error) => self.cursor_error(error),
+                Err(error) => {
+                    // The default arrow stands in for the sprite now.
+                    self.needs_redraw |= self.cursor.draws_overlay();
+                    self.cursor_error(error);
+                }
             },
             ControlEvent::CursorPosition(pos) => {
                 if self.cursor.apply_position(pos) {

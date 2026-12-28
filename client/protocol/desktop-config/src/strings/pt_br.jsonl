@@ -3479,3 +3479,4 @@
 ["Automatic USB forwarding", "Encaminhamento USB automático"]
 ["Attach devices marked Automatic when the stream starts or you plug them in. Turn this off to keep them here and attach them by hand.", "Conecta os dispositivos marcados como automáticos ao iniciar a transmissão ou ao conectá-los à porta USB. Desative para mantê-los aqui e conectá-los manualmente."]
 ["Remote as mouse", "Controle como mouse"]
+["Start each stream with the Siri Remote’s clickpad as the PC’s mouse, on Apple TV. Leave it off unless you want it in every stream; Control Center changes only the current one.", "Na Apple TV, cada transmissão começa com o clickpad do Siri Remote como mouse do PC. Deixe desativado, a menos que queira isso em todas; a Central de controle muda só a atual."]

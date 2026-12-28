@@ -292,6 +292,13 @@ impl Streaming {
                 auto.policy.locked() == Some(nightjar_policy::cursor_mode::Mode::Absolute)
             });
         let reconnect_recovery = connecting.plan.recovery.is_some();
+        let remote_pointer = remote_pointer::RemotePointer::start(
+            cfg!(target_os = "tvos"),
+            settings.siri_remote_pointer,
+            connecting.host_id,
+            connecting.plan.app.id,
+            reconnect_recovery,
+        );
         let dvr = facts.stream_dvr.then(dvr::Dvr::default);
         let spatial_sound = spatial_sound::Live::new(
             &facts.spatial_sound,
@@ -334,8 +341,7 @@ impl Streaming {
             connecting.plan.display_name.clone(),
         );
         let mut streaming = Self {
-            // Each stream starts with the remote switch off, including automatic reconnect.
-            remote_pointer: Default::default(),
+            remote_pointer,
             usb,
             usb_refused,
             direct_motion,
@@ -484,7 +490,7 @@ impl Streaming {
             confined_rect: None,
             settings,
             microphone,
-            cursor: cursor::Cursor::default(),
+            cursor: cursor::Cursor::for_system(),
             cursor_warning: false,
             text_field: text_field::TextField::default(),
             ime_guard: ime_guard::StreamImeGuard::default(),

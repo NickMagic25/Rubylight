@@ -146,6 +146,19 @@ pub(super) fn draw_controller_section(
             },
         );
     }
+    // The Siri Remote is no controller to the PC, so the row needs none, connected or enabled.
+    // Only an Apple TV draws it (`tv::is_apple_tv_only`).
+    setting_row(
+        ui,
+        s,
+        rows,
+        &["siri_remote_pointer"],
+        en("Remote as mouse"),
+        en(
+            "Start each stream with the Siri Remote’s clickpad as the PC’s mouse, on Apple TV. Leave it off unless you want it in every stream; Control Center changes only the current one.",
+        ),
+        |ui, s| toggle(ui, &mut s.siri_remote_pointer),
+    );
     // Main rows while controllers reach the PC, then the rest of the group behind the fold.
     rows.when(s.controllers);
     // For every controller whose buttons page sets none of its own.

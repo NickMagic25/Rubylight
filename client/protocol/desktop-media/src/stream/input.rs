@@ -361,7 +361,9 @@ impl Streaming {
         renderer: *mut SDL_Renderer,
         pads: &mut Gamepads,
     ) {
-        if remote_touch_mouse_event(cfg!(target_os = "tvos"), event) {
+        if self.handle_remote_pointer_event(event, window, renderer)
+            || remote_touch_mouse_event(cfg!(target_os = "tvos"), event)
+        {
             return;
         }
         // SAFETY: every event starts with its type; SDL is up.
@@ -1390,6 +1392,7 @@ impl Streaming {
                     }
                     // Where it cannot, as it always has.
                     self.absolute = !self.absolute;
+                    self.pointer_starts_at_pc();
                     let on = self.captured;
                     self.set_capture(window, false);
                     self.set_capture(window, on);

@@ -12,13 +12,18 @@ Nightjar runs on Apple TV 4K with tvOS 17 or later. It uses the iPhone app’s V
 
 ### Siri Remote as a mouse
 
-A physical Siri Remote (1st or 2nd generation) can move the PC’s mouse during a stream. Press **Play/Pause**, choose **More**, and turn on **Remote as mouse** under **Controller**. It starts off for every new stream.
+A physical Siri Remote (1st or 2nd generation) can move the PC’s mouse during a stream. It is off unless you turn it on.
+
+- For every new stream: turn on **Settings › Controller › Remote as mouse**. The row is there with or without a controller, also with controllers off.
+- For this stream only: press **Play/Pause**, choose **More**, and turn **Remote as mouse** on or off under **Controller**. This does not change the saved setting. An automatic reconnect keeps your choice; a stream you start yourself uses the saved setting.
+
+When local cursor display is enabled and the PC sends cursor data, Nightjar draws the pointer over the video on Apple TV.
 
 - Slide on the clickpad to move the pointer.
 - Press the clickpad to click the left button. Hold it and slide to drag.
 - **Back** and **Play/Pause** work as before and stay on Apple TV.
 
-Nightjar adds no controller to the PC for this. Controller mouse mode pauses the remote pointer. With a Bluetooth keyboard connected, you can also press **Control+Option+Shift+Tab** to open the Control Center. There is no right click or scrolling. The switch is not offered for the Apple TV Remote in an iPhone’s Control Center or for other TV remotes. It has not yet been tested on a physical Apple TV.
+Nightjar adds no controller to the PC for this. Controller mouse mode pauses the remote pointer. With a Bluetooth keyboard connected, you can also press **Control+Option+Shift+Tab** to open the Control Center. There is no right click or scrolling. The switch is not offered for the Apple TV Remote in an iPhone’s Control Center or for other TV remotes. The revised touch and cursor handling still needs testing on a physical Apple TV.
 
 Settings lists each section separately. Apple TV leaves out Work, touch controls, microphone and clipboard sharing, USB forwarding, file pickers, PIN setup and battery and mobile data options. When a link needs a browser, Nightjar shows the address so you can open it on another device.
 

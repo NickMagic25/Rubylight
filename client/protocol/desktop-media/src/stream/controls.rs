@@ -173,6 +173,7 @@ impl Streaming {
                     .and_then(|auto| auto.policy.locked()),
             );
             system_keys::carry(self.host_id, self.plan.app.id, self.system_keys_toggled);
+            self.carry_remote_pointer();
         }
         Some(plan)
     }
@@ -561,6 +562,7 @@ impl Streaming {
             host_shapes: self.facts.cursor_shapes,
             host_position: self.facts.cursor_position,
             sdl_cursor_shows,
+            overlay_only: self.cursor.overlay_only,
             kms_engaged: self.kms_engaged(),
             automatic: self.mouse_auto.is_some(),
         }
@@ -615,6 +617,12 @@ impl Streaming {
         {
             let was_automatic = self.cursor.automatic;
             self.cursor.clear();
+            if ask.overlay_only {
+                eprintln!(
+                    "nightjar: cursor overlay: local {}, automatic {}, absolute input {}",
+                    request.enabled, request.automatic, self.absolute
+                );
+            }
             self.cursor.enabled = request.enabled;
             self.cursor.overlay_mode = request.overlay_mode;
             self.cursor.want_position = request.want_position;

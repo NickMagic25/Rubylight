@@ -3479,3 +3479,4 @@
 ["Automatic USB forwarding", "Otomatik USB yönlendirme"]
 ["Attach devices marked Automatic when the stream starts or you plug them in. Turn this off to keep them here and attach them by hand.", "Otomatik olarak işaretlenen cihazları yayın başladığında veya taktığınızda bağlar. Cihazları burada tutup elle bağlamak için bu seçeneği kapatın."]
 ["Remote as mouse", "Kumandayla fare"]
+["Start each stream with the Siri Remote’s clickpad as the PC’s mouse, on Apple TV. Leave it off unless you want it in every stream; Control Center changes only the current one.", "Apple TV’de her yayını, Siri Remote’un tıklama yüzeyi bilgisayarın faresi olacak şekilde başlatır. Her yayında istemiyorsanız kapalı bırakın; Kontrol Merkezi yalnızca geçerli yayını değiştirir."]

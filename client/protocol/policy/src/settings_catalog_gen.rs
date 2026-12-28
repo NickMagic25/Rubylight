@@ -6,7 +6,7 @@ use std::ops::RangeInclusive;
 /// Total Android settings rows documented in `settings.toml`.
 pub const ANDROID_SETTING_COUNT: usize = 231;
 /// Total Desktop `Settings` fields declared in `settings.toml`.
-pub const DESKTOP_SETTING_COUNT: usize = 195;
+pub const DESKTOP_SETTING_COUNT: usize = 196;
 
 /// Default Hold Guide to open the Control Center duration in milliseconds.
 pub const DEFAULT_GUIDE_MENU_HOLD_MS: u32 = 1000;
@@ -1189,6 +1189,7 @@ pub const DESKTOP_SEARCH_WORDS: &[(&str, &[&str])] = &[
         "emulated_controller",
         &["ps5 controller", "ps4 controller", "xinput", "controller type", "vigem"],
     ),
+    ("siri_remote_pointer", &["siri remote", "remote mouse", "apple tv remote", "trackpad"]),
     ("swap_face_buttons", &["swap a and b", "wrong buttons", "xy swapped", "switch controller"]),
     ("controller_motion", &["gyro", "motion aim", "gyroscope", "tilt"]),
     ("controller_audio", &["ps5 controller", "adaptive triggers", "controller speaker"]),

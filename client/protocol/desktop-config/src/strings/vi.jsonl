@@ -3479,3 +3479,4 @@
 ["Automatic USB forwarding", "Tự động chuyển tiếp USB"]
 ["Attach devices marked Automatic when the stream starts or you plug them in. Turn this off to keep them here and attach them by hand.", "Kết nối các thiết bị được đánh dấu Tự động khi bắt đầu phát hoặc khi bạn cắm thiết bị. Tắt tùy chọn này để giữ thiết bị ở đây và kết nối thủ công."]
 ["Remote as mouse", "Điều khiển làm chuột"]
+["Start each stream with the Siri Remote’s clickpad as the PC’s mouse, on Apple TV. Leave it off unless you want it in every stream; Control Center changes only the current one.", "Trên Apple TV, mỗi luồng bắt đầu với bàn di bấm của Siri Remote làm chuột của PC. Hãy để tắt trừ khi bạn muốn dùng ở mọi luồng; Trung tâm điều khiển chỉ đổi luồng hiện tại."]

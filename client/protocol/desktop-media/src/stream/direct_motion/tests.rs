@@ -1622,6 +1622,8 @@ fn remote_pointer_click_drag_and_gate_close_have_ordered_packets() {
         let apply = |remote: &mut RemotePointer, open, event| {
             remote.dispatch(open, event, || shared.press_remote_left())
         };
+        assert_eq!(apply(&mut remote, true, up), Dispatch::Ignore);
+        assert!(remote_packet_kinds(&shared).is_empty());
         assert_eq!(apply(&mut remote, true, down), Dispatch::Button);
         assert_eq!(apply(&mut remote, true, down), Dispatch::Ignore);
         assert_eq!(remote_packet_kinds(&shared), [MOUSE_BUTTON_DOWN]);
@@ -1652,6 +1654,7 @@ fn remote_pointer_click_drag_and_gate_close_have_ordered_packets() {
             Dispatch::Stop
         );
         assert_eq!(apply(&mut remote, true, RemoteEvent::Lost), Dispatch::Stop);
+        assert_eq!(apply(&mut remote, true, up), Dispatch::Ignore);
         drop(remote);
         assert_eq!(remote_packet_kinds(&shared), [MOUSE_BUTTON_UP]);
         let expected_presses = if end <= 1 { 2 } else { 1 };

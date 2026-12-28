@@ -3479,3 +3479,4 @@
 ["Automatic USB forwarding", "Автоматическое перенаправление USB"]
 ["Attach devices marked Automatic when the stream starts or you plug them in. Turn this off to keep them here and attach them by hand.", "Устройства с пометкой «Автоматически» подключаются при запуске трансляции или вставке в разъём. Отключите эту опцию, чтобы оставить их здесь и подключать вручную."]
 ["Remote as mouse", "Пульт как мышь"]
+["Start each stream with the Siri Remote’s clickpad as the PC’s mouse, on Apple TV. Leave it off unless you want it in every stream; Control Center changes only the current one.", "На Apple TV каждая трансляция начинается с сенсорной панелью Siri Remote в роли мыши ПК. Оставьте выключенным, если это не нужно в каждой трансляции; Центр управления меняет только текущую."]

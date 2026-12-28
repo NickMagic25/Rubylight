@@ -2248,6 +2248,11 @@ impl App {
             return;
         }
         self.follow_steam_overlay();
+        if self.streaming.as_mut().is_some_and(|(streaming, _)| {
+            streaming.handle_remote_pointer_event(event, self.window, self.renderer)
+        }) {
+            return;
+        }
         // Split screen: the selector takes what moves the inputs, and the other side's
         // controllers play there.
         if self.split_selector_event(event)

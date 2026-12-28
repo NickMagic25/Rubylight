@@ -3479,3 +3479,4 @@
 ["Automatic USB forwarding", "自動 USB 転送"]
 ["Attach devices marked Automatic when the stream starts or you plug them in. Turn this off to keep them here and attach them by hand.", "「自動」に設定した機器をストリーミングの開始時や差し込み時に接続します。機器をこの端末に残し、手動で接続するにはオフにします。"]
 ["Remote as mouse", "リモコンをマウスに"]
+["Start each stream with the Siri Remote’s clickpad as the PC’s mouse, on Apple TV. Leave it off unless you want it in every stream; Control Center changes only the current one.", "Apple TV で、Siri Remote のクリックパッドを PC のマウスにして各ストリームを開始します。毎回使いたい場合を除きオフのままにしてください。コントロールセンターでの変更は現在のストリームだけに適用されます。"]

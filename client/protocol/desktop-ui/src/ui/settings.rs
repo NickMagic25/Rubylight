@@ -142,6 +142,7 @@ pub(super) const SECTION_KEYS: [&[&[&str]]; SECTION_COUNT] = [
     // shortcuts, Controllers, Control Center and USB.
     &[
         &["controllers", "multi_controller"],
+        &["siri_remote_pointer"],
         &["deadzone"],
         &["trigger_deadzone"],
         &["disable_rumble", "rumble_feel"],
@@ -1328,6 +1329,7 @@ impl Launcher {
             customized: (self.settings_view.customized_only)
                 .then_some(&mut self.settings_view.customized_kept),
             tv: self.tv,
+            apple_tv: self.apple_tv,
             ios: self.ios,
             touch_screen: self.touch_screen,
         };

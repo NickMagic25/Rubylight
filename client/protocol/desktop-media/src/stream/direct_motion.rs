@@ -1162,7 +1162,9 @@ unsafe fn route_for_platform<I: InputSink>(
 ) -> bool {
     // SAFETY: union members read by event type.
     unsafe {
-        if super::input::remote_touch_mouse_event(apple_tv, event) {
+        if super::input::remote_touch_mouse_event(apple_tv, event)
+            || (apple_tv && crate::siri_remote::pointer_select(event))
+        {
             mark(event, 0, None);
             return true;
         }

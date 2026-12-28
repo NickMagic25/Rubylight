@@ -121,9 +121,41 @@ impl Streaming {
                 .mouse_auto
                 .as_ref()
                 .and_then(|auto| auto.policy.warp_target())
+                .or_else(|| {
+                    let host = self.cursor.host_position.filter(|at| at.visible)?;
+                    Some((host.x_norm, host.y_norm))
+                })
                 .unwrap_or((u16::MAX / 2, u16::MAX / 2));
             map.window_point(normalized)
         })
+    }
+
+    /// The player switched between absolute and relative input: on Apple TV the PC's cursor moved on
+    /// in relative input, so the pointer starts where the PC says rather than where it last was.
+    pub(super) fn pointer_starts_at_pc(&self) {
+        if self.cursor.overlay_only {
+            self.direct_motion.forget_tracked_pointer();
+        }
+    }
+
+    /// Apple TV shows no pointer of its own, so in absolute input the sprite follows this device's
+    /// pointer, wherever it came from (the remote, a mouse, a stick, the PC's own moves). Once a
+    /// pass before the present decides whether to draw. Until a pointer moved, and in relative
+    /// input, the sprite stays at the PC's position.
+    pub(super) fn follow_pointer_with_sprite(&mut self, renderer: *mut SDL_Renderer) {
+        if !self.cursor.overlay_only {
+            return;
+        }
+        let pointer = self
+            .direct_motion
+            .tracked_pointer()
+            .filter(|_| self.absolute && self.cursor.enabled && !renderer.is_null());
+        let at = pointer.map(|(x, y)| {
+            // SAFETY: the stream's live renderer, on the main thread.
+            let window = unsafe { SDL_GetRenderWindow(renderer) };
+            self.pointer_map(window, renderer).nearest(x, y)
+        });
+        self.needs_redraw |= self.cursor.follow_local(at);
     }
 
     /// The positions the input filter sent during the present, before anything that comes after
@@ -313,8 +345,12 @@ impl Streaming {
         self.absolute
             && self.cursor.enabled
             && self.cursor.hide_in(Instant::now()).is_none()
-            // SAFETY: SDL's cursor state, on the main thread.
-            && unsafe { SDL_CursorVisible() }
+            && if self.cursor.overlay_only {
+                self.cursor.draws_overlay()
+            } else {
+                // SAFETY: SDL's cursor state, on the main thread.
+                unsafe { SDL_CursorVisible() }
+            }
     }
 
     /// The picture's lines the controller mouse's speed goes by ([`stick_mouse::mouse_lines`]).
@@ -565,7 +601,8 @@ impl Streaming {
     }
 
     /// The OS cursor shows the PC's shape in absolute input while the PC shows its cursor apart
-    /// from the video, and the sprite draws in relative input; neither otherwise.
+    /// from the video, and the sprite draws in relative input; neither otherwise. Where the system
+    /// draws no pointer the sprite does both ([`super::cursor::Cursor::overlay_only`]).
     pub(super) fn sync_automatic_cursor(&mut self) {
         let Some(auto) = self.mouse_auto.as_ref() else {
             return;
@@ -649,6 +686,7 @@ impl Streaming {
         } else {
             // Released: the capture starts in that mode.
             self.absolute = mode == Mode::Absolute;
+            self.pointer_starts_at_pc();
             self.set_capture(window, self.captured);
         }
         Some(mode)
