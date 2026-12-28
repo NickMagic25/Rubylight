@@ -7,35 +7,6 @@ pub(crate) enum Destination {
     Continue,
     Games,
     Pcs,
-    Favourite(u64),
-}
-
-const PIN_PREFIX: &str = "rubylight://nightjar/favourite/";
-
-/// Opaque lookup key, never an authorization decision. Recheck the current library on every press.
-pub(crate) fn pin_token(game: &crate::config::Favourite) -> u64 {
-    use std::hash::{DefaultHasher, Hash, Hasher};
-    let mut hash = DefaultHasher::new();
-    (&game.host, &game.install_id, game.app_id).hash(&mut hash);
-    hash.finish()
-}
-
-pub(crate) fn pinned(
-    sources: &[console::Source<'_>],
-    favourites: &[crate::config::Favourite],
-    hidden: &[crate::config::Favourite],
-) -> impl Iterator<Item = console::Starred> {
-    console::favourite_games(sources, favourites)
-        .into_iter()
-        .filter(|star| {
-            sources.iter().any(|source| {
-                source.id == star.host
-                    && source.paired
-                    && source.library.is_some()
-                    && !console::is_hidden(source, &star.favourite.install_id, star.app_id, hidden)
-            })
-        })
-        .take(3)
 }
 
 impl Destination {
@@ -44,17 +15,6 @@ impl Destination {
             "rubylight://nightjar/continue" => Some(Self::Continue),
             "rubylight://nightjar/games" => Some(Self::Games),
             "rubylight://nightjar/pcs" => Some(Self::Pcs),
-            _ if text.starts_with(PIN_PREFIX) => {
-                let token = text.strip_prefix(PIN_PREFIX)?;
-                if token.len() != 16
-                    || !token
-                        .bytes()
-                        .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-                {
-                    return None;
-                }
-                Some(Self::Favourite(u64::from_str_radix(token, 16).ok()?))
-            }
             _ => None,
         }
     }
@@ -72,19 +32,11 @@ impl Destination {
         self,
         sources: &[console::Source<'_>],
         recents: &[crate::config::Recent],
-        favourites: &[crate::config::Favourite],
         hidden: &[crate::config::Favourite],
         root: Screen,
     ) -> Screen {
         match self {
             Self::Pcs => Screen::Hosts,
-            // A stale card never opens the game that replaced it.
-            Self::Favourite(token) => pinned(sources, favourites, hidden)
-                .find(|star| pin_token(&star.favourite) == token)
-                .map_or(root, |star| Screen::Game {
-                    host: star.host,
-                    app: star.app_id,
-                }),
             Self::Games
                 if sources.iter().any(|source| {
                     source.paired
@@ -186,17 +138,13 @@ mod tests {
             ("continue", Destination::Continue),
             ("games", Destination::Games),
             ("pcs", Destination::Pcs),
-            (
-                "favourite/0123456789abcdef",
-                Destination::Favourite(0x0123456789abcdef),
-            ),
         ] {
             let link = format!("rubylight://nightjar/{path}");
             assert_eq!(Destination::parse(&link), Some(destination));
             for extra in ["/launch", "?play=1", "#fragment", " "] {
                 assert_eq!(Destination::parse(&format!("{link}{extra}")), None);
             }
-            let page = destination.page(&[], &[], &[], &[], Screen::Home);
+            let page = destination.page(&[], &[], &[], Screen::Home);
             assert_eq!(
                 page,
                 if path == "pcs" {
@@ -217,9 +165,6 @@ mod tests {
         let pairing = "rubylight://pair?v=1";
         for text in [
             "rubylight://nightjar",
-            "rubylight://nightjar/favourite/0",
-            "rubylight://nightjar/favourite/4",
-            "rubylight://nightjar/favourite/01",
             "rubylight:nightjar/games",
             r"rubylight://nightjar\games",
             "rubylight://nightjar /games",
@@ -358,7 +303,7 @@ mod tests {
         let page = |host: &crate::hosts::Host| {
             let view = host.ui_view();
             let sources = [console::Source::of(&view)];
-            Destination::Continue.page(&sources, &recent, &[], &hidden, Screen::Hosts)
+            Destination::Continue.page(&sources, &recent, &hidden, Screen::Hosts)
         };
         assert_eq!(
             page(host),
@@ -370,7 +315,7 @@ mod tests {
         let games = |host: &crate::hosts::Host, hidden: &[Favourite]| {
             let view = host.ui_view();
             let sources = [console::Source::of(&view)];
-            Destination::Games.page(&sources, &[], &[], hidden, Screen::Hosts)
+            Destination::Games.page(&sources, &[], hidden, Screen::Hosts)
         };
         assert_eq!(games(host, &hidden), Screen::AllGames);
         let all_hidden = [
@@ -383,32 +328,6 @@ mod tests {
             },
         ];
         assert_eq!(games(host, &all_hidden), Screen::Hosts);
-        let pinned = |host: &crate::hosts::Host, slot, hidden: &[Favourite]| {
-            let view = host.ui_view();
-            Destination::Favourite(pin_token(&all_hidden[slot])).page(
-                &[console::Source::of(&view)],
-                &[],
-                &all_hidden,
-                hidden,
-                Screen::Hosts,
-            )
-        };
-        let first = Screen::Game {
-            host: host.id,
-            app: 7,
-        };
-        let second = Screen::Game {
-            host: host.id,
-            app: 9,
-        };
-        assert_eq!(pinned(host, 0, &[]), first);
-        assert_eq!(pinned(host, 1, &[]), second);
-        assert_eq!(pinned(host, 1, &hidden), second);
-        assert_eq!(pinned(host, 0, &hidden), Screen::Hosts);
-        assert_eq!(pinned(host, 0, &all_hidden), Screen::Hosts);
-        let library = host.classic.take();
-        assert_eq!(pinned(host, 0, &[]), Screen::Hosts);
-        host.classic = library;
         let view = host.ui_view();
         let mut sources = [console::Source::of(&view)];
         sources[0].classic = false;
@@ -417,15 +336,13 @@ mod tests {
         assert_eq!(Destination::start_page(false, &sources), Screen::Hosts);
         for destination in [Destination::Continue, Destination::Games] {
             assert_eq!(
-                destination.page(&sources, &[], &[], &all_hidden, root),
+                destination.page(&sources, &[], &all_hidden, root),
                 Screen::Home
             );
         }
         Arc::make_mut(host.classic.as_mut().unwrap()).games[1].installed = Some(false);
         assert_eq!(page(host), Screen::Hosts);
-        assert_eq!(pinned(host, 1, &[]), Screen::Hosts);
         host.record.server_certificate = None;
-        assert_eq!(pinned(host, 0, &[]), Screen::Hosts);
         assert_eq!(games(host, &[]), Screen::Hosts);
         Arc::make_mut(host.classic.as_mut().unwrap()).games[1].installed = Some(true);
         assert_eq!(page(host), Screen::Hosts);

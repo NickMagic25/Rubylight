@@ -194,32 +194,15 @@ class TopShelfTests(unittest.TestCase):
                 contextlib.redirect_stdout(io.StringIO()), self.assertRaises(ValueError):
             verify_ios_bundle.report_provisioning(self.app)
 
-    def test_cover_sharing_requires_matching_app_group(self):
-        group = "group.example.nightjar"
-        info = dict(self.info, NightjarShelfGroup=group)
-        with tempfile.TemporaryDirectory() as work:
-            app = Path(work)
-            build_mocked_top_shelf(app, info)
-            data = plistlib.loads((app / self.APPEX / "Info.plist").read_bytes())
-            verify_ios_bundle.check_top_shelf_info(info, data)
-            with self.assertRaises(ValueError):
-                verify_ios_bundle.check_top_shelf_info(self.info, data)
-            with mock.patch.object(verify_ios_bundle, "signed_entitlements",
-                                   return_value={verify_ios_bundle.APP_GROUPS: [group]}), \
-                    mock.patch.object(verify_ios_bundle.subprocess, "run"), contextlib.redirect_stdout(io.StringIO()):
-                verify_ios_bundle.report_provisioning(app, group)
-                with self.assertRaises(ValueError):
-                    verify_ios_bundle.report_provisioning(app, "group.other")
-
-    def test_swift_source_has_fixed_shortcuts_and_local_cover_links(self):
+    def test_swift_source_holds_only_the_three_shortcuts(self):
         source = (DESKTOP / "packaging/tvos/NightjarTopShelf.swift").read_text(encoding="utf-8")
         self.assertEqual(re.findall(r"[a-z]+://[^\"\s]*", source),
-                         [f"rubylight://nightjar/{card}" for card in ("continue", "games", "pcs")]
-                         + [r"rubylight://nightjar/favourite/\(token)"])
+                         [f"rubylight://nightjar/{card}" for card in ("continue", "games", "pcs")])
         self.assertIn("displayAction", source)
         # A whole word: "displayAction" ends in the same letters.
         self.assertIsNone(re.search(r"\bplayAction\b", source))
-        for banned in ("URLSession", "import Network", "UserDefaults", "Keychain"):
+        for banned in ("URLSession", "import Network", "UserDefaults", "appGroup",
+                       "containerURL", "FileManager", "Keychain"):
             self.assertNotIn(banned, source)
 
     def test_prototype_names_miss_the_release_globs_and_keep_the_normal_ones(self):

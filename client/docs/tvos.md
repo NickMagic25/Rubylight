@@ -44,13 +44,13 @@ The `aarch64-apple-tvos` target has no prebuilt standard library. The packager u
 
 ## Top Shelf prototype
 
-Releases show one static Nightjar picture on the Top Shelf. A build with `--top-shelf` adds shortcuts when Nightjar is in the top row of the Home Screen.
+Releases show one static Nightjar picture on the Top Shelf. A build with `--top-shelf` adds an extension with three cards for the time Nightjar is in the top row of the Home Screen:
 
 - **Continue** opens the page of the most recent visible, installed game of a paired PC, or the start page if there is none.
 - **Games** opens the library, or the start page if no game is visible.
 - **PCs** opens the list of PCs.
 
-The three shortcuts use fixed artwork. A card only opens a page, after Nightjar’s usual PIN check, and never starts a game. During a stream or while Nightjar reconnects, a card leaves the page as it is. If the extension has nothing to show, tvOS uses the static picture.
+The cards have fixed pictures and names. They show no game, cover or PC, and the extension reads nothing from Nightjar and uses no network. A card only opens a page, after Nightjar’s usual PIN check, and never starts a game. During a stream or while Nightjar reconnects, a card leaves the page as it is. If the extension has nothing to show, tvOS uses the static picture.
 
 ```sh
 python3 desktop/package-ios.py --tvos --top-shelf --ipa
@@ -58,14 +58,6 @@ python3 desktop/tests/verify_ios_bundle.py --platform tvos --top-shelf --arch ar
 ```
 
 The app itself is in `target/aarch64-apple-tvos/release/topshelf-prototype/Nightjar.app`. CI and releases build without the flag, and the verifier then refuses any extension.
-
-### Pin favourites with their covers
-
-To include artwork, build with `--tvos --top-shelf --top-shelf-group group.example.nightjar --ipa`. Replace the example with a dedicated App Group registered to your team. Both the app and extension profiles must grant that group, and both signatures must preserve it. Run the verifier again after signing. Without shared storage the three standard shortcuts still work.
-
-With the group available, turn on **Settings → App → Show games outside Nightjar**. Star a game in Nightjar to put it first. Unstar it to remove it. Nightjar shares a thumbnail for each of the first three eligible favourites with a cached cover. A game with no cached cover has no card. Open its page in Nightjar to let the artwork load.
-
-Anyone using this Apple TV can see the pictures, including text printed on the covers. The extension gets no separate game title, PC name or credentials. Hidden and uninstalled games and unpaired PCs are excluded. Turning sharing off or enabling a PIN lock clears the shared thumbnails. Apple TV may take time to refresh. Selecting a stale card cannot open a different favourite. Select **Play** on the game page to start streaming.
 
 ### Sign the prototype
 
@@ -76,7 +68,7 @@ The app and the extension are signed separately and need two tvOS provisioning p
 | `Nightjar.app` | `io.github.ramazankara.nightjar.tvos` |
 | `PlugIns/NightjarTopShelf.appex` | `io.github.ramazankara.nightjar.tvos.topshelf` |
 
-An iOS profile does not work for either. If you sign under another identifier, the extension’s must stay the app’s followed by `.topshelf`. After re-signing, rerun the verifier with `--bundle-id <new-app-id>` if the app identifier changed. It checks embedded profiles for tvOS, expiration, team and application identifier. A successful ad-hoc check still requires device provisioning before installation. The three standard shortcuts need no App Group.
+An iOS profile does not work for either. If you sign under another identifier, the extension’s must stay the app’s followed by `.topshelf`. After re-signing, rerun the verifier with `--bundle-id <new-app-id>` if the app identifier changed. It checks embedded profiles for tvOS, expiration, team and application identifier. A successful ad-hoc check still requires device provisioning before installation. No App Group is needed.
 
 With a signing tool, keep the app extension when it asks. By hand, put each profile into its bundle as `embedded.mobileprovision`, then sign the extension first and the app last, each with the entitlements of its own profile. Do not use `codesign --deep` to sign: it gives both the same entitlements. Changing the extension afterwards breaks the app’s signature.
 

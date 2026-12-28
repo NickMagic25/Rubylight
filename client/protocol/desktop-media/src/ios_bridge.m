@@ -13,20 +13,6 @@
 #import <AVFoundation/AVFoundation.h>
 #if TARGET_OS_TV
 #import <AVKit/AVKit.h>
-#import <TVServices/TVServices.h>
-
-bool nj_tv_shelf_path(char *buf, size_t cap) {
-    @autoreleasepool {
-        NSString *group = [NSBundle.mainBundle objectForInfoDictionaryKey:@"NightjarShelfGroup"];
-        if (![group isKindOfClass:NSString.class] || ![group hasPrefix:@"group."]) return false;
-        NSURL *url = [NSFileManager.defaultManager containerURLForSecurityApplicationGroupIdentifier:group];
-        return [url getFileSystemRepresentation:buf maxLength:cap];
-    }
-}
-
-void nj_tv_shelf_changed(void) {
-    dispatch_async(dispatch_get_main_queue(), ^{ [TVTopShelfContentProvider topShelfContentDidChange]; });
-}
 #import <CoreMedia/CoreMedia.h>
 #endif
 #import <CoreHaptics/CoreHaptics.h>

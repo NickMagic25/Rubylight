@@ -1,5 +1,5 @@
-// Fixed shortcuts plus optional local cover thumbnails. No host names or game titles
-// cross the App Group boundary. Missing shared storage leaves the fixed shortcuts intact.
+// A generic Top Shelf: three fixed shortcuts with bundled art. Nothing here comes from the app,
+// so no game, PC or person shows on the Home Screen. Returning nil shows the app's static image.
 import Foundation
 import TVServices
 
@@ -35,40 +35,6 @@ final class NightjarTopShelfProvider: TVTopShelfContentProvider {
             item.displayAction = TVTopShelfAction(url: link)
             items.append(item)
         }
-        var sections = [TVTopShelfItemCollection(items: items)]
-        let pins = favourites(in: bundle)
-        if !pins.isEmpty {
-            sections.insert(TVTopShelfItemCollection(items: pins), at: 0)
-        }
-        return TVTopShelfSectionedContent(sections: sections)
-    }
-
-    private func favourites(in bundle: Bundle) -> [TVTopShelfSectionedItem] {
-        guard let group = bundle.object(forInfoDictionaryKey: "NightjarShelfGroup") as? String,
-              group.hasPrefix("group."),
-              let root = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: group)
-        else { return [] }
-        let folder = root.appendingPathComponent("Library/Caches/NightjarShelf")
-        guard let files = try? FileManager.default.contentsOfDirectory(atPath: folder.path)
-        else { return [] }
-        var result: [TVTopShelfSectionedItem] = []
-        for name in files.sorted() {
-            guard name.range(of: #"^[0-2]-[0-9a-f]{16}-[0-9]{1,39}\.jpg$"#, options: .regularExpression) != nil
-            else { continue }
-            let token = name.split(separator: "-")[1]
-            let image = folder.appendingPathComponent(name)
-            guard let link = URL(string: "rubylight://nightjar/favourite/\(token)"),
-                  (try? image.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])).map({
-                      $0.isRegularFile == true && $0.isSymbolicLink != true
-                  }) == true else { continue }
-            let item = TVTopShelfSectionedItem(identifier: name)
-            item.imageShape = .poster
-            item.setImageURL(image, for: .screenScale1x)
-            item.setImageURL(image, for: .screenScale2x)
-            item.displayAction = TVTopShelfAction(url: link)
-            result.append(item)
-            if result.count == 3 { break }
-        }
-        return result
+        return TVTopShelfSectionedContent(sections: [TVTopShelfItemCollection(items: items)])
     }
 }

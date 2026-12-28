@@ -135,10 +135,6 @@ mod ffi {
         pub fn nj_ios_share_file(ui_window: *mut c_void, path: *const c_char) -> bool;
         pub fn nj_ios_install_pencil_interaction(ui_window: *mut c_void);
         pub fn nj_ios_take_pencil_taps() -> u32;
-        #[cfg(target_os = "tvos")]
-        pub fn nj_tv_shelf_path(buf: *mut c_char, cap: usize) -> bool;
-        #[cfg(target_os = "tvos")]
-        pub fn nj_tv_shelf_changed();
         pub fn nj_ios_search_show(games: *const c_char);
         pub fn nj_ios_search_take_press(buf: *mut c_char, cap: usize) -> usize;
         pub fn nj_ios_qr_scan_start(cancel: *const c_char) -> bool;
@@ -1062,27 +1058,6 @@ pub fn take_pencil_taps() -> u32 {
     {
         0
     }
-}
-
-/// Returns a location only if the signed app can open its configured App Group.
-#[cfg(target_os = "tvos")]
-pub fn shelf_directory() -> Option<std::path::PathBuf> {
-    let mut buf = [0u8; 4096];
-    // SAFETY: the bridge writes at most buf.len() bytes including the terminator.
-    if !unsafe { ffi::nj_tv_shelf_path(buf.as_mut_ptr().cast(), buf.len()) } {
-        return None;
-    }
-    let root = std::ffi::CStr::from_bytes_until_nul(&buf)
-        .ok()?
-        .to_str()
-        .ok()?;
-    Some(std::path::Path::new(root).join("Library/Caches/NightjarShelf"))
-}
-
-#[cfg(target_os = "tvos")]
-pub fn shelf_changed() {
-    // SAFETY: the bridge dispatches the notification to the main queue.
-    unsafe { ffi::nj_tv_shelf_changed() }
 }
 
 /// Whether this device has a search of its own that shows the app's games: iPhone and iPad.

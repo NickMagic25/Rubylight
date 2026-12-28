@@ -228,24 +228,12 @@ impl crate::App {
 
     #[cfg(any(target_os = "ios", target_os = "tvos"))]
     pub(crate) fn open_apple_page(&mut self, destination: crate::apple_page_link::Destination) {
-        if matches!(
-            destination,
-            crate::apple_page_link::Destination::Favourite(_)
-        ) {
-            #[cfg(target_os = "ios")]
-            return;
-            #[cfg(target_os = "tvos")]
-            if !self.shelf_allowed() {
-                return;
-            }
-        }
         self.leave_for_link();
         let hosts: Vec<_> = self.hosts.list.iter().map(Host::ui_view).collect();
         let sources: Vec<_> = hosts.iter().map(console::Source::of).collect();
         let page = destination.page(
             &sources,
             &self.launcher.recents,
-            &self.launcher.favourites,
             &self.launcher.hidden_games,
             crate::apple_page_link::Destination::start_page(
                 self.launcher.settings.console_home,

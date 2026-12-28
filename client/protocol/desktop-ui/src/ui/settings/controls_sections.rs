@@ -1403,11 +1403,7 @@ pub(super) fn draw_controls_sections(
             rows,
             &["games_outside"],
             "Show games outside Nightjar",
-            if cfg!(target_os = "tvos") {
-                en("Show up to three favourite game covers on the Apple TV Home Screen. Anyone using this TV can see them. A PIN lock turns this off.")
-            } else {
-                en("Your PCs’ games appear in this device’s own search, where a tap opens its page. Their names stay on this device. A PIN lock turns this off.")
-            },
+            "Your PCs’ games appear in this device’s own search, where a tap opens its page. Their names stay on this device. A PIN lock turns this off.",
             |ui, s| toggle(ui, &mut s.games_outside),
         );
         // iPhone Duo only: folded, the bar fills the strip beside the camera and has no choice of side.
