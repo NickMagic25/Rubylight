@@ -279,6 +279,7 @@ fn main() {
         }
         // The TV's HDR display mode (`AVDisplayManager`).
         if tvos {
+            println!("cargo:rustc-link-lib=framework=TVServices");
             println!("cargo:rustc-link-lib=framework=AVKit");
         }
         // Device motion (the gyro fallback for controllers without one) and Spotlight are iPhone

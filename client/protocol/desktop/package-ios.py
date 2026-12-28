@@ -615,11 +615,25 @@ def build_widget(app, info, sdk, arch):
     subprocess.run(["codesign", "--force", "--sign", "-", str(bundle)], check=True)
 
 
+def sign_bundle(bundle, info):
+    group = info.get("NightjarShelfGroup")
+    command = ["codesign", "--force", "--sign", "-"]
+    if not group:
+        subprocess.run([*command, str(bundle)], check=True)
+        return
+    with tempfile.TemporaryDirectory() as folder:
+        path = Path(folder) / "shelf.plist"
+        path.write_bytes(plistlib.dumps({"com.apple.security.application-groups": [group]}))
+        subprocess.run([*command, "--entitlements", str(path), str(bundle)], check=True)
+
+
 def build_top_shelf(app, info, sdk, arch):
     """Build and sign the Apple TV Top Shelf extension before signing its enclosing app."""
     bundle = app / f"PlugIns/{TOP_SHELF_NAME}.appex"
     bundle.mkdir(parents=True)
     metadata = top_shelf_info_plist(info)
+    if "NightjarShelfGroup" in info:
+        metadata["NightjarShelfGroup"] = info["NightjarShelfGroup"]
     (bundle / "Info.plist").write_bytes(plistlib.dumps(metadata, fmt=plistlib.FMT_BINARY))
     localized_strings(bundle, ("Continue", "Games", "PCs"))
     for card in TOP_SHELF_CARDS:
@@ -639,7 +653,7 @@ def build_top_shelf(app, info, sdk, arch):
     ], check=True)
     check_binary(binary, arch, "tvos", simulator, deploy)
     check_principal_class(binary, TOP_SHELF_CLASS)
-    subprocess.run(["codesign", "--force", "--sign", "-", str(bundle)], check=True)
+    sign_bundle(bundle, metadata)
 
 
 def objc_class_names(listing):
@@ -735,7 +749,11 @@ def main():
         action="store_true",
         help="with --tvos: add the prototype Top Shelf extension with three generic shortcuts",
     )
+    parser.add_argument("--top-shelf-group", help="optional App Group for favourite covers, shared by both tvOS profiles")
     args = parser.parse_args()
+    if args.top_shelf_group is not None and (not args.top_shelf or not re.fullmatch(
+            r"group\.[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)*", args.top_shelf_group)):
+        parser.error("--top-shelf-group needs --top-shelf and a group.<identifier>")
     if args.top_shelf and not args.tvos:
         parser.error("--top-shelf is for the Apple TV app: add --tvos")
 
@@ -863,6 +881,8 @@ def main():
             platform=platform,
         )
         info.update(sdk_build_keys(sdk))
+        if args.top_shelf_group:
+            info["NightjarShelfGroup"] = args.top_shelf_group
         with (app / "Info.plist").open("wb") as plist_file:
             plistlib.dump(info, plist_file, fmt=plistlib.FMT_BINARY)
 
@@ -875,7 +895,7 @@ def main():
             build_top_shelf(app, info, sdk, args.arch)
 
         # Ad-hoc sign Nightjar.app (required for Apple Silicon Simulator; sideloaders re-sign .ipa).
-        subprocess.run(["codesign", "--force", "--sign", "-", str(app)], check=True)
+        sign_bundle(app, info)
         subprocess.run(["codesign", "--verify", "--deep", "--strict", str(app)], check=True)
 
         final, final_ipa = output_paths(target, version, platform, args.arch, args.top_shelf)

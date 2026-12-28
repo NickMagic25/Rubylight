@@ -244,7 +244,7 @@ fn apple_page_links_wait_for_dialogs_and_draw_without_a_launch() {
         let sources = [crate::console::Source::of(&page.hosts.list[0])];
         let screen = Destination::parse(&link)
             .unwrap()
-            .page(&sources, &recents, &[], root);
+            .page(&sources, &recents, &[], &[], root);
         assert_eq!(screen, expected);
         page.l.switch(root);
         page.l.open(screen);

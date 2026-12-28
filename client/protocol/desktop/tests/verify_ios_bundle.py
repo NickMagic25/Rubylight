@@ -166,6 +166,8 @@ def check_binary(binary, *, platform, arch, max_minos):
 
 
 def check_top_shelf_info(info, extension):
+    if info.get("NightjarShelfGroup") != extension.get("NightjarShelfGroup"):
+        raise ValueError("Top Shelf App Group does not match its app")
     expected = {
         "CFBundleIdentifier": info["CFBundleIdentifier"] + ".topshelf",
         "CFBundleExecutable": "NightjarTopShelf",
@@ -267,8 +269,8 @@ def check_profile(profile, entitlements, identifier):
     return team
 
 
-def report_provisioning(bundle):
-    """Prints what a re-signed install is diagnosed with, and refuses app groups."""
+def report_provisioning(bundle, group=None):
+    """Verify the exact shared capability requested by this build."""
     entitlements = signed_entitlements(bundle)
     details = subprocess.run(["codesign", "-d", "--verbose=2", str(bundle)],
                              check=True, capture_output=True, text=True).stderr
@@ -277,13 +279,18 @@ def report_provisioning(bundle):
     path = bundle / "embedded.mobileprovision"
     print(f"{bundle.name}: {', '.join(signature)}, profile present={path.is_file()}, "
           f"entitlement keys={sorted(entitlements)}")
-    if APP_GROUPS in entitlements:
+    if group is not None:
+        if not re.fullmatch(r"group\.[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)*", group) or entitlements.get(APP_GROUPS) != [group]:
+            raise ValueError(f"{bundle.name} needs the configured Top Shelf App Group")
+    elif APP_GROUPS in entitlements:
         raise ValueError(f"{bundle.name} must not have an app group entitlement")
     if not path.is_file():
         if "application-identifier" in entitlements:
             raise ValueError(f"{bundle.name} lacks a provisioning profile")
         return None
     profile = plistlib.loads(subprocess.check_output(["security", "cms", "-D", "-i", str(path)]))
+    if group and group not in profile.get("Entitlements", {}).get(APP_GROUPS, []):
+        raise ValueError("Profile lacks the Top Shelf App Group")
     identifier = plistlib.loads((bundle / "Info.plist").read_bytes())["CFBundleIdentifier"]
     return check_profile(profile, entitlements, identifier)
 
@@ -296,7 +303,10 @@ def check_tvos_extensions(app, info, *, top_shelf, platform, arch, max_minos):
     if entries != wanted or extensions != [f"PlugIns/{name}" for name in wanted]:
         raise ValueError(f"Expected PlugIns {wanted}, found {entries} and extensions {extensions}")
     check_static_top_shelf(app, info)
-    team = report_provisioning(app)
+    group = info.get("NightjarShelfGroup")
+    if group is not None and not top_shelf:
+        raise ValueError("Unexpected Top Shelf group without extension")
+    team = report_provisioning(app, group)
     if not top_shelf:
         return
     bundle = plugins / TOP_SHELF_APPEX
@@ -308,7 +318,7 @@ def check_tvos_extensions(app, info, *, top_shelf, platform, arch, max_minos):
     check_binary(binary, platform=platform, arch=arch, max_minos=max_minos)
     check_principal_class(binary, extension["NSExtension"]["NSExtensionPrincipalClass"])
     check_top_shelf_resources(bundle)
-    if report_provisioning(bundle) != team:
+    if report_provisioning(bundle, group) != team:
         raise ValueError("App and Top Shelf must be provisioned together by the same team")
 
 

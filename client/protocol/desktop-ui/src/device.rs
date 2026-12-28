@@ -20,3 +20,6 @@ pub const HAS_WINDOWS: bool = !cfg!(any(target_os = "ios", target_os = "tvos"));
 pub const HAS_APP_SETTINGS: bool = cfg!(target_os = "ios");
 /// Driven from a keyboard often enough that its shortcuts are worth listing.
 pub const KEYBOARD_FIRST: bool = !cfg!(target_os = "tvos");
+
+/// Set once when the Apple TV app can access the Top Shelf App Group.
+pub static SHELF_AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();

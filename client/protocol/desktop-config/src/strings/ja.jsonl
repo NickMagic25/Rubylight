@@ -3042,6 +3042,7 @@
 ["Save the last stream’s timings as a CSV file.", "直前のストリームの時間計測を CSV ファイルに保存します。"]
 ["Hides notices during a stream, such as a poor connection or a setting this stream could not use. Turn off to see them when something looks or sounds wrong.", "接続の悪化や、このストリームで使えなかった設定など、ストリーム中の通知を表示しません。映像や音声がおかしいときはオフにすると確認できます。"]
 ["Show games outside Nightjar", "Nightjar の外でもゲームを表示"]
+["Show up to three favourite game covers on the Apple TV Home Screen. Anyone using this TV can see them. A PIN lock turns this off.", "Apple TVのホーム画面にお気に入りのゲームのカバーを最大3枚表示します。このテレビを使う人全員に表示されます。PINロックを設定すると無効になります。"]
 ["Your PCs’ games appear in this device’s own search, where a tap opens its page. Their names stay on this device. A PIN lock turns this off.", "PC のゲームがこのデバイスの検索に表示され、タップするとゲームのページが開きます。ゲーム名がこのデバイスから出ることはありません。PIN ロック中はオフになります。"]
 ["Spatial sound", "立体音響"]
 ["Puts surround sound around you on headphones: this device does it if it can, otherwise your PC. Applies to the next stream.", "ヘッドホンでサラウンド音声を自分の周囲から聞こえるようにします。このデバイスが対応していればデバイスが、そうでなければ PC が処理します。次のストリームから適用されます。"]

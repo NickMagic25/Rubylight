@@ -54,6 +54,8 @@ mod power;
 mod queued_event;
 mod self_update;
 mod startup;
+#[cfg(any(target_os = "tvos", test))]
+mod top_shelf;
 mod tray;
 mod ui_feedback;
 mod update_check;
@@ -202,6 +204,8 @@ struct App {
     link_page: Option<play_link::LinkPage>,
     /// What the device's own search was told of the games (iPhone and iPad).
     spotlight: games_outside::Spotlight,
+    #[cfg(target_os = "tvos")]
+    shelf: top_shelf::Shelf,
     /// What `nightjar json` asks this window.
     control: control_channel::Desk,
     #[cfg(feature = "demo-library")]
@@ -403,6 +407,8 @@ mod ios_main {
                 if let Some((streaming, _)) = app.streaming.as_mut() {
                     streaming.suspend_for_background(window, &mut app.pads);
                 }
+                #[cfg(target_os = "tvos")]
+                app.refresh_shelf();
                 app.save_for_next_run();
             });
         }
@@ -595,6 +601,8 @@ mod ios_main {
                 .retain(|event| !event.is_apple_page_link());
         }
         app.step();
+        #[cfg(target_os = "tvos")]
+        app.shelf_step();
         #[cfg(target_os = "ios")]
         {
             app.phone_step();
@@ -1391,6 +1399,8 @@ fn init_app_inner(
         links,
         link_page: None,
         spotlight: games_outside::Spotlight::default(),
+        #[cfg(target_os = "tvos")]
+        shelf: top_shelf::Shelf::new(),
         control,
         #[cfg(feature = "demo-library")]
         demo: demo_driver::start(waker.clone()),

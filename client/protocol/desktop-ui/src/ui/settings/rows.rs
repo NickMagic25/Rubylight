@@ -956,6 +956,7 @@ impl Rows<'_> {
             && !(self.tv && (super::tv::hides(id) || super::tv::hides_section(self.section)))
             && !(self.ios && super::ios::hides(id))
             && (self.ios
+                || (id == "games_outside" && crate::device::SHELF_AVAILABLE.get() == Some(&true))
                 || !super::ios::is_ios_only(id)
                 || super::finger_tap_rows::here(id, self.touch_screen))
             && if self.essentials() {
