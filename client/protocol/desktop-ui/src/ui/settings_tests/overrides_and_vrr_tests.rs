@@ -85,6 +85,7 @@ fn the_section_key_table_is_what_the_page_draws() {
         "rtx_hdr" | "rtx_video" => false,
         // Only where a saved PC offers more than stock packets; the fixture PC has no serverinfo.
         "jumbo_frames" => false,
+        "native_decoding" => !cfg!(target_os = "macos"),
         "frame_pacing" => !vrr,
         "fractional_vsync" => fractional_vsync_applies(&video_driver()),
         "steamos_dock_vrr_recovery" => cfg!(target_os = "linux"),
