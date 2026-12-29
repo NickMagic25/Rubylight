@@ -1672,6 +1672,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "nightjar-bench-clip"
+version = "0.1.0"
+dependencies = [
+ "cc",
+]
+
+[[package]]
 name = "nightjar-cli"
 version = "0.1.0"
 dependencies = [

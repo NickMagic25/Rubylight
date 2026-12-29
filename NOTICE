@@ -1,3 +1,20 @@
+2026-12-29 — RamazanKara's Rubylight (formerly Butterpollo)
+https://github.com/RamazanKara/Rubylight — GPL-3.0-only
+
+Nightjar's client/protocol/bench-clip/encode.c uses unmodified encoders
+built by encoders.sh from SHA-256 pinned source archives.
+- x264 project, Laurent Aimar, Loren Merritt, Fiona Glaser and contributors,
+  GPL-2.0-or-later, b35605ace3ddf7c1a5d67a2eb553f034aef41d55
+  https://github.com/mirror/x264
+- x265 4.1, MulticoreWare, Steve Borho, Min Chen and contributors,
+  GPL-2.0-or-later, https://bitbucket.org/multicoreware/x265_git
+- libaom 3.12.1, Alliance for Open Media and contributors, BSD-2-Clause
+  and AOM Patent License, https://aomedia.googlesource.com/aom/
+  Includes fastfeat by Edward Rosten (BSD-3-Clause) and vector by
+  Peter Goldsborough (MIT).
+See third-party/licenses/{x264,x265}-COPYING.txt and libaom-*.txt.
+The benchmark contains no prerecorded media.
+
 2026-12-28 — RamazanKara's Rubylight (formerly Butterpollo)
 https://github.com/RamazanKara/Rubylight — GPL-3.0-only
 
