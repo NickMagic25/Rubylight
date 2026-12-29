@@ -12,6 +12,10 @@ package com.limelight.nvstream.jni;
 public final class NightjarJni {
     private NightjarJni() {}
 
+    public static native String nativeDecodeReport(String request);
+    public static native int nativeDecodeClip(String request, int codec, long available,
+            byte[][] packets, java.util.function.IntPredicate progress);
+
     static final class Loader {
         private static final int UNCHECKED = 0;
         private static final int AVAILABLE = 1;
