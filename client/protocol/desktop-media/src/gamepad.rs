@@ -19,6 +19,7 @@ use sdl3_sys::everything::*;
 
 pub use crate::gamepad_types::*;
 
+mod apple_puck;
 mod arbitration;
 mod arrival;
 mod audio;
@@ -169,6 +170,14 @@ pub struct Gamepads {
     sc26_disabled: bool,
     /// Force a scan on the next poll, where a duplicate Steam virtual pad can be released.
     sc26_rescan: bool,
+    /// Apple's copies of a Steam Controller Puck left closed, as Nightjar reads it ([`apple_puck`]).
+    apple_pucks: Vec<SDL_JoystickID>,
+    /// Since when no Puck has been open here while `apple_pucks` has any.
+    direct_puck_gone: Option<std::time::Instant>,
+    /// One of `apple_pucks` was opened again and the PC may not know it yet.
+    apple_puck_returned: bool,
+    /// A Puck's controller is read directly, by whichever side of a split screen does.
+    direct_puck: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Split screen's other side reads the Steam Controllers (2026): every set of controllers
     /// opens all of them, and two would play them on both PCs.
     sc26_elsewhere: bool,
@@ -456,6 +465,7 @@ impl Gamepads {
     pub fn for_second_side(&self, settings: &crate::config::Settings) -> Self {
         let mut pads = Self {
             mappings: self.mappings.clone(),
+            direct_puck: self.direct_puck.clone(),
             ..Self::default()
         };
         pads.set_sc26_waker(self.sc26.waker());
@@ -475,6 +485,9 @@ impl Gamepads {
         for id in others.pads.iter().map(|p| p.id).collect::<Vec<_>>() {
             others.removed(id);
             plug_in(self, id);
+        }
+        for id in std::mem::take(&mut others.apple_pucks) {
+            self.hold_apple_puck(id);
         }
         self.leave_sc26(false);
     }
@@ -649,8 +662,8 @@ impl Gamepads {
             // Claimed directly by the SC26 HID driver so SDL does not open a duplicate handle.
             // Keep Lizard Mode untouched when controllers are disabled.
             if !self.sc26_disabled {
-                if self.pads.iter().any(|pad| pad.is_steam_virtual()) {
-                    // Only the poll and pre-launch paths can evict the virtual pad before
+                if self.pads.iter().any(Pad::may_be_duplicate) {
+                    // Only the poll and pre-launch paths can evict the duplicate pad before
                     // assigning slots. Scanning here would leave a lone controller on player 2.
                     self.sc26_rescan = true;
                     return Ok(());
@@ -672,6 +685,15 @@ impl Gamepads {
                 "nightjar: controller {}: ignoring Steam Virtual Gamepad (28de:11ff) while physical Steam Controller HID is active",
                 id.0
             );
+            return Ok(());
+        }
+        let apple_puck = Self::is_apple_puck_id(id);
+        if apple_puck && self.direct_puck_linked() {
+            eprintln!(
+                "nightjar: controller {}: ignoring Apple's copy of the Steam Controller Puck, which Nightjar reads itself",
+                id.0
+            );
+            self.hold_apple_puck(id);
             return Ok(());
         }
         let mut used: Vec<u8> = self.pads.iter().map(|p| p.index).collect();
@@ -743,6 +765,7 @@ impl Gamepads {
             raw_axes: [0; 6],
             usb_id: (vendor, product),
             steam_virtual,
+            apple_puck,
             c_down: false,
             mouse: crate::controller_mouse::Mouse::default(),
             touchpad: crate::controller_mouse::Touchpad::default(),
@@ -790,6 +813,19 @@ impl Gamepads {
         id: SDL_JoystickID,
         queue: Option<&mut InputQueue>,
     ) -> Option<u8> {
+        self.apple_pucks.retain(|held| *held != id);
+        let slot = self.close_pad(id, queue)?;
+        self.assign_slots();
+        slot
+    }
+
+    /// Closes pad `id` without numbering the others again; its slot as [`Self::removed`] gives it,
+    /// or None when it is not open.
+    fn close_pad(
+        &mut self,
+        id: SDL_JoystickID,
+        queue: Option<&mut InputQueue>,
+    ) -> Option<Option<u8>> {
         self.paused.retain(|(paused, _)| *paused != id);
         self.opened_at.retain(|(opened, _)| *opened != id);
         self.bt_audio_failed.retain(|failed| *failed != id);
@@ -815,8 +851,7 @@ impl Gamepads {
         {
             self.trigger_memory.borrow_mut().forget(slot);
         }
-        self.assign_slots();
-        slot
+        Some(slot)
     }
 
     /// Clears local chord and Guide-hold state accumulated while the Launch Curtain suppressed

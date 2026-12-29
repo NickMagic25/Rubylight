@@ -487,9 +487,11 @@ impl Sc26Manager {
                             continue;
                         }
                     }
+                    let is_puck = sc26_hid::is_sc26_puck(info.vid, info.pid);
                     let (index, sent_as, refused) = if linked {
                         let Some(index) = (0..MAX_PADS as u8).find(|slot| {
                             !sdl_used_indices.contains(slot)
+                                && (is_puck || !self.puck_slots[usize::from(*slot)])
                                 && !self
                                     .controllers
                                     .iter()

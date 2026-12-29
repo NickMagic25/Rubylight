@@ -32,6 +32,8 @@ pub struct Pad {
     /// True when SDL's underlying joystick GUID identifies this pad as Steam Input's virtual
     /// gamepad (`28de:11ff`), even when `virtualgamepadinfo.txt` rewrites `usb_id`.
     pub(super) steam_virtual: bool,
+    /// Apple's copy of a Steam Controller Puck ([`super::apple_puck`]).
+    pub(super) apple_puck: bool,
     /// The Switch 2 controllers' C button (SDL's Misc 2) is down. It sits outside the button
     /// mapping and goes as `button::C`, which only a host that takes controller identities
     /// gets (its flag is a Steam Controller's left grip touch, nightjar#125).
@@ -339,6 +341,11 @@ impl Pad {
     /// `virtualgamepadinfo.txt` rewrites [`Self::usb_id`] to the physical controller's VID/PID.
     pub(super) fn is_steam_virtual(&self) -> bool {
         self.steam_virtual || super::is_steam_virtual_gamepad(self.usb_id.0, self.usb_id.1)
+    }
+
+    /// Whether a directly read Steam Controller (2026) can turn out to be this same controller.
+    pub(super) fn may_be_duplicate(&self) -> bool {
+        self.apple_puck || self.is_steam_virtual()
     }
 
     pub(super) fn has_deck_imu(&self) -> bool {
