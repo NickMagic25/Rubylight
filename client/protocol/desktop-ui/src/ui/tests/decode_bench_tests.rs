@@ -1,7 +1,7 @@
 //! Exercise the real page, including controller focus and the copy action.
 use super::*;
 use nightjar_desktop_config::decode_bench::{Failure as Reason, Report, ResultRow, Stage};
-use nightjar_policy::decode_bench::{Settings as Spec, Verdict};
+use nightjar_policy::decode_bench::{ResultStats, Settings as Spec, Verdict};
 
 fn decode_frames() -> Frames {
     let mut f = latency_benchmark_frames(false);
@@ -50,6 +50,42 @@ fn decode_benchmark_controls_and_results() {
     );
     assert!(f.drawn.iter().any(|t| t == "Results copied"));
 }
+/// One smooth, one late and one failed codec, so every kind of line is drawn.
+fn sample_report() -> Report {
+    let stats = |fps, late, p95_ms, verdict| ResultStats {
+        verdict,
+        fps,
+        late,
+        frames: 1200,
+        p50_ms: p95_ms * 0.9,
+        p95_ms,
+        p99_ms: p95_ms * 1.2,
+        highest_fps: fps * 1.5,
+    };
+    let row = |codec, stats: Option<ResultStats>, failure| ResultRow {
+        codec,
+        decoder: stats.map(|_| "VideoToolbox".into()),
+        hardware: stats.map(|_| true),
+        actual_kbps: stats.map(|_| 79_412),
+        generator_version: Some(1),
+        verdict: stats.map_or(Verdict::Unsupported, |s| s.verdict),
+        stats,
+        failure,
+    };
+    Report {
+        settings: Spec::parse("3840", "2160", "120", "80", true),
+        results: vec![
+            row("H.264", None, Some(Reason::Hdr)),
+            row("HEVC", Some(stats(120., 0, 3.37, Verdict::Smooth)), None),
+            row(
+                "AV1",
+                Some(stats(103.4, 317, 12.81, Verdict::CannotKeepUp)),
+                None,
+            ),
+        ],
+        ..Default::default()
+    }
+}
 #[test]
 #[ignore = "writes PNGs; set NIGHTJAR_SHOTS"]
 fn decode_benchmark_screenshots() {
@@ -96,7 +132,33 @@ fn decode_benchmark_screenshots() {
             assert!((height.y - value.y).abs() < 5., "{height:?} {value:?}");
             f.shoot(&dir, "phone-custom");
         }
+        f.l.decode_report = sample_report();
+        f.l.decode_report.progress = Some(("AV1", Stage::Generate, 42));
+        f.settle();
+        f.shoot(&dir, &format!("{name}-running"));
+        f.l.decode_report.finish();
+        f.settle();
+        f.shoot(&dir, &format!("{name}-results"));
     }
+}
+
+#[test]
+fn decode_benchmark_shows_finished_results_above_the_settings() {
+    let mut f = decode_frames();
+    f.size = vec2(393., 852.);
+    f.l.decode_report = sample_report();
+    f.l.decode_report.progress = Some(("AV1", Stage::Maximum, 90));
+    f.settle();
+    f.l.decode_report.finish();
+    f.settle();
+    let recommended = last_text_at(&f, "Recommended · HEVC");
+    let copy = last_text_at(&f, "Copy results");
+    assert!(recommended.y > 0. && recommended.y < copy.y);
+    assert!(copy.y < last_text_at(&f, "Resolution").y);
+    // The button that follows the last result holds the focus the Stop button had.
+    f.press(Key::Enter);
+    f.settle();
+    assert!(f.drawn.iter().any(|t| t == "Results copied"));
 }
 
 #[test]

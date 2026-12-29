@@ -12,3 +12,5 @@ After a one-second pause the decoder runs at the requested rate for ten seconds,
 - A recommendation requires a smooth result with at least 5% spare throughput. Among eligible codecs the best p95 must beat the next by at least 0.25 ms to avoid choosing on a near tie. Compare repeated runs under similar temperature and load.
 
 **Copy results** exports just this run as JSON, without PC or account details. A session without clipboard support saves decoding-results.json in the config directory. The separate Latency benchmark keeps its existing device-results format.
+
+The screen stays awake during a run. Decoding runs at the thread priority a stream uses; clips are generated at normal priority. Finished results appear above the settings.

@@ -1,6 +1,7 @@
 //! One cancellable, local decoder test per launcher. Keep the device alive until the last callback.
 use crate::{hosts, media};
 use nightjar_bench_clip::{self as generator, Clip, ClipError, ClipSpec, Codec, Progress};
+use nightjar_core::priority::{ThreadLevel, raise_current_thread};
 use nightjar_desktop_config::decode_bench::{Failure, Report, ResultRow, Stage};
 use nightjar_policy::decode_bench::{Settings, Verdict};
 use std::sync::{
@@ -56,6 +57,11 @@ pub struct Bench {
 impl Bench {
     pub fn state(&self) -> Report {
         self.state.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+    /// A test is under way, or stopping. The launcher keeps the screen awake for it.
+    pub fn running(&self) -> bool {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.progress.is_some()
     }
     pub fn start(&mut self, settings: Settings, device: Device, wake: hosts::Waker) -> bool {
         if !settings.valid() || self.thread.as_ref().is_some_and(|t| !t.is_finished()) {
@@ -125,7 +131,7 @@ fn run(
     device: Device,
     stop: &AtomicBool,
     state: &Mutex<Report>,
-    wake: &dyn Fn(),
+    wake: &(dyn Fn() + Sync),
     generate: Generate,
 ) {
     for (name, codec) in [
@@ -191,7 +197,7 @@ fn test_codec(
     device: Device,
     stop: &AtomicBool,
     row: &mut ResultRow,
-    update: &mut dyn FnMut(Stage, u32),
+    update: &mut (dyn FnMut(Stage, u32) + Send),
     generate: Generate,
 ) -> Result<(), Failure> {
     if spec.hdr && matches!(spec.codec, Codec::H264) {
@@ -222,8 +228,22 @@ fn test_codec(
         }
         std::thread::sleep(Duration::from_millis(20));
     }
-    let mut decoder = open(&clip, row, device)?;
-    let stats = pace::measure(&mut *decoder, &clip, stop, update)?;
+    // Decode at a stream's priority, on its own thread so later clips are not encoded at it.
+    let (clip, decoder_row) = (&clip, &mut *row);
+    let stats = std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .name("decode-bench-run".into())
+            .spawn_scoped(scope, move || {
+                if let Err(error) = raise_current_thread(ThreadLevel::Decode) {
+                    eprintln!("nightjar: the decoding test keeps normal priority: {error}");
+                }
+                let mut decoder = open(clip, decoder_row, device)?;
+                pace::measure(&mut *decoder, clip, stop, update)
+            })
+            .map_err(|_| Failure::Decoder)?
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    })?;
     row.stats = Some(stats);
     row.verdict = stats.verdict;
     Ok(())

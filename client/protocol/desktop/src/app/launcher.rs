@@ -1323,7 +1323,9 @@ impl App {
         state_changed |= self.drain_screenshot_results();
         // Before a stream this frame may start, which holds the screen itself.
         let transfer = self.launcher.transfer_needs_screen();
-        self.screen_awake.apply(Instant::now(), transfer);
+        // A decoding test runs for about a minute without input; a phone would lock midway.
+        let awake = transfer || self.decode_bench.running();
+        self.screen_awake.apply(Instant::now(), awake);
         ios_bridge::finish_in_background(transfer);
         // Before anything this frame launches or draws: SDL lost its device (`recover_renderer`).
         #[cfg(any(windows, target_os = "linux"))]

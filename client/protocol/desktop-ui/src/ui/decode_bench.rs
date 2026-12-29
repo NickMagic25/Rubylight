@@ -205,9 +205,11 @@ impl Launcher {
     pub(super) fn decode_page(&mut self, ui: &mut Ui, commands: &mut Vec<Command>) {
         let focus = std::mem::take(&mut self.focus_screen);
         let mut copy = false;
+        let ran = egui::Id::unique("decode-ran");
         column(ui, SETTINGS_W, |ui| {
             let report = &self.decode_report;
             if let Some((codec, stage, percent)) = report.progress {
+                ui.data_mut(|d| d.insert_temp(ran, true));
                 let stop = primary_button(ui, "Stop test");
                 if focus || ui.memory(|m| m.focused().is_none()) {
                     stop.request_focus();
@@ -224,14 +226,28 @@ impl Launcher {
                     Stage::Stopping => tr("Stopping…"),
                 };
                 caption(ui, format!("{codec} · {label}  {percent}%"));
+                results(ui, report);
             } else {
+                let finished = ui.data_mut(|d| d.remove_temp::<bool>(ran)).is_some();
+                let shown = !report.results.is_empty();
+                // Finished results come first: under the settings a phone would hide them.
+                if shown {
+                    results(ui, report);
+                    ui.add_space(space::M);
+                    let button = quiet_button(ui, "Copy results");
+                    if focus || finished {
+                        button.request_focus();
+                    }
+                    copy = button.clicked();
+                    ui.add_space(space::L);
+                }
                 caption(
                     ui,
                     tr("Compare H.264, HEVC and AV1 on this device without a PC."),
                 );
                 ui.add_space(space::M);
                 let first = self.decode_options.controls(ui);
-                if focus {
+                if !shown && (focus || finished) {
                     first.request_focus();
                 }
                 ui.add_space(space::M);
@@ -242,12 +258,6 @@ impl Launcher {
                 } else {
                     caption(ui, tr("Use even values for width and height."));
                 }
-            }
-            results(ui, report);
-            // A focus target below the last result lets a remote scroll it into view.
-            if report.progress.is_none() && !report.results.is_empty() {
-                ui.add_space(space::M);
-                copy = quiet_button(ui, "Copy results").clicked();
             }
         });
         if copy {
