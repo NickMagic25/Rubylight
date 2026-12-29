@@ -91,6 +91,9 @@ fn decode_benchmark_screenshots() {
             f.l.decode_options.size = None;
             f.l.decode_options.rate = None;
             f.settle();
+            let height = last_text_at(&f, "Height");
+            let value = last_text_at(&f, "1080");
+            assert!((height.y - value.y).abs() < 5., "{height:?} {value:?}");
             f.shoot(&dir, "phone-custom");
         }
     }

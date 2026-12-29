@@ -83,20 +83,23 @@ impl Options {
                 })
             });
         }
-        row(ui, "Bitrate", "", |ui| {
-            log_slider(
-                ui,
-                &mut self.mbps,
-                1.0..=500.,
-                0.1,
-                |v| format!("{v} Mbps"),
-                |r| {
-                    r.logarithmic(true)
-                        .step_by(0.1)
-                        .clamping(egui::SliderClamping::Edits)
-                },
-                |v| v.max_decimals(3).speed(0.1).suffix(" Mbps"),
-            )
+        // Keep the slider's cached full width out of rows inserted by Custom.
+        ui.push_id("decode-bitrate", |ui| {
+            row(ui, "Bitrate", "", |ui| {
+                log_slider(
+                    ui,
+                    &mut self.mbps,
+                    1.0..=500.,
+                    0.1,
+                    |v| format!("{v} Mbps"),
+                    |r| {
+                        r.logarithmic(true)
+                            .step_by(0.1)
+                            .clamping(egui::SliderClamping::Edits)
+                    },
+                    |v| v.max_decimals(3).speed(0.1).suffix(" Mbps"),
+                )
+            });
         });
         row(
             ui,
