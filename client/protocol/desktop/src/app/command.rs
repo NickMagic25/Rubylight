@@ -748,6 +748,31 @@ Redacted logs, oldest line first; addresses, PC names, user folders, PINs and cr
                         .message(tr("Could not save the report"), e.to_string()),
                 }
             }
+            Command::StartDecodeBenchmark(settings) => {
+                if self.launcher.screen == Screen::DecodeBenchmark
+                    && self.streaming.is_none()
+                    && self.split.is_none()
+                    && !self.stream_comes()
+                {
+                    self.latency_bench.stop();
+                    let device = nightjar_desktop_media::decode_bench::Device {
+                        hardware: self.hardware(&self.launcher.settings),
+                        #[cfg(target_os = "linux")]
+                        native: self.launcher.settings.native_decoding,
+                        #[cfg(target_os = "linux")]
+                        dmabuf: self.dmabuf_import(),
+                    };
+                    if !self
+                        .decode_bench
+                        .start(settings, device, self.waker.clone())
+                    {
+                        self.launcher
+                            .toast(tr("The page could not start its worker."));
+                    }
+                    self.launcher.decode_report = self.decode_bench.state();
+                }
+            }
+            Command::StopDecodeBenchmark => self.decode_bench.stop(),
             // The latency benchmark page (`latency_bench`).
             Command::StartLatencyBenchmark => {
                 let hardware = self.hardware(&self.launcher.settings);

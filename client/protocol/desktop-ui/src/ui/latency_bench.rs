@@ -29,7 +29,7 @@ enum Copied {
 /// so in `clipboard`), else [`RESULTS_FILE`] under the directory returned by `config_dir`, so a
 /// tty session with no clipboard can still share the results. `config_dir` is only queried when
 /// the clipboard did not take the text.
-fn copy_results<F>(text: &str, clipboard: bool, config_dir: F) -> Result<Copied, String>
+fn copy_named<F>(file: &str, text: &str, clipboard: bool, config_dir: F) -> Result<Copied, String>
 where
     F: FnOnce() -> Result<PathBuf, String>,
 {
@@ -38,9 +38,17 @@ where
     }
     let dir = config_dir()?;
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let path = dir.join(RESULTS_FILE);
+    let path = dir.join(file);
     crate::config::write_private(&path, text.as_bytes()).map_err(|e| e.to_string())?;
     Ok(Copied::File(path))
+}
+
+#[cfg(test)]
+fn copy_results<F>(text: &str, clipboard: bool, config_dir: F) -> Result<Copied, String>
+where
+    F: FnOnce() -> Result<PathBuf, String>,
+{
+    copy_named(RESULTS_FILE, text, clipboard, config_dir)
 }
 
 impl Launcher {
@@ -143,24 +151,27 @@ impl Launcher {
             }
         });
         if copy {
-            let text = self.latency_bench.json(crate::VERSION);
-            // SDL, not egui's copy command: its answer says whether this session has a clipboard at
-            // all (a tty has none), so a copy that goes nowhere leaves the text in a file instead.
-            let clipboard = (crate::platform_hooks::hooks().copy_text)(&text);
-            let copied = copy_results(&text, clipboard, || {
-                crate::config::config_dir().map_err(|e| e.to_string())
-            });
-            match copied {
-                Ok(Copied::Clipboard) => self.toast(tr("Results copied")),
-                Ok(Copied::File(path)) => {
-                    eprintln!(
-                        "nightjar: no clipboard here; device results saved to {}",
-                        path.display()
-                    );
-                    self.toast(trf("Results saved to {}", &[&path.display()]));
-                }
-                Err(e) => self.message(tr("Could not save the results"), e),
+            self.copy_report(RESULTS_FILE, self.latency_bench.json(crate::VERSION));
+        }
+    }
+
+    pub(super) fn copy_report(&mut self, file: &str, text: String) {
+        // SDL, not egui's copy command: its answer says whether this session has a clipboard at
+        // all (a tty has none), so a copy that goes nowhere leaves the text in a file instead.
+        let clipboard = (crate::platform_hooks::hooks().copy_text)(&text);
+        let copied = copy_named(file, &text, clipboard, || {
+            crate::config::config_dir().map_err(|e| e.to_string())
+        });
+        match copied {
+            Ok(Copied::Clipboard) => self.toast(tr("Results copied")),
+            Ok(Copied::File(path)) => {
+                eprintln!(
+                    "nightjar: no clipboard here; device results saved to {}",
+                    path.display()
+                );
+                self.toast(trf("Results saved to {}", &[&path.display()]));
             }
+            Err(e) => self.message(tr("Could not save the results"), e),
         }
     }
 }

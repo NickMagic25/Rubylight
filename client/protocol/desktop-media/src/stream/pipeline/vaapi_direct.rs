@@ -216,7 +216,7 @@ fn check_ahead(
 }
 
 /// The decoder without a stream, for the checks.
-pub(super) struct Standalone {
+pub(crate) struct Standalone {
     node: Option<u32>,
     codec: Codec,
     parsers: AllCodecParsers,
@@ -224,6 +224,20 @@ pub(super) struct Standalone {
 }
 
 impl Standalone {
+    /// Same eligibility and device check as stream setup for unpacked eight-bit DMA-BUFs.
+    pub(crate) fn benchmark(
+        node: Option<u32>,
+        codec: Codec,
+        setting: NativeDecoding,
+    ) -> Option<(Self, &'static str)> {
+        let eligible = match super::native_decoding_for(setting) {
+            NativeDecoding::Off => false,
+            NativeDecoding::On => device_decodes(node, codec),
+            NativeDecoding::Automatic => device_decodes_right(node, codec).is_ok(),
+        };
+        eligible.then(|| (Self::new(node, codec), decoder_name(codec)))
+    }
+
     pub(super) fn new(node: Option<u32>, codec: Codec) -> Self {
         Self {
             node,
@@ -234,7 +248,7 @@ impl Standalone {
     }
 
     /// Decodes an access unit and returns the pictures it shows once the GPU has finished them.
-    pub(super) fn decode(&mut self, data: &[u8]) -> Result<Vec<VaapiOutputLease>, String> {
+    pub(crate) fn decode(&mut self, data: &[u8]) -> Result<Vec<VaapiOutputLease>, String> {
         fn text(error: impl std::fmt::Display) -> String {
             error.to_string()
         }

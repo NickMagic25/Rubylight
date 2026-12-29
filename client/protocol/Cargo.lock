@@ -1776,6 +1776,7 @@ dependencies = [
  "libc",
  "libloading",
  "memchr",
+ "nightjar-bench-clip",
  "nightjar-core",
  "nightjar-desktop-config",
  "nightjar-desktop-usb",

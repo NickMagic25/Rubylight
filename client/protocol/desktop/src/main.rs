@@ -105,6 +105,7 @@ struct App {
     launcher: Launcher,
     work: workstation::WorkCoordinator,
     latency_bench: latency_bench::Bench,
+    decode_bench: nightjar_desktop_media::decode_bench::Bench,
     hdr_cal_painter: hdr_calibration_render::Painter,
     pads: Gamepads,
     pad_poll: PadPoll,
@@ -404,6 +405,7 @@ mod ios_main {
                 #[cfg(target_os = "ios")]
                 app.phone_away(false);
                 private_networks::background(app.streaming.is_some() || app.attempts.is_busy());
+                app.decode_bench.stop();
                 app.ui_feedback.suspend_for_stream();
                 if let Some((streaming, _)) = app.streaming.as_mut() {
                     streaming.suspend_for_background(window, &mut app.pads);
@@ -1390,6 +1392,7 @@ fn init_app_inner(
         launcher,
         work: workstation::WorkCoordinator::new(),
         latency_bench: Default::default(),
+        decode_bench: Default::default(),
         hdr_cal_painter: Default::default(),
         pads,
         pad_poll: PadPoll::default(),

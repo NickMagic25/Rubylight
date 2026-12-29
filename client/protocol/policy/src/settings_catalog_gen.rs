@@ -1290,6 +1290,7 @@ pub const DESKTOP_SEARCH_WORDS: &[(&str, &[&str])] = &[
     ("gamepad_motion_fallback", &["phone gyro", "tilt", "motion aim", "gyroscope"]),
     ("work_shortcut_mode", &["alt tab", "ctrl c"]),
     ("mcp_computer_use_enabled", &["ai agent", "claude"]),
+    ("decode_benchmark", &["decode", "decoder speed", "codec test"]),
     ("sign_in", &["start with windows", "autostart", "startup", "run at boot"]),
 ];
 

@@ -44,7 +44,7 @@ mod preparation;
 mod shared;
 mod v4l2_direct;
 #[cfg(target_os = "linux")]
-mod vaapi_direct;
+pub(crate) mod vaapi_direct;
 #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "tvos")))]
 mod vk_direct;
 

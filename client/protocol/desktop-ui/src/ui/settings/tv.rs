@@ -140,6 +140,7 @@ const HIDDEN: &[&str] = &[
     "cursor_shapes",
     "pyrowave_pace",
     "latency_benchmark",
+    "decode_benchmark",
     "export_latency_csv",
 ];
 

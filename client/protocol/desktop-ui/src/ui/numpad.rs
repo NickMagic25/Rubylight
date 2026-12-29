@@ -182,7 +182,7 @@ fn format_number(value: f64, allow_decimal: bool) -> String {
     } else if (value - value.round()).abs() < 1e-6 {
         format!("{value:.0}")
     } else {
-        format!("{value:.1}")
+        format!("{value:.3}").trim_end_matches('0').to_owned()
     }
 }
 

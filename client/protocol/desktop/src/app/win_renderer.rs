@@ -163,6 +163,7 @@ impl App {
             return false;
         }
         stream::pyrowave_mode::settings_probe_reset();
+        self.decode_bench.finish();
         self.latency_bench.finish();
         self.launcher.latency_bench = self.latency_bench.state();
         self.hdr_cal_painter.release();

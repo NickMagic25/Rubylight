@@ -264,6 +264,8 @@ pub enum Command {
     StartLatencyBenchmark,
     /// The latency benchmark page's Stop, or leaving the page.
     StopLatencyBenchmark,
+    StartDecodeBenchmark(nightjar_policy::decode_bench::Settings),
+    StopDecodeBenchmark,
     /// Save the calibrated HDR display luminance volume for the current display.
     SaveHdrCalibration(nightjar_policy::hdr_calibration::HdrCalibrationVolume),
     /// Remove any saved HDR calibration for the current display.
@@ -457,6 +459,7 @@ pub enum Screen {
     /// Settings → Advanced → Latency benchmark: this device's display, input, timer and decoder
     /// timing without a PC (`latency_bench`).
     LatencyBenchmark,
+    DecodeBenchmark,
     /// Settings → Video → HDR display calibration: interactive 3-step PQ/HDR clip patterns.
     HdrCalibration,
     /// Split screen's setup: two PCs' games on one screen (`split_screen`).
@@ -483,6 +486,7 @@ impl Screen {
             | Self::WheelPlaces
             | Self::About
             | Self::LatencyBenchmark
+            | Self::DecodeBenchmark
             | Self::HdrCalibration => Self::Settings,
             Self::Help => Self::Help,
         }
@@ -512,6 +516,7 @@ impl Screen {
             | Self::Help
             | Self::About
             | Self::LatencyBenchmark
+            | Self::DecodeBenchmark
             | Self::HdrCalibration => crate::network::Pace::Idle,
         }
     }

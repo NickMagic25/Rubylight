@@ -15,6 +15,7 @@ demo-library = []
 test-support = ["nightjar-desktop-config/test-support"]
 
 [dependencies]
+nightjar-bench-clip = { path = "../bench-clip" }
 nightjar-desktop-config = { path = "../desktop-config" }
 nightjar-core = { path = "../client" }
 nightjar-policy = { path = "../policy" }

@@ -24,6 +24,7 @@ pub mod control_center;
 pub mod controller;
 pub mod controllers;
 pub mod cursor_mode;
+pub mod decode_bench;
 pub mod display_profile;
 pub mod doctor_v2;
 pub mod external_hold;

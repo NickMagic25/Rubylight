@@ -581,6 +581,7 @@ impl App {
     /// [`Self::start_split`] with the PIN given for the PCs of the sides before `asks`. It is asked
     /// for both before either starts: the first side's stream covers the PIN's screen.
     fn start_split_from(&mut self, mut setup: SplitSetup, asks: usize) -> Result<(), &'static str> {
+        self.decode_bench.finish();
         policy::check_pair(Some(&setup.sides[0].host), Some(&setup.sides[1].host))
             .map_err(policy::PairRefusal::en)?;
         if self.launch_pending() || self.streaming.is_some() {

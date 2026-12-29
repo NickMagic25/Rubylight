@@ -523,6 +523,23 @@ pub(super) fn draw_advanced_sections(
                 button
             },
         );
+        rows.action("decode_benchmark");
+        setting_row(
+            ui,
+            s,
+            rows,
+            &[],
+            "Decoding benchmark",
+            "Compare H.264, HEVC and AV1 on this device without a PC.",
+            |ui, _| {
+                let button = quiet_button(ui, "Open");
+                if button.clicked() {
+                    open_page = Some(Screen::DecodeBenchmark);
+                }
+                links.push(("decode-benchmark-link", button.clone()));
+                button
+            },
+        );
         rows.action("export_latency_csv");
         setting_row(
             ui,

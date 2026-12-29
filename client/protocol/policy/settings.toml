@@ -52,6 +52,7 @@ filler = [
 
 # Desktop action rows, which no [[desktop_setting]] names.
 [search.desktop_rows]
+decode_benchmark = ["decode", "decoder speed", "codec test"]
 sign_in = ["start with windows", "autostart", "startup", "run at boot"]
 
 # ---------- Retired & renamed keys (never reused) ----------

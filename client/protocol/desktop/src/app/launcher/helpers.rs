@@ -473,6 +473,14 @@ impl App {
     /// start under way, stops it; on the page the device it reports is read once, the test
     /// advances, and while the timing test runs this frame is a sample.
     pub(super) fn latency_bench_frame(&mut self) {
+        if self.launcher.screen == Screen::DecodeBenchmark
+            || self.launcher.decode_report.progress.is_some()
+        {
+            if self.launcher.screen != Screen::DecodeBenchmark || self.stream_comes() {
+                self.decode_bench.stop();
+            }
+            self.launcher.decode_report = self.decode_bench.state();
+        }
         if self.launcher.screen != Screen::LatencyBenchmark || self.launch_pending() {
             if self.latency_bench.running() || self.latency_bench.device.is_some() {
                 self.latency_bench.leave();

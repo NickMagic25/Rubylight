@@ -95,6 +95,7 @@ impl Launcher {
             Screen::StreamHotkeys => tr("Stream hotkeys"),
             Screen::WheelPlaces => tr("Places on the wheel"),
             Screen::About => tr("About"),
+            Screen::DecodeBenchmark => tr("Decoding benchmark"),
             Screen::LatencyBenchmark => tr("Latency benchmark"),
             Screen::SplitScreen => tr("Split screen"),
             Screen::HdrCalibration => tr("HDR display calibration"),
@@ -119,6 +120,7 @@ impl Launcher {
             | Screen::WheelPlaces
             | Screen::About
             | Screen::LatencyBenchmark
+            | Screen::DecodeBenchmark
             | Screen::HdrCalibration => tr("Back to Settings"),
             _ => tr("Back"),
         }

@@ -186,6 +186,7 @@ impl Launcher {
             | Screen::WheelPlaces
             | Screen::About
             | Screen::LatencyBenchmark
+            | Screen::DecodeBenchmark
             | Screen::HdrCalibration => self.leave_subpage(),
             Screen::HostSettings(_) | Screen::AppSettings(_) | Screen::ProfileSettings(_) => {
                 self.go(Screen::Settings)
@@ -830,6 +831,7 @@ impl Launcher {
                 | Screen::WheelPlaces
                 | Screen::About
                 | Screen::LatencyBenchmark
+                | Screen::DecodeBenchmark
                 | Screen::HdrCalibration => self.leave_subpage(),
                 Screen::Controllers => {
                     if self.controller_editor.cancel() {
@@ -1039,6 +1041,7 @@ pub(super) fn page_area(screen: Screen) -> Id {
         Screen::WheelPlaces => Id::unique("wheel-places"),
         Screen::Help => Id::unique("help"),
         Screen::About => Id::unique("about"),
+        Screen::DecodeBenchmark => Id::unique("decode-benchmark"),
         Screen::LatencyBenchmark => Id::unique("latency-benchmark"),
         Screen::HdrCalibration => Id::unique("hdr-calibration"),
         Screen::SplitScreen => Id::unique("split-screen"),

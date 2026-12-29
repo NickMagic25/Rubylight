@@ -625,7 +625,7 @@ pub(in crate::ui) const DESKTOP_MAIN: [&str; 4] = [
 
 /// The action rows: they open a page or run a test and store nothing, so no setting key names them.
 #[cfg_attr(not(test), allow(dead_code))]
-pub(in crate::ui) const ACTION_ROWS: [&str; 31] = [
+pub(in crate::ui) const ACTION_ROWS: [&str; 32] = [
     "mobile_bitrate",
     "hdr_calibration",
     "color_lut",
@@ -651,6 +651,7 @@ pub(in crate::ui) const ACTION_ROWS: [&str; 31] = [
     "reset_all",
     "pyrowave_pace",
     "latency_benchmark",
+    "decode_benchmark",
     "export_latency_csv",
     "steamgriddb_key",
     "igdb_client_id",

@@ -10,6 +10,7 @@ pub mod control_center_cards;
 mod controller_remaps;
 mod controller_studio;
 mod covers;
+mod decode_bench;
 #[cfg(any(feature = "demo-library", test))]
 pub mod demo;
 #[allow(
@@ -401,6 +402,8 @@ pub struct Launcher {
     pub files: files::Files,
     /// The latency benchmark page's test and results (`crate::latency_bench`); app/launcher.rs feeds it.
     pub latency_bench: crate::latency_bench_state::Bench,
+    pub decode_report: nightjar_desktop_config::decode_bench::Report,
+    decode_options: decode_bench::Options,
     /// Per-display HDR calibration store (`hdr-calibration.json`).
     pub hdr_calibration_store: nightjar_policy::hdr_calibration::CalibrationStore,
     /// Per-display 3D LUT color calibration store (`color-luts.json`).
@@ -634,6 +637,8 @@ impl Launcher {
             coop: Default::default(),
             files: Default::default(),
             latency_bench: Default::default(),
+            decode_report: Default::default(),
+            decode_options: Default::default(),
             hdr_calibration_store: Default::default(),
             color_lut_store: Default::default(),
             color_lut_error: None,
@@ -717,7 +722,9 @@ impl Launcher {
         feedback_hook::set_sounds_enabled(&ctx, self.settings.ui_sounds);
         numpad::set_pad_active(
             &ctx,
-            matches!(self.input_source, crate::input_source::InputSource::Pad(_)),
+            matches!(self.input_source, crate::input_source::InputSource::Pad(_))
+                || (self.screen == Screen::DecodeBenchmark
+                    && self.input_source == crate::input_source::InputSource::Remote),
         );
         if self.zoom_keys(&ctx) {
             commands.push(Command::SaveSettings);
@@ -1002,6 +1009,7 @@ impl Launcher {
                                 Screen::WheelPlaces => self.wheel_page(ui, &mut commands),
                                 Screen::Help => self.help_page(ui, &view, &mut commands),
                                 Screen::About => self.about_page(ui, &mut commands),
+                                Screen::DecodeBenchmark => self.decode_page(ui, &mut commands),
                                 Screen::LatencyBenchmark => {
                                     self.latency_benchmark_page(ui, &view, &mut commands)
                                 }

@@ -17,6 +17,7 @@ pub mod clipboard;
 pub mod clipboard_files;
 pub mod controller_audio;
 pub mod controller_mouse;
+pub mod decode_bench;
 pub mod dmabuf;
 pub mod dualsense_bt_audio;
 pub mod full_chroma;

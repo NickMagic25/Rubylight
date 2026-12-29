@@ -1092,11 +1092,10 @@ impl App {
         };
         // Waits for a settings probe still on the old device, and forgets what it found.
         stream::pyrowave_mode::settings_probe_reset();
-        // And for the latency benchmark's decoders, which may decode on the old device.
-        if !self
-            .latency_bench
-            .finish_until(Instant::now() + stream::LEAVE_WAIT)
-        {
+        // Both local benchmarks can hold the old renderer's device.
+        let deadline = Instant::now() + stream::LEAVE_WAIT;
+        let stopped = self.decode_bench.finish_until(deadline);
+        if !self.latency_bench.finish_until(deadline) || !stopped {
             self.launcher.latency_bench = self.latency_bench.state();
             return Err(Rebuild::Busy(tr("A start that has ended is still using the graphics card, so it cannot be switched yet. The change is kept and applied when that start stops; if it does not stop, restart Nightjar.").to_owned()));
         }
@@ -1455,12 +1454,14 @@ impl App {
                 attempts_stopped = true;
             },
         );
+        let decode_stopped = self.decode_bench.finish_until(deadline);
         let bench_stopped = self.latency_bench.finish_until(deadline);
         self.launcher.latency_bench = self.latency_bench.state();
         if !probes_stopped
             || !pyrowave_stopped
             || !teardowns_stopped
             || !attempts_stopped
+            || !decode_stopped
             || !bench_stopped
         {
             no_renderer(
@@ -1608,6 +1609,7 @@ impl App {
         }
         // Waits for a settings probe and the latency benchmark, which may decode on the old device.
         stream::pyrowave_mode::settings_probe_reset();
+        self.decode_bench.finish();
         self.latency_bench.finish();
         self.launcher.latency_bench = self.latency_bench.state();
         let _ = self.teardown_kms_hdr_calibration();
