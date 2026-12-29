@@ -27,27 +27,62 @@ pub struct Device {
     pub dmabuf: bool,
 }
 
-fn open(
+type Opened = Result<Box<dyn pace::Decoder>, Failure>;
+type Candidate<'a> = Box<dyn Fn(&mut ResultRow) -> Opened + 'a>;
+
+/// The decoders a stream would try, in its order, then software.
+fn candidates(clip: &Clip, device: Device) -> Vec<Candidate<'_>> {
+    let hw = device.hardware;
+    let mut list = Vec::<Candidate>::new();
+    #[cfg(target_os = "linux")]
+    list.push(Box::new(move |row| {
+        desktop::native(clip, row, device).ok_or(Failure::Decoder)
+    }));
+    #[cfg(target_vendor = "apple")]
+    if hw != media::Hardware::None && crate::stream::macos_vt::vt_direct_enabled() {
+        list.push(Box::new(move |row| apple::open(clip, row, hw)));
+    }
+    let mut backends = hw.order();
+    backends.retain(|backend| *backend != media::Hardware::None);
+    backends.push(media::Hardware::None);
+    for backend in backends {
+        list.push(Box::new(move |row| desktop::open(clip, row, hw, backend)));
+    }
+    list
+}
+/// The first decoder that returns pictures of this clip, not just one that opens.
+fn first_usable(
+    candidates: Vec<Candidate>,
     clip: &Clip,
     row: &mut ResultRow,
-    device: Device,
-) -> Result<Box<dyn pace::Decoder>, Failure> {
-    let hw = device.hardware;
-    #[cfg(target_os = "linux")]
-    if let Some(decoder) = desktop::native(clip, row, device) {
-        return Ok(decoder);
+    stop: &AtomicBool,
+) -> Opened {
+    let mut why = Failure::Decoder;
+    for open in candidates {
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
+        match open(row).and_then(|mut d| pace::probe(&mut *d, clip, stop).map(|()| d)) {
+            Ok(decoder) => return Ok(decoder),
+            Err(error) => why = error,
+        }
+        (row.decoder, row.hardware) = (None, None);
     }
-    #[cfg(target_vendor = "apple")]
-    if hw != media::Hardware::None
-        && crate::stream::macos_vt::vt_direct_enabled()
-        && let Ok(decoder) = apple::open(clip, row, hw)
-    {
-        return Ok(decoder);
-    }
-    desktop::open(clip, row, hw)
+    Err(why)
 }
 
 type Generate = fn(&ClipSpec, &AtomicBool, &mut dyn FnMut(Progress)) -> Result<Clip, ClipError>;
+const LEAVE: Duration = Duration::from_millis(500);
+
+/// Ends the page's progress however the worker ends, and draws it.
+struct Ended(Arc<Mutex<Report>>, hosts::Waker);
+impl Drop for Ended {
+    fn drop(&mut self) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).progress = None;
+        (self.1)();
+    }
+}
+
 #[derive(Default)]
 pub struct Bench {
     stop: Arc<AtomicBool>,
@@ -58,12 +93,25 @@ impl Bench {
     pub fn state(&self) -> Report {
         self.state.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
-    /// A test is under way, or stopping. The launcher keeps the screen awake for it.
+    /// A test is under way. The launcher keeps the screen awake for it, but not for a stopped
+    /// one: a driver that never answers must not hold it.
     pub fn running(&self) -> bool {
+        if self.stop.load(Ordering::Acquire) {
+            return false;
+        }
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.progress.is_some()
     }
     pub fn start(&mut self, settings: Settings, device: Device, wake: hosts::Waker) -> bool {
+        self.start_with(settings, device, wake, generator::generate)
+    }
+    fn start_with(
+        &mut self,
+        settings: Settings,
+        device: Device,
+        wake: hosts::Waker,
+        generate: Generate,
+    ) -> bool {
         if !settings.valid() || self.thread.as_ref().is_some_and(|t| !t.is_finished()) {
             return false;
         }
@@ -87,8 +135,8 @@ impl Bench {
             .name("decode-benchmark".into())
             .spawn(move || {
                 let _device = retained;
-                run(settings, device, &stop, &state, &*wake, generator::generate);
-                wake();
+                let ended = Ended(state, wake);
+                run(settings, device, &stop, &ended.0, &*ended.1, generate);
             })
             .ok();
         if self.thread.is_none() {
@@ -101,6 +149,14 @@ impl Bench {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((_, stage, _)) = &mut state.progress {
             *stage = Stage::Stopping;
+        }
+    }
+    /// Before a stream starts: stops the test and waits briefly. An encoder or a driver can hold
+    /// the worker inside one call; the stream starts anyway and the worker ends when it returns,
+    /// keeping the device it uses ([`Bench::finish_until`] guards replacing the renderer).
+    pub fn leave(&mut self) {
+        if !self.finish_until(Instant::now() + LEAVE) {
+            eprintln!("nightjar: the decoding test is still ending; the stream starts without it");
         }
     }
     pub fn finish_until(&mut self, deadline: Instant) -> bool {
@@ -237,7 +293,7 @@ fn test_codec(
                 if let Err(error) = raise_current_thread(ThreadLevel::Decode) {
                     eprintln!("nightjar: the decoding test keeps normal priority: {error}");
                 }
-                let mut decoder = open(clip, decoder_row, device)?;
+                let mut decoder = first_usable(candidates(clip, device), clip, decoder_row, stop)?;
                 pace::measure(&mut *decoder, clip, stop, update)
             })
             .map_err(|_| Failure::Decoder)?

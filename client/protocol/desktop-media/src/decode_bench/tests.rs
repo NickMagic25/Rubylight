@@ -119,6 +119,100 @@ fn renderer_wait_preserves_a_live_worker() {
     assert!(bench.thread.is_none());
 }
 
+#[test]
+fn a_panicking_worker_ends_the_run() {
+    let mut bench = Bench::default();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let tx = Mutex::new(tx);
+    let wake: hosts::Waker = Arc::new(move || {
+        let _ = tx.lock().unwrap_or_else(|e| e.into_inner()).send(());
+    });
+    let hdr = Settings {
+        hdr: true,
+        ..settings()
+    };
+    assert!(bench.start_with(hdr, device(), wake, |_, _, _| panic!("test")));
+    while bench.state().progress.is_some() {
+        rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    }
+    assert!(!bench.running() && !bench.state().complete);
+    bench.finish();
+}
+#[test]
+fn a_stream_start_does_not_wait_for_a_stuck_driver() {
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    let mut bench = Bench::default();
+    bench.thread = Some(std::thread::spawn(move || {
+        let _ = rx.recv();
+    }));
+    bench.state.lock().unwrap().progress = Some(("AV1", Stage::Paced, 1));
+    assert!(bench.running());
+    let began = Instant::now();
+    bench.leave();
+    assert!(began.elapsed() < LEAVE * 4);
+    assert!(bench.thread.is_some(), "the worker keeps its handle");
+    assert!(!bench.running(), "nothing holds the screen awake");
+    drop(tx);
+}
+#[test]
+fn a_decoder_that_opens_but_refuses_pictures_is_replaced() {
+    struct Fake(bool, Option<u64>);
+    impl pace::Decoder for Fake {
+        fn send(&mut self, _: &[u8], id: u64) -> Result<(), Failure> {
+            self.1 = Some(id);
+            self.0.then_some(()).ok_or(Failure::Decoder)
+        }
+        fn receive(&mut self) -> Result<Option<(u64, Instant)>, Failure> {
+            Ok(self.1.take().map(|id| (id, Instant::now())))
+        }
+    }
+    let clip = Clip {
+        spec: ClipSpec {
+            codec: Codec::Hevc,
+            width: 1920,
+            height: 1080,
+            fps_milli: 240_000,
+            bitrate_kbps: 20_000,
+            hdr: false,
+        },
+        access_units: vec![vec![1]],
+        actual_kbps: 20_000,
+        generator_version: 0,
+    };
+    let list = |works: &[(&'static str, bool)]| {
+        works
+            .iter()
+            .map(|&(name, works)| -> Candidate {
+                Box::new(move |row| {
+                    row.decoder = Some(name.into());
+                    row.hardware = Some(name != "software");
+                    Ok(Box::new(Fake(works, None)))
+                })
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut row = ResultRow {
+        codec: "HEVC",
+        actual_kbps: None,
+        generator_version: None,
+        decoder: None,
+        hardware: None,
+        verdict: Verdict::Unsupported,
+        stats: None,
+        failure: None,
+    };
+    let stop = AtomicBool::new(false);
+    let both = list(&[("first", false), ("software", true)]);
+    assert!(first_usable(both, &clip, &mut row, &stop).is_ok());
+    assert_eq!(
+        (row.decoder.as_deref(), row.hardware),
+        (Some("software"), Some(false))
+    );
+    let none = list(&[("first", false)]);
+    assert!(first_usable(none, &clip, &mut row, &stop).is_err());
+    assert!(row.decoder.is_none());
+}
+
 /// One run per invocation to keep timing independent of other workloads.
 #[test]
 #[ignore = "release only, set NIGHTJAR_BENCH_CASE to 1080, 1080hdr, 2160 or 2160hdr"]

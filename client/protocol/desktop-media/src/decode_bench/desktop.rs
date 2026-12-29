@@ -35,6 +35,7 @@ pub(super) fn open(
     clip: &Clip,
     row: &mut ResultRow,
     hw: media::Hardware,
+    backend: media::Hardware,
 ) -> Result<Box<dyn pace::Decoder>, Failure> {
     let s = &clip.spec;
     let codec = match s.codec {
@@ -50,12 +51,13 @@ pub(super) fn open(
         vaapi_node: media::vaapi_node(hw),
         ..Default::default()
     };
-    let mut decoder = media::VideoDecoder::open_first(codec, pictures, hw, true, |_, _| {})
-        .or_else(|_| {
-            let threads = std::thread::available_parallelism().map_or(2, |n| n.get().min(4)) as i32;
-            media::VideoDecoder::open(codec, media::Hardware::None, threads, false)
-        })
-        .map_err(|_| Failure::Decoder)?;
+    let mut decoder = if backend == media::Hardware::None {
+        let threads = std::thread::available_parallelism().map_or(2, |n| n.get().min(4)) as i32;
+        media::VideoDecoder::open(codec, backend, threads, false)
+    } else {
+        media::VideoDecoder::open_any(codec, pictures, vec![backend], true, |_, _| {})
+    }
+    .map_err(|_| Failure::Decoder)?;
     decoder.export_dmabuf();
     row.hardware = Some(decoder.hardware != media::Hardware::None);
     row.decoder = Some(if row.hardware == Some(true) {

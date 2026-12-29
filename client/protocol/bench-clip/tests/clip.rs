@@ -129,6 +129,16 @@ fn key_then_inter_and_rate() {
     }
 }
 
+/// The codecs are compared with each other, so a dense or thin rate must reach all of them.
+#[test]
+fn dense_and_thin_rates_reach_every_codec() {
+    for s in specs() {
+        for bitrate_kbps in [2000, 100_000] {
+            make(&ClipSpec { bitrate_kbps, ..s });
+        }
+    }
+}
+
 #[test]
 fn identical_with_concurrent_callers() {
     for s in specs() {

@@ -42,6 +42,17 @@ pub(super) fn measure(
     )
     .ok_or(Failure::Decoder)
 }
+/// Decodes the first four pictures untimed: some backends open and then refuse the format.
+pub(super) fn probe(d: &mut dyn Decoder, clip: &Clip, stop: &AtomicBool) -> Result<(), Failure> {
+    let rate = clip.spec.fps_milli;
+    let length = Duration::from_nanos(4_000_000_000_000 / u64::from(rate));
+    let units = &clip.access_units;
+    let (pictures, _) = pass(d, units, stop, Some(rate), length, &mut |_, _| {})?;
+    if pictures.is_empty() {
+        return Err(Failure::Decoder);
+    }
+    Ok(())
+}
 fn pass(
     d: &mut dyn Decoder,
     units: &[Vec<u8>],
