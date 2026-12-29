@@ -1551,6 +1551,8 @@ impl App {
     /// new one (`RemakeGuard`), Nightjar ends, loudly.
     #[cfg(windows)]
     pub(crate) fn recover_renderer(&mut self) {
+        // Even querying the removal reason or releasing a COM reference can enter the driver.
+        let watch = super::recovery_watch::RecoveryWatch::for_recovery();
         self.recovery.lost = false;
         self.recovery.clear_watched_losses();
         // Direct3D's reason, from a launch's or ended stream's hold on the old device; with none,
@@ -1600,14 +1602,13 @@ impl App {
             );
         }
         if !self.recovery.remakes.allow(Instant::now()) {
+            drop(watch);
             no_renderer(&format!(
                 "the graphics driver lost its device {} times within {} seconds{why}",
                 RemakeGuard::MOST,
                 RemakeGuard::WITHIN.as_secs()
             ));
         }
-        // Past this point a driver that stopped answering can hold a call for good.
-        let watch = super::recovery_watch::RecoveryWatch::for_recovery();
         // Wait for any ending stream's teardown (`Session::stop`) so its decoder releases COM
         // references on the old device before SDL destroys the renderer and flushes the swap chain.
         if !self.join_teardowns(stream::LEAVE_WAIT) {
