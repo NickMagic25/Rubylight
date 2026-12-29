@@ -1,6 +1,6 @@
 # Decoding benchmark
 
-In Settings → App, turn on **Show debug settings**. Open **Debug → Decoding benchmark** while disconnected. Pick a size, refresh rate and bitrate, then choose **Start**. Use **Custom** for other sizes and refresh rates. Enter even dimensions. Select a number with the remote or controller to open the keypad. The last choices stay until the app closes and do not change stream settings.
+In Settings → App, turn on **Show debug settings**. Open **Debug → Decoding benchmark** while disconnected. Pick a size, refresh rate and bitrate, then choose **Start test**. Use **Custom** for other sizes and refresh rates. Enter even dimensions. Select a number with the remote or controller to open the keypad. The last choices stay until the app closes and do not change stream settings.
 
 The test generates one short video at a time on the device. No PC, network or disk cache is involved. If memory is tight, try a smaller picture or a lower bitrate. HDR tests HEVC and AV1 in 10-bit BT.2020 PQ. This test only makes 8-bit H.264.
 

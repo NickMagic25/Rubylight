@@ -233,19 +233,19 @@ impl Launcher {
                 }
                 ui.add_space(space::M);
                 if let Some(s) = self.decode_options.spec() {
-                    ui.horizontal_wrapped(|ui| {
-                        if primary_button(ui, "Start test").clicked() {
-                            commands.push(Command::StartDecodeBenchmark(s));
-                        }
-                        if !report.results.is_empty() {
-                            copy = quiet_button(ui, "Copy results").clicked();
-                        }
-                    });
+                    if primary_button(ui, "Start test").clicked() {
+                        commands.push(Command::StartDecodeBenchmark(s));
+                    }
                 } else {
                     caption(ui, tr("Use even values for width and height."));
                 }
             }
             results(ui, report);
+            // A focus target below the last result lets a remote scroll it into view.
+            if report.progress.is_none() && !report.results.is_empty() {
+                ui.add_space(space::M);
+                copy = quiet_button(ui, "Copy results").clicked();
+            }
         });
         if copy {
             self.copy_report("decoding-results.json", self.decode_report.json());
