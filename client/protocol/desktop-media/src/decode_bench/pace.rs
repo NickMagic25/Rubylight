@@ -122,6 +122,33 @@ fn pass(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_slow_decoder_finishes_with_a_throughput_verdict() {
+        struct Slow(Option<u64>);
+        impl Decoder for Slow {
+            fn send(&mut self, _: &[u8], id: u64) -> Result<(), Failure> {
+                std::thread::sleep(Duration::from_millis(10));
+                self.0 = Some(id);
+                Ok(())
+            }
+            fn receive(&mut self) -> Result<Option<(u64, Instant)>, Failure> {
+                Ok(self.0.take().map(|id| (id, Instant::now())))
+            }
+        }
+        let (frames, elapsed) = pass(
+            &mut Slow(None),
+            &[vec![1]],
+            &AtomicBool::new(false),
+            Some(240_000),
+            Duration::from_millis(60),
+            &mut |_, _| {},
+        )
+        .unwrap();
+        let stats = assess(240_000, &frames, elapsed, 100.).unwrap();
+        assert_eq!(stats.verdict, Verdict::CannotKeepUp);
+        assert!(stats.fps < 120.);
+    }
+
     #[derive(Default)]
     struct Silent(usize);
     impl Decoder for Silent {
