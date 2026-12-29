@@ -44,10 +44,16 @@ fn report(v: &Value) -> Option<Value> {
             )
         });
         row["stats"] = json!(result);
-        stats.push(result);
+        stats.push(
+            result.zip(
+                row["actual_kbps"]
+                    .as_u64()
+                    .and_then(|n| u32::try_from(n).ok()),
+            ),
+        );
         rows.push(row);
     }
-    Some(json!({"settings":s,"results":rows,"recommended":recommend(s.fps_milli,&stats)}))
+    Some(json!({"settings":s,"results":rows,"recommended":recommend(s,&stats)}))
 }
 
 #[unsafe(no_mangle)]
@@ -137,11 +143,13 @@ mod tests {
     #[test]
     fn validates_scores_and_drops_raw_samples() {
         let mut input = json!({"width":"1920","height":"1080","hz":"60","mbps":"20","hdr":false,
- "results":[{"failure":"decoder"},{"pictures":[[0,0,1000000]],"elapsed_ns":16666667,"maximum":80.0}]});
+ "results":[{"failure":"decoder"},{"actual_kbps":20000,"pictures":[[0,0,1000000]],"elapsed_ns":16666667,"maximum":80.0}]});
         let r = report(&input).unwrap();
         assert_eq!(r["recommended"], 1);
         assert_eq!(r["results"][1]["stats"]["p95_ms"], 1.0);
         assert!(r["results"][1].get("pictures").is_none());
+        input["results"][1]["actual_kbps"] = json!(17000);
+        assert!(report(&input).unwrap()["recommended"].is_null());
         input["width"] = json!("641");
         assert!(report(&input).is_none());
     }

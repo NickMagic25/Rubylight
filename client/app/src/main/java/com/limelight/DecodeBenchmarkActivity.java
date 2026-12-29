@@ -134,11 +134,19 @@ public final class DecodeBenchmarkActivity extends NightjarActivity {
         }));
         DecodeRun job = running;
         WORKER.execute(() -> {
+            JSONObject result = null;
+            int error = R.string.db_failure;
             try {
-                JSONObject result = job.run(request);
-                runOnUiThread(() -> finishRun(result, 0));
-            } catch (JSONException | RuntimeException | OutOfMemoryError e) {
-                runOnUiThread(() -> finishRun(null, e instanceof OutOfMemoryError ? R.string.db_memory : R.string.db_failure));
+                result = job.run(request);
+                error = 0;
+            } catch (OutOfMemoryError e) {
+                error = R.string.db_memory;
+            } catch (JSONException | RuntimeException | LinkageError e) {
+                error = R.string.db_failure;
+            } finally {
+                JSONObject completed = result;
+                int failure = error;
+                runOnUiThread(() -> finishRun(completed, failure));
             }
         });
     }

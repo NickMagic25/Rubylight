@@ -24,7 +24,9 @@ import org.json.JSONObject;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.locks.LockSupport;
 
@@ -79,7 +81,6 @@ public final class DecodeRun {
             row.put("failure", "decoder");
             return;
         }
-        row.put("decoder", decoder.getName()).put("hardware", !MediaCodecHelper.isSoftwareDecoder(decoder));
         progress.update(name, R.string.db_generate, 0);
         ActivityManager.MemoryInfo mem = new ActivityManager.MemoryInfo();
         ((ActivityManager) app.getSystemService(Context.ACTIVITY_SERVICE)).getMemoryInfo(mem);
@@ -101,8 +102,24 @@ public final class DecodeRun {
         Surface surface = new Surface(texture);
         MediaCodec codec = null;
         try {
-            codec = open(decoder, mime, w, h, fps, settings.getBoolean("hdr"), surface, packets);
             Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY);
+            progress.update(name, R.string.db_prepare, 0);
+            Set<String> rejected = new HashSet<>();
+            while (active() && decoder != null && rejected.add(decoder.getName())) {
+                try {
+                    codec = open(decoder, mime, w, h, fps, settings.getBoolean("hdr"), surface, packets);
+                    probe(codec, packets);
+                    break;
+                } catch (IOException | RuntimeException refused) {
+                    if (codec != null) codec.release();
+                    codec = null;
+                    if (!active()) return;
+                    decoder = MediaCodecDiscovery.findKnownSafeDecoder(mime, -1, rejected);
+                    if (decoder == null) throw refused;
+                }
+            }
+            if (codec == null) throw new IOException();
+            row.put("decoder", decoder.getName()).put("hardware", !MediaCodecHelper.isSoftwareDecoder(decoder));
             JSONArray pictures = new JSONArray();
             pass(codec, packets, name, R.string.db_prepare, fps, 1, null);
             Pass paced = pass(codec, packets, name, R.string.db_testing, fps, 10, pictures);
@@ -151,6 +168,31 @@ public final class DecodeRun {
             }
         }
         throw new CancellationException();
+    }
+
+    // An accepted MediaFormat does not guarantee that this profile will produce output.
+    private void probe(MediaCodec codec, byte[][] packets) {
+        MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
+        long last = System.nanoTime();
+        int sent = 0, ready = 0;
+        while (active() && ready < 4) {
+            if (System.nanoTime() - last > 3 * SECOND) throw new Stalled();
+            int input = sent < 4 ? codec.dequeueInputBuffer(0) : -1;
+            if (input >= 0) {
+                byte[] packet = packets[sent++];
+                ByteBuffer buffer = codec.getInputBuffer(input);
+                buffer.clear();
+                buffer.put(packet);
+                codec.queueInputBuffer(input, 0, packet.length, ++nextPts, 0);
+            }
+            int output = codec.dequeueOutputBuffer(info, 500);
+            if (output >= 0) {
+                codec.releaseOutputBuffer(output, false);
+                ready++;
+                last = System.nanoTime();
+            }
+        }
+        if (!active()) throw new CancellationException();
     }
 
     private static final class Stalled extends RuntimeException {}

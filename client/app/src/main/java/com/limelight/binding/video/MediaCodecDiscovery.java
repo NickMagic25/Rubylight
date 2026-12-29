@@ -226,7 +226,7 @@ final class MediaCodecDiscovery {
         // Now look for decoders we know are safe
         try {
             // If this function completes, it will determine if the decoder is safe
-            return findKnownSafeDecoder(mimeType, requiredProfile);
+            return findKnownSafeDecoder(mimeType, requiredProfile, java.util.Collections.emptySet());
         } catch (Exception e) {
             // Some buggy devices seem to throw exceptions
             // from getCapabilitiesForType() so we'll just assume
@@ -239,7 +239,8 @@ final class MediaCodecDiscovery {
     // since some bad decoders can throw IllegalArgumentExceptions unexpectedly
     // and we want to be sure all callers are handling this possibility
     @SuppressWarnings("RedundantThrows")
-    private static MediaCodecInfo findKnownSafeDecoder(String mimeType, int requiredProfile) throws Exception {
+    static MediaCodecInfo findKnownSafeDecoder(String mimeType, int requiredProfile,
+                                                java.util.Set<String> rejected) {
         // Some devices (Exynos devces, at least) have two sets of decoders.
         // The first set of decoders are C2 which do not support FEATURE_LowLatency,
         // but the second set of OMX decoders do support FEATURE_LowLatency. We want
@@ -251,7 +252,7 @@ final class MediaCodecDiscovery {
         for (int i = 0; i < 2; i++) {
             for (MediaCodecInfo codecInfo : getMediaCodecList()) {
                 // Skip encoders
-                if (codecInfo.isEncoder()) {
+                if (codecInfo.isEncoder() || rejected.contains(codecInfo.getName())) {
                     continue;
                 }
 
