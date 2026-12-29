@@ -328,9 +328,9 @@ pub fn gpu_probe(_device: *mut std::ffi::c_void, _ten_bit: bool) -> Result<(), S
     )
 }
 
-type ProbeEntry = ((bool, bool), Option<Result<(), String>>);
+type ProbeEntry = ((bool, bool, usize), Option<Result<(), String>>);
 
-/// The settings probes' results by `(ten_bit, deferred_gpu)`, None while one runs, and the
+/// The settings probes' results by `(ten_bit, deferred_gpu, device)`, None while one runs, and the
 /// threads that run them.
 #[derive(Default)]
 struct Probes {
@@ -413,6 +413,9 @@ fn probe_in(
     probe: fn(*mut std::ffi::c_void, bool) -> Result<(), String>,
 ) -> Option<Result<(), String>> {
     let ten_bit = key.0;
+    // A Windows recovery can replace the renderer while a probe still holds the
+    // lost device. Its result must never satisfy a request on the new device.
+    let key = (key.0, key.1, device as usize);
     struct Raw(*mut std::ffi::c_void);
     #[cfg(windows)]
     // SAFETY: D3D11 devices are free-threaded and `hold` (`DeviceRef`) keeps the COM reference
@@ -512,7 +515,7 @@ pub fn settings_probe_started(ten_bit: bool) -> bool {
         .unwrap_or_else(|e| e.into_inner())
         .results
         .iter()
-        .any(|((k, _), _)| *k == ten_bit)
+        .any(|((k, _, _), _)| *k == ten_bit)
 }
 
 #[cfg(test)]
@@ -623,6 +626,14 @@ mod tests {
         // Immediate deadline expires while the probe is still running and keeps the handle parked.
         assert!(!finish_until_in(&STATE, std::time::Instant::now()));
         assert_eq!(STATE.lock().unwrap().running.len(), 1);
+        probe_in(
+            &STATE,
+            std::ptr::dangling_mut(),
+            crate::media::DeviceRef::default(),
+            (false, false),
+            gated,
+        );
+        assert_eq!(STATE.lock().unwrap().running.len(), 2);
         RELEASE.store(true, std::sync::atomic::Ordering::Release);
         assert!(finish_until_in(
             &STATE,
@@ -669,7 +680,7 @@ mod tests {
             .unwrap()
             .results
             .iter()
-            .find(|(k, _)| *k == (false, false))
+            .find(|(k, _)| *k == (false, false, 0))
             .and_then(|e| e.1.as_ref())
             .is_none()
         {
@@ -699,7 +710,7 @@ mod tests {
             .unwrap()
             .results
             .iter()
-            .find(|(k, _)| *k == (false, true))
+            .find(|(k, _)| *k == (false, true, 0))
             .and_then(|e| e.1.as_ref())
             .is_none()
         {
