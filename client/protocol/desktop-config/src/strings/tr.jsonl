@@ -3638,6 +3638,7 @@
 ["Smooth", "Akıcı"]
 ["Borderline", "Sınırda"]
 ["Can’t keep up", "Yetişemiyor"]
+["A benchmark is still using the graphics card. Try again in a moment. If that does not help, restart Nightjar.", "Bir performans testi hâlâ ekran kartını kullanıyor. Birazdan yeniden deneyin. İşe yaramazsa Nightjar’ı yeniden başlatın."]
 ["Late frames", "Geciken kareler"]
 ["Generating clip…", "Klip oluşturuluyor…"]
 ["Stopping…", "Durduruluyor…"]

@@ -336,6 +336,13 @@ pub(crate) fn teardown_switch_text() -> &'static str {
     )
 }
 
+/// The same for a benchmark, whose decoder or encoder call has not returned.
+pub(crate) fn benchmark_switch_text() -> &'static str {
+    tr(
+        "A benchmark is still using the graphics card. Try again in a moment. If that does not help, restart Nightjar.",
+    )
+}
+
 impl App {
     /// Why the GPU renderer `need` asks for is missing, when a failed switch or the Renderer setting
     /// at OpenGL is why; None otherwise (Windows, or the GPU renderer is there).
@@ -1097,7 +1104,7 @@ impl App {
         let stopped = self.decode_bench.finish_until(deadline);
         if !self.latency_bench.finish_until(deadline) || !stopped {
             self.launcher.latency_bench = self.latency_bench.state();
-            return Err(Rebuild::Busy(tr("A start that has ended is still using the graphics card, so it cannot be switched yet. The change is kept and applied when that start stops; if it does not stop, restart Nightjar.").to_owned()));
+            return Err(Rebuild::Busy(benchmark_switch_text().to_owned()));
         }
         self.launcher.latency_bench = self.latency_bench.state();
         // Reclaim any timed-out native Vulkan decode sessions parked on this renderer's device
@@ -1599,6 +1606,8 @@ impl App {
                 RemakeGuard::WITHIN.as_secs()
             ));
         }
+        // Past this point a driver that stopped answering can hold a call for good.
+        let watch = super::recovery_watch::RecoveryWatch::for_recovery();
         // Wait for any ending stream's teardown (`Session::stop`) so its decoder releases COM
         // references on the old device before SDL destroys the renderer and flushes the swap chain.
         if !self.join_teardowns(stream::LEAVE_WAIT) {
@@ -1607,19 +1616,17 @@ impl App {
                 stream::LEAVE_WAIT.as_millis()
             );
         }
-        // Waits for a settings probe and the latency benchmark, which may decode on the old device.
-        stream::pyrowave_mode::settings_probe_reset();
-        // Bounded: the driver that was lost may never answer the test's worker, which holds the
-        // old device itself.
-        if !self
-            .decode_bench
-            .finish_until(Instant::now() + stream::LEAVE_WAIT)
-        {
+        // Waits for a settings probe and both benchmarks, which may decode on the old device.
+        // Bounded: the driver that was lost may never answer them, and each holds the old device
+        // itself.
+        let deadline = Instant::now() + stream::LEAVE_WAIT;
+        let probed = stream::pyrowave_mode::settings_probe_finish_until(deadline);
+        let decoded = self.decode_bench.finish_until(deadline);
+        if !self.latency_bench.finish_until(deadline) || !decoded || !probed {
             eprintln!(
-                "nightjar: the decoding test is still letting go of the lost device; continuing renderer recovery"
+                "nightjar: a benchmark or a settings probe is still letting go of the lost device; continuing renderer recovery"
             );
         }
-        self.latency_bench.finish();
         self.launcher.latency_bench = self.latency_bench.state();
         let _ = self.teardown_kms_hdr_calibration();
         self.hdr_cal_painter.release();
@@ -1650,6 +1657,7 @@ impl App {
         Self::flush_released(devices, Self::FLUSH_WAIT);
         let made = sdl::remake_renderer(self.window, linear, &kind, Duration::from_secs(10));
         if made.is_null() {
+            drop(watch);
             no_renderer(&format!(
                 "the {kind:?} renderer could not be made again after its device was lost ({})",
                 sdl::error()
@@ -1685,6 +1693,7 @@ impl App {
             sdl::renderer_name(made),
             self.launcher.tearing_supported
         );
+        drop(watch);
         // If a running stream was ended by this device loss, reconnect on the fresh renderer now.
         if let Some(mut plan) = self.recovery.pending_reconnect.take()
             && self.running

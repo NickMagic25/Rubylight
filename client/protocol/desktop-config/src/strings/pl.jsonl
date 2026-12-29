@@ -3638,6 +3638,7 @@
 ["Smooth", "Płynnie"]
 ["Borderline", "Na granicy"]
 ["Can’t keep up", "Zbyt wolno"]
+["A benchmark is still using the graphics card. Try again in a moment. If that does not help, restart Nightjar.", "Test wydajności nadal korzysta z karty graficznej. Spróbuj ponownie za chwilę. Jeśli to nie pomoże, uruchom Nightjar ponownie."]
 ["Late frames", "Spóźnione klatki"]
 ["Generating clip…", "Tworzenie klipu…"]
 ["Stopping…", "Zatrzymywanie…"]

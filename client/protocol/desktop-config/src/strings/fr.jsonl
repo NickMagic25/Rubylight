@@ -3638,6 +3638,7 @@
 ["Smooth", "Fluide"]
 ["Borderline", "À la limite"]
 ["Can’t keep up", "Trop lent"]
+["A benchmark is still using the graphics card. Try again in a moment. If that does not help, restart Nightjar.", "Un benchmark utilise encore la carte graphique. Réessayez dans un instant. Si cela ne suffit pas, redémarrez Nightjar."]
 ["Late frames", "Images en retard"]
 ["Generating clip…", "Création de la vidéo…"]
 ["Stopping…", "Arrêt en cours…"]

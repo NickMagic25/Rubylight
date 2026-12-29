@@ -3638,6 +3638,7 @@
 ["Smooth", "スムーズ"]
 ["Borderline", "余裕なし"]
 ["Can’t keep up", "処理が追いつきません"]
+["A benchmark is still using the graphics card. Try again in a moment. If that does not help, restart Nightjar.", "ベンチマークがまだグラフィックスカードを使用しています。しばらくしてからもう一度お試しください。改善しない場合は、Nightjar を再起動してください。"]
 ["Late frames", "遅延フレーム"]
 ["Generating clip…", "クリップを生成中…"]
 ["Stopping…", "停止中…"]

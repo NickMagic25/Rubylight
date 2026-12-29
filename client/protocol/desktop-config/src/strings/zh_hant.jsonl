@@ -3638,6 +3638,7 @@
 ["Smooth", "流暢"]
 ["Borderline", "勉強跟上"]
 ["Can’t keep up", "跟不上"]
+["A benchmark is still using the graphics card. Try again in a moment. If that does not help, restart Nightjar.", "效能測試仍在使用顯示卡。請稍後再試。如果仍然不行，請重新啟動 Nightjar。"]
 ["Late frames", "延遲影格"]
 ["Generating clip…", "正在產生片段…"]
 ["Stopping…", "正在停止…"]
