@@ -391,6 +391,7 @@ Tier: Main rows show when a section opens; More rows fold behind the section's l
 | --- | --- | --- | --- | --- |
 | Show motion readings<br>`checkbox_show_gyro_diagnostics` | More | Off | On; Off | Off by default. Shows the motion values each controller sends while streaming, after its gyroscope mapping, with buttons to record them to a CSV file and share it, list the connected controllers and try the Flydigi preset until the stream ends. Covers the top left of the picture. Turn it on only to check a controller's motion. |
 | PyroWave pace calibration<br>`pace_calibration` | More | No stored default | Action | Opens a saved PC's PyroWave pace calibration on that PC's settings, where it is measured: the fastest pace at which the PC's PyroWave frames arrive whole. Shown while a paired PC can measure it or has one saved; with several it asks which one first. Stores nothing here. |
+| Decoding benchmark<br>`decode_benchmark` | More | No stored default | Action | Compare local H.264, HEVC and AV1 decoding without connecting to a PC. The test leaves stream settings unchanged. |
 | Latency benchmark<br>`latency_benchmark` | More | No stored default | Action | Run a 10-second local frame-callback, timer and input-dispatch benchmark without a host. Use Measure input latency in the Control Center for end-to-end timing. |
 | Export latency CSV<br>`export_latency_csv` | More | No stored default | Action | Choose a destination for the latest local frame-timing CSV. Each row holds the measured stage timings. |
 

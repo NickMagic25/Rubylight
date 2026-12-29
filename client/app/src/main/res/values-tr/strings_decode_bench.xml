@@ -1,0 +1,33 @@
+<resources>
+    <string name="db_title">Kod çözme testi</string>
+    <string name="db_summary">Bu cihazda PC olmadan H.264, HEVC ve AV1’i karşılaştırın.</string>
+    <string name="db_resolution">Çözünürlük</string>
+    <string name="db_rate">Yenileme hızı</string>
+    <string name="db_bitrate">Bit hızı</string>
+    <string name="db_custom">Özel</string>
+    <string name="db_width">Genişlik</string>
+    <string name="db_height">Yükseklik</string>
+    <string name="db_start">Testi başlat</string>
+    <string name="db_stop">Durdur</string>
+    <string name="db_copy">Sonuçları kopyala</string>
+    <string name="db_recommended">Önerilen</string>
+    <string name="db_smooth">Akıcı</string>
+    <string name="db_border">Sınırda</string>
+    <string name="db_slow">Yetişemiyor</string>
+    <string name="db_late">Geciken kareler</string>
+    <string name="db_generate">Klip oluşturuluyor…</string>
+    <string name="db_prepare">Hazırlanıyor</string>
+    <string name="db_testing">Test ediliyor…</string>
+    <string name="db_maximum">En yüksek fps</string>
+    <string name="db_stopping">Durduruluyor…</string>
+    <string name="db_hdr_skip">Bu testte H.264, HDR’yi desteklemiyor.</string>
+    <string name="db_memory">Boş bellek yetersiz. Çözünürlüğü veya bit hızını düşürün.</string>
+    <string name="db_invalid">Çözünürlüğü, yenileme hızını ve bit hızını kontrol edin.</string>
+    <string name="db_failure">Klip oluşturulamadı.</string>
+    <string name="db_stall">Kod çözücü yanıt vermeyi durdurdu.</string>
+    <string name="db_decoder">Hiçbir kod çözücü geçerli görüntü üretmedi.</string>
+    <string name="db_hardware">donanım</string>
+    <string name="db_software">yazılım</string>
+    <string name="db_unsupported">Desteklenmiyor</string>
+    <string name="db_hdr">HDR</string>
+</resources>

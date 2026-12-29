@@ -1,0 +1,33 @@
+<resources>
+    <string name="db_title">解码性能测试</string>
+    <string name="db_summary">无需电脑，即可在此设备上比较 H.264、HEVC 和 AV1。</string>
+    <string name="db_resolution">分辨率</string>
+    <string name="db_rate">刷新率</string>
+    <string name="db_bitrate">码率</string>
+    <string name="db_custom">自定义</string>
+    <string name="db_width">宽度</string>
+    <string name="db_height">高度</string>
+    <string name="db_start">开始测试</string>
+    <string name="db_stop">停止</string>
+    <string name="db_copy">复制结果</string>
+    <string name="db_recommended">推荐</string>
+    <string name="db_smooth">流畅</string>
+    <string name="db_border">勉强跟上</string>
+    <string name="db_slow">跟不上</string>
+    <string name="db_late">延迟帧</string>
+    <string name="db_generate">正在生成片段…</string>
+    <string name="db_prepare">正在准备</string>
+    <string name="db_testing">正在测试…</string>
+    <string name="db_maximum">最高 fps</string>
+    <string name="db_stopping">正在停止…</string>
+    <string name="db_hdr_skip">此测试中的 H.264 不支持 HDR。</string>
+    <string name="db_memory">可用内存不足。请降低分辨率或码率。</string>
+    <string name="db_invalid">请检查分辨率、刷新率和码率。</string>
+    <string name="db_failure">无法生成片段。</string>
+    <string name="db_stall">解码器停止响应。</string>
+    <string name="db_decoder">没有解码器返回可用画面。</string>
+    <string name="db_hardware">硬件</string>
+    <string name="db_software">软件</string>
+    <string name="db_unsupported">不支持</string>
+    <string name="db_hdr">HDR</string>
+</resources>

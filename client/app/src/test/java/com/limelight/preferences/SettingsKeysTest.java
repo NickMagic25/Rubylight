@@ -50,7 +50,7 @@ public class SettingsKeysTest {
             "checkbox_show_guide_button", "seekbar_osc_opacity", "reset_osc", "checkbox_enable_perf_overlay",
             "performance_overlay_mode", "list_audio_config", "checkbox_host_audio", "checkbox_enable_mic",
             "checkbox_enable_audiofx", "checkbox_auto_reconnect",
-            "checkbox_enable_pip", "list_languages", "checkbox_small_icon_mode", "help", "latency_benchmark",
+            "checkbox_enable_pip", "list_languages", "checkbox_small_icon_mode", "help", "decode_benchmark", "latency_benchmark",
             "report_problem", "about_app", "reset_all", "frame_pacing",
             "checkbox_phone_performance_hints",
             "checkbox_fractional_vsync", "checkbox_phase_lock", "checkbox_unlock_fps",
@@ -64,7 +64,7 @@ public class SettingsKeysTest {
     // Rows that open a screen or a dialog and store nothing under their key.
     private static final Set<String> ACTIONS = new HashSet<>(Arrays.asList(
             "gpu_driver", "color_lut", "reset_vendor_key_hangs", "keyboard_shortcuts_editor", "stream_hotkeys", "radial_wheel_places", "controller_button_mapping",
-            "controller_test", "controller_stick_calibration", "gyro_mapping_profiles", "stream_profiles", "performance_overlay_customize", "reset_osc", "check_updates_now", "help", "latency_benchmark", "report_problem", "about_app", "reset_all", "export_latency_csv",
+            "controller_test", "controller_stick_calibration", "gyro_mapping_profiles", "stream_profiles", "performance_overlay_customize", "reset_osc", "check_updates_now", "help", "decode_benchmark", "latency_benchmark", "report_problem", "about_app", "reset_all", "export_latency_csv",
             "pin_lock",
             "backup_and_sync",
             "game_info_steamgriddb", "game_info_igdb_client_id", "game_info_igdb_client_secret",

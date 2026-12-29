@@ -1,0 +1,33 @@
+<resources>
+    <string name="db_title">Test dekodowania</string>
+    <string name="db_summary">Porównaj H.264, HEVC i AV1 na tym urządzeniu bez komputera.</string>
+    <string name="db_resolution">Rozdzielczość</string>
+    <string name="db_rate">Częstotliwość odświeżania</string>
+    <string name="db_bitrate">Szybkość transmisji</string>
+    <string name="db_custom">Własne</string>
+    <string name="db_width">Szerokość</string>
+    <string name="db_height">Wysokość</string>
+    <string name="db_start">Rozpocznij test</string>
+    <string name="db_stop">Zatrzymaj</string>
+    <string name="db_copy">Kopiuj wyniki</string>
+    <string name="db_recommended">Zalecane</string>
+    <string name="db_smooth">Płynnie</string>
+    <string name="db_border">Na granicy</string>
+    <string name="db_slow">Zbyt wolno</string>
+    <string name="db_late">Spóźnione klatki</string>
+    <string name="db_generate">Tworzenie klipu…</string>
+    <string name="db_prepare">Przygotowywanie</string>
+    <string name="db_testing">Testowanie…</string>
+    <string name="db_maximum">Maksymalne fps</string>
+    <string name="db_stopping">Zatrzymywanie…</string>
+    <string name="db_hdr_skip">W tym teście H.264 nie obsługuje HDR.</string>
+    <string name="db_memory">Za mało wolnej pamięci. Zmniejsz rozdzielczość lub przepływność.</string>
+    <string name="db_invalid">Sprawdź rozdzielczość, częstotliwość odświeżania i przepływność.</string>
+    <string name="db_failure">Nie udało się utworzyć klipu.</string>
+    <string name="db_stall">Dekoder przestał odpowiadać.</string>
+    <string name="db_decoder">Żaden dekoder nie zwrócił prawidłowego obrazu.</string>
+    <string name="db_hardware">sprzętowe</string>
+    <string name="db_software">programowe</string>
+    <string name="db_unsupported">Nieobsługiwane</string>
+    <string name="db_hdr">HDR</string>
+</resources>

@@ -1,0 +1,33 @@
+<resources>
+    <string name="db_title">Đo hiệu năng giải mã</string>
+    <string name="db_summary">So sánh H.264, HEVC và AV1 trên thiết bị này mà không cần PC.</string>
+    <string name="db_resolution">Độ phân giải</string>
+    <string name="db_rate">Tần số quét</string>
+    <string name="db_bitrate">Tốc độ bit</string>
+    <string name="db_custom">Tùy chỉnh</string>
+    <string name="db_width">Chiều rộng</string>
+    <string name="db_height">Chiều cao</string>
+    <string name="db_start">Bắt đầu kiểm tra</string>
+    <string name="db_stop">Dừng</string>
+    <string name="db_copy">Sao chép kết quả</string>
+    <string name="db_recommended">Đề xuất</string>
+    <string name="db_smooth">Mượt</string>
+    <string name="db_border">Sát giới hạn</string>
+    <string name="db_slow">Không theo kịp</string>
+    <string name="db_late">Khung hình trễ</string>
+    <string name="db_generate">Đang tạo đoạn video…</string>
+    <string name="db_prepare">Đang chuẩn bị</string>
+    <string name="db_testing">Đang kiểm tra…</string>
+    <string name="db_maximum">fps tối đa</string>
+    <string name="db_stopping">Đang dừng…</string>
+    <string name="db_hdr_skip">H.264 không hỗ trợ HDR trong bài kiểm tra này.</string>
+    <string name="db_memory">Không đủ bộ nhớ trống. Hãy giảm độ phân giải hoặc tốc độ bit.</string>
+    <string name="db_invalid">Kiểm tra độ phân giải, tần số quét và tốc độ bit.</string>
+    <string name="db_failure">Không thể tạo đoạn video.</string>
+    <string name="db_stall">Bộ giải mã đã ngừng phản hồi.</string>
+    <string name="db_decoder">Không bộ giải mã nào trả về hình ảnh hợp lệ.</string>
+    <string name="db_hardware">phần cứng</string>
+    <string name="db_software">phần mềm</string>
+    <string name="db_unsupported">Không được hỗ trợ</string>
+    <string name="db_hdr">HDR</string>
+</resources>

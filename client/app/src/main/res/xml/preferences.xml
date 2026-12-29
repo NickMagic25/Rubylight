@@ -1416,6 +1416,8 @@
         <!-- A PC's PyroWave frame pace (its own settings page), shown where a paired PC can measure it or has one saved. -->
         <Preference android:key="pace_calibration" android:title="@string/pace_calibration_title"
             android:summary="@string/summary_pace_calibration_row" android:persistent="false" />
+        <Preference android:key="decode_benchmark" android:title="@string/db_title"
+            android:summary="@string/db_summary" android:persistent="false" />
         <Preference android:key="latency_benchmark" android:title="@string/latency_benchmark_title"
             android:summary="@string/settings_latency_benchmark_summary" />
         <Preference

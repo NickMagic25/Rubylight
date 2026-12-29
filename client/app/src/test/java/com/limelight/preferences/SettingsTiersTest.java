@@ -347,7 +347,7 @@ public class SettingsTiersTest {
         try (ActivityController<StreamSettings> controller = Robolectric.buildActivity(StreamSettings.class).setup()) {
             StreamSettings screen = controller.get();
             for (String key : new String[] {"checkbox_show_gyro_diagnostics",
-                    "latency_benchmark", "export_latency_csv"}) {
+                    "decode_benchmark", "latency_benchmark", "export_latency_csv"}) {
                 assertEquals(key, "debug", StreamSettings.sectionOfKey(screen, key));
             }
             screen.moreOpen.add("debug");

@@ -1,0 +1,33 @@
+<resources>
+    <string name="db_title">Dekodier-Benchmark</string>
+    <string name="db_summary">Vergleiche H.264, HEVC und AV1 auf diesem Gerät ohne PC.</string>
+    <string name="db_resolution">Auflösung</string>
+    <string name="db_rate">Bildwiederholrate</string>
+    <string name="db_bitrate">Bitrate</string>
+    <string name="db_custom">Benutzerdefiniert</string>
+    <string name="db_width">Breite</string>
+    <string name="db_height">Höhe</string>
+    <string name="db_start">Test starten</string>
+    <string name="db_stop">Beenden</string>
+    <string name="db_copy">Ergebnisse kopieren</string>
+    <string name="db_recommended">Empfohlen</string>
+    <string name="db_smooth">Flüssig</string>
+    <string name="db_border">Knapp</string>
+    <string name="db_slow">Zu langsam</string>
+    <string name="db_late">Verspätete Bilder</string>
+    <string name="db_generate">Clip wird erstellt…</string>
+    <string name="db_prepare">Wird vorbereitet</string>
+    <string name="db_testing">Test läuft…</string>
+    <string name="db_maximum">Maximale fps</string>
+    <string name="db_stopping">Wird gestoppt…</string>
+    <string name="db_hdr_skip">H.264 unterstützt in diesem Test kein HDR.</string>
+    <string name="db_memory">Zu wenig freier Speicher. Verringere die Auflösung oder Bitrate.</string>
+    <string name="db_invalid">Prüfe Auflösung, Bildwiederholrate und Bitrate.</string>
+    <string name="db_failure">Clip konnte nicht erstellt werden.</string>
+    <string name="db_stall">Der Decoder reagiert nicht mehr.</string>
+    <string name="db_decoder">Kein Decoder lieferte ein nutzbares Bild.</string>
+    <string name="db_hardware">Hardware</string>
+    <string name="db_software">Software</string>
+    <string name="db_unsupported">Nicht unterstützt</string>
+    <string name="db_hdr">HDR</string>
+</resources>

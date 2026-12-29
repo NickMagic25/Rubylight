@@ -1,0 +1,33 @@
+<resources>
+    <string name="db_title">Test di decodifica</string>
+    <string name="db_summary">Confronta H.264, HEVC e AV1 su questo dispositivo senza PC.</string>
+    <string name="db_resolution">Risoluzione</string>
+    <string name="db_rate">Frequenza di aggiornamento</string>
+    <string name="db_bitrate">Bitrate</string>
+    <string name="db_custom">Personalizzato</string>
+    <string name="db_width">Larghezza</string>
+    <string name="db_height">Altezza</string>
+    <string name="db_start">Avvia test</string>
+    <string name="db_stop">Interrompi</string>
+    <string name="db_copy">Copia risultati</string>
+    <string name="db_recommended">Consigliato</string>
+    <string name="db_smooth">Fluido</string>
+    <string name="db_border">Al limite</string>
+    <string name="db_slow">Troppo lento</string>
+    <string name="db_late">Fotogrammi in ritardo</string>
+    <string name="db_generate">Generazione del video…</string>
+    <string name="db_prepare">Preparazione</string>
+    <string name="db_testing">Test in corso…</string>
+    <string name="db_maximum">fps massimi</string>
+    <string name="db_stopping">Arresto in corso…</string>
+    <string name="db_hdr_skip">H.264 non supporta HDR in questo test.</string>
+    <string name="db_memory">Memoria libera insufficiente. Riduci la risoluzione o il bitrate.</string>
+    <string name="db_invalid">Controlla risoluzione, frequenza di aggiornamento e bitrate.</string>
+    <string name="db_failure">Impossibile generare il video.</string>
+    <string name="db_stall">Il decodificatore non risponde più.</string>
+    <string name="db_decoder">Nessun decodificatore ha restituito un’immagine valida.</string>
+    <string name="db_hardware">via hardware</string>
+    <string name="db_software">via software</string>
+    <string name="db_unsupported">Non supportato</string>
+    <string name="db_hdr">HDR</string>
+</resources>

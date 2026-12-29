@@ -1,0 +1,33 @@
+<resources>
+    <string name="db_title">Тест декодирования</string>
+    <string name="db_summary">Сравните H.264, HEVC и AV1 на этом устройстве без ПК.</string>
+    <string name="db_resolution">Разрешение</string>
+    <string name="db_rate">Частота обновления</string>
+    <string name="db_bitrate">Битрейт</string>
+    <string name="db_custom">Свой</string>
+    <string name="db_width">Ширина</string>
+    <string name="db_height">Высота</string>
+    <string name="db_start">Начать тест</string>
+    <string name="db_stop">Остановить</string>
+    <string name="db_copy">Копировать результаты</string>
+    <string name="db_recommended">Рекомендуется</string>
+    <string name="db_smooth">Плавно</string>
+    <string name="db_border">На пределе</string>
+    <string name="db_slow">Не успевает</string>
+    <string name="db_late">Опоздавшие кадры</string>
+    <string name="db_generate">Создание ролика…</string>
+    <string name="db_prepare">Подготовка</string>
+    <string name="db_testing">Тестирование…</string>
+    <string name="db_maximum">Максимум fps</string>
+    <string name="db_stopping">Остановка…</string>
+    <string name="db_hdr_skip">В этом тесте H.264 не поддерживает HDR.</string>
+    <string name="db_memory">Недостаточно свободной памяти. Уменьшите разрешение или битрейт.</string>
+    <string name="db_invalid">Проверьте разрешение, частоту обновления и битрейт.</string>
+    <string name="db_failure">Не удалось создать ролик.</string>
+    <string name="db_stall">Декодер перестал отвечать.</string>
+    <string name="db_decoder">Ни один декодер не выдал пригодного изображения.</string>
+    <string name="db_hardware">аппаратный</string>
+    <string name="db_software">программный</string>
+    <string name="db_unsupported">Не поддерживается</string>
+    <string name="db_hdr">HDR</string>
+</resources>

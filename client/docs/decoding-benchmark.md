@@ -13,4 +13,6 @@ After a one-second pause the decoder runs at the requested rate for ten seconds,
 
 **Copy results** exports just this run as JSON, without PC or account details. A session without clipboard support saves decoding-results.json in the config directory. The separate Latency benchmark keeps its existing device-results format.
 
+On Android and Android TV the test uses the stream’s MediaCodec selection and low-latency options. It times output availability before rendering. Leaving the page, putting the app in the background or starting a stream cancels the run. When results appear, the remote focuses **Copy results** above the settings.
+
 The screen stays awake during a run. Decoding runs at the thread priority a stream uses; clips are generated at normal priority. Finished results appear above the settings.

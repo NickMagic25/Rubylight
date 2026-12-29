@@ -1,0 +1,33 @@
+<resources>
+    <string name="db_title">デコードベンチマーク</string>
+    <string name="db_summary">PC に接続せずに、このデバイスで H.264、HEVC、AV1 を比較します。</string>
+    <string name="db_resolution">解像度</string>
+    <string name="db_rate">リフレッシュレート</string>
+    <string name="db_bitrate">ビットレート</string>
+    <string name="db_custom">カスタム</string>
+    <string name="db_width">幅</string>
+    <string name="db_height">高さ</string>
+    <string name="db_start">テストを開始</string>
+    <string name="db_stop">停止</string>
+    <string name="db_copy">結果をコピー</string>
+    <string name="db_recommended">おすすめ</string>
+    <string name="db_smooth">スムーズ</string>
+    <string name="db_border">余裕なし</string>
+    <string name="db_slow">処理が追いつきません</string>
+    <string name="db_late">遅延フレーム</string>
+    <string name="db_generate">クリップを生成中…</string>
+    <string name="db_prepare">準備中</string>
+    <string name="db_testing">テストしています…</string>
+    <string name="db_maximum">最大 fps</string>
+    <string name="db_stopping">停止中…</string>
+    <string name="db_hdr_skip">このテストでは H.264 は HDR に対応していません。</string>
+    <string name="db_memory">空きメモリが不足しています。解像度またはビットレートを下げてください。</string>
+    <string name="db_invalid">解像度、リフレッシュレート、ビットレートを確認してください。</string>
+    <string name="db_failure">クリップを生成できませんでした。</string>
+    <string name="db_stall">デコーダーが応答しなくなりました。</string>
+    <string name="db_decoder">どのデコーダーからも有効な画像が得られませんでした。</string>
+    <string name="db_hardware">ハードウェア</string>
+    <string name="db_software">ソフトウェア</string>
+    <string name="db_unsupported">非対応</string>
+    <string name="db_hdr">HDR</string>
+</resources>

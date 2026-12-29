@@ -244,7 +244,7 @@ public class AdvancedOptionsTest {
     private static final List<String> DEBUG_CONTROLS = Arrays.asList(
             "list_fec_choice",
             // Diagnostics, last, as on desktop.
-            "checkbox_show_gyro_diagnostics", "latency_benchmark", "export_latency_csv");
+            "checkbox_show_gyro_diagnostics", "decode_benchmark", "latency_benchmark", "export_latency_csv");
 
     @Test
     public void debugIsTheLastSectionAndSearchStillFindsItsSettings() {

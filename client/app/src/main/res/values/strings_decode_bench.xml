@@ -1,0 +1,33 @@
+<resources>
+    <string name="db_title">Decoding benchmark</string>
+    <string name="db_summary">Compare H.264, HEVC and AV1 on this device without a PC.</string>
+    <string name="db_resolution">Resolution</string>
+    <string name="db_rate">Refresh rate</string>
+    <string name="db_bitrate">Bitrate</string>
+    <string name="db_custom">Custom</string>
+    <string name="db_width">Width</string>
+    <string name="db_height">Height</string>
+    <string name="db_start">Start test</string>
+    <string name="db_stop">Stop</string>
+    <string name="db_copy">Copy results</string>
+    <string name="db_recommended">Recommended</string>
+    <string name="db_smooth">Smooth</string>
+    <string name="db_border">Borderline</string>
+    <string name="db_slow">Can’t keep up</string>
+    <string name="db_late">Late frames</string>
+    <string name="db_generate">Generating clip…</string>
+    <string name="db_prepare">Preparing</string>
+    <string name="db_testing">Testing…</string>
+    <string name="db_maximum">Maximum fps</string>
+    <string name="db_stopping">Stopping…</string>
+    <string name="db_hdr_skip">H.264 does not support HDR in this test.</string>
+    <string name="db_memory">Not enough free memory. Try a lower resolution or bitrate.</string>
+    <string name="db_invalid">Check the resolution, refresh rate and bitrate.</string>
+    <string name="db_failure">Could not generate the clip.</string>
+    <string name="db_stall">The decoder stopped responding.</string>
+    <string name="db_decoder">No decoder returned a usable picture.</string>
+    <string name="db_hardware">hardware</string>
+    <string name="db_software">software</string>
+    <string name="db_unsupported">Not supported</string>
+    <string name="db_hdr">HDR</string>
+</resources>

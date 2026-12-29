@@ -4603,6 +4603,14 @@ scope = "global"
 advice = "Opens a saved PC's PyroWave pace calibration on that PC's settings, where it is measured: the fastest pace at which the PC's PyroWave frames arrive whole. Shown while a paired PC can measure it or has one saved; with several it asks which one first. Stores nothing here."
 
 [[android_setting]]
+key = "decode_benchmark"
+category = "category_debug_diagnostics"
+tier = "more"
+kind = "action"
+scope = "global"
+advice = "Compare local H.264, HEVC and AV1 decoding without connecting to a PC. The test leaves stream settings unchanged."
+
+[[android_setting]]
 key = "latency_benchmark"
 search = ["input lag", "measure delay"]
 category = "category_debug_diagnostics"

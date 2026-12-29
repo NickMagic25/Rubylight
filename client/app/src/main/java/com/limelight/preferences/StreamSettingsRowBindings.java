@@ -616,6 +616,10 @@ final class StreamSettingsRowBindings {
                     });
             return true;
         });
+        fragment.findPreference("decode_benchmark").setOnPreferenceClickListener(preference -> {
+            fragment.startActivity(new Intent(fragment.getActivity(), com.limelight.DecodeBenchmarkActivity.class));
+            return true;
+        });
         fragment.findPreference("latency_benchmark").setOnPreferenceClickListener(preference -> {
             fragment.startActivity(new Intent(fragment.getActivity(), com.limelight.LatencyBenchmarkActivity.class));
             return true;
