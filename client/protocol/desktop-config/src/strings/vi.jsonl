@@ -3638,6 +3638,7 @@
 ["Smooth", "Mượt"]
 ["Borderline", "Sát giới hạn"]
 ["Can’t keep up", "Không theo kịp"]
+["A benchmark is still using the graphics card. Try again in a moment. If that does not help, restart Nightjar.", "Một bài đo hiệu năng vẫn đang dùng card đồ họa. Hãy thử lại sau giây lát. Nếu vẫn không được, hãy khởi động lại Nightjar."]
 ["Late frames", "Khung hình trễ"]
 ["Generating clip…", "Đang tạo đoạn video…"]
 ["Stopping…", "Đang dừng…"]

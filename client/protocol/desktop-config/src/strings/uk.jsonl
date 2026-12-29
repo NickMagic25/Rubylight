@@ -3638,6 +3638,7 @@
 ["Smooth", "Плавно"]
 ["Borderline", "На межі"]
 ["Can’t keep up", "Не встигає"]
+["A benchmark is still using the graphics card. Try again in a moment. If that does not help, restart Nightjar.", "Тест продуктивності ще використовує відеокарту. Спробуйте ще раз за мить. Якщо це не допоможе, перезапустіть Nightjar."]
 ["Late frames", "Запізнілі кадри"]
 ["Generating clip…", "Створення відео…"]
 ["Stopping…", "Зупинення…"]

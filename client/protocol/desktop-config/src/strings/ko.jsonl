@@ -3638,6 +3638,7 @@
 ["Smooth", "원활함"]
 ["Borderline", "한계에 가까움"]
 ["Can’t keep up", "속도를 따라가지 못함"]
+["A benchmark is still using the graphics card. Try again in a moment. If that does not help, restart Nightjar.", "벤치마크가 아직 그래픽 카드를 사용하고 있습니다. 잠시 후 다시 시도하세요. 해결되지 않으면 Nightjar를 다시 시작하세요."]
 ["Late frames", "지연 프레임"]
 ["Generating clip…", "클립 생성 중…"]
 ["Stopping…", "중지 중…"]

@@ -177,9 +177,11 @@ impl Bench {
         }
     }
 }
+/// Never waits: whatever replaces or ends the renderer does, within a limit, and the worker holds
+/// the device it uses.
 impl Drop for Bench {
     fn drop(&mut self) {
-        self.finish()
+        self.stop()
     }
 }
 fn run(

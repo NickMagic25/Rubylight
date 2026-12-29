@@ -15,6 +15,8 @@ mod launch_probe;
 mod launcher;
 mod magnifier;
 mod overlay;
+#[cfg(any(windows, test))]
+mod recovery_watch;
 mod renderer;
 mod session;
 mod split;
@@ -337,8 +339,9 @@ impl App {
         self.save_edits();
         self.network_test = None;
         // Its decoders may run on the renderer's device, which goes with the process.
-        self.decode_bench.finish();
-        self.latency_bench.finish();
+        // They are waited for below, with everything else that may.
+        self.decode_bench.stop();
+        self.latency_bench.stop();
         self.launcher.latency_bench = self.latency_bench.state();
         // Its input closes now; the process going closes it too.
         if let Some(companion) = self.second_screen.take() {
@@ -401,6 +404,8 @@ impl App {
             checks_stopped &= probe.finish_until(deadline);
         }
         checks_stopped &= stream::pyrowave_mode::settings_probe_finish_until(deadline);
+        checks_stopped &= self.decode_bench.finish_until(deadline);
+        checks_stopped &= self.latency_bench.finish_until(deadline);
         let (renderer, window) = (self.renderer, self.window);
         // A session that stops from here on (a teardown, a launch ending into a reconnect) parks no
         // decoder for the reconnect: the renderer's device is going.
