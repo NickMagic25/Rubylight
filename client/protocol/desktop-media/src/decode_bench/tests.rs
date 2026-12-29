@@ -225,7 +225,45 @@ fn generated_workload() {
     };
     let s = Settings::parse(w, h, "60", rate, case.ends_with("hdr")).unwrap();
     let mut bench = Bench::default();
-    assert!(bench.start(s, device(), Arc::new(|| {})));
+    // The Windows launcher passes its renderer's device. Auto would test NVDEC
+    // instead of the D3D11VA path that a stream on this adapter would use.
+    #[cfg(windows)]
+    let renderer = {
+        use windows::Win32::Foundation::HMODULE;
+        use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
+        use windows::Win32::Graphics::Direct3D11::{
+            D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_SDK_VERSION, D3D11CreateDevice,
+        };
+        let mut renderer = None;
+        // SAFETY: A standalone device owned until the worker has finished.
+        unsafe {
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_HARDWARE,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut renderer),
+                None,
+                None,
+            )
+        }
+        .ok()
+        .and(renderer)
+    };
+    #[cfg(windows)]
+    let target = {
+        use windows::core::Interface;
+        Device {
+            hardware: renderer.as_ref().map_or(media::Hardware::None, |d| {
+                media::Hardware::D3d11(d.as_raw())
+            }),
+        }
+    };
+    #[cfg(not(windows))]
+    let target = device();
+    assert!(bench.start(s, target, Arc::new(|| {})));
     let deadline = Instant::now() + Duration::from_secs(120);
     while bench.state().progress.is_some() {
         assert!(Instant::now() < deadline);
