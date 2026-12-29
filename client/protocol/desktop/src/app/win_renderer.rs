@@ -150,20 +150,23 @@ impl App {
         if sdl::renderer_linear(self.renderer) == linear {
             return false;
         }
+        // A decoding test whose driver call never returns keeps its device: so does the window.
         if !self.join_teardowns(stream::LEAVE_WAIT)
+            || !self
+                .decode_bench
+                .finish_until(Instant::now() + stream::LEAVE_WAIT)
             || !stream::decoder_cache::clear(Instant::now() + stream::LEAVE_WAIT)
         {
             if linear {
                 self.gpu_failure = Some(teardown_switch_text().to_owned());
             } else {
                 eprintln!(
-                    "nightjar: keeping current swapchain for {reason}: a previous stream is still releasing the device"
+                    "nightjar: keeping current swapchain for {reason}: a previous stream or decoding test is still releasing the device"
                 );
             }
             return false;
         }
         stream::pyrowave_mode::settings_probe_reset();
-        self.decode_bench.finish();
         self.latency_bench.finish();
         self.launcher.latency_bench = self.latency_bench.state();
         self.hdr_cal_painter.release();

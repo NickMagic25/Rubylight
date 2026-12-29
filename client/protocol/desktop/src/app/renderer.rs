@@ -1609,7 +1609,16 @@ impl App {
         }
         // Waits for a settings probe and the latency benchmark, which may decode on the old device.
         stream::pyrowave_mode::settings_probe_reset();
-        self.decode_bench.finish();
+        // Bounded: the driver that was lost may never answer the test's worker, which holds the
+        // old device itself.
+        if !self
+            .decode_bench
+            .finish_until(Instant::now() + stream::LEAVE_WAIT)
+        {
+            eprintln!(
+                "nightjar: the decoding test is still letting go of the lost device; continuing renderer recovery"
+            );
+        }
         self.latency_bench.finish();
         self.launcher.latency_bench = self.latency_bench.state();
         let _ = self.teardown_kms_hdr_calibration();
