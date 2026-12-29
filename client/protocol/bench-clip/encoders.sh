@@ -2,6 +2,12 @@
 # Build only at package build time. The installed client never fetches media or code.
 set -euo pipefail
 recipe=$PWD/encoders.sh
+if [[ $HOST == *windows* ]]; then
+  export PATH="/usr/bin:$PATH"
+  CC=${CC//\\//}
+  AR=${AR//\\//}
+  CFLAGS=${CFLAGS//\\//}
+fi
 cd "$OUT_DIR"
 if command -v sha256sum >/dev/null; then hash=(sha256sum); else hash=(shasum -a 256); fi
 # OUT_DIR survives Cargo rebuilds. Never reuse objects from a different recipe.
@@ -11,13 +17,16 @@ cd "$key"
 jobs=3
 fetch() {
   local file=$1.tar.gz
-  if [[ ! -f $file ]]; then
+  if [[ -n ${NIGHTJAR_BENCH_SOURCES:-} ]]; then
+    file="${NIGHTJAR_BENCH_SOURCES//\\//}/$file"
+  elif [[ ! -f $file ]]; then
     curl -fsSL --retry 3 "$2" -o "$file.part"
     echo "$3  $file.part" | "${hash[@]}" -c -
     mv "$file.part" "$file"
   fi
+  echo "$3  $file" | "${hash[@]}" -c -
   if [[ ! -f $1/.extracted ]]; then
-    tar -xzf "$file"
+    tar -xzf - < "$file"
     touch "$1/.extracted"
   fi
 }
@@ -25,6 +34,8 @@ rev=b35605ace3ddf7c1a5d67a2eb553f034aef41d55
 fetch x264-$rev https://codeload.github.com/mirror/x264/tar.gz/$rev cd71a7515b0e9a012e1ac9b1f8415bebcaf6fc97d4db32286642ac4c0fbe24f9
 fetch x265_4.1 https://bitbucket.org/multicoreware/x265_git/downloads/x265_4.1.tar.gz a31699c6a89806b74b0151e5e6a7df65de4b49050482fe5ebf8a4379d7af8f29
 fetch libaom-3.12.1 https://storage.googleapis.com/aom-releases/libaom-3.12.1.tar.gz 9e9775180dec7dfd61a79e00bda3809d43891aee6b2e331ff7f26986207ea22e
+# CMake 4 removed the OLD policies requested by x265 4.1.
+sed -i.bak -e '/cmake_policy(SET CMP0025 OLD)/d' -e '/cmake_policy(SET CMP0054 OLD)/d' x265_4.1/source/CMakeLists.txt
 opts=(-DCMAKE_BUILD_TYPE=Release -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DCMAKE_POLICY_VERSION_MINIMUM=3.5)
 host=()
 case "$TARGET" in
@@ -40,9 +51,9 @@ case "$TARGET" in
     opts+=("-DCMAKE_SYSTEM_NAME=$sys" "-DCMAKE_OSX_SYSROOT=$sdk" "-DCMAKE_OSX_ARCHITECTURES=$arch" "-DCMAKE_OSX_DEPLOYMENT_TARGET=$min")
     host=(--host="${TARGET%%-*}-apple-darwin") ;;
   *android*)
-    CC=${CC//\\//}
-    AR=${AR//\\//}
     ndk=${ANDROID_NDK_HOME:-${CC%/toolchains/*}}
+    ndk=${ndk//\\//}
+    if [[ $HOST == *windows* ]]; then opts+=(-G Ninja); fi
     case "$TARGET" in aarch64*) abi=arm64-v8a;; arm*) abi=armeabi-v7a;; i686*) abi=x86;; *) abi=x86_64;; esac
     opts+=("-DCMAKE_TOOLCHAIN_FILE=$ndk/build/cmake/android.toolchain.cmake" "-DANDROID_ABI=$abi" -DANDROID_PLATFORM=android-21)
     host=(--host="${TARGET%%-*}-linux-gnu") ;;

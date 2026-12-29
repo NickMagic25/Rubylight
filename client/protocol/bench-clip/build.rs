@@ -17,13 +17,44 @@ fn main() {
     }
     build.opt_level(3);
     let compiler = build.get_compiler();
-    let ok = Command::new("bash")
+    println!("cargo:rerun-if-env-changed=NIGHTJAR_BENCH_SOURCES");
+    let mut command = Command::new("bash");
+    if cfg!(windows) {
+        // PATH often resolves bash to WSL or Git Bash. Use the packaging toolchain.
+        println!("cargo:rerun-if-env-changed=MSYS_ROOT");
+        let root = PathBuf::from(env::var_os("MSYS_ROOT").unwrap_or_else(|| r"C:\msys64".into()));
+        command = Command::new(root.join("usr/bin/bash.exe"));
+        let bin = if env::consts::ARCH == "aarch64" {
+            "clangarm64/bin"
+        } else {
+            "ucrt64/bin"
+        };
+        let path = env::var_os("PATH").unwrap();
+        // Git for Windows also ships Perl, needed by libaom when MSYS2 lacks it.
+        let git = env::var_os("ProgramFiles").map(|dir| PathBuf::from(dir).join("Git/usr/bin"));
+        command.env(
+            "PATH",
+            env::join_paths(
+                [root.join(bin), root.join("usr/bin")]
+                    .into_iter()
+                    .chain(env::split_paths(&path))
+                    .chain(git),
+            )
+            .unwrap(),
+        );
+    }
+    if let Some(dir) = env::var_os("NIGHTJAR_BENCH_SOURCES") {
+        let dir = std::path::absolute(dir).unwrap();
+        println!("cargo:rerun-if-changed={}", dir.display());
+        command.env("NIGHTJAR_BENCH_SOURCES", dir);
+    }
+    let ok = command
         .arg("encoders.sh")
         .env("CC", compiler.path())
         .env("CFLAGS", compiler.cflags_env())
         .env("AR", build.get_archiver().get_program())
         .status()
-        .unwrap();
+        .expect("run Bash (on Windows install MSYS2 and set MSYS_ROOT)");
     assert!(ok.success(), "building clip encoders");
     let out = out.join(std::fs::read_to_string(out.join("encoder-dir")).unwrap());
     build
