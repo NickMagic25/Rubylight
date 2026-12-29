@@ -1300,7 +1300,7 @@ impl App {
 
     fn poll_stream_event(&mut self, event: &SDL_Event) -> bool {
         #[cfg(target_os = "macos")]
-        if split::menu_pads(self.split.as_ref(), &self.pads).suppresses_puck_event(event) {
+        if split::suppresses_puck_event(self.split.as_ref(), &self.pads, event) {
             return false;
         }
         let kind = SDL_EventType(unsafe { event.r#type });
@@ -1329,7 +1329,7 @@ impl App {
 
     fn poll_launcher_event(&mut self, event: &SDL_Event) -> bool {
         #[cfg(target_os = "macos")]
-        if split::menu_pads(self.split.as_ref(), &self.pads).suppresses_puck_event(event) {
+        if split::suppresses_puck_event(self.split.as_ref(), &self.pads, event) {
             return false;
         }
         self.note_polled(event);

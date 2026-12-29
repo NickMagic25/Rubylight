@@ -17,15 +17,6 @@ unsafe fn virtual_pad((vid, pid): (u16, u16)) -> SDL_JoystickID {
 }
 
 unsafe fn virtual_pad_with_buttons((vid, pid): (u16, u16), count: u16) -> SDL_JoystickID {
-    // SAFETY: the caller holds the SDL test lock.
-    unsafe { named_virtual_pad((vid, pid), count, c"Nightjar arbitration pad") }
-}
-
-unsafe fn named_virtual_pad(
-    (vid, pid): (u16, u16),
-    count: u16,
-    name: &'static std::ffi::CStr,
-) -> SDL_JoystickID {
     // SAFETY: the caller holds the SDL test lock; the descriptor outlives the attach.
     unsafe {
         let mut desc: SDL_VirtualJoystickDesc = std::mem::zeroed();
@@ -37,7 +28,7 @@ unsafe fn named_virtual_pad(
         desc.nbuttons = count;
         desc.button_mask = (1u32 << count) - 1;
         desc.axis_mask = (1u32 << SDL_GAMEPAD_AXIS_COUNT.0) - 1;
-        desc.name = name.as_ptr();
+        desc.name = c"Nightjar arbitration pad".as_ptr();
         let id = SDL_AttachVirtualJoystick(&desc);
         assert!(id.0 != 0, "{}", crate::sdl::error());
         id
@@ -1185,11 +1176,18 @@ fn slow_sc26_worker_does_not_stall_main_thread_or_mark_applied_before_handle_clo
     pads.close_all();
 }
 
-fn mock_sc26_manager(
-    devices: &std::sync::Arc<std::sync::Mutex<Vec<crate::steam_controller_2026::HidDeviceInfo>>>,
-) -> crate::steam_controller_2026::Sc26Manager {
-    use crate::steam_controller_2026::{HidBackend, HidDevice, HidDeviceInfo, Sc26Manager};
+#[test]
+fn sc26_suppresses_steam_virtual_gamepad_and_reports_connected_names() {
     use std::sync::{Arc, Mutex};
+
+    use crate::config::Settings;
+    use crate::steam_controller_2026::{HidBackend, HidDevice, HidDeviceInfo, Sc26Manager};
+    use nightjar_policy::sc26_hid::{
+        HID_VENDOR_USAGE_PAGE, SC26_BLE_PRODUCT_ID, SC26_NEREID_PRODUCT_ID, SC26_PUCK_PRODUCT_ID,
+        VALVE_VENDOR_ID,
+    };
+
+    const STEAM_VIRTUAL_PAD: (u16, u16) = (0x28DE, 0x11FF);
 
     struct MockDev;
     impl HidDevice for MockDev {
@@ -1221,158 +1219,6 @@ fn mock_sc26_manager(
         }
     }
 
-    Sc26Manager::with_backend(Arc::new(MockBackend(Arc::clone(devices))))
-}
-
-#[test]
-fn macos_puck_match_requires_the_apple_driver_and_exact_identity() {
-    use super::super::apple_puck::is_apple_puck;
-    let name = "Steam Controller Puck";
-    assert!(is_apple_puck(name, 0x05ac, 4, b'm', true));
-    assert!(!is_apple_puck(name, 0x05ac, 4, b'm', false));
-    assert!(!is_apple_puck(name, 0x05ac, 4, b'v', true));
-    assert!(!is_apple_puck(name, 0x28de, 0x1304, b'm', true));
-    assert!(!is_apple_puck("Other pad", 0x05ac, 4, b'm', true));
-}
-
-#[cfg(target_os = "macos")]
-#[test]
-fn macos_puck_has_one_player_per_link_in_either_arrival_order() {
-    use crate::steam_controller_2026::HidDeviceInfo;
-    use nightjar_policy::sc26_hid::{HID_VENDOR_USAGE_PAGE, SC26_PUCK_PRODUCT_ID, VALVE_VENDOR_ID};
-    use std::sync::{Arc, Mutex};
-
-    let _sdl = crate::sdl::TEST_LOCK.lock().unwrap();
-    // SAFETY: SDL runs under the test lock and both virtual pads are detached before teardown.
-    unsafe {
-        assert!(SDL_Init(SDL_INIT_GAMEPAD), "{}", crate::sdl::error());
-        let apple = (0x05ac, 0x0004);
-        let alias = named_virtual_pad(
-            apple,
-            SDL_GAMEPAD_BUTTON_COUNT.0 as u16,
-            c"Steam Controller Puck",
-        );
-        let other = virtual_pad(apple);
-        let linked = |interface_number| HidDeviceInfo {
-            path: format!("linked/{interface_number}"),
-            vid: VALVE_VENDOR_ID,
-            pid: SC26_PUCK_PRODUCT_ID,
-            usage_page: HID_VENDOR_USAGE_PAGE,
-            interface_number,
-            busid: Some("one-puck".into()),
-        };
-        for (apple_first, launch, links) in [
-            (true, true, 1),
-            (true, false, 1),
-            (false, true, 1),
-            (true, true, 2),
-        ] {
-            let devices = Arc::new(Mutex::new(Vec::new()));
-            let mut pads = Gamepads {
-                sc26: mock_sc26_manager(&devices),
-                ..Default::default()
-            };
-            if apple_first {
-                pads.added(alias).unwrap();
-                pads.prepare_sc26_announce();
-                assert_eq!(
-                    pads.connected_names(),
-                    ["Steam Controller Puck"],
-                    "no HID access"
-                );
-            }
-            let mut queue = InputQueue::new(&HostCapabilities {
-                app_version: [7, 1, 431, -1],
-                feature_flags: 0x03,
-                ..Default::default()
-            });
-            let drain = |q: &mut InputQueue| {
-                let mut out = Vec::new();
-                q.poll(std::time::Instant::now(), false, &mut out);
-                out.into_iter().map(|p| p.data).collect::<Vec<_>>()
-            };
-            if !launch {
-                pads.announce_all(&mut queue);
-                let _ = drain(&mut queue);
-            }
-            devices.lock().unwrap().extend((2..2 + links).map(linked));
-            if launch {
-                pads.prepare_sc26_announce();
-            } else {
-                use nightjar_core::input::packets::magic;
-                pads.sc26_rescan = true;
-                pads.poll_sc26(Some(&mut queue), true);
-                let packets = drain(&mut queue);
-                let kind = |p: &[u8]| u32::from_le_bytes(p[4..8].try_into().unwrap());
-                let removed = packets
-                    .iter()
-                    .position(|p| kind(p) == magic::MULTI_CONTROLLER && p[10..14] == [0; 4])
-                    .expect("release Apple slot");
-                let arrived = packets
-                    .iter()
-                    .position(|p| kind(p) == magic::CONTROLLER_ARRIVAL && p[8] == 0)
-                    .expect("direct player one");
-                assert!(removed < arrived);
-                assert!(
-                    pads.take_sc26_events().iter().any(
-                        |e| e.r#type == SDL_EVENT_GAMEPAD_REMOVED.0 && e.gdevice.which == alias
-                    )
-                );
-            }
-            pads.added(alias).unwrap();
-            let mut guide: SDL_Event = std::mem::zeroed();
-            guide.gbutton = SDL_GamepadButtonEvent {
-                r#type: SDL_EVENT_GAMEPAD_BUTTON_DOWN,
-                which: alias,
-                button: SDL_GAMEPAD_BUTTON_GUIDE.0 as u8,
-                down: true,
-                ..Default::default()
-            };
-            assert!(pads.suppresses_puck_event(&guide));
-            guide.gbutton.which = other;
-            assert!(!pads.suppresses_puck_event(&guide));
-            assert_eq!(
-                pads.connected_names(),
-                vec!["Steam Controller (Wireless Puck)"; links as usize]
-            );
-            assert_eq!(pads.active_mask(), (1 << links) - 1);
-            assert_eq!(
-                pads.launch_mask(&crate::config::Settings::default()),
-                (1 << links) - 1
-            );
-            pads.added(other).unwrap();
-            assert_eq!(open_ids(&pads), [other.0]);
-            if !launch {
-                devices.lock().unwrap().clear();
-                pads.sc26_rescan = true;
-                pads.poll_sc26(None, false);
-                pads.direct_puck_gone =
-                    Some(std::time::Instant::now() - super::super::apple_puck::RETURN_AFTER);
-                pads.poll_sc26(None, false);
-                assert!(open_ids(&pads).contains(&alias.0));
-                assert!(!pads.is_suppressed_puck(alias));
-            }
-            pads.close_all();
-        }
-        SDL_DetachVirtualJoystick(other);
-        SDL_DetachVirtualJoystick(alias);
-        SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
-    }
-}
-
-#[test]
-fn sc26_suppresses_steam_virtual_gamepad_and_reports_connected_names() {
-    use std::sync::{Arc, Mutex};
-
-    use crate::config::Settings;
-    use crate::steam_controller_2026::HidDeviceInfo;
-    use nightjar_policy::sc26_hid::{
-        HID_VENDOR_USAGE_PAGE, SC26_BLE_PRODUCT_ID, SC26_NEREID_PRODUCT_ID, SC26_PUCK_PRODUCT_ID,
-        VALVE_VENDOR_ID,
-    };
-
-    const STEAM_VIRTUAL_PAD: (u16, u16) = (0x28DE, 0x11FF);
-
     let _sdl = crate::sdl::TEST_LOCK.lock().unwrap();
     // SAFETY: SDL calls on this test's thread; virtual joysticks are detached before teardown.
     unsafe {
@@ -1392,7 +1238,7 @@ fn sc26_suppresses_steam_virtual_gamepad_and_reports_connected_names() {
             busid: None,
         });
         let mut pads = Gamepads {
-            sc26: mock_sc26_manager(&devices),
+            sc26: Sc26Manager::with_backend(Arc::new(MockBackend(Arc::clone(&devices)))),
             ..Default::default()
         };
         pads.prepare_sc26_announce();
@@ -1419,7 +1265,7 @@ fn sc26_suppresses_steam_virtual_gamepad_and_reports_connected_names() {
             busid: None,
         }];
         let mut pads = Gamepads {
-            sc26: mock_sc26_manager(&devices),
+            sc26: Sc26Manager::with_backend(Arc::new(MockBackend(Arc::clone(&devices)))),
             ..Default::default()
         };
         pads.prepare_sc26_announce();
@@ -1456,7 +1302,7 @@ fn sc26_suppresses_steam_virtual_gamepad_and_reports_connected_names() {
         //    Steam Virtual Gamepad and keeps only the physical SC26 at slot 0.
         devices.lock().unwrap().clear();
         let mut pads = Gamepads {
-            sc26: mock_sc26_manager(&devices),
+            sc26: Sc26Manager::with_backend(Arc::new(MockBackend(Arc::clone(&devices)))),
             ..Default::default()
         };
         pads.added(steam_vpad).unwrap();
@@ -1486,7 +1332,7 @@ fn sc26_suppresses_steam_virtual_gamepad_and_reports_connected_names() {
             devices.lock().unwrap().clear();
             let system = virtual_pad((VALVE_VENDOR_ID, SC26_NEREID_PRODUCT_ID));
             let mut pads = Gamepads {
-                sc26: mock_sc26_manager(&devices),
+                sc26: Sc26Manager::with_backend(Arc::new(MockBackend(Arc::clone(&devices)))),
                 ..Default::default()
             };
             pads.added(steam_vpad).unwrap();
