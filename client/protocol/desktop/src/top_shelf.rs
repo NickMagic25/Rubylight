@@ -147,15 +147,58 @@ impl Game {
 fn tile(title: &str) -> Option<Vec<u8>> {
     let (top, bottom) = nightjar_desktop_ui::ui::tile_ends(title);
     let (width, height) = pictures::POSTER;
-    let tile = image::RgbImage::from_fn(width, height, |_, y| {
+    let mut tile = image::RgbImage::from_fn(width, height, |_, y| {
         let [r, g, b, _] = top
             .lerp_to_gamma(bottom, y as f32 / height as f32)
             .to_array();
         image::Rgb([r, g, b])
     });
+    draw_glyph(&mut tile, title);
     let mut out = Cursor::new(Vec::new());
     tile.write_to(&mut out, image::ImageFormat::Jpeg).ok()?;
     Some(out.into_inner())
+}
+
+/// The monitor and gamepad use round strokes and dots. Rasterize only each stroke's
+/// bounding box, with one pixel of antialiasing, on the shelf worker.
+fn draw_glyph(tile: &mut image::RgbImage, title: &str) {
+    use egui::{Pos2, Rect, Shape, pos2};
+
+    let bounds = Rect::from_min_max(Pos2::ZERO, pos2(tile.width() as f32, tile.height() as f32));
+    let mut stroke = |a: Pos2, b: Pos2, radius: f32| {
+        let area = Rect::from_two_pos(a, b)
+            .expand(radius + 1.0)
+            .intersect(bounds);
+        let line = b - a;
+        let length_sq = line.length_sq().max(f32::EPSILON);
+        for y in area.min.y as u32..area.max.y as u32 {
+            for x in area.min.x as u32..area.max.x as u32 {
+                let p = pos2(x as f32 + 0.5, y as f32 + 0.5);
+                let t = ((p - a).dot(line) / length_sq).clamp(0.0, 1.0);
+                let alpha = (radius + 0.5 - p.distance(a + line * t)).clamp(0.0, 1.0);
+                for c in &mut tile.get_pixel_mut(x, y).0 {
+                    *c += (alpha * f32::from(255 - *c)).round() as u8;
+                }
+            }
+        }
+    };
+    for shape in nightjar_desktop_ui::ui::tile_glyph(title, bounds) {
+        match shape {
+            Shape::Circle(dot) => stroke(dot.center, dot.center, dot.radius),
+            Shape::Path(path) => {
+                let radius = path.stroke.width / 2.0;
+                for pair in path.points.windows(2) {
+                    stroke(pair[0], pair[1], radius);
+                }
+                if path.closed
+                    && let [first, .., last] = path.points.as_slice()
+                {
+                    stroke(*last, *first, radius);
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 /// The games played last, the latest first. None while the latest is not known: a PC with a game

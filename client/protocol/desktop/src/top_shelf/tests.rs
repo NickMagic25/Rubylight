@@ -147,3 +147,48 @@ fn the_shelf_is_told_only_what_it_does_not_hold() {
     assert!(!shelf.look(now + Duration::from_millis(16)));
     assert!(shelf.look(now + LOOK_EVERY));
 }
+
+#[test]
+fn shelf_posters_keep_the_library_icons_only_when_art_is_missing() {
+    let folder = Folder::new("icons");
+    let cover = folder.0.join("custom.png");
+    let mut game = Game {
+        title: "Desktop".into(),
+        link: String::new(),
+        cover: Some(cover.clone()),
+        arrived: false,
+    };
+    let white = |game: &Game, points: &[(u32, u32)]| {
+        let (_, _, jpeg) = game.entry().unwrap();
+        let poster = image::load_from_memory(&jpeg).unwrap().to_rgb8();
+        points
+            .iter()
+            .map(|&(x, y)| {
+                poster
+                    .get_pixel(x, y)
+                    .0
+                    .iter()
+                    .all(|&channel| channel > 230)
+            })
+            .collect::<Vec<_>>()
+    };
+    // Monitor frame, empty screen, stand.
+    let monitor = [(300, 350), (187, 450), (300, 450), (300, 550)];
+    assert_eq!(white(&game, &monitor), [true, true, false, true]);
+    image::RgbImage::from_pixel(60, 90, image::Rgb([200, 30, 30]))
+        .save(&cover)
+        .unwrap();
+    assert_eq!(white(&game, &monitor), [false; 4]);
+
+    game.cover = None;
+    for title in ["Steam Big Picture", "big picture"] {
+        game.title = title.into();
+        // Direction pad and both buttons.
+        assert_eq!(
+            white(&game, &[(254, 444), (340, 460), (366, 433)]),
+            [true; 3]
+        );
+    }
+    game.title = "Game".into();
+    assert_eq!(white(&game, &monitor), [false; 4]);
+}

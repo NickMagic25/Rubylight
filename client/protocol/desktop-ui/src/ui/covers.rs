@@ -130,6 +130,16 @@ fn tile_icon(title: &str) -> Option<Icon> {
     }
 }
 
+/// The same white glyph as an unnamed library tile, for posters exported outside Nightjar.
+pub fn tile_glyph(title: &str, rect: Rect) -> Vec<Shape> {
+    let Some(icon) = tile_icon(title) else {
+        return Vec::new();
+    };
+    let side = rect.width().min(rect.height()) * 0.5;
+    let at = Rect::from_center_size(rect.center(), Vec2::splat(side));
+    icons::shapes_at(icon, at, Color32::WHITE, 1.2)
+}
+
 /// An app without a cover: a stone in its own hue with four flat faces, the same on every client, and
 /// its name at the bottom start when `named`. `text_w` is the width the name is set for, so a tile
 /// that is held or springs does not set its words again every frame.
@@ -166,18 +176,15 @@ fn tile_shapes(
             light.gamma_multiply(facet.light.abs()),
         );
     }
+    if !named {
+        out.extend(tile_glyph(title, rect));
+        return;
+    }
     if let Some(icon) = tile_icon(title) {
-        let side = rect.width().min(rect.height()) * if named { 0.46 } else { 0.5 };
-        let y = if named {
-            rect.top() + rect.height() * 0.22 + side / 2.0
-        } else {
-            rect.center().y
-        };
+        let side = rect.width().min(rect.height()) * 0.46;
+        let y = rect.top() + rect.height() * 0.22 + side / 2.0;
         let at = Rect::from_center_size(pos2(rect.center().x, y), Vec2::splat(side));
         out.extend(icons::shapes_at(icon, at, Color32::WHITE, 1.2));
-    }
-    if !named {
-        return;
     }
     let inset = text_w * t::TILE_INSET_SCALE;
     let galley = tile_name(ui, title, text_w, text_w - 2.0 * inset);
