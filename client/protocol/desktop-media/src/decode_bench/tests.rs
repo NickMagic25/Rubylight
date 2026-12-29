@@ -118,3 +118,35 @@ fn renderer_wait_preserves_a_live_worker() {
     assert!(bench.finish_until(Instant::now() + Duration::from_secs(1)));
     assert!(bench.thread.is_none());
 }
+
+/// One run per invocation to keep timing independent of other workloads.
+#[test]
+#[ignore = "release only, set NIGHTJAR_BENCH_CASE to 1080, 1080hdr, 2160 or 2160hdr"]
+fn generated_workload() {
+    let case = std::env::var("NIGHTJAR_BENCH_CASE").unwrap();
+    let (w, h, rate) = match case.trim_end_matches("hdr") {
+        "1080" => ("1920", "1080", "20"),
+        "2160" => ("3840", "2160", "80"),
+        _ => panic!("unknown benchmark case"),
+    };
+    let s = Settings::parse(w, h, "60", rate, case.ends_with("hdr")).unwrap();
+    let mut bench = Bench::default();
+    assert!(bench.start(s, device(), Arc::new(|| {})));
+    let deadline = Instant::now() + Duration::from_secs(120);
+    while bench.state().progress.is_some() {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    bench.finish();
+    let report = bench.state();
+    println!("{}", report.json());
+    assert!(report.complete);
+    assert_eq!(report.results.len(), 3);
+    for row in report.results {
+        if s.hdr && row.codec == "H.264" {
+            assert_eq!(row.failure, Some(Failure::Hdr));
+        } else {
+            assert!(row.stats.is_some(), "{}", row.codec);
+        }
+    }
+}

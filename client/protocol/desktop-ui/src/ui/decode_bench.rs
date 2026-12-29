@@ -55,12 +55,12 @@ impl Options {
                 .response
         });
         if self.size.is_none() {
-            for (name, n) in [
-                (en("Width"), &mut self.width),
-                (en("Height"), &mut self.height),
+            for (name, n, range) in [
+                (en("Width"), &mut self.width, 640..=7680),
+                (en("Height"), &mut self.height, 360..=4320),
             ] {
                 row(ui, name, "", |ui| {
-                    step_value(ui, n, 16..=8192, 2., |v| v.speed(2.))
+                    step_value(ui, n, range, 2., |v| v.speed(2.))
                 });
             }
         }
@@ -78,7 +78,7 @@ impl Options {
         });
         if self.rate.is_none() {
             row(ui, "Frame rate", "", |ui| {
-                step_value(ui, &mut self.hz, 1.0..=1000., 1., |v| {
+                step_value(ui, &mut self.hz, 10.0..=480., 1., |v| {
                     v.max_decimals(3).suffix(" Hz")
                 })
             });
@@ -87,7 +87,7 @@ impl Options {
             log_slider(
                 ui,
                 &mut self.mbps,
-                0.001..=1000.,
+                1.0..=500.,
                 0.1,
                 |v| format!("{v} Mbps"),
                 |r| {

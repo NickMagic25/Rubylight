@@ -37,11 +37,11 @@ impl Settings {
     }
     // Generator validation can further restrict a codec's size and rate.
     pub fn valid(self) -> bool {
-        [self.width, self.height]
-            .into_iter()
-            .all(|n| (16..=8192).contains(&n) && n % 2 == 0)
-            && (1000..=1_000_000).contains(&self.fps_milli)
-            && (1..=1_000_000).contains(&self.bitrate_kbps)
+        (640..=7680).contains(&self.width)
+            && (360..=4320).contains(&self.height)
+            && (self.width | self.height) & 1 == 0
+            && (10_000..=480_000).contains(&self.fps_milli)
+            && (1000..=500_000).contains(&self.bitrate_kbps)
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
