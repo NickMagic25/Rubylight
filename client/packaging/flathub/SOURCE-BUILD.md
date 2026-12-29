@@ -19,6 +19,9 @@ Research for the person who writes the Flathub manifest, made with AI on 2026-12
 | SDL 3.4.20 | the submodule `protocol/vendor/sdl3-src/SDL`, commit `f00dc919ca35b9756316e86c4777392de442f9b2`; flatpak-builder fetches submodules of git sources. GitHub's source archives leave it out | the submodule |
 | SDL patches | `protocol/vendor/sdl3-src/patches`; the crate's `build.rs` applies them to a copy, no extra step | Nightjar's tag |
 | Crates | `cargo-sources.json`, below | `protocol/Cargo.lock` |
+| `x264-b35605ace3ddf7c1a5d67a2eb553f034aef41d55.tar.gz` | `https://codeload.github.com/mirror/x264/tar.gz/b35605ace3ddf7c1a5d67a2eb553f034aef41d55`, SHA-256 `cd71a7515b0e9a012e1ac9b1f8415bebcaf6fc97d4db32286642ac4c0fbe24f9` | `protocol/bench-clip/encoders.sh` |
+| `x265_4.1.tar.gz` | `https://bitbucket.org/multicoreware/x265_git/downloads/x265_4.1.tar.gz`, SHA-256 `a31699c6a89806b74b0151e5e6a7df65de4b49050482fe5ebf8a4379d7af8f29` | `protocol/bench-clip/encoders.sh` |
+| `libaom-3.12.1.tar.gz` | `https://storage.googleapis.com/aom-releases/libaom-3.12.1.tar.gz`, SHA-256 `9e9775180dec7dfd61a79e00bda3809d43891aee6b2e331ff7f26986207ea22e` | `protocol/bench-clip/encoders.sh` |
 | libde265 1.1.3 | `https://github.com/strukturag/libde265/releases/download/v1.1.3/libde265-1.1.3.tar.gz`, SHA-256 `554228bd17788c99a7e63b37ab5634722190e6e2bf60c1dcb01cef328e133905` | `protocol/desktop-media/build.rs` |
 | PyroWave | git `https://github.com/Themaister/pyrowave.git`, commit `a32b05e03d70826b19d4d11ff74fe166ed74371b`, no tag | `protocol/desktop-media/pyrowave-sdk.pin` |
 | Granite, in PyroWave's `Granite` folder | git `https://github.com/Themaister/Granite`, commit `53090429539bf3404250d18fe58db971f0907c04` | PyroWave's `checkout_granite.sh` |
@@ -47,6 +50,7 @@ Checked with the generator of 2026-10-25: 390 crates for v8.0.1, all from crates
 - **Run Cargo inside `protocol/`.** Cargo looks for `.cargo/config.toml` from the working directory, and `protocol/.cargo/config.toml` has flags without which the aarch64 build stops. Setting `RUSTFLAGS` replaces them, so do not set it.
 - The generator's Cargo configuration lands in the module's `cargo` folder: `CARGO_HOME` has to point there.
 - The release build is `cargo build --offline --locked --release -p nightjar-desktop`; the program is `protocol/target/release/nightjar`. It uses thin LTO with one codegen unit, which is slow. If Flathub's builders run out of time or memory, they can move the app to larger ones on request.
+- **Decoder benchmark** builds x264, x265 and libaom from the three files above. Keep the archives unextracted under those names and set `NIGHTJAR_BENCH_SOURCES` to their directory before running Cargo. The build verifies all three hashes offline.
 - **libde265** must be installed before Nightjar, as a static library. Without it `build.rs` tries to download it and fails offline. The CMake options are in `ffmpeg-deps-linux.sh`. `build.rs` finds it through pkg-config or `NIGHTJAR_LIBDE265_DIR`.
 - **FFmpeg:** leave `NIGHTJAR_FFMPEG_DIR` unset, and `build.rs` takes the SDK's through pkg-config.
 - **PyroWave:** `scripts/build-pyrowave-sdk.sh` clones its sources and cannot run offline. Its steps are: apply the patches in the pin's order, configure with `PYROWAVE_DEVEL` and `PYROWAVE_UTILS` off as a release build, build, install `libpyrowave-shared.so`.
