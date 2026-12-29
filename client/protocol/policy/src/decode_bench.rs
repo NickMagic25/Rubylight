@@ -86,6 +86,14 @@ pub fn assess(
     {
         return None;
     }
+    // A picture that overtakes an earlier one still waits for it to be shown.
+    let mut pictures = pictures.to_vec();
+    pictures.sort_by_key(|p| p.sent_ns);
+    let mut shown = 0;
+    for p in &mut pictures {
+        shown = p.ready_ns.max(shown);
+        p.ready_ns = shown;
+    }
     let mut times = pictures
         .iter()
         .map(|p| p.ready_ns.checked_sub(p.sent_ns))
@@ -123,18 +131,24 @@ pub fn assess(
         verdict,
     })
 }
-/// Index of the smooth result with the shortest tail. Require headroom
-/// and at least 0.25 ms separation to avoid picking a winner from noise.
-pub fn recommend(fps_milli: u32, results: &[Option<ResultStats>]) -> Option<usize> {
-    let mut candidates: Vec<_> = results
-        .iter()
-        .enumerate()
-        .filter_map(|(i, r)| {
-            let r = r.as_ref()?;
-            (r.verdict == Verdict::Smooth && r.highest_fps >= f64::from(fps_milli) * 1.05 / 1000.)
-                .then_some((i, r.p95_ms))
-        })
-        .collect();
+/// Index of the smooth result with the shortest tail, from each codec's result and its
+/// clip's measured kbps. Require headroom and at least 0.25 ms separation to avoid picking a
+/// winner from noise. No winner when a contender's clip missed the requested rate by over
+/// 10%: it decoded another load than the rest.
+pub fn recommend(settings: Settings, results: &[Option<(ResultStats, u32)>]) -> Option<usize> {
+    let mut candidates = Vec::new();
+    for (i, r) in results.iter().enumerate() {
+        let Some((r, kbps)) = r else { continue };
+        if r.verdict != Verdict::Smooth
+            || r.highest_fps < f64::from(settings.fps_milli) * 1.05 / 1000.
+        {
+            continue;
+        }
+        if kbps.abs_diff(settings.bitrate_kbps) > settings.bitrate_kbps / 10 {
+            return None;
+        }
+        candidates.push((i, r.p95_ms));
+    }
     candidates.sort_by(|a, b| a.1.total_cmp(&b.1));
     let &(i, best) = candidates.first()?;
     candidates
@@ -170,8 +184,17 @@ mod tests {
         assert_eq!(smooth.verdict, Verdict::Smooth);
         assert_eq!(score(&p, 1_040_000_000).verdict, Verdict::Borderline);
         assert_eq!(score(&p, 1_100_000_000).verdict, Verdict::CannotKeepUp);
-        assert_eq!(recommend(100000, &[None, Some(smooth)]), Some(1));
-        assert_eq!(recommend(100000, &[Some(smooth); 2]), None);
+        let s = Settings::parse("1920", "1080", "100", "20", false).unwrap();
+        assert_eq!(recommend(s, &[None, Some((smooth, 20_000))]), Some(1));
+        assert_eq!(recommend(s, &[Some((smooth, 20_000)); 2]), None);
+        // A faster result from a much thinner clip is not comparable.
+        let faster = ResultStats {
+            p95_ms: 1.,
+            ..smooth
+        };
+        let pair = |kbps| [Some((faster, kbps)), Some((smooth, 20_000))];
+        assert_eq!(recommend(s, &pair(18_500)), Some(0));
+        assert_eq!(recommend(s, &pair(12_000)), None);
         for v in &mut p[..5] {
             v.ready_ns += 7000000;
         }
@@ -182,6 +205,21 @@ mod tests {
         );
         p[5].sent_ns += 6000000;
         assert_eq!(score(&p, 1_000_000_000).verdict, Verdict::CannotKeepUp);
-        assert_eq!(recommend(100000, &[None, Some(r)]), None);
+        assert_eq!(recommend(s, &[None, Some((r, 20_000))]), None);
+    }
+    #[test]
+    fn an_overtaking_picture_waits_for_the_one_before() {
+        // Each pair completes backwards: 24 ms, then 1 ms after a send 10 ms later.
+        let mut p: Vec<_> = (0..100)
+            .map(|i| Picture {
+                due_ns: i * 10_000_000,
+                sent_ns: i * 10_000_000,
+                ready_ns: i * 10_000_000 + if i % 2 == 0 { 24_000_000 } else { 1_000_000 },
+            })
+            .collect();
+        p.sort_by_key(|p| p.ready_ns);
+        let r = assess(100_000, &p, 1_000_000_000, 125.).unwrap();
+        assert_eq!((r.p50_ms, r.p95_ms), (14., 24.));
+        assert_eq!((r.late, r.verdict), (50, Verdict::CannotKeepUp));
     }
 }

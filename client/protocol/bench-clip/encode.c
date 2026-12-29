@@ -43,8 +43,10 @@ Encoder *nj_clip_open(int codec, int w, int h, int fps, int hdr) {
         p.b_repeat_headers = 1;
         p.b_annexb = 1;
         p.i_log_level = X264_LOG_ERROR;
-        p.rc.i_rc_method = X264_RC_CQP;
-        p.rc.i_qp_constant = 28;
+        // Every picture forces its quantizer. CQP would clip it to a few steps around 28.
+        p.rc.i_rc_method = X264_RC_CRF;
+        p.rc.i_aq_mode = 0;
+        p.rc.b_mb_tree = 0;
         p.b_cabac = 1;
         p.vui.i_colorprim = p.vui.i_transfer = p.vui.i_colmatrix = 1;
         e->avc = x264_encoder_open(&p);

@@ -847,7 +847,7 @@ impl App {
         resume: bool,
         kind: LaunchKind,
     ) {
-        self.decode_bench.finish();
+        self.decode_bench.leave();
         let small = kind == LaunchKind::SmallInputOnly;
         let audio_only = match kind {
             LaunchKind::AudioOnly(direction) => Some(direction),

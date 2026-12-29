@@ -6,7 +6,7 @@ use std::{
 };
 
 const FRAMES: u32 = 16;
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(i32)]

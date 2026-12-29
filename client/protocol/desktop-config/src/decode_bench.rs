@@ -44,8 +44,12 @@ impl Report {
         self.complete = true;
         self.progress = None;
         if let Some(settings) = self.settings {
-            let stats = self.results.iter().map(|r| r.stats).collect::<Vec<_>>();
-            self.recommended = recommend(settings.fps_milli, &stats).map(|i| self.results[i].codec);
+            let stats = self
+                .results
+                .iter()
+                .map(|r| r.stats.zip(r.actual_kbps))
+                .collect::<Vec<_>>();
+            self.recommended = recommend(settings, &stats).map(|i| self.results[i].codec);
         }
     }
     pub fn json(&self) -> String {
