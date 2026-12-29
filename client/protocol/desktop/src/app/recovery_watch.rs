@@ -41,40 +41,80 @@ impl RecoveryWatch {
     #[cfg(windows)]
     pub(super) fn for_recovery() -> Self {
         Self::start(60, Duration::from_secs(1), |finished| {
-            use windows::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
             use windows::Win32::UI::WindowsAndMessaging::{
                 MB_ICONERROR, MB_OK, MB_SETFOREGROUND, MessageBoxW,
             };
             use windows::core::w;
-            eprintln!("nightjar: the graphics driver did not answer the renderer recovery");
-            // Not SDL's box, which belongs to the main thread. SAFETY: static strings, no owner.
-            unsafe {
-                MessageBoxW(
-                    None,
-                    w!(
-                        "The graphics driver stopped responding, so Nightjar has to close. Start Nightjar again. If this keeps happening, restart the PC."
-                    ),
-                    w!("Nightjar"),
-                    MB_OK | MB_ICONERROR | MB_SETFOREGROUND,
-                );
-            }
-            if finished() {
-                eprintln!("nightjar: the graphics driver answered after all");
-                return;
-            }
-            crate::logpipe::shutdown();
-            // A normal exit unloads the driver, which can wait for the same stuck call.
-            // SAFETY: ends this process.
-            unsafe {
-                let _ = TerminateProcess(GetCurrentProcess(), 1);
-            }
+            Self::end_if_stuck(finished, Duration::from_secs(15), || {
+                // Not SDL's box, which belongs to the main thread. SAFETY: static strings, no owner.
+                unsafe {
+                    MessageBoxW(
+                        None,
+                        w!(
+                            "Graphics recovery is taking too long. If it is still stuck, Nightjar will close when you press OK or after 15 seconds. Start Nightjar again if it closes."
+                        ),
+                        w!("Nightjar"),
+                        MB_OK | MB_ICONERROR | MB_SETFOREGROUND,
+                    );
+                }
+            });
         })
+    }
+
+    // Neither an unresponsive window system nor the log writer may block the watch.
+    #[cfg(windows)]
+    fn end_if_stuck(
+        finished: &dyn Fn() -> bool,
+        grace: Duration,
+        notify: impl FnOnce() + Send + 'static,
+    ) {
+        use windows::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+        if finished() {
+            return;
+        }
+        let (sent, acknowledged) = channel();
+        let _ = std::thread::Builder::new()
+            .name("recovery notice".into())
+            .spawn(move || {
+                notify();
+                let _ = sent.send(());
+            });
+        let _ = acknowledged.recv_timeout(grace);
+        if !finished() {
+            // SAFETY: only this process. A normal exit can hang unloading the driver.
+            unsafe {
+                if TerminateProcess(GetCurrentProcess(), 1).is_err() {
+                    std::process::abort();
+                }
+            }
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn a_blocked_notice_cannot_prevent_exit() {
+        const CHILD: &str = "NIGHTJAR_RECOVERY_WATCH_TEST_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let _watch = RecoveryWatch::start(2, Duration::from_millis(10), |finished| {
+                RecoveryWatch::end_if_stuck(finished, Duration::from_millis(100), || {
+                    std::thread::sleep(Duration::from_secs(20));
+                });
+            });
+            std::thread::sleep(Duration::from_secs(10));
+            panic!("the watch did not terminate this child");
+        }
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("a_blocked_notice_cannot_prevent_exit")
+            .env(CHILD, "1")
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(1));
+    }
 
     #[test]
     fn a_recovery_that_ends_is_left_alone() {
