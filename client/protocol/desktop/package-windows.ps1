@@ -44,6 +44,7 @@ $arch = switch -Wildcard ($Target) { '' { $native } 'aarch64-*' { 'arm64' } defa
 $runs = $arch -eq $native -or $native -eq 'arm64'
 # $msys holds the target's DLLs and, in a native build, the tools. A cross build leaves PATH and
 # LIBCLANG_PATH to its caller: the other architecture's MSYS2 programs may not run on this PC.
+if ($arch -eq $native) { $env:MSYS_ROOT = (Resolve-Path $Msys).Path }
 $msys = Join-Path $Msys $(if ($arch -eq 'arm64') { 'clangarm64\bin' } else { 'ucrt64\bin' })
 $cross = $arch -ne $native
 $workspace = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
