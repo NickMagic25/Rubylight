@@ -97,7 +97,9 @@ public final class DecodeRun {
         }
         row.put("actual_kbps", rate);
         int w = settings.getInt("width"), h = settings.getInt("height"), fps = settings.getInt("fps_milli");
-        SurfaceTexture texture = new SurfaceTexture(false);
+        // API 25 requires a texture name. No picture is rendered or sampled by GL.
+        SurfaceTexture texture = android.os.Build.VERSION.SDK_INT >= 26
+                ? new SurfaceTexture(false) : new SurfaceTexture(0);
         texture.setDefaultBufferSize(w, h);
         Surface surface = new Surface(texture);
         MediaCodec codec = null;
