@@ -1,7 +1,8 @@
 //! Build the benchmark's private static encoders for the Cargo target.
+mod standin;
 use std::{env, path::PathBuf, process::Command};
 fn main() {
-    for file in ["build.rs", "encoders.sh", "encode.c"] {
+    for file in ["build.rs", "standin.rs", "encoders.sh", "encode.c"] {
         println!("cargo:rerun-if-changed={file}");
     }
     println!("cargo:rerun-if-env-changed=CMAKE");
@@ -17,6 +18,14 @@ fn main() {
     }
     build.opt_level(3);
     let compiler = build.get_compiler();
+    // maccheck and wincheck type-check Rust without compiling or linking native code.
+    if standin::check_only(
+        &env::var("PROFILE").unwrap(),
+        compiler.path(),
+        env::var_os("RUSTC_LINKER").as_deref(),
+    ) {
+        return;
+    }
     println!("cargo:rerun-if-env-changed=NIGHTJAR_BENCH_SOURCES");
     let mut command = Command::new("bash");
     if cfg!(windows) {
