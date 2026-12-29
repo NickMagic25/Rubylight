@@ -124,16 +124,12 @@ fn caption(ui: &mut Ui, line: impl Into<String>) {
 fn results(ui: &mut Ui, report: &Report) {
     let Some(s) = report.settings else { return };
     let fps = f64::from(s.fps_milli) / 1000.;
-    let mode = if s.hdr { "HDR" } else { "SDR" };
+    let mode = if s.hdr { tr("HDR") } else { "SDR" };
+    let rate = trf("{} Mbps", &[&(f64::from(s.bitrate_kbps) / 1000.)]);
     ui.add_space(space::M);
     caption(
         ui,
-        format!(
-            "{} × {} · {fps} Hz · {} Mbps · {mode}",
-            s.width,
-            s.height,
-            f64::from(s.bitrate_kbps) / 1000.
-        ),
+        format!("{} × {} · {fps} Hz · {rate} · {mode}", s.width, s.height),
     );
     if let Some(codec) = report.recommended {
         caption(ui, format!("{} · {codec}", tr("Recommended")));
@@ -188,7 +184,7 @@ fn results(ui: &mut Ui, report: &Report) {
             );
         }
         if let Some(kbps) = r.actual_kbps {
-            let mut line = format!("{} Mbps", f64::from(kbps) / 1000.);
+            let mut line = trf("{} Mbps", &[&(f64::from(kbps) / 1000.)]);
             if let Some(decoder) = &r.decoder {
                 let kind = match r.hardware {
                     Some(true) => tr("hardware"),
