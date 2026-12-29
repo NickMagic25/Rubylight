@@ -31,12 +31,6 @@ Settings lists each section separately. Apple TV leaves out Work, touch controls
 
 Nightjar looks for a new stable release when it starts, at most every 12 hours, and says so. Download and sign it on your computer as before. Turn this off under Settings › App › **Check for updates automatically**.
 
-## The last played games on the Home Screen
-
-Select Nightjar in the top row of the Home Screen: the five games you played last show above it, and selecting one opens its page without starting it. Hidden games never show. Everyone who uses the Apple TV can see them; to show none, turn off **Settings › App › Show games outside Nightjar**.
-
-The games reach the Home Screen through a folder that Nightjar shares with its Top Shelf extension, an app group. A signing tool has to register that group as `group.` followed by the app’s own identifier. With one that names it otherwise, nothing shows.
-
 ## HDR
 
 On an HDR TV, turn on **Settings › Video and Audio › Match Content › Match Dynamic Range** on Apple TV, or choose a **4K HDR** format. Nightjar requests HDR10 for HDR streams and calibration and releases the request afterwards. The TV may go black briefly while switching.
@@ -88,15 +82,13 @@ The `aarch64-apple-tvos` target has no prebuilt standard library. The packager u
 
 ## Top Shelf
 
+Select Nightjar in the top row of the Home Screen to see up to five recently played games. Selecting a game opens its page. Press Play in Nightjar to start streaming. Games without a cover use a colored tile.
+
+Everyone who uses the Apple TV can see these titles and images. Sharing is on by default, including on the first upgrade from versions without this setting. To turn it off, go to **Settings › App › Show games outside Nightjar**. Hidden games are excluded and a PIN lock disables sharing.
+
+With an empty list, tvOS uses the static image. If the extension runs but cannot access shared storage, it offers Continue, Games and PCs instead.
+
 ![Continue, Games and PCs on the Apple TV Home Screen](assets/shots/tvos-top-shelf.jpg)
-
-When Nightjar is in the top row of the Home Screen, its extension offers three shortcuts:
-
-- **Continue** opens the page of the most recent visible, installed game of a paired PC, or the start page if there is none.
-- **Games** opens the library, or the start page if no game is visible.
-- **PCs** opens the list of PCs.
-
-The cards have fixed pictures and names. They show no game, cover or PC, and the extension reads nothing from Nightjar and uses no network. A card only opens a page, after Nightjar’s usual PIN check, and never starts a game. During a stream or while Nightjar reconnects, a card leaves the page as it is. If the extension has nothing to show, tvOS uses the static picture.
 
 ### Sign the app and extension
 
@@ -107,7 +99,7 @@ The app and the extension are signed separately and need two tvOS provisioning p
 | `Nightjar.app` | `io.github.ramazankara.nightjar.tvos` |
 | `PlugIns/NightjarTopShelf.appex` | `io.github.ramazankara.nightjar.tvos.topshelf` |
 
-An iOS profile does not work for either. If you sign under another identifier, the extension’s must stay the app’s followed by `.topshelf`. After re-signing, rerun the verifier with `--bundle-id <new-app-id>` if the app identifier changed. It checks embedded profiles for tvOS, expiration, team and application identifier. A successful ad-hoc check still requires device provisioning before installation. No App Group is needed.
+An iOS profile does not work for either. If you sign under another identifier, the extension’s must stay the app’s followed by `.topshelf`. After re-signing, rerun the verifier with `--bundle-id <new-app-id>` if the app identifier changed. It checks embedded profiles for tvOS, expiration, team and application identifier. A successful ad-hoc check still requires device provisioning before installation. Both profiles and signatures must include the same App Group, named `group.` followed by the signed app’s bundle identifier.
 
 If you can provision only the app, build with `--tvos --ipa --no-top-shelf`.
 Verify the resulting `Nightjar-*-tvos-static-arm64.ipa` with `--platform tvos --no-top-shelf`.

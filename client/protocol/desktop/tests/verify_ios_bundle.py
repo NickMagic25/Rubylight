@@ -274,8 +274,15 @@ def check_profile(profile, entitlements, identifier, *, platform):
     return team
 
 
-def report_provisioning(bundle, *, platform, resigned):
-    """Prints what a re-signed install is diagnosed with, and refuses app groups."""
+def check_app_group(bundle, info):
+    group = "group." + info["CFBundleIdentifier"]
+    if signed_entitlements(bundle).get(APP_GROUPS) != [group]:
+        raise ValueError(f"{bundle.name} requires exactly {group}")
+    return group
+
+
+def report_provisioning(bundle, *, platform, resigned, group=None):
+    """Prints what a re-signed install is diagnosed with, and checks shared storage access."""
     entitlements = signed_entitlements(bundle)
     details = subprocess.run(["codesign", "-d", "--verbose=2", str(bundle)],
                              check=True, capture_output=True, text=True).stderr
@@ -284,7 +291,7 @@ def report_provisioning(bundle, *, platform, resigned):
     path = bundle / "embedded.mobileprovision"
     print(f"{bundle.name}: {', '.join(signature)}, profile present={path.is_file()}, "
           f"entitlement keys={sorted(entitlements)}")
-    if APP_GROUPS in entitlements:
+    if group is None and APP_GROUPS in entitlements:
         raise ValueError(f"{bundle.name} must not have an app group entitlement")
     if not path.is_file():
         if resigned or "application-identifier" in entitlements:
@@ -292,6 +299,8 @@ def report_provisioning(bundle, *, platform, resigned):
         return None
     profile = plistlib.loads(subprocess.check_output(["security", "cms", "-D", "-i", str(path)]))
     identifier = plistlib.loads((bundle / "Info.plist").read_bytes())["CFBundleIdentifier"]
+    if group and group not in profile.get("Entitlements", {}).get(APP_GROUPS, []):
+        raise ValueError(f"{bundle.name} profile does not grant {group}")
     team = check_profile(profile, entitlements, identifier, platform=platform)
     if re.findall(r"^TeamIdentifier=([A-Z0-9]+)$", details, re.MULTILINE) != [team]:
         raise ValueError(f"{bundle.name} signing team does not match the provisioning profile")
@@ -302,8 +311,13 @@ def check_provisioning(app, extension, *, platform, resigned):
     if platform == "simulator" or (platform == "device" and not resigned):
         return
     expected = "tvOS" if platform == "tvos" else "iOS"
-    team = report_provisioning(app, platform=expected, resigned=resigned)
-    if extension and report_provisioning(extension, platform=expected, resigned=resigned) != team:
+    group = None
+    if platform == "tvos" and extension:
+        info = plistlib.loads((app / "Info.plist").read_bytes())
+        group = check_app_group(app, info)
+        check_app_group(extension, info)
+    team = report_provisioning(app, platform=expected, resigned=resigned, group=group)
+    if extension and report_provisioning(extension, platform=expected, resigned=resigned, group=group) != team:
         raise ValueError(f"App and {extension.name} must be provisioned together by the same team")
 
 
