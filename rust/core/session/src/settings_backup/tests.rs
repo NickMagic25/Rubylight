@@ -531,6 +531,7 @@ fn settings_backup_restore_leaves_the_assistant_switches_off_and_says_so() {
         ("mcp_troubleshooting_enabled", "true"),
         ("mcp_computer_use_enabled", "true"),
         ("mcp_require_session_approval", "false"),
+        ("mcp_troubleshooting_duration", "restart"),
     ];
     let with_switches = || {
         let root = profile();

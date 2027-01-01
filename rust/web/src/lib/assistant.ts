@@ -39,7 +39,7 @@ export interface AssistantProposal {
 export type AssistantDuration = '1h' | '4h' | 'restart';
 export interface AssistantStatus {
   enabled: boolean;
-  /** What the next Allow is for; absent while it is off. */
+  /** What the next Allow is for; absent while it is off, and from a host without the choice. */
   duration?: AssistantDuration;
   pending: AssistantRequest | null;
   grant: AssistantGrant | null;
@@ -52,7 +52,7 @@ export interface AssistantStatus {
 }
 
 export type AssistantClick =
-  | { action: 'allow'; id: string; duration: AssistantDuration }
+  | { action: 'allow'; id: string; duration?: AssistantDuration }
   | { action: 'deny' | 'apply' | 'decline' | 'undo'; id: string }
   | { action: 'right'; id: string; right: AssistantRight; on: boolean }
   | { action: 'end' };
@@ -128,6 +128,13 @@ export const DURATIONS: Record<AssistantDuration, { ends: string; allow: string 
     allow: 'Allow until the PC restarts',
   },
 };
+
+/**
+ * The Allow for what the prompt showed. A host without the choice allows for one hour and
+ * refuses a field it does not know, so it gets none.
+ */
+export const allowClick = ({ duration }: AssistantStatus, id: string): AssistantClick =>
+  duration === undefined ? { action: 'allow', id } : { action: 'allow', id, duration };
 
 /** "3 h 5 min", "42 min", or "less than a minute". */
 export function timeLeft(seconds: number): string {

@@ -20,8 +20,8 @@ use rubylight_native_api::mcp_ipc::{
     DisplayGeometry, FrameCaptureResult, HeldRelease, IPC_PROTOCOL_VERSION, MAX_AUDIT_ENTRIES,
     MAX_IPC_REQUEST_BYTES, MAX_IPC_RESPONSE_BYTES, McpErrorCode, McpIpcError, McpIpcRequest,
     McpIpcResponse, McpOp, McpProfile, McpResult, McpTarget, MouseActionKind, MouseActionReq,
-    MouseButton, SessionStatusResult, TelemetrySnapshot, WatchdogReport, encode_capture_base64,
-    redact_clipboard_summary,
+    MouseButton, SessionStatusResult, TelemetrySnapshot, WatchdogReport, assist::Caller,
+    encode_capture_base64, redact_clipboard_summary,
 };
 use rubylight_native_api::workstation_agent::WorkstationAgentAction;
 
@@ -1368,7 +1368,8 @@ impl HostMcpDispatcher {
         held
     }
 
-    /// Releases control and/or spectator leases ONLY if owned by `conn_id`, so disconnecting
+    /// Ends the AI troubleshooting request and access of `conn_id`, and
+    /// releases control and/or spectator leases ONLY if owned by `conn_id`, so disconnecting
     /// a read-only probe (such as `--doctor`) never revokes another client's active lease
     /// or tears down its spectator virtual display.
     ///
@@ -1376,6 +1377,9 @@ impl HostMcpDispatcher {
     /// transition so backend teardown outside the lock can never tear down a subsequent
     /// client's freshly acquired spectator display.
     pub fn on_connection_disconnect(&self, conn_id: u64, now_ms: u64) -> HeldRelease {
+        if let Some(service) = self.backend.assist() {
+            service.disconnect(conn_id);
+        }
         let (held, detached_spectator) = {
             let mut guard = self.lock_guard();
             let mut leases = self.lock_leases();
@@ -1846,8 +1850,12 @@ impl HostMcpDispatcher {
                         "this bridge does not offer AI troubleshooting",
                     )
                 })?;
+                let caller = Caller {
+                    token: &token,
+                    conn: conn_id,
+                };
                 Ok(McpResult::Assist {
-                    json: service.call(&token, call)?,
+                    json: service.call(caller, call)?,
                 })
             }
         }

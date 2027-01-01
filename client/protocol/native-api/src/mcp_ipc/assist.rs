@@ -69,6 +69,21 @@ impl fmt::Debug for AssistToken {
     }
 }
 
+/// Who calls: the token, and the bridge's own number of the connection it came over.
+/// An access belongs to both, so it ends with the connection ([`AssistGuard::disconnect`]).
+/// A bridge that does not number its connections leaves `conn` out.
+#[derive(Clone, Copy)]
+pub struct Caller<'a> {
+    pub token: &'a AssistToken,
+    pub conn: Option<u64>,
+}
+
+impl<'a> From<&'a AssistToken> for Caller<'a> {
+    fn from(token: &'a AssistToken) -> Self {
+        Self { token, conn: None }
+    }
+}
+
 /// One setting an assistant would like changed. The value is the text the
 /// settings file holds; empty goes back to the default. `device` is a mark such
 /// as `device-2`; without one the change is for all devices.
@@ -251,8 +266,15 @@ pub struct AssistSnapshot {
 
 struct Asked {
     token: AssistToken,
+    conn: Option<u64>,
     client: String,
     reason: String,
+}
+
+impl Asked {
+    fn by(&self, caller: Caller) -> bool {
+        self.conn == caller.conn && self.token.matches(caller.token)
+    }
 }
 
 struct Pending {
@@ -326,30 +348,35 @@ impl AssistGuard {
     }
 
     /// An assistant asks. Allowed already, it stays allowed; another assistant's
-    /// access goes on until the owner allows the new one.
-    pub fn request(
+    /// access goes on until the owner allows the new one. Over a new connection the same
+    /// assistant needs a new answer, also before the end of its old one was noticed.
+    pub fn request<'a>(
         &mut self,
-        token: &AssistToken,
+        caller: impl Into<Caller<'a>>,
         client: &str,
         reason: &str,
         now_ms: u64,
     ) -> Result<AssistStatus, McpIpcError> {
+        let caller = caller.into();
         self.expire(now_ms);
         if !self.enabled {
             return Err(off());
         }
-        if !token.well_formed() {
+        if !caller.token.well_formed() {
             return Err(McpIpcError::new(
                 McpErrorCode::Invalid,
                 "the access token must be 256 bits in hex",
             ));
         }
-        if self.holds(token) {
-            return Ok(self.status(token, now_ms));
+        if self.holds(caller) {
+            return Ok(self.status(caller, now_ms));
         }
+        self.pending.take_if(|pending| {
+            pending.asked.conn != caller.conn && pending.asked.token.matches(caller.token)
+        });
         if let Some(pending) = &self.pending {
-            return if pending.asked.token.matches(token) {
-                Ok(self.status(token, now_ms))
+            return if pending.asked.by(caller) {
+                Ok(self.status(caller, now_ms))
             } else {
                 Err(McpIpcError::new(
                     McpErrorCode::Busy,
@@ -367,37 +394,42 @@ impl AssistGuard {
         self.pending = Some(Pending {
             id: format!("ask-{}", self.requests),
             asked: Asked {
-                token: token.clone(),
+                token: caller.token.clone(),
+                conn: caller.conn,
                 client: shown(client, MAX_CLIENT_CHARS),
                 reason: shown(reason, MAX_REASON_CHARS),
             },
             until_ms: now_ms.saturating_add(PENDING_MS),
         });
         self.note("request", true, now_ms);
-        Ok(self.status(token, now_ms))
+        Ok(self.status(caller, now_ms))
     }
 
-    fn holds(&self, token: &AssistToken) -> bool {
+    fn holds(&self, caller: Caller) -> bool {
         self.grant
             .as_ref()
-            .is_some_and(|grant| grant.asked.token.matches(token))
+            .is_some_and(|grant| grant.asked.by(caller))
     }
 
-    /// Where `token` stands.
-    pub fn status(&mut self, token: &AssistToken, now_ms: u64) -> AssistStatus {
+    /// Connection `conn` is gone, and with it its request and its access. Not the owner's
+    /// no, so the assistant may ask again at once.
+    pub fn disconnect(&mut self, conn: u64) {
+        self.pending.take_if(|p| p.asked.conn == Some(conn));
+        self.grant.take_if(|g| g.asked.conn == Some(conn));
+    }
+
+    /// Where `caller` stands.
+    pub fn status<'a>(&mut self, caller: impl Into<Caller<'a>>, now_ms: u64) -> AssistStatus {
+        let caller = caller.into();
         self.expire(now_ms);
         let left = |until: u64| Some(until.saturating_sub(now_ms).div_ceil(1000));
         let mut rights = None;
         let (access, remaining_seconds) = if !self.enabled {
             (AssistAccess::Off, None)
-        } else if let Some(grant) = self.grant.as_ref().filter(|g| g.asked.token.matches(token)) {
+        } else if let Some(grant) = self.grant.as_ref().filter(|g| g.asked.by(caller)) {
             rights = Some(grant.rights);
             (AssistAccess::Allowed, grant.until_ms.and_then(left))
-        } else if let Some(pending) = self
-            .pending
-            .as_ref()
-            .filter(|p| p.asked.token.matches(token))
-        {
+        } else if let Some(pending) = self.pending.as_ref().filter(|p| p.asked.by(caller)) {
             (AssistAccess::Waiting, left(pending.until_ms))
         } else {
             (AssistAccess::None, None)
@@ -409,14 +441,14 @@ impl AssistGuard {
         }
     }
 
-    /// Whether `token` may make `call` now. Counts it against the rate.
-    pub fn authorize(
+    /// Whether `caller` may make `call` now. Counts it against the rate.
+    pub fn authorize<'a>(
         &mut self,
-        token: &AssistToken,
+        caller: impl Into<Caller<'a>>,
         call: &AssistCall,
         now_ms: u64,
     ) -> Result<(), McpIpcError> {
-        let status = self.status(token, now_ms);
+        let status = self.status(caller, now_ms);
         match status.access {
             AssistAccess::Off => return Err(off()),
             AssistAccess::None => {
@@ -555,18 +587,19 @@ impl AssistGuard {
         ended
     }
 
-    /// Whether `token` still has access, and `right`, at `now_ms`: for an answer that
+    /// Whether `caller` still has access, and `right`, at `now_ms`: for an answer that
     /// took a while.
-    pub fn holds_now(
+    pub fn holds_now<'a>(
         &mut self,
-        token: &AssistToken,
+        caller: impl Into<Caller<'a>>,
         right: Option<AssistRight>,
         now_ms: u64,
     ) -> bool {
+        let caller = caller.into();
         self.expire(now_ms);
         self.enabled
             && self.grant.as_ref().is_some_and(|grant| {
-                grant.asked.token.matches(token) && right.is_none_or(|r| grant.rights.has(r))
+                grant.asked.by(caller) && right.is_none_or(|r| grant.rights.has(r))
             })
     }
 

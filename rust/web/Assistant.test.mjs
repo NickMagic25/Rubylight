@@ -59,6 +59,15 @@ test('the prompt says how long the access lasts, and plainly when it has no fixe
   assert.match(card({ grant: { ...grant(), remaining_seconds: 14_400 } }), /4 h 0 min left/);
 });
 
+test('an Allow names the duration the prompt showed, and none to a host that gave none', () => {
+  for (const duration of ['1h', '4h', 'restart']) {
+    assert.deepEqual(lib.allowClick({ ...base, duration }, 'ask-1'), { action: 'allow', id: 'ask-1', duration });
+  }
+  assert.deepEqual(Object.keys(lib.allowClick(base, 'ask-1')), ['action', 'id']);
+  const pending = { id: 'ask-1', client: 'Claude', reason: 'stutter', remaining_seconds: 200 };
+  assert.match(card({ pending }), /ends after one hour[\s\S]*Allow for one hour/);
+});
+
 test('an access in force shows what is left and can be ended', () => {
   const html = card({ grant: grant() });
   assert.match(html, /Has access/);

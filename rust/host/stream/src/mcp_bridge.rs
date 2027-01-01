@@ -6115,6 +6115,121 @@ mod tests {
         switch(false);
     }
 
+    /// Over the real pipe: the assistant's program is gone, without a word.
+    #[cfg(windows)]
+    #[test]
+    fn closing_the_assistants_pipe_ends_its_request_and_its_access_only() {
+        use butterpollo_config::config::AssistDuration;
+        use rubylight_native_api::mcp_ipc::{AssistCall, AssistToken, assist::TOKEN_CHARS};
+        use std::{
+            io::{BufRead, BufReader, Write},
+            time::{Duration, Instant},
+        };
+
+        let f = Fixture::new();
+        let pipe = windows_pipe::pipe_name(&format!("test-gone-{}", uuid::Uuid::new_v4().simple()))
+            .expect("pipe name");
+        let config = AgentGuardConfig {
+            enabled: true,
+            require_session_approval: false,
+            prefer_spectator_virtual_display: false,
+            ..Default::default()
+        };
+        let bridge =
+            StreamMcpBridge::start_server(Arc::clone(&f.host), config, false, Some((&pipe).into()))
+                .expect("start the bridge");
+        bridge
+            .backend
+            .nobody_at_the_pc
+            .store(true, Ordering::Release);
+        let service = bridge.assist();
+        service.set_enabled(true);
+        let until = |what: &str, done: &dyn Fn() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !done() {
+                assert!(Instant::now() < deadline, "{what}");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        let open = || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                match std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&pipe)
+                {
+                    Ok(file) => return file,
+                    Err(why) => assert!(Instant::now() < deadline, "{why}"),
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        let send = |mut file: &std::fs::File, op: McpOp| -> serde_json::Value {
+            let request = McpIpcRequest {
+                id: 1,
+                version: IPC_PROTOCOL_VERSION,
+                profile: op.required_profile(),
+                op,
+            };
+            let mut line = serde_json::to_vec(&request).unwrap();
+            line.push(b'\n');
+            file.write_all(&line).unwrap();
+            let mut answer = String::new();
+            BufReader::new(file).read_line(&mut answer).unwrap();
+            serde_json::from_str(&answer).unwrap()
+        };
+        let assist = |file: &std::fs::File, call| {
+            let token = AssistToken::new("a".repeat(TOKEN_CHARS));
+            send(file, McpOp::Assist { token, call })["ok"] == true
+        };
+        let ask = || AssistCall::Request {
+            client: "Claude".into(),
+            reason: "stutter".into(),
+        };
+
+        // Computer use of another program goes on through all of it.
+        let agent = open();
+        let control = McpOp::AgentControl {
+            action: AgentControlAction::RequestControl,
+            reason: None,
+            limit: None,
+        };
+        assert_eq!(send(&agent, control)["ok"], true);
+
+        let first = open();
+        assert!(assist(&first, ask()));
+        assert!(service.waiting());
+        drop(first);
+        until("the request ends", &|| !service.waiting());
+        assert!(!service.allow("ask-1", AssistDuration::UntilRestart));
+
+        let second = open();
+        assert!(assist(&second, ask()));
+        assert!(service.allow("ask-2", AssistDuration::UntilRestart));
+        assert!(assist(&second, AssistCall::Live));
+        drop(second);
+        until("the access ends", &|| !service.has_access());
+
+        let third = open();
+        assert!(!assist(&third, AssistCall::Live), "only after a new Allow");
+        assert!(assist(&third, ask()));
+        assert!(service.allow("ask-3", AssistDuration::UntilRestart));
+        assert!(assist(&third, AssistCall::Live));
+
+        assert_eq!(
+            bridge.hud_snapshot(unix_time_ms()).state,
+            AgentState::Active
+        );
+        drop(agent);
+        until("the control ends", &|| {
+            bridge.hud_snapshot(unix_time_ms()).state == AgentState::Idle
+        });
+        assert!(service.has_access());
+        bridge.shutdown();
+        let _ = remove_bridge(&f.host);
+    }
+
     #[cfg(windows)]
     #[test]
     fn windows_named_pipe_allows_concurrent_probe_without_revoking_owner_lease() {

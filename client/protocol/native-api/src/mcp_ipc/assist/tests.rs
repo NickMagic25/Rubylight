@@ -55,6 +55,52 @@ fn access_without_a_fixed_end_lasts_until_the_owner_ends_it_or_turns_it_off() {
 }
 
 #[test]
+fn a_request_and_an_access_end_with_their_connection_only() {
+    let mine = token('a');
+    let on = |conn| Caller {
+        token: &mine,
+        conn: Some(conn),
+    };
+    let mut guard = AssistGuard::new(true);
+    guard.request(on(1), "Claude", "stutter", 0).unwrap();
+    guard.disconnect(2);
+    assert!(guard.snapshot(0).pending.is_some(), "somebody else left");
+    guard.disconnect(1);
+    assert!(guard.snapshot(0).pending.is_none());
+    assert!(!guard.allow_for("ask-1", 0, None), "a stale prompt");
+
+    guard.request(on(2), "Claude", "stutter", 0).unwrap();
+    assert!(guard.allow_for("ask-2", 0, None));
+    guard.disconnect(1);
+    assert!(guard.authorize(on(2), &AssistCall::Live, 0).is_ok());
+    assert!(guard.authorize(on(3), &AssistCall::Live, 0).is_err());
+    assert!(guard.authorize(&mine, &AssistCall::Live, 0).is_err());
+    guard.disconnect(2);
+    assert!(guard.snapshot(0).grant.is_none());
+    assert!(!guard.holds_now(on(2), None, 0));
+}
+
+#[test]
+fn a_new_connection_needs_a_new_answer_before_the_old_ones_end_is_noticed() {
+    let mine = token('a');
+    let on = |conn| Caller {
+        token: &mine,
+        conn: Some(conn),
+    };
+    let mut guard = AssistGuard::new(true);
+    guard.request(on(1), "Claude", "stutter", 0).unwrap();
+    guard.request(on(2), "Claude", "stutter", 0).unwrap();
+    assert!(!guard.allow_for("ask-1", 0, None), "the old prompt");
+    assert!(guard.allow_for("ask-2", 0, None));
+    let again = guard.request(on(3), "Claude", "stutter", 0).unwrap();
+    assert_eq!(again.access, AssistAccess::Waiting);
+    // The old connection ends after the new one was allowed.
+    assert!(guard.allow_for("ask-3", 0, None));
+    guard.disconnect(2);
+    assert!(guard.authorize(on(3), &AssistCall::Live, 0).is_ok());
+}
+
+#[test]
 fn off_by_default_refuses_even_a_request() {
     let mut guard = AssistGuard::default();
     let error = guard.request(&token('a'), "x", "y", 0).unwrap_err();

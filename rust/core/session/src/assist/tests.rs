@@ -2,7 +2,10 @@
 //! private: consent, answers, proposals, and that nothing planted comes out.
 use super::*;
 use crate::session_history::Timing;
-use rubylight_native_api::mcp_ipc::assist::{AssistAccess, GRANT_MS, TOKEN_CHARS};
+use rubylight_native_api::mcp_ipc::{
+    AssistToken,
+    assist::{AssistAccess, GRANT_MS, TOKEN_CHARS},
+};
 
 const TV: &str = "0a1b2c3d-1111-2222-3333-444455556666";
 const PHONE: &str = "9f8e7d6c-aaaa-bbbb-cccc-ddddeeeeffff";
@@ -630,6 +633,46 @@ fn a_new_access_starts_without_rights_and_without_the_last_ones_suggestions() {
         .call_at(&next, AssistCall::Proposals, later)
         .unwrap();
     assert_eq!(list, r#"{"proposals":[]}"#);
+}
+
+#[test]
+fn a_closed_connection_takes_its_suggestions_along_and_no_others() {
+    let service = Service::new(Fake::new(), true);
+    let (mine, other) = (token(), AssistToken::new("b".repeat(TOKEN_CHARS)));
+    let caller = |token, conn| Caller {
+        token,
+        conn: Some(conn),
+    };
+    let request = || AssistCall::Request {
+        client: "Claude".into(),
+        reason: "stutter".into(),
+    };
+    let lasts = AssistDuration::UntilRestart;
+    let suggest = |who: Caller, id: &str| {
+        service.call(who, request()).unwrap();
+        assert!(service.allow(id, lasts));
+        assert!(service.set_right(id, AssistRight::Suggest, true));
+        service
+            .call(who, propose("max_bitrate", "40000", None))
+            .unwrap();
+    };
+    suggest(caller(&mine, 1), "ask-1");
+    service.disconnect(7);
+    assert!(service.has_access() && service.waiting());
+    service.disconnect(1);
+    assert!(!service.has_access() && !service.waiting());
+    assert!(!service.set_right("ask-1", AssistRight::Log, true));
+    assert_eq!(service.apply("change-1"), Err(Refusal::Gone));
+
+    // Back with the same key: a new request, without the old rights.
+    suggest(caller(&mine, 2), "ask-2");
+    // Another assistant takes over, and then the first one closes.
+    service.call(caller(&other, 3), request()).unwrap();
+    assert!(service.allow("ask-3", lasts));
+    assert_eq!(service.apply("change-2"), Err(Refusal::Gone));
+    service.disconnect(2);
+    assert!(service.has_access());
+    assert!(service.call(caller(&other, 3), AssistCall::Live).is_ok());
 }
 
 #[test]

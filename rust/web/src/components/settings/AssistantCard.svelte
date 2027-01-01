@@ -12,6 +12,7 @@
   import Disclosure from '../Disclosure.svelte';
   import { api } from '../../lib/api';
   import {
+    allowClick,
     assistantConfigSnippet,
     callText,
     DURATIONS,
@@ -101,6 +102,7 @@
   {#if status?.pending}
     {@const asked = status.pending}
     {@const duration = status.duration ?? '1h'}
+    {@const allow = allowClick(status, asked.id)}
     <div class="ask" role="status">
       <div class="text">
         <h4>An AI assistant asks for access</h4>
@@ -110,7 +112,7 @@
       </div>
       <div class="actions">
         <Button variant="primary" busy={busy === `allow:${asked.id}`} disabled={!!busy}
-          onclick={() => void click({ action: 'allow', id: asked.id, duration }, 'Access allowed.')}>{DURATIONS[duration].allow}</Button>
+          onclick={() => void click(allow, 'Access allowed.')}>{DURATIONS[duration].allow}</Button>
         <Button variant="secondary" busy={busy === `deny:${asked.id}`} disabled={!!busy}
           onclick={() => void click({ action: 'deny', id: asked.id }, 'Access refused.')}>Don't allow</Button>
       </div>

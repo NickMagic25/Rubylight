@@ -16,8 +16,8 @@ use crate::{
 };
 use butterpollo_config::config::{AssistDuration, Config, current_name};
 use rubylight_native_api::mcp_ipc::{
-    AssistCall, AssistToken, McpErrorCode, McpIpcError,
-    assist::{AssistChange, AssistGuard, AssistRight, shown},
+    AssistCall, McpErrorCode, McpIpcError,
+    assist::{AssistChange, AssistGuard, AssistRight, Caller, shown},
 };
 use serde::Serialize;
 use serde_json::{Map, Value, json};
@@ -260,24 +260,36 @@ impl Service {
     }
 
     /// Answers one call: a JSON object as text.
-    pub fn call(&self, token: &AssistToken, call: AssistCall) -> Result<String, McpIpcError> {
-        self.call_at(token, call, self.now())
+    pub fn call<'a>(
+        &self,
+        caller: impl Into<Caller<'a>>,
+        call: AssistCall,
+    ) -> Result<String, McpIpcError> {
+        self.call_at(caller, call, self.now())
     }
 
-    fn call_at(
+    /// Bridge connection `conn` is gone: its request, its access and its open suggestions
+    /// go with it.
+    pub fn disconnect(&self, conn: u64) {
+        lock(&self.guard).disconnect(conn);
+        self.close_stale(self.now());
+    }
+
+    fn call_at<'a>(
         &self,
-        token: &AssistToken,
+        caller: impl Into<Caller<'a>>,
         call: AssistCall,
         now: u64,
     ) -> Result<String, McpIpcError> {
+        let caller = caller.into();
         let (name, right) = (call.name(), call.right());
         let status = match &call {
             AssistCall::Request { client, reason } => {
-                Some(lock(&self.guard).request(token, client, reason, now)?)
+                Some(lock(&self.guard).request(caller, client, reason, now)?)
             }
-            AssistCall::Status => Some(lock(&self.guard).status(token, now)),
+            AssistCall::Status => Some(lock(&self.guard).status(caller, now)),
             _ => {
-                lock(&self.guard).authorize(token, &call, now)?;
+                lock(&self.guard).authorize(caller, &call, now)?;
                 None
             }
         };
@@ -288,7 +300,7 @@ impl Service {
         let mut guard = lock(&self.guard);
         guard.note(name, answer.is_ok(), now);
         // Ended while the host was collecting: the answer goes nowhere.
-        if !guard.holds_now(token, right, self.now().max(now)) {
+        if !guard.holds_now(caller, right, self.now().max(now)) {
             return Err(McpIpcError::new(
                 McpErrorCode::AwaitingApproval,
                 "the owner ended the access",
@@ -631,7 +643,11 @@ impl Service {
 
     /// The owner allows request `id` for `lasts`, to read measurements and settings.
     pub fn allow(&self, id: &str, lasts: AssistDuration) -> bool {
-        lock(&self.guard).allow_for(id, self.now(), lasts.milliseconds())
+        let now = self.now();
+        let allowed = lock(&self.guard).allow_for(id, now, lasts.milliseconds());
+        // An access this one replaced takes its open suggestions along.
+        self.close_stale(now);
+        allowed
     }
 
     /// The owner turns one more right on or off for access `id`.
