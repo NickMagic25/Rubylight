@@ -129,6 +129,8 @@ pub struct Service {
     guard: Mutex<AssistGuard>,
     proposals: Mutex<Proposals>,
     started: Instant,
+    /// Tells this service from the one before it, which counted its IDs alike.
+    run: String,
 }
 
 fn invalid(message: impl Into<String>) -> McpIpcError {
@@ -231,6 +233,7 @@ impl Service {
             guard: Mutex::new(AssistGuard::new(enabled)),
             proposals: Mutex::new(Proposals::default()),
             started: Instant::now(),
+            run: uuid::Uuid::new_v4().simple().to_string(),
         }
     }
 
@@ -249,10 +252,32 @@ impl Service {
         self.close_stale(self.now());
     }
 
-    /// A suggestion ends with the access it came from, or with the right to suggest.
+    /// `id` as the console gets it, so that a click on an old page never means a request,
+    /// an access or a suggestion of a later bridge.
+    pub fn console_id(&self, id: &str) -> String {
+        format!("{}-{id}", self.run)
+    }
+
+    /// The ID behind a [`console_id`](Self::console_id) of this service.
+    pub fn own_id<'a>(&self, id: &'a str) -> Option<&'a str> {
+        id.strip_prefix(&self.run)?.strip_prefix('-')
+    }
+
+    /// The suggestions. One ends with the access it came from, or with the right to
+    /// suggest. The consent is read only once the suggestions are locked: read before, it
+    /// could be out of date and close those of a newer access. Nothing may take the two
+    /// locks the other way round.
+    fn current_proposals(&self, now: u64) -> MutexGuard<'_, Proposals> {
+        let mut proposals = lock(&self.proposals);
+        let mut guard = lock(&self.guard);
+        let suggests = guard.access(now).filter(|(_, suggest)| *suggest);
+        proposals.keep_of(suggests.map(|(id, _)| id));
+        drop(guard);
+        proposals
+    }
+
     fn close_stale(&self, now: u64) {
-        let since = lock(&self.guard).suggests_since(now);
-        lock(&self.proposals).keep_since(since);
+        drop(self.current_proposals(now));
     }
 
     pub fn enabled(&self) -> bool {
@@ -268,11 +293,12 @@ impl Service {
         self.call_at(caller, call, self.now())
     }
 
-    /// Bridge connection `conn` is gone: its request, its access and its open suggestions
-    /// go with it.
+    /// Bridge connection `conn` is gone, and its request and its access with it. Its open
+    /// suggestions are closed when somebody next looks at them
+    /// ([`current_proposals`](Self::current_proposals)): waiting for them here could mean
+    /// waiting for a save.
     pub fn disconnect(&self, conn: u64) {
         lock(&self.guard).disconnect(conn);
-        self.close_stale(self.now());
     }
 
     fn call_at<'a>(
@@ -296,7 +322,7 @@ impl Service {
         if let Some(status) = status {
             return Ok(json!(status).to_string());
         }
-        let answer = self.answer(call, now);
+        let answer = self.answer(caller, call, now);
         let mut guard = lock(&self.guard);
         guard.note(name, answer.is_ok(), now);
         // Ended while the host was collecting: the answer goes nowhere.
@@ -310,7 +336,7 @@ impl Service {
         answer
     }
 
-    fn answer(&self, call: AssistCall, now: u64) -> Result<String, McpIpcError> {
+    fn answer(&self, caller: Caller, call: AssistCall, now: u64) -> Result<String, McpIpcError> {
         let facts = Facts::collect(&*self.host);
         let mut value = match call {
             AssistCall::Overview => self.overview(&facts),
@@ -326,7 +352,7 @@ impl Service {
             } => self.logs(&facts, limit, problems_only),
             AssistCall::Settings => self.settings(&facts),
             AssistCall::Propose { changes, reason } => {
-                self.propose(&facts, &changes, &reason, now)?
+                self.propose(caller, &facts, &changes, &reason, now)?
             }
             AssistCall::Proposals => self.proposals(&facts, now),
             AssistCall::Request { .. } | AssistCall::Status => Value::Null,
@@ -471,6 +497,7 @@ impl Service {
 
     fn propose(
         &self,
+        caller: Caller,
         facts: &Facts,
         changes: &[AssistChange],
         reason: &str,
@@ -557,15 +584,29 @@ impl Service {
             .collect();
         changed(&facts.config, &values)
             .map_err(|error| invalid(format!("the host would refuse it: {error}")))?;
-        self.close_stale(now);
-        let mut proposals = lock(&self.proposals);
+        let mut proposals = self.current_proposals(now);
+        // Another access may have begun while the host was collecting.
+        let access = {
+            let mut guard = lock(&self.guard);
+            let later = self.now().max(now);
+            guard
+                .holds_now(caller, Some(AssistRight::Suggest), later)
+                .then(|| guard.access(later).map(|(id, _)| id.to_owned()))
+                .flatten()
+        };
+        let Some(access) = access else {
+            return Err(McpIpcError::new(
+                McpErrorCode::AwaitingApproval,
+                "the owner ended the access",
+            ));
+        };
         if proposals.waiting(now) {
             return Err(McpIpcError::new(
                 McpErrorCode::Busy,
                 "a proposal is already waiting for the owner; wait for their answer",
             ));
         }
-        let id = proposals.add(device.map(|d| d.uuid.clone()), list, reason, now);
+        let id = proposals.add_for(access, device.map(|d| d.uuid.clone()), list, reason, now);
         Ok(json!({
             "id": id,
             "state": "waiting",
@@ -575,11 +616,11 @@ impl Service {
 
     fn proposals(&self, facts: &Facts, now: u64) -> Value {
         // What an earlier assistant suggested is not this one's to read.
-        let since = lock(&self.guard).since(now).unwrap_or(now);
-        let list = lock(&self.proposals).list(now);
+        let access = lock(&self.guard).access(now).map(|(id, _)| id.to_owned());
+        let list = self.current_proposals(now).list(now);
         let list: Vec<_> = list
             .iter()
-            .filter(|proposal| proposal.asked_ms >= since)
+            .filter(|proposal| access.is_some() && proposal.access == access)
             .map(|proposal| {
                 let mut entry = json!(proposal);
                 if let Some(uuid) = &proposal.device {
@@ -594,7 +635,6 @@ impl Service {
     /// What the owner sees in the console: names included.
     pub fn console(&self) -> Value {
         let now = self.now();
-        self.close_stale(now);
         let devices = self.host.devices();
         let name = |uuid: &str| {
             devices
@@ -603,7 +643,8 @@ impl Service {
                 .map(|device| device.name.clone())
         };
         let guard = lock(&self.guard).snapshot(now);
-        let proposals: Vec<_> = lock(&self.proposals)
+        let proposals: Vec<_> = self
+            .current_proposals(now)
             .list(now)
             .iter()
             .map(|proposal| {
@@ -630,9 +671,8 @@ impl Service {
     /// Whether something waits for the owner: a request or a proposal.
     pub fn waiting(&self) -> bool {
         let now = self.now();
-        self.close_stale(now);
         let asked = lock(&self.guard).snapshot(now).pending.is_some();
-        asked || lock(&self.proposals).waiting(now)
+        asked || self.current_proposals(now).waiting(now)
     }
 
     /// Whether an access is in force.
@@ -652,7 +692,10 @@ impl Service {
 
     /// The owner turns one more right on or off for access `id`.
     pub fn set_right(&self, id: &str, right: AssistRight, on: bool) -> bool {
-        lock(&self.guard).set_right(id, right, on, self.now())
+        let now = self.now();
+        let done = lock(&self.guard).set_right(id, right, on, now);
+        self.close_stale(now);
+        done
     }
 
     /// The owner refuses request `id`.
@@ -668,11 +711,11 @@ impl Service {
     }
 
     pub fn decline(&self, id: &str) -> Result<(), Refusal> {
-        lock(&self.proposals).decline(id, self.now())
+        let now = self.now();
+        self.current_proposals(now).decline(id, now)
     }
 
     pub fn apply(&self, id: &str) -> Result<(), Refusal> {
-        self.close_stale(self.now());
         self.settle(id, true)
     }
 
@@ -681,7 +724,11 @@ impl Service {
     }
 
     fn settle(&self, id: &str, apply: bool) -> Result<(), Refusal> {
-        let mut proposals = lock(&self.proposals);
+        let mut proposals = if apply {
+            self.current_proposals(self.now())
+        } else {
+            lock(&self.proposals)
+        };
         let target = proposals.target(id)?;
         let config = self.host.config();
         let device = match &target {

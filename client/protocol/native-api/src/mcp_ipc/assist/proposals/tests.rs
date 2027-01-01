@@ -173,6 +173,7 @@ fn the_text_an_assistant_reads_has_no_device_id() {
         changes: vec![change("a", None, Some("2"))],
         reason: "why".into(),
         asked_ms: 5,
+        access: None,
     };
     let text = serde_json::to_string(&proposal).unwrap();
     assert!(!text.contains("secret-uuid"), "{text}");

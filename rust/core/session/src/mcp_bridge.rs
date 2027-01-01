@@ -1377,9 +1377,6 @@ impl HostMcpDispatcher {
     /// transition so backend teardown outside the lock can never tear down a subsequent
     /// client's freshly acquired spectator display.
     pub fn on_connection_disconnect(&self, conn_id: u64, now_ms: u64) -> HeldRelease {
-        if let Some(service) = self.backend.assist() {
-            service.disconnect(conn_id);
-        }
         let (held, detached_spectator) = {
             let mut guard = self.lock_guard();
             let mut leases = self.lock_leases();
@@ -1411,6 +1408,10 @@ impl HostMcpDispatcher {
         };
         if !held.is_empty() {
             self.backend.release_held(&held);
+        }
+        // After the held keys, before a display that may take its time.
+        if let Some(service) = self.backend.assist() {
+            service.disconnect(conn_id);
         }
         if let Some(lease) = detached_spectator {
             self.release_tracked_spectator(lease);

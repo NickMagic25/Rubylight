@@ -9,7 +9,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use butterpollo_config::config::AssistDuration;
-use butterpollo_session::mcp_bridge::unix_time_ms;
+use butterpollo_session::{assist::proposals::Refusal, mcp_bridge::unix_time_ms};
 use butterpollo_stream::{mcp_bridge::active_bridge, state::Shared};
 use rubylight_native_api::mcp_ipc::{AgentActionEntry, assist::AssistRight};
 use serde::Deserialize;
@@ -117,9 +117,16 @@ fn run(h: &Shared, click: Option<Click>) -> Result<Value, String> {
         .mcp_troubleshooting_duration();
     let gone = "This request is no longer open.";
     let answered = |open: bool| open.then_some(()).ok_or_else(|| gone.to_owned());
+    // An ID from before the bridge began anew means nothing now.
+    let asked = |id: &str| service.own_id(id).map(str::to_owned).ok_or(gone);
+    let proposed = |id: &str| {
+        let own = service.own_id(id).map(str::to_owned);
+        own.ok_or_else(|| Refusal::Gone.to_string())
+    };
     match click {
         None => {}
         Some(Click::Allow { id, duration }) => {
+            let id = asked(&id)?;
             // Saved in another window meanwhile: never allow longer than the owner read.
             if duration != lasts.name() {
                 return Err(
@@ -128,17 +135,37 @@ fn run(h: &Shared, click: Option<Click>) -> Result<Value, String> {
             }
             answered(service.allow(&id, lasts))?;
         }
-        Some(Click::Right { id, right, on }) => answered(service.set_right(&id, right, on))?,
-        Some(Click::Deny { id }) => answered(service.deny(&id))?,
+        Some(Click::Right { id, right, on }) => {
+            answered(service.set_right(&asked(&id)?, right, on))?
+        }
+        Some(Click::Deny { id }) => answered(service.deny(&asked(&id)?))?,
         // Ending twice is what the owner wanted either way.
         Some(Click::End) => {
             service.end();
         }
-        Some(Click::Apply { id }) => service.apply(&id).map_err(|why| why.to_string())?,
-        Some(Click::Decline { id }) => service.decline(&id).map_err(|why| why.to_string())?,
-        Some(Click::Undo { id }) => service.undo(&id).map_err(|why| why.to_string())?,
+        Some(Click::Apply { id }) => service
+            .apply(&proposed(&id)?)
+            .map_err(|why| why.to_string())?,
+        Some(Click::Decline { id }) => service
+            .decline(&proposed(&id)?)
+            .map_err(|why| why.to_string())?,
+        Some(Click::Undo { id }) => service
+            .undo(&proposed(&id)?)
+            .map_err(|why| why.to_string())?,
     }
     let mut value = service.console();
+    let scope = |entry: &mut Value| {
+        if let Some(id) = entry["id"].as_str().map(|id| service.console_id(id)) {
+            entry["id"] = id.into();
+        }
+    };
+    for key in ["pending", "grant"] {
+        if value[key].is_object() {
+            scope(&mut value[key]);
+        }
+    }
+    let proposals = value["proposals"].as_array_mut();
+    proposals.into_iter().flatten().for_each(scope);
     value["duration"] = json!(lasts.name());
     value["status"] = json!(true);
     Ok(value)

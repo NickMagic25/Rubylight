@@ -90,20 +90,21 @@ async fn an_access_lasts_as_long_as_the_prompt_said() {
         config.values.insert(key, choice.to_owned());
     };
     request(&bridge);
+    let id = bridge.assist().console_id("ask-1");
     for (saved, shown) in [("0", "1h"), ("4h", "4h"), ("restart", "restart")] {
         choose(saved);
         assert_eq!(run(&f.host, None).unwrap()["duration"], shown);
     }
     for stale in [
-        json!({"action": "allow", "id": "ask-1"}),
-        json!({"action": "allow", "id": "ask-1", "duration": "4h"}),
+        json!({"action": "allow", "id": id}),
+        json!({"action": "allow", "id": id, "duration": "4h"}),
     ] {
         assert_eq!(click(&f, stale).await.status(), StatusCode::CONFLICT);
         assert!(!bridge.assist().has_access());
     }
-    let allow = json!({"action": "allow", "id": "ask-1", "duration": "restart"});
+    let allow = json!({"action": "allow", "id": id, "duration": "restart"});
     let shown = value(click(&f, allow).await, StatusCode::OK).await;
-    assert_eq!(shown["grant"]["id"], "ask-1");
+    assert_eq!(shown["grant"]["id"], id);
     assert_eq!(shown["grant"]["remaining_seconds"], Value::Null);
     // A later choice is for the next access.
     choose("1h");
@@ -124,6 +125,56 @@ async fn an_access_lasts_as_long_as_the_prompt_said() {
     let after = self::bridge(&f, false);
     assert!(assist(&after, AssistCall::Live).is_err());
     let _ = remove_bridge(&f.host);
+}
+
+#[tokio::test]
+async fn a_click_on_an_old_page_never_reaches_a_later_bridges_assistant() {
+    let f = Fixture::new();
+    let suggest = || AssistCall::Propose {
+        changes: vec![AssistChange {
+            setting: "max_bitrate".into(),
+            value: "40000".into(),
+            device: None,
+        }],
+        reason: "less load".into(),
+    };
+    let allow = |id: &Value| json!({"action": "allow", "id": id, "duration": "1h"});
+    let right = |id: &Value| json!({"action": "right", "id": id, "right": "suggest", "on": true});
+    let refused = async |body: Value| {
+        let status = click(&f, body.clone()).await.status();
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    };
+    let mut before: Option<(Value, Value)> = None;
+    for _ in 0..2 {
+        // Both bridges count from one.
+        let bridge = bridge(&f, false);
+        request(&bridge);
+        let asked = run(&f.host, None).unwrap()["pending"]["id"].clone();
+        refused(allow(&json!("ask-1"))).await;
+        if let Some((old, _)) = &before {
+            refused(allow(old)).await;
+            refused(json!({"action": "deny", "id": old})).await;
+            assert!(bridge.assist().waiting() && !bridge.assist().has_access());
+        }
+        value(click(&f, allow(&asked)).await, StatusCode::OK).await;
+        if let Some((old, _)) = &before {
+            refused(right(old)).await;
+        }
+        value(click(&f, right(&asked)).await, StatusCode::OK).await;
+        assist(&bridge, suggest()).unwrap();
+        let change = run(&f.host, None).unwrap()["proposals"][0]["id"].clone();
+        if let Some((_, old)) = &before {
+            for action in ["apply", "decline", "undo"] {
+                refused(json!({"action": action, "id": old})).await;
+            }
+            let shown = run(&f.host, None).unwrap();
+            assert_eq!(shown["proposals"][0]["state"], "waiting");
+            let declined = json!({"action": "decline", "id": change});
+            value(click(&f, declined).await, StatusCode::OK).await;
+        }
+        before = Some((asked, change));
+        let _ = remove_bridge(&f.host);
+    }
 }
 
 #[tokio::test]
@@ -170,6 +221,7 @@ async fn an_allowed_proposal_changes_the_settings_file_and_undo_takes_it_back() 
         reason: "less load".into(),
     };
     let proposed = assist(&bridge, change).unwrap()["id"].clone();
+    let proposed = bridge.assist().console_id(proposed.as_str().unwrap());
     let saved = || std::fs::read_to_string(&f.host.config_path).unwrap_or_default();
     assert!(!saved().contains("40000"));
     click(&f, json!({"action": "apply", "id": proposed})).await;
@@ -194,6 +246,7 @@ async fn an_agent_in_control_of_the_mouse_cannot_click_allow_or_apply() {
     let f = Fixture::new();
     let bridge = bridge(&f, true);
     request(&bridge);
+    let id = bridge.assist().console_id("ask-1");
     ask(
         &bridge,
         McpOp::AgentControl {
@@ -204,7 +257,7 @@ async fn an_agent_in_control_of_the_mouse_cannot_click_allow_or_apply() {
     )
     .unwrap();
     assert!(bridge.hud_snapshot(unix_time_ms()).active);
-    let refused = click(&f, json!({"action": "allow", "id": "ask-1"})).await;
+    let refused = click(&f, json!({"action": "allow", "id": id})).await;
     assert_eq!(refused.status(), StatusCode::CONFLICT);
     // Button down, then control given up: the release would finish the click.
     ask(
@@ -217,14 +270,14 @@ async fn an_agent_in_control_of_the_mouse_cannot_click_allow_or_apply() {
     )
     .unwrap();
     assert!(!bridge.hud_snapshot(unix_time_ms()).active);
-    let refused = click(&f, json!({"action": "allow", "id": "ask-1"})).await;
+    let refused = click(&f, json!({"action": "allow", "id": id})).await;
     assert_eq!(refused.status(), StatusCode::CONFLICT);
-    let right = json!({"action": "right", "id": "ask-1", "right": "log", "on": true});
+    let right = json!({"action": "right", "id": id, "right": "log", "on": true});
     let refused = value(click(&f, right).await, StatusCode::CONFLICT).await;
     assert!(refused.to_string().contains("An AI agent"), "{refused}");
     // Saying no is always possible.
     value(
-        click(&f, json!({"action": "deny", "id": "ask-1"})).await,
+        click(&f, json!({"action": "deny", "id": id})).await,
         StatusCode::OK,
     )
     .await;

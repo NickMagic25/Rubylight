@@ -3614,6 +3614,7 @@ fn an_assistant_gets_access_and_changes_a_setting_only_by_a_click() {
         }],
         reason: "Less to decode".into(),
         asked_ms: 0,
+        access: None,
     }];
     f.settle();
     assert!(shows(&f, "Suggested: Frame rate: Automatic → 60"));

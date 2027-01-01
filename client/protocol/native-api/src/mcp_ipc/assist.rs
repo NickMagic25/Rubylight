@@ -567,6 +567,13 @@ impl AssistGuard {
         grant.rights.suggest.then_some(grant.since_ms)
     }
 
+    /// The ID of the access in force, and whether it covers suggesting settings.
+    pub fn access(&mut self, now_ms: u64) -> Option<(&str, bool)> {
+        self.expire(now_ms);
+        let grant = self.grant.as_ref()?;
+        Some((&grant.id, grant.rights.suggest))
+    }
+
     /// The owner refuses request `id`.
     pub fn deny(&mut self, id: &str, now_ms: u64) -> bool {
         self.expire(now_ms);

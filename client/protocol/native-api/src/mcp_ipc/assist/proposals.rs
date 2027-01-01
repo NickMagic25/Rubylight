@@ -54,6 +54,9 @@ pub struct Proposal {
     pub reason: String,
     #[serde(skip)]
     pub asked_ms: u64,
+    /// The access it came from, where the bridge says so ([`Proposals::add_for`]).
+    #[serde(skip)]
+    pub access: Option<String>,
 }
 
 /// Why a click on a proposal does nothing.
@@ -131,6 +134,30 @@ impl Proposals {
         reason: String,
         now_ms: u64,
     ) -> String {
+        self.insert(None, device, changes, reason, now_ms)
+    }
+
+    /// The same as a suggestion of access `access`, for [`keep_of`](Self::keep_of). Two
+    /// accesses can share a millisecond, never an ID.
+    pub fn add_for(
+        &mut self,
+        access: String,
+        device: Option<String>,
+        changes: Vec<Change>,
+        reason: String,
+        now_ms: u64,
+    ) -> String {
+        self.insert(Some(access), device, changes, reason, now_ms)
+    }
+
+    fn insert(
+        &mut self,
+        access: Option<String>,
+        device: Option<String>,
+        changes: Vec<Change>,
+        reason: String,
+        now_ms: u64,
+    ) -> String {
         self.issued += 1;
         let id = format!("change-{}", self.issued);
         self.list.push_front(Proposal {
@@ -140,6 +167,7 @@ impl Proposals {
             changes,
             reason,
             asked_ms: now_ms,
+            access,
         });
         self.list.truncate(MAX_KEPT);
         id
@@ -151,6 +179,18 @@ impl Proposals {
         for proposal in &mut self.list {
             if proposal.state == State::Waiting
                 && since_ms.is_none_or(|since| proposal.asked_ms < since)
+            {
+                proposal.state = State::Lapsed;
+            }
+        }
+    }
+
+    /// Closes what still waits, but for the suggestions of `access`; `None` when no access
+    /// may suggest now.
+    pub fn keep_of(&mut self, access: Option<&str>) {
+        for proposal in &mut self.list {
+            if proposal.state == State::Waiting
+                && (access.is_none() || proposal.access.as_deref() != access)
             {
                 proposal.state = State::Lapsed;
             }

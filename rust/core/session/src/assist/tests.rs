@@ -73,6 +73,8 @@ struct Fake {
     config: Mutex<Config>,
     devices: Mutex<Vec<Device>>,
     live: Vec<Value>,
+    /// Runs once, while the host collects its facts.
+    meanwhile: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl Fake {
@@ -109,6 +111,7 @@ impl Fake {
             config: Mutex::new(Config::default()),
             devices: Mutex::new(devices),
             live: vec![live],
+            meanwhile: Mutex::default(),
         })
     }
 }
@@ -206,6 +209,10 @@ impl AssistHost for Fake {
         ]
     }
     fn config(&self) -> Config {
+        let meanwhile = lock(&self.meanwhile).take();
+        if let Some(meanwhile) = meanwhile {
+            meanwhile();
+        }
         lock(&self.config).clone()
     }
     fn log(&self, _max_bytes: u64) -> String {
@@ -673,6 +680,98 @@ fn a_closed_connection_takes_its_suggestions_along_and_no_others() {
     service.disconnect(2);
     assert!(service.has_access());
     assert!(service.call(caller(&other, 3), AssistCall::Live).is_ok());
+}
+
+/// Allows request `id` at `at`, to suggest settings too.
+fn allow_suggesting(service: &Service, id: &str, at: u64) {
+    let mut guard = lock(&service.guard);
+    assert!(guard.allow(id, at));
+    assert!(guard.set_right(id, AssistRight::Suggest, true, at));
+}
+
+#[test]
+fn accesses_of_the_same_millisecond_keep_their_suggestions_apart() {
+    let at = 20_000;
+    let service = Service::new(Fake::new(), true);
+    let (first, next) = (token(), AssistToken::new("b".repeat(TOKEN_CHARS)));
+    let request = || AssistCall::Request {
+        client: "Claude".into(),
+        reason: "stutter".into(),
+    };
+    let suggest = || propose("max_bitrate", "40000", None);
+    service.call_at(&first, request(), at).unwrap();
+    allow_suggesting(&service, "ask-1", at);
+    service.call_at(&first, suggest(), at).unwrap();
+    service.call_at(&next, request(), at).unwrap();
+    allow_suggesting(&service, "ask-2", at);
+    let list = service.call_at(&next, AssistCall::Proposals, at).unwrap();
+    assert_eq!(list, r#"{"proposals":[]}"#);
+    assert_eq!(service.apply("change-1"), Err(Refusal::Gone));
+    service.call_at(&next, suggest(), at).unwrap();
+    assert!(service.current_proposals(at).waiting(at));
+}
+
+#[test]
+fn a_suggestion_still_being_made_ends_with_its_access() {
+    let host = Fake::new();
+    let service = Arc::new(Service::new(host.clone(), true));
+    let (first, next) = (token(), AssistToken::new("b".repeat(TOKEN_CHARS)));
+    let request = || AssistCall::Request {
+        client: "Claude".into(),
+        reason: "stutter".into(),
+    };
+    let at = 20_000;
+    service.call_at(&first, request(), at).unwrap();
+    allow_suggesting(&service, "ask-1", at);
+    // The owner allows another assistant while the host collects its facts.
+    let (owner, other) = (service.clone(), next.clone());
+    *lock(&host.meanwhile) = Some(Box::new(move || {
+        owner.call_at(&other, request(), at).unwrap();
+        allow_suggesting(&owner, "ask-2", at);
+    }));
+    let late = service.call_at(&first, propose("max_bitrate", "40000", None), at);
+    assert_eq!(late.unwrap_err().code, McpErrorCode::AwaitingApproval);
+    assert!(lock(&service.proposals).list(at).is_empty());
+    let own = propose("max_bitrate", "40000", None);
+    service.call_at(&next, own, at).unwrap();
+}
+
+#[test]
+fn closing_old_suggestions_reads_the_consent_of_now() {
+    let service = Arc::new(Service::new(Fake::new(), true));
+    let mut proposals = lock(&service.proposals);
+    let closing = std::thread::spawn({
+        let service = service.clone();
+        move || service.close_stale(0)
+    });
+    // Time enough to read that nobody has access, if it did so before it has the lock.
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    let mut guard = lock(&service.guard);
+    guard.request(&token(), "Claude", "stutter", 0).unwrap();
+    drop(guard);
+    allow_suggesting(&service, "ask-1", 0);
+    proposals.add_for("ask-1".into(), None, vec![], "less stutter".into(), 0);
+    drop(proposals);
+    closing.join().unwrap();
+    assert!(lock(&service.proposals).waiting(0));
+}
+
+#[test]
+fn a_disconnect_never_waits_for_a_save() {
+    let service = Arc::new(allowed(&Fake::new()));
+    // As while a click of the owner saves.
+    let saving = lock(&service.proposals);
+    let (done, gone) = std::sync::mpsc::channel();
+    std::thread::spawn({
+        let service = service.clone();
+        move || {
+            service.disconnect(1);
+            done.send(()).unwrap();
+        }
+    });
+    gone.recv_timeout(std::time::Duration::from_secs(5))
+        .expect("the connection's end waits for the suggestions");
+    drop(saving);
 }
 
 #[test]
