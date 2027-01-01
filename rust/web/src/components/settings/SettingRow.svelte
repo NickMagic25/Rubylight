@@ -103,6 +103,10 @@
   const description = $derived(kind === 'rom-profiles'
     ? 'Each profile scans one folder and opens its ROMs with the chosen emulator. Games keep this PC’s stream defaults unless overridden.'
     : setting.description);
+  // Use the translated option label so the sentence can stay in the locale's word order.
+  const restartLabel = $derived(setting.key === 'mcp_troubleshooting_duration' && setting.control.kind === 'select'
+    ? setting.control.options.find(option => option.value === 'restart')?.label
+    : undefined);
   /** Controls with several fields get a group named by the label instead of a label element. */
   const grouped = $derived(
     setting.key === 'keybindings' ||
@@ -167,7 +171,16 @@
             aria-label="Reset to default for {setting.label}" onclick={onreset} use:returnFocus={toControl}>Reset</button>
         {/if}
       </div>
-      {#if description}<p class="description" id="{uid}-description">{description}</p>{/if}
+      {#if description}
+        <p class="description" id="{uid}-description">
+          {#if restartLabel && description.includes(restartLabel)}
+            {@const start = description.indexOf(restartLabel)}
+            {description.slice(0, start)}<strong>{restartLabel}</strong>{description.slice(start + restartLabel.length)}
+          {:else}
+            {description}
+          {/if}
+        </p>
+      {/if}
       {#if setting.paste && !unavailable && String(value) !== 'off'}
         <div class="paste">
           <p class="description">{setting.paste.text}</p>

@@ -214,6 +214,15 @@ test('integer controls with larger increments accept any whole number and reject
   }
 });
 
+test('the troubleshooting description emphasizes only the restart choice', async () => {
+  const { default: SettingRow } = await server.ssrLoadModule('/src/components/settings/SettingRow.svelte');
+  const setting = schema.settings.find(item => item.key === 'mcp_troubleshooting_duration');
+  const props = { setting, value: '1h', stored: true, changed: false, resetting: false, differs: false,
+    onchange() {}, onreset() {}, onundo() {}, oninvalid() {} };
+  const html = render(SettingRow, { props }).body.replace(/<!--[\s\S]*?-->/g, '');
+  assert.match(html, /by itself\. <strong[^>]*>Until the PC restarts<\/strong> has no fixed end/);
+});
+
 test('a settings row shows its caution under the control', async () => {
   const { default: SettingRow } = await server.ssrLoadModule('/src/components/settings/SettingRow.svelte');
   const setting = schema.settings.find((item) => item.key === 'amd_quality');
