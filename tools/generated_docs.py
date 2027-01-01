@@ -1281,7 +1281,7 @@ def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     if not any(a in ('regen', 'install', 'merge') for a in argv):
         argv.insert(0, 'regen')  # `generated_docs.py --check client/docs/settings.md`
-    args = parser.parse_intermixed_args(argv)
+    args = parser.parse_args(argv)
     if args.action == 'install':
         install()
         return 0
