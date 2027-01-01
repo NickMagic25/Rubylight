@@ -14,6 +14,11 @@ NIGHTJAR_DOCS = [
 
 
 class HostSettingsCodegen(unittest.TestCase):
+    def test_check_accepts_selected_files_after_flag(self):
+        with mock.patch.object(generated_docs, 'run_all', return_value=[]) as run:
+            self.assertEqual(generated_docs.main(['--check', *(doc.path for doc in HOST_DOCS[:2])]), 0)
+        run.assert_called_once_with(True, HOST_DOCS[:2])
+
     def test_catalog_parses_with_unique_keys_and_valid_references(self):
         cat = generated_docs.load_catalog(ROOT)
         settings = cat['setting']
