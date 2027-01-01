@@ -45,24 +45,18 @@ test('a request shows the assistant\'s own words, escaped, with Allow and Don\'t
   assert.match(html, /It usually sends what it reads to its provider\./);
 });
 
-test('the prompt shows the saved timeout and untimed access stays revocable', () => {
-  const pending = { id: 'ask-1', client: 'Assistant', reason: 'stutter', remaining_seconds: 100 };
-  assert.match(card({ pending, timeout_minutes: 15 }), /Allow for 15 minutes/);
-  assert.match(card({ pending, timeout_minutes: 1 }), /Allow for one minute/);
-  assert.match(card({ pending, timeout_minutes: 0 }), /Allow without a time limit/);
-  const active = card({ grant: { ...grant(), remaining_seconds: 0 } });
-  assert.match(active, /no time limit/);
+test('the prompt says how long the access lasts, and plainly when it has no fixed end', () => {
+  const pending = { id: 'ask-1', client: 'Claude', reason: 'stutter', remaining_seconds: 200 };
+  assert.match(card({ pending, duration: '1h' }), /ends after one hour[\s\S]*Allow for one hour/);
+  assert.match(card({ pending, duration: '4h' }), /ends after 4 hours[\s\S]*Allow for 4 hours/);
+  const open = card({ pending, duration: 'restart' });
+  assert.match(open, /no fixed end\. It lasts until the PC restarts[\s\S]*Allow until the PC restarts/);
+  assert.doesNotMatch(open, /one hour/);
+  const active = card({ grant: { ...grant(), remaining_seconds: null } });
+  assert.match(active, /until the PC restarts/);
+  assert.doesNotMatch(active, /left/);
   assert.match(active, /End access/);
-});
-
-test('restoration is explicit before approval and revocable while the bot is offline', () => {
-  const pending = { id: 'ask-1', client: 'Bot', reason: 'triage', remaining_seconds: 99 };
-  assert.doesNotMatch(card({ pending }), /reconnect after restarts/);
-  assert.match(card({ pending, restore_offered: true }), /reconnect after restarts/);
-  const offline = card({ remembered: true });
-  assert.match(offline, /Automatic reconnection/);
-  assert.match(offline, /End access/);
-  assert.doesNotMatch(offline, /No assistant has access/);
+  assert.match(card({ grant: { ...grant(), remaining_seconds: 14_400 } }), /4 h 0 min left/);
 });
 
 test('an access in force shows what is left and can be ended', () => {

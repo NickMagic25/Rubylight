@@ -120,6 +120,36 @@ pub enum RemoveRemoteMonitor {
     Disconnect,
 }
 
+/// How long an allowed AI troubleshooting access lasts (`Config::mcp_troubleshooting_duration`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AssistDuration {
+    OneHour,
+    FourHours,
+    /// No fixed end. The access is only in memory, so a restart ends it.
+    UntilRestart,
+}
+
+impl AssistDuration {
+    /// As the settings file and the console name it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::OneHour => "1h",
+            Self::FourHours => "4h",
+            Self::UntilRestart => "restart",
+        }
+    }
+
+    /// `None` without a fixed end.
+    pub fn milliseconds(self) -> Option<u64> {
+        const HOUR: u64 = 60 * 60 * 1000;
+        match self {
+            Self::OneHour => Some(HOUR),
+            Self::FourHours => Some(4 * HOUR),
+            Self::UntilRestart => None,
+        }
+    }
+}
+
 /// `keyboard_layout`: the layout the host types a device's keys with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KeyboardLayoutSetting {

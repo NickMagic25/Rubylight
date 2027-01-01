@@ -2,6 +2,7 @@
 //! without the fixture's names.
 use super::*;
 use crate::state::test_support::Fixture;
+use butterpollo_config::config::AssistDuration;
 use rubylight_native_api::mcp_ipc::{AssistCall, AssistToken, assist::TOKEN_CHARS};
 
 fn allowed(f: &Fixture) -> (Service, AssistToken) {
@@ -10,12 +11,11 @@ fn allowed(f: &Fixture) -> (Service, AssistToken) {
     assert!(!service.enabled(), "off by default");
     service.set_enabled(true);
     let call = AssistCall::Request {
-        restore_key: None,
         client: "test".into(),
         reason: "test".into(),
     };
     service.call(&token, call).unwrap();
-    assert!(service.approve("ask-1", 60, false).unwrap());
+    assert!(service.allow("ask-1", AssistDuration::OneHour));
     (service, token)
 }
 

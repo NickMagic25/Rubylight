@@ -123,6 +123,47 @@ fn usb_forwarding_is_off_with_4_devices_at_once() {
 }
 
 #[test]
+fn an_assistants_access_has_an_end_unless_the_owner_chose_otherwise() {
+    use super::AssistDuration as D;
+    let read = |text: &str| {
+        let config = super::Config::parse(text).unwrap();
+        config.mcp_troubleshooting_duration()
+    };
+    assert_eq!(read(""), D::OneHour);
+    for choice in [D::OneHour, D::FourHours, D::UntilRestart] {
+        let text = format!("mcp_troubleshooting_duration = {}\n", choice.name());
+        assert_eq!(read(&text), choice);
+    }
+    for odd in ["", "0", "forever", "-1"] {
+        let text = format!("mcp_troubleshooting_duration = {odd}\n");
+        assert_eq!(read(&text), D::OneHour, "{odd}");
+        let saved = serde_json::json!({ "mcp_troubleshooting_duration": odd });
+        let mut config = super::Config::default();
+        let refused = config.update(saved.as_object().unwrap());
+        assert_eq!(refused.is_err(), !odd.is_empty(), "{odd}");
+    }
+    assert_eq!(D::OneHour.milliseconds(), Some(3_600_000));
+    assert_eq!(D::FourHours.milliseconds(), Some(14_400_000));
+    assert_eq!(D::UntilRestart.milliseconds(), None);
+}
+
+#[test]
+fn the_trial_settings_for_an_assistants_access_are_dropped_and_never_lengthen_it() {
+    let old = "mcp_troubleshooting_timeout_minutes = 0\nmcp_troubleshooting_restore = true\n";
+    let config = super::Config::parse(old).unwrap();
+    for key in [
+        "mcp_troubleshooting_timeout_minutes",
+        "mcp_troubleshooting_restore",
+    ] {
+        assert_eq!(config.get(key, ""), "", "{key}");
+    }
+    assert_eq!(
+        config.mcp_troubleshooting_duration(),
+        super::AssistDuration::OneHour
+    );
+}
+
+#[test]
 fn pyrowave_encode_overlap_is_retired_and_dropped_on_load_and_save() {
     let parsed = super::Config::parse("pyrowave_encode_overlap = true\n").unwrap();
     assert_eq!(parsed.get("pyrowave_encode_overlap", ""), "");

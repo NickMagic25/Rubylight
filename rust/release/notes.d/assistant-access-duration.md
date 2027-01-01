@@ -1,0 +1,1 @@
+- **Let an assistant watch for longer.** Under Advanced → AI troubleshooting you choose how long an access lasts: 1 hour as before, 4 hours, or until the PC restarts, for a stutter that only shows up after hours of play. The prompt says which one you allow. You can end the access at any time, and after a restart the assistant must ask again.

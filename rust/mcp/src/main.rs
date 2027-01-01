@@ -164,16 +164,7 @@ async fn main() -> Result<()> {
     }
 
     if cli.troubleshoot {
-        let mut server = TroubleshootServer::new(ipc).map_err(anyhow::Error::msg)?;
-        if let Some(key) = std::env::var_os("RUBYLIGHT_MCP_RESTORE_KEY") {
-            anyhow::ensure!(
-                matches!(target, IpcTargetMode::Host),
-                "MCP restoration requires --target host"
-            );
-            server = server
-                .with_restore_key(key.to_string_lossy().into_owned())
-                .map_err(anyhow::Error::msg)?;
-        }
+        let server = TroubleshootServer::new(ipc).map_err(anyhow::Error::msg)?;
         let service = server
             .serve(rmcp::transport::io::stdio())
             .await

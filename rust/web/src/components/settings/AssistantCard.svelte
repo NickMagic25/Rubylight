@@ -14,6 +14,7 @@
   import {
     assistantConfigSnippet,
     callText,
+    DURATIONS,
     RIGHTS,
     stateText,
     timeLeft,
@@ -99,39 +100,26 @@
 
   {#if status?.pending}
     {@const asked = status.pending}
-    {@const minutes = status.timeout_minutes ?? 60}
-    {@const remember = status.restore_offered ?? false}
-    {@const approval = minutes === 0 ? 'Allow without a time limit' : minutes === 60 ? 'Allow for one hour' : minutes === 1 ? 'Allow for one minute' : `Allow for ${minutes} minutes`}
+    {@const duration = status.duration ?? '1h'}
     <div class="ask" role="status">
       <div class="text">
         <h4>An AI assistant asks for access</h4>
-        {#if status.restore_offered}
-          <p class="hint warn">This bot can reconnect after restarts until this approval expires or you end access. Anyone with its key can resume read access.</p>
-        {/if}
         <p>It calls itself <q>{asked.client || 'nothing'}</q> and says: <q>{asked.reason || 'nothing'}</q></p>
+        <p><strong>{DURATIONS[duration].ends}</strong></p>
         <p class="sub">It could read stream measurements, streaming settings, this PC's graphics card and monitors, and when devices streamed. The log and suggesting settings stay off until you turn them on. It usually sends what it reads to its provider. It cannot see the screen, type, click or change a setting.</p>
       </div>
       <div class="actions">
         <Button variant="primary" busy={busy === `allow:${asked.id}`} disabled={!!busy}
-          onclick={() => void click({ action: 'allow', id: asked.id, expected_timeout_minutes: minutes, remember }, 'Access allowed.')}>{approval}</Button>
+          onclick={() => void click({ action: 'allow', id: asked.id, duration }, 'Access allowed.')}>{DURATIONS[duration].allow}</Button>
         <Button variant="secondary" busy={busy === `deny:${asked.id}`} disabled={!!busy}
           onclick={() => void click({ action: 'deny', id: asked.id }, 'Access refused.')}>Don't allow</Button>
       </div>
     </div>
   {/if}
 
-  {#if status?.remembered}
-    <div class="line">
-      <p>Automatic reconnection is allowed for the approved bot.</p>
-      {#if !status.grant}
-        <Button size="sm" variant="secondary" busy={busy === 'end'} disabled={!!busy}
-          onclick={() => void click({ action: 'end' }, 'Access ended.')}>End access</Button>
-      {/if}
-    </div>
-  {/if}
   {#if status?.grant}
     <div class="line">
-      <p><Badge tone="ok">Has access</Badge> <q>{status.grant.client || 'An assistant'}</q>, {status.grant.remaining_seconds === 0 ? 'no time limit' : `${timeLeft(status.grant.remaining_seconds)} left`}</p>
+      <p><Badge tone="ok">Has access</Badge> <q>{status.grant.client || 'An assistant'}</q>, {status.grant.remaining_seconds === null ? 'until the PC restarts' : `${timeLeft(status.grant.remaining_seconds)} left`}</p>
       <Button size="sm" variant="secondary" busy={busy === 'end:'} disabled={!!busy}
         onclick={() => void click({ action: 'end' }, 'Access ended.')}>End access</Button>
     </div>
@@ -144,7 +132,7 @@
           onclick={() => void click({ action: 'right', id: grant.id, right: text.right, on: !on }, on ? 'Turned off.' : 'Turned on for this access.')}>{on ? text.withdraw : text.allow}</Button>
       </div>
     {/each}
-  {:else if status && !status.pending && !status.remembered && !unsaved}
+  {:else if status && !status.pending && !unsaved}
     <p class="sub">No assistant has access now.</p>
   {/if}
 

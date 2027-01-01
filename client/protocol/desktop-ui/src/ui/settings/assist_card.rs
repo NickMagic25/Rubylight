@@ -121,7 +121,11 @@ fn access(ui: &mut Ui, view: &AssistView, status: &McpBridgeStatus, commands: &m
             ui,
             trf(
                 "“{0}” has access for {1} more min.",
-                &[&grant.client, &grant.remaining_seconds.div_ceil(60)],
+                &[
+                    &grant.client,
+                    // Nightjar allows for one hour, always with an end.
+                    &grant.remaining_seconds.unwrap_or_default().div_ceil(60),
+                ],
             ),
             true,
         );

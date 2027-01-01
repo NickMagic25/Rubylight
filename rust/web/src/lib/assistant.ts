@@ -16,7 +16,8 @@ export interface AssistantGrant {
   rights: Record<AssistantRight, boolean>;
   client: string;
   reason: string;
-  remaining_seconds: number;
+  /** Null without a fixed end. */
+  remaining_seconds: number | null;
 }
 export interface AssistantCall {
   seconds_ago: number;
@@ -34,11 +35,12 @@ export interface AssistantProposal {
   changes: { setting: string; label: string; from: string; to: string }[];
   reason: string;
 }
+/** How long an access lasts: `mcp_troubleshooting_duration`. */
+export type AssistantDuration = '1h' | '4h' | 'restart';
 export interface AssistantStatus {
-  timeout_minutes: number;
-  restore_offered: boolean;
-  remembered: boolean;
   enabled: boolean;
+  /** What the next Allow is for; absent while it is off. */
+  duration?: AssistantDuration;
   pending: AssistantRequest | null;
   grant: AssistantGrant | null;
   /** Newest first. */
@@ -50,7 +52,7 @@ export interface AssistantStatus {
 }
 
 export type AssistantClick =
-  | { action: 'allow'; id: string; expected_timeout_minutes: number; remember: boolean }
+  | { action: 'allow'; id: string; duration: AssistantDuration }
   | { action: 'deny' | 'apply' | 'decline' | 'undo'; id: string }
   | { action: 'right'; id: string; right: AssistantRight; on: boolean }
   | { action: 'end' };
@@ -117,9 +119,24 @@ const STATES: Record<ProposalState, string> = {
 };
 export const stateText = (state: ProposalState) => STATES[state] ?? state;
 
-/** "42 min", or "less than a minute". */
+/** What the prompt says about the end of the access, and what its button says. */
+export const DURATIONS: Record<AssistantDuration, { ends: string; allow: string }> = {
+  '1h': { ends: 'This access ends after one hour.', allow: 'Allow for one hour' },
+  '4h': { ends: 'This access ends after 4 hours.', allow: 'Allow for 4 hours' },
+  restart: {
+    ends: 'This access has no fixed end. It lasts until the PC restarts, unless you end it earlier.',
+    allow: 'Allow until the PC restarts',
+  },
+};
+
+/** "3 h 5 min", "42 min", or "less than a minute". */
 export function timeLeft(seconds: number): string {
-  return seconds < 60 ? 'less than a minute' : `${Math.ceil(seconds / 60)} min`;
+  if (seconds < 60) return 'less than a minute';
+  if (seconds <= 3600) return `${Math.ceil(seconds / 60)} min`;
+  const total = Math.ceil(seconds / 60);
+  const hours = Math.floor(total / 60);
+  const minutes = total % 60;
+  return `${hours} h ${minutes} min`;
 }
 
 /** The entry for an MCP client. It holds no secret: consent comes from a click. */

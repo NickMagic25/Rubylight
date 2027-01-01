@@ -11,7 +11,7 @@ Rubylight sends a Windows PC's game to another device. Nightjar or Moonlight sho
 
 The `rubylight-troubleshoot` MCP server gives you these. Without it, ask the person to set it up as in the [guide](https://github.com/RamazanKara/Rubylight/blob/main/docs/ai-troubleshooting.md), or work from what they read to you from the console.
 
-1. `request_access`: on reconnect, call this again to resume a remembered Rubylight approval. If it returns waiting, ask the person to click **Allow** in Rubylight’s console or Nightjar’s settings. The approval prompt shows the duration. Rubylight defaults to one hour and can allow access without a timer. After a no, do not ask again. `read_logs` and `propose_settings` each need a right that the person turns on next to the access. Ask for it only when you need it, and say why.
+1. `request_access`: tell the person first that they must click **Allow** in Rubylight's console or Nightjar's settings. The prompt says how long it lasts: one hour, or what they chose in Rubylight. After a no, do not ask again. `read_logs` and `propose_settings` each need a right that the person turns on next to the access. Ask for it only when you need it, and say why.
 2. `stream_doctor`: likely causes with their numbers. Start here.
 3. `stream_watch`: ask the person to do what causes the problem while you watch the running stream.
 4. `recent_streams`, `overview`, `read_logs`, `read_settings`: only what the question needs.

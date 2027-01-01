@@ -2952,7 +2952,7 @@ fn an_assistant_gets_access_and_changes_a_setting_only_by_a_click() {
             },
             client: "Helper".into(),
             reason: "It stutters".into(),
-            remaining_seconds: 3000,
+            remaining_seconds: Some(3000),
         }),
         activity: vec![
             call("live", true, 20),

@@ -52,7 +52,6 @@ fn assist(bridge: &StreamMcpBridge, call: AssistCall) -> Result<Value, String> {
 
 fn request(bridge: &StreamMcpBridge) {
     let call = AssistCall::Request {
-        restore_key: None,
         client: "Claude".into(),
         reason: "stutter".into(),
     };
@@ -82,31 +81,48 @@ async fn without_a_bridge_the_console_reads_off_and_a_click_is_refused() {
 }
 
 #[tokio::test]
-async fn approval_uses_the_saved_timeout_only_when_it_matches_the_prompt() {
+async fn an_access_lasts_as_long_as_the_prompt_said() {
     let f = Fixture::new();
     let bridge = bridge(&f, false);
+    let choose = |choice: &str| {
+        let key = "mcp_troubleshooting_duration".to_owned();
+        let mut config = f.host.config.write().unwrap();
+        config.values.insert(key, choice.to_owned());
+    };
     request(&bridge);
-    for (raw, expected) in [("-1", 60), ("2", 2), ("0", 0)] {
-        f.host
-            .config
-            .write()
-            .unwrap()
-            .values
-            .insert("mcp_troubleshooting_timeout_minutes".into(), raw.into());
-        assert_eq!(run(&f.host, None).unwrap()["timeout_minutes"], expected);
+    for (saved, shown) in [("0", "1h"), ("4h", "4h"), ("restart", "restart")] {
+        choose(saved);
+        assert_eq!(run(&f.host, None).unwrap()["duration"], shown);
     }
-    let stale = click(&f, json!({"action": "allow", "id": "ask-1"})).await;
-    assert_eq!(stale.status(), StatusCode::CONFLICT);
-    let shown = value(
-        click(
-            &f,
-            json!({"action": "allow", "id": "ask-1", "expected_timeout_minutes": 0}),
-        )
-        .await,
-        StatusCode::OK,
-    )
-    .await;
-    assert_eq!(shown["grant"]["remaining_seconds"], 0);
+    for stale in [
+        json!({"action": "allow", "id": "ask-1"}),
+        json!({"action": "allow", "id": "ask-1", "duration": "4h"}),
+    ] {
+        assert_eq!(click(&f, stale).await.status(), StatusCode::CONFLICT);
+        assert!(!bridge.assist().has_access());
+    }
+    let allow = json!({"action": "allow", "id": "ask-1", "duration": "restart"});
+    let shown = value(click(&f, allow).await, StatusCode::OK).await;
+    assert_eq!(shown["grant"]["id"], "ask-1");
+    assert_eq!(shown["grant"]["remaining_seconds"], Value::Null);
+    // A later choice is for the next access.
+    choose("1h");
+    let shown = run(&f.host, None).unwrap();
+    assert_eq!(shown["grant"]["remaining_seconds"], Value::Null);
+    let shown = value(click(&f, json!({"action": "end"})).await, StatusCode::OK).await;
+    assert_eq!(shown["grant"], Value::Null);
+    assert!(assist(&bridge, AssistCall::Live).is_err());
+    let _ = remove_bridge(&f.host);
+
+    // A restart makes a new bridge, which knows no earlier access.
+    choose("restart");
+    let before = self::bridge(&f, false);
+    request(&before);
+    assert!(before.assist().allow("ask-1", AssistDuration::UntilRestart));
+    assert!(assist(&before, AssistCall::Live).is_ok());
+    let _ = remove_bridge(&f.host);
+    let after = self::bridge(&f, false);
+    assert!(assist(&after, AssistCall::Live).is_err());
     let _ = remove_bridge(&f.host);
 }
 

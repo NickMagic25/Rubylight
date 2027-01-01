@@ -18,7 +18,7 @@ pub use catalog_gen::{HARDWARE_METRICS, RESTART_KEYS};
 pub use settings30::{DisplayAdjust, SETTINGS_30, TouchMode};
 pub use swap_chain::{DIRECT_CONVERSION, SwapChainChoice, VIRTUAL_DISPLAY_D3D12};
 pub use types::{
-    BitrateAdaptation, DSU_DEFAULT_PORT, FEC_MAX_PERCENTAGE, KeyboardLayoutSetting,
+    AssistDuration, BitrateAdaptation, DSU_DEFAULT_PORT, FEC_MAX_PERCENTAGE, KeyboardLayoutSetting,
     MAX_STREAM_RESOLUTION, MAX_STREAM_RESOLUTION_NATIVE, MAX_STREAM_RESOLUTION_RANGE,
     MIC_PORT_OFFSET, PacketPacing, Ports, PrivacyCurtainMode, QuickSuspendMode,
     RemoveRemoteMonitor, UpdatesMode, WEBRTC_MEDIA_PORT, WEBRTC_PORT, parse_klid,

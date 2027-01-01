@@ -12,7 +12,6 @@ fn token(which: usize) -> AssistToken {
 
 fn request() -> AssistCall {
     AssistCall::Request {
-        restore_key: None,
         client: "Helper".to_owned(),
         reason: "It stutters".to_owned(),
     }

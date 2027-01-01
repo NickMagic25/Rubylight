@@ -15,7 +15,7 @@
   {#if waiting}
     It asks for access to stream measurements, or suggests a setting. Nothing happens until you decide.
   {:else}
-    You can see what it read and end access at any time.
+    You can see what it read and end the access at any time.
   {/if}
   {#snippet actions()}
     <Button size="sm" variant={waiting ? 'primary' : 'secondary'} href={ASSISTANT_PAGE}>{waiting ? 'Review' : 'Show'}</Button>

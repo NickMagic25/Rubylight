@@ -270,6 +270,7 @@ pub(super) const CHOICES: &[(&str, bool, &[&str])] = &[
     ("min_log_level", false, &["verbose", "debug", "info", "warning", "error", "none", "0", "1", "2", "3", "4", "5", "6", "trace", "warn", "fatal", "off"]),
     ("address_family", false, &["ipv4", "both", "ipv6"]),
     ("origin_web_ui_allowed", false, &["pc", "lan", "wan"]),
+    ("mcp_troubleshooting_duration", false, &["1h", "4h", "restart"]),
     ("audio_capture_mode", false, &["system", "game", "display"]),
     ("keyboard_mode", false, &["auto", "virtual_keyboard", "injection"]),
     ("mouse_mode", false, &["auto", "virtual_mouse", "injection", "vmouse", "sendinput"]),
@@ -416,17 +417,6 @@ pub(super) fn validate_changed(next: &Config, changed: &dyn Fn(&str) -> bool) ->
         && parse_boolean(&next.values["mcp_troubleshooting_enabled"]).is_none()
     {
         bail!("mcp_troubleshooting_enabled must be true or false");
-    }
-    if changed("mcp_troubleshooting_timeout_minutes")
-        && !parse_integer(&next.values["mcp_troubleshooting_timeout_minutes"])
-            .is_some_and(|n| (0..=2147483647).contains(&n))
-    {
-        bail!("Enter a whole number of minutes from 0 to 2147483647.");
-    }
-    if changed("mcp_troubleshooting_restore")
-        && parse_boolean(&next.values["mcp_troubleshooting_restore"]).is_none()
-    {
-        bail!("mcp_troubleshooting_restore must be true or false");
     }
     if changed("mcp_computer_use_enabled")
         && parse_boolean(&next.values["mcp_computer_use_enabled"]).is_none()
@@ -921,6 +911,19 @@ impl Config {
             1..=64,
         );
         (mib * MIB) as u64
+    }
+    /// How long an allowed AI troubleshooting access lasts: `1h` (default), `4h` or `restart`.
+    pub fn mcp_troubleshooting_duration(&self) -> super::AssistDuration {
+        let value = self.get("mcp_troubleshooting_duration", "1h");
+        match unquote(value.trim()).to_ascii_lowercase().as_str() {
+            "1h" => super::AssistDuration::OneHour,
+            "4h" => super::AssistDuration::FourHours,
+            "restart" => super::AssistDuration::UntilRestart,
+            _ => {
+                invalid("mcp_troubleshooting_duration", value);
+                super::AssistDuration::OneHour
+            }
+        }
     }
     /// Show the device's keyboard when a text field on the host gets the focus (`keyboard_follows_focus`, on by default).
     pub fn keyboard_follows_focus(&self) -> bool {

@@ -37,7 +37,7 @@ impl Bridge {
         self.calls.push(call.name());
         self.tokens.push(json!(token).as_str().unwrap().to_owned());
         let answer = match call {
-            AssistCall::Request { client, reason, .. } => self
+            AssistCall::Request { client, reason } => self
                 .guard
                 .request(&token, &client, &reason, now)
                 .map(|status| json!(status)),

@@ -18,29 +18,40 @@ fn allowed() -> AssistGuard {
 }
 
 #[test]
-fn custom_approval_expires_from_the_click_and_untimed_access_can_be_revoked() {
+fn a_chosen_duration_counts_from_the_click() {
     let mut guard = AssistGuard::new(true);
     let mine = token('a');
     guard.request(&mine, "Assistant", "stutter", 0).unwrap();
-    assert!(guard.allow_for("ask-1", 500, Some(120_000)));
-    assert_eq!(guard.status(&mine, 120_499).remaining_seconds, Some(1));
-    assert!(guard.authorize(&mine, &AssistCall::Live, 120_500).is_err());
+    assert!(guard.allow_for("ask-1", 500, Some(4 * GRANT_MS)));
+    let end = 500 + 4 * GRANT_MS;
+    assert_eq!(guard.status(&mine, end - 1).remaining_seconds, Some(1));
+    assert!(guard.authorize(&mine, &AssistCall::Live, end - 1).is_ok());
+    assert!(guard.authorize(&mine, &AssistCall::Live, end).is_err());
+}
 
-    guard
-        .request(&mine, "Assistant", "stutter", 121_000)
-        .unwrap();
-    assert!(guard.allow_for("ask-2", 121_000, None));
-    let later = 24 * GRANT_MS;
-    assert!(guard.authorize(&mine, &AssistCall::Live, later).is_ok());
-    assert!(
-        guard
-            .authorize(&token('b'), &AssistCall::Live, later)
-            .is_err()
-    );
-    assert_eq!(guard.status(&mine, later).remaining_seconds, None);
-    assert_eq!(guard.snapshot(later).grant.unwrap().remaining_seconds, 0);
-    assert!(guard.end(later));
-    assert!(guard.authorize(&mine, &AssistCall::Live, later).is_err());
+#[test]
+fn access_without_a_fixed_end_lasts_until_the_owner_ends_it_or_turns_it_off() {
+    let later = 1000 * GRANT_MS;
+    for stop in [
+        (|guard: &mut AssistGuard| assert!(guard.end(1000 * GRANT_MS))) as fn(&mut AssistGuard),
+        |guard| {
+            guard.set_enabled(false);
+            guard.set_enabled(true);
+        },
+    ] {
+        let mut guard = AssistGuard::new(true);
+        let mine = token('a');
+        guard.request(&mine, "Assistant", "stutter", 0).unwrap();
+        assert!(guard.allow_for("ask-1", 0, None));
+        assert!(guard.authorize(&mine, &AssistCall::Live, later).is_ok());
+        let other = guard.authorize(&token('b'), &AssistCall::Live, later);
+        assert!(other.is_err(), "only for the assistant that asked");
+        assert_eq!(guard.status(&mine, later).remaining_seconds, None);
+        let shown = guard.snapshot(later).grant.unwrap();
+        assert_eq!(shown.remaining_seconds, None);
+        stop(&mut guard);
+        assert!(guard.authorize(&mine, &AssistCall::Live, later).is_err());
+    }
 }
 
 #[test]

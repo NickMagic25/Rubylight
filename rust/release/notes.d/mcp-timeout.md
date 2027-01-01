@@ -1,1 +1,0 @@
-- **Choose how long an assistant can troubleshoot streams.** In Settings → Advanced → AI troubleshooting, set the timeout in minutes or enter 0 for no time limit. New approvals still default to 60 minutes. An optional switch lets a trusted bot reconnect after restarts with its own key. You can end access at any time.

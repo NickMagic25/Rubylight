@@ -118,6 +118,8 @@ pub const REMOVED_KEYS: &[&str] = &[
     "playnite_focus_timeout_secs",
     "dd_always_restore_from_golden",
     "dd_mode_remapping",
+    "mcp_troubleshooting_timeout_minutes",
+    "mcp_troubleshooting_restore",
 ];
 
 /// Prefixes of retired FFmpeg-only Quick Sync and software encoder knobs.
