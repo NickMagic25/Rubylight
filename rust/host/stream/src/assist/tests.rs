@@ -10,11 +10,12 @@ fn allowed(f: &Fixture) -> (Service, AssistToken) {
     assert!(!service.enabled(), "off by default");
     service.set_enabled(true);
     let call = AssistCall::Request {
+        restore_key: None,
         client: "test".into(),
         reason: "test".into(),
     };
     service.call(&token, call).unwrap();
-    assert!(service.allow("ask-1"));
+    assert!(service.approve("ask-1", 60, false).unwrap());
     (service, token)
 }
 

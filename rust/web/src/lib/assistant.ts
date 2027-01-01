@@ -35,6 +35,9 @@ export interface AssistantProposal {
   reason: string;
 }
 export interface AssistantStatus {
+  timeout_minutes: number;
+  restore_offered: boolean;
+  remembered: boolean;
   enabled: boolean;
   pending: AssistantRequest | null;
   grant: AssistantGrant | null;
@@ -47,7 +50,8 @@ export interface AssistantStatus {
 }
 
 export type AssistantClick =
-  | { action: 'allow' | 'deny' | 'apply' | 'decline' | 'undo'; id: string }
+  | { action: 'allow'; id: string; expected_timeout_minutes: number; remember: boolean }
+  | { action: 'deny' | 'apply' | 'decline' | 'undo'; id: string }
   | { action: 'right'; id: string; right: AssistantRight; on: boolean }
   | { action: 'end' };
 

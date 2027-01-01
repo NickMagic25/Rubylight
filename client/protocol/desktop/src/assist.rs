@@ -123,7 +123,7 @@ impl Assist {
         let now = self.now();
         let (name, right) = (call.name(), call.right());
         let status = match &call {
-            AssistCall::Request { client, reason } => {
+            AssistCall::Request { client, reason, .. } => {
                 Some(lock(&self.guard).request(token, client, reason, now)?)
             }
             AssistCall::Status => Some(lock(&self.guard).status(token, now)),

@@ -45,6 +45,26 @@ test('a request shows the assistant\'s own words, escaped, with Allow and Don\'t
   assert.match(html, /It usually sends what it reads to its provider\./);
 });
 
+test('the prompt shows the saved timeout and untimed access stays revocable', () => {
+  const pending = { id: 'ask-1', client: 'Assistant', reason: 'stutter', remaining_seconds: 100 };
+  assert.match(card({ pending, timeout_minutes: 15 }), /Allow for 15 minutes/);
+  assert.match(card({ pending, timeout_minutes: 1 }), /Allow for one minute/);
+  assert.match(card({ pending, timeout_minutes: 0 }), /Allow without a time limit/);
+  const active = card({ grant: { ...grant(), remaining_seconds: 0 } });
+  assert.match(active, /no time limit/);
+  assert.match(active, /End access/);
+});
+
+test('restoration is explicit before approval and revocable while the bot is offline', () => {
+  const pending = { id: 'ask-1', client: 'Bot', reason: 'triage', remaining_seconds: 99 };
+  assert.doesNotMatch(card({ pending }), /reconnect after restarts/);
+  assert.match(card({ pending, restore_offered: true }), /reconnect after restarts/);
+  const offline = card({ remembered: true });
+  assert.match(offline, /Automatic reconnection/);
+  assert.match(offline, /End access/);
+  assert.doesNotMatch(offline, /No assistant has access/);
+});
+
 test('an access in force shows what is left and can be ended', () => {
   const html = card({ grant: grant() });
   assert.match(html, /Has access/);

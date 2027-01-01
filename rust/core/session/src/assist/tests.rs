@@ -251,12 +251,13 @@ fn allowed(host: &Arc<Fake>) -> Service {
         .call(
             &token(),
             AssistCall::Request {
+                restore_key: None,
                 client: "Claude".into(),
                 reason: "stutter on the TV".into(),
             },
         )
         .unwrap();
-    assert!(service.allow("ask-1"));
+    assert!(service.approve("ask-1", 60, false).unwrap());
     for right in [AssistRight::Log, AssistRight::Suggest] {
         assert!(service.set_right("ask-1", right, true));
     }
@@ -560,6 +561,7 @@ fn nothing_is_answered_without_or_after_consent() {
         .call(
             &token(),
             AssistCall::Request {
+                restore_key: None,
                 client: "x".into(),
                 reason: "y".into(),
             },
@@ -567,7 +569,7 @@ fn nothing_is_answered_without_or_after_consent() {
         .unwrap();
     let ended = allowed(&host);
     ask(&ended, 0, propose("max_bitrate", "40000", None)).unwrap();
-    assert!(ended.end());
+    assert!(ended.end().unwrap());
     for (second, call) in reads().into_iter().enumerate() {
         for (service, code) in [
             (&off, McpErrorCode::Disabled),
@@ -617,6 +619,7 @@ fn a_new_access_starts_without_rights_and_without_the_last_ones_suggestions() {
     ask(&service, 0, propose("max_bitrate", "40000", None)).unwrap();
     let next = AssistToken::new("b".repeat(TOKEN_CHARS));
     let request = AssistCall::Request {
+        restore_key: None,
         client: "Other".into(),
         reason: "y".into(),
     };
@@ -703,4 +706,55 @@ fn a_device_kind_comes_from_known_words_only() {
         Some("Moonlight")
     );
     assert_eq!(privacy::client_app("Zebulon/1.0"), None);
+}
+
+#[test]
+fn restoration_requires_a_matching_secret_and_explicit_consent_and_is_revocable_offline() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("approval.json");
+    let start = || {
+        let service = Service::new(Fake::new(), true);
+        service.configure_restore(path.clone(), true).unwrap();
+        service
+    };
+    let request = |service: &Service, session: char, key: char| {
+        let call = AssistCall::Request {
+            client: "Bot".into(),
+            reason: "triage".into(),
+            restore_key: Some(AssistToken::new(key.to_string().repeat(TOKEN_CHARS))),
+        };
+        let reply = service
+            .call(
+                &AssistToken::new(session.to_string().repeat(TOKEN_CHARS)),
+                call,
+            )
+            .unwrap();
+        serde_json::from_str::<Value>(&reply).unwrap()
+    };
+    let first = start();
+    assert_eq!(request(&first, 'a', 'b')["access"], "waiting");
+    assert!(first.approve("ask-1", 0, false).is_err());
+    assert!(first.approve("ask-1", 0, true).unwrap());
+    assert!(first.set_right("ask-1", AssistRight::Log, true));
+    assert!(
+        !std::fs::read_to_string(&path)
+            .unwrap()
+            .contains(&"b".repeat(TOKEN_CHARS))
+    );
+    let resumed = request(&first, 'c', 'b');
+    assert_eq!(resumed["access"], "allowed");
+    assert_eq!(resumed["rights"]["log"], false);
+    assert_eq!(request(&start(), 'd', 'e')["access"], "waiting");
+    assert_eq!(request(&start(), 'f', 'b')["access"], "allowed");
+    let offline = start();
+    assert_eq!(offline.console()["remembered"], true);
+    assert!(offline.end().unwrap());
+    assert_eq!(request(&start(), 'a', 'b')["access"], "waiting");
+    assert!(!path.exists());
+    let changed = start();
+    request(&changed, 'a', 'b');
+    assert!(changed.approve("ask-1", 60, true).unwrap());
+    changed.configure_restore(path.clone(), false).unwrap();
+    assert!(!path.exists());
+    assert_eq!(request(&start(), 'a', 'b')["access"], "waiting");
 }

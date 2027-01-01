@@ -5,7 +5,7 @@
 //! measurements and may *propose* a setting, but never sees the screen, sends
 //! input or reads the clipboard. `rubylight-mcp` makes the token itself, sends
 //! it with [`AssistCall::Request`] and keeps it in memory; the owner's Allow
-//! makes that token valid for [`GRANT_MS`]. The assistant's model never sees it.
+//! makes that token valid for the approved duration. The assistant's model never sees it.
 //!
 //! Allow covers measurements and settings, to read. The log and suggesting a
 //! setting are an [`AssistRight`] each, which the owner turns on one by one for
@@ -23,7 +23,7 @@ use super::{McpErrorCode, McpIpcError};
 
 pub mod proposals;
 
-/// How long an Allow lasts.
+/// Default approval duration.
 pub const GRANT_MS: u64 = 60 * 60 * 1000;
 /// How long a request waits for the owner before it lapses.
 pub const PENDING_MS: u64 = 5 * 60 * 1000;
@@ -47,7 +47,7 @@ impl AssistToken {
         Self(hex.into())
     }
 
-    fn well_formed(&self) -> bool {
+    pub fn well_formed(&self) -> bool {
         self.0.len() == TOKEN_CHARS && self.0.bytes().all(|b| b.is_ascii_hexdigit())
     }
 
@@ -86,7 +86,13 @@ pub struct AssistChange {
 pub enum AssistCall {
     /// Ask the owner for access. `client` and `reason` are the assistant's own
     /// words and are shown as such.
-    Request { client: String, reason: String },
+    Request {
+        client: String,
+        reason: String,
+        /// Optional bot credential. Never part of a tool argument or console snapshot.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        restore_key: Option<AssistToken>,
+    },
     /// Whether there is access, and for how long.
     Status,
     /// The PC or app: version, encoder, displays, devices, warnings.
@@ -265,7 +271,7 @@ struct Grant {
     asked: Asked,
     rights: AssistRights,
     since_ms: u64,
-    until_ms: u64,
+    until_ms: Option<u64>,
 }
 
 struct Noted {
@@ -313,7 +319,12 @@ impl AssistGuard {
         if self.pending.as_ref().is_some_and(|p| now_ms >= p.until_ms) {
             self.pending = None;
         }
-        if self.grant.as_ref().is_some_and(|g| now_ms >= g.until_ms) {
+        if self
+            .grant
+            .as_ref()
+            .and_then(|g| g.until_ms)
+            .is_some_and(|until| now_ms >= until)
+        {
             self.grant = None;
         }
     }
@@ -385,7 +396,7 @@ impl AssistGuard {
             (AssistAccess::Off, None)
         } else if let Some(grant) = self.grant.as_ref().filter(|g| g.asked.token.matches(token)) {
             rights = Some(grant.rights);
-            (AssistAccess::Allowed, left(grant.until_ms))
+            (AssistAccess::Allowed, grant.until_ms.and_then(left))
         } else if let Some(pending) = self
             .pending
             .as_ref()
@@ -415,7 +426,7 @@ impl AssistGuard {
             AssistAccess::None => {
                 return Err(McpIpcError::new(
                     McpErrorCode::AwaitingApproval,
-                    "no access: ask the owner first, an access lasts one hour",
+                    "no access: ask the owner first",
                 ));
             }
             AssistAccess::Waiting => {
@@ -477,6 +488,11 @@ impl AssistGuard {
     /// The owner allows request `id`, without any [`AssistRight`]. False when that
     /// request is gone, so a late click never allows somebody else's.
     pub fn allow(&mut self, id: &str, now_ms: u64) -> bool {
+        self.allow_for(id, now_ms, Some(GRANT_MS))
+    }
+
+    /// A missing duration keeps this token approved until revoked or the guard is dropped.
+    pub fn allow_for(&mut self, id: &str, now_ms: u64, duration_ms: Option<u64>) -> bool {
         self.expire(now_ms);
         match self.pending.take_if(|pending| pending.id == id) {
             Some(pending) if self.enabled => {
@@ -485,7 +501,7 @@ impl AssistGuard {
                     asked: pending.asked,
                     rights: AssistRights::default(),
                     since_ms: now_ms,
-                    until_ms: now_ms.saturating_add(GRANT_MS),
+                    until_ms: duration_ms.map(|ms| now_ms.saturating_add(ms)),
                 });
                 // What an earlier assistant read says nothing about this one.
                 self.activity.clear();
@@ -574,7 +590,8 @@ impl AssistGuard {
                 rights: grant.rights,
                 client: grant.asked.client.clone(),
                 reason: grant.asked.reason.clone(),
-                remaining_seconds: left(grant.until_ms),
+                // Active timed grants always have at least one second left.
+                remaining_seconds: grant.until_ms.map_or(0, left),
             }),
             activity: self
                 .activity

@@ -303,10 +303,11 @@ pub(super) fn summarize_parts(
 
 /// The switches for AI assistants, and the question before each control: a restore leaves them at
 /// their defaults, off and asking.
-const ASSISTANT_KEYS: [&str; 3] = [
+const ASSISTANT_KEYS: [&str; 4] = [
     "mcp_troubleshooting_enabled",
     "mcp_computer_use_enabled",
     "mcp_require_session_approval",
+    "mcp_troubleshooting_restore",
 ];
 
 /// Config with `LOCATION_KEYS` preserved from `current` and secret keys stripped when `!secrets`.

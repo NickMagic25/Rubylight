@@ -21,16 +21,27 @@ Tell your AI assistant "my stream stutters on the TV" and it can look at the mea
    ```
 
 3. Optional: give the assistant the [skill](skills/rubylight-troubleshoot/SKILL.md). It teaches how to find the cause of the ten most common problems. For Claude Code, copy the folder `rubylight-troubleshoot` to `.claude/skills/` in your home folder. Other assistants take the file as instructions.
-4. Describe the problem. The assistant asks for access, and the console shows who asks and why. Click **Allow for one hour** or **Don't allow**.
+4. Describe the problem. The assistant asks for access, and the console shows who asks and why. Check the duration and click **Allow** or **Don't allow**.
 5. If it needs the log, or you want it to suggest settings, turn that on under **Has access**: **Let it read the log**, **Let it suggest settings**. Both are off at the start of every access and end with it.
 
 `rubylight-mcp` comes with Rubylight's installer. Nightjar does not bring it: on a computer without Rubylight, build it from this repository with `python3 tools/mcp.py build --release` and use the path that command prints. For Nightjar the arguments are `"args": ["--troubleshoot", "--target", "nightjar"]`.
 
 The assistant must run on the same computer as the Rubylight or Nightjar it asks. `--target host` or `--target nightjar` picks one when both run there.
 
+Set **MCP troubleshooting timeout** in **Settings → Advanced → AI troubleshooting** before approving a request. Enter whole minutes or use `0` for no time limit. You can close the console after approval. By default, restarting Rubylight or the MCP process requires fresh approval.
+
+### Reconnect an always-on bot
+
+1. In Rubylight, enable **Automatically restore MCP access** (off by default) before approving the bot. Choose a timeout of `0` if access should have no time limit.
+2. Give the bot its own random 32-byte secret, encoded as 64 hexadecimal characters. For example, run `python -c "import secrets; print(secrets.token_hex(32))"` privately. Save it in the MCP client's secret store and pass it as `RUBYLIGHT_MCP_RESTORE_KEY` only to this server. Anyone with the key and local bridge access can resume the approval. Keep it out of prompts, logs and shared configuration.
+3. Set the server arguments to `["--troubleshoot", "--target", "host"]`. Configure the MCP client to start on login or boot if needed. Rubylight does not launch the bot.
+4. Call `request_access`. Check that the console warns about reconnection before approving. After reconnecting, call `request_access` again with the same server configuration. A matching key restores read access without a click. Downtime counts toward a timed approval. Log access and suggestions require separate approval again.
+
+Rubylight remembers one bot per host configuration. It stores a verification hash and timing information beside the configuration. Approving another request replaces the previous approval. **End access** also works while the bot is offline. Turning off either switch forgets the saved approval. Nightjar's own MCP endpoint still requires fresh approval.
+
 ## What it can and cannot do
 
-| It can, for one hour | It cannot |
+| While approved, it can | It cannot |
 | --- | --- |
 | Read the running stream's and the last streams' measurements | See the screen or a game's picture |
 | Read encoder, graphics card, displays, warnings and streaming settings | Type, click, or read the clipboard |
@@ -40,7 +51,7 @@ The assistant must run on the same computer as the Rubylight or Nightjar it asks
 - **Suggestions.** You see the old and the new value and the assistant's reason. **Apply** saves it, **Undo** takes it back as long as you have not changed the setting since. A change counts from the next stream. Rubylight and Nightjar forget old suggestions when they restart; the settings stay as they are.
 - **Names stay here.** Devices and games are called `device-2` or `app-3`. Before an answer leaves, PINs, tokens, addresses, paths and the names Rubylight knows are taken out of every text, and window titles and program names out of the log. From the log, only lines about the picture, the sound and the connection keep their words; of the others the assistant sees the time and the part of Rubylight. Nightjar gives out only its own sentences about these, with their figures, and counts the other lines. The console shows you which device is which. A filter over free text such as a log cannot promise to know every name, so read what the assistant quotes before you share it.
 - **Your assistant's provider sees the answers.** Rubylight sends nothing to the internet for this. The assistant reads the answers on your computer and usually passes them to its own service.
-- **Nothing listens on the network.** The connection is a pipe on this computer that only your own user account and Windows itself can open. The access key is made for each assistant session, is kept in memory and ends after an hour, when you click **End access**, or when you turn the switch off. The switch also closes the pipe at once, unless computer use needs it. A restored backup leaves the switches for AI assistants off.
+- **Nothing listens on the network.** The connection is a pipe on this computer that only your own user account and Windows itself can open. The access key is made for each assistant session, is kept in memory and expires after the configured time (60 minutes by default), when you click **End access**, or when you turn the switch off. The switch also closes the pipe at once, unless computer use needs it. A restored backup leaves the switches for AI assistants off.
 - **You see it.** The console lists what was read and when, Nightjar what was read and how often. While an assistant waits or has access, every page of the console says so.
 
 It is separate from [MCP computer use](mcp-computer-use.md), where an assistant sees the screen and controls the PC. Turning on one does not turn on the other. While an assistant controls the PC's mouse through Rubylight, and for ten seconds after, **Allow** and **Apply** are refused. One that controls the mouse in another way, for example through a stream from another device, is not recognized: don't leave a signed-in console open for it.

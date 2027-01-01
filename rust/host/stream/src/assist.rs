@@ -32,10 +32,31 @@ pub fn enabled(config: &Config) -> bool {
     config.boolean(SETTING, false)
 }
 
+/// Duration for new approvals. Invalid settings must never disable expiry.
+pub fn timeout_minutes(config: &Config) -> u32 {
+    let minutes = config.integer("mcp_troubleshooting_timeout_minutes", 60);
+    u32::try_from(minutes)
+        .ok()
+        .filter(|&n| n <= i32::MAX as u32)
+        .unwrap_or(60)
+}
+
+pub(crate) fn restore_path(host: &Shared) -> std::path::PathBuf {
+    host.config_path.with_extension("mcp-approval.json")
+}
+
+pub(crate) fn restore_enabled(config: &Config) -> bool {
+    enabled(config) && config.boolean("mcp_troubleshooting_restore", false)
+}
+
 /// The service over `host`, as its setting stands.
 pub(crate) fn service(host: &Shared) -> Service {
-    let on = enabled(&host.config.read().unwrap_or_else(PoisonError::into_inner));
-    Service::new(Arc::new(Facts(host.clone())), on)
+    let config = host.config.read().unwrap_or_else(PoisonError::into_inner);
+    let service = Service::new(Arc::new(Facts(host.clone())), enabled(&config));
+    if let Err(err) = service.configure_restore(restore_path(host), restore_enabled(&config)) {
+        tracing::error!(%err, "MCP approval could not be synchronized");
+    }
+    service
 }
 
 /// The filter that takes names, addresses, paths and identifiers out of a text.

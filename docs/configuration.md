@@ -1327,6 +1327,10 @@ On Linux the same choices apply to a [release package](linux-install.md#update) 
 
 To check at a time of day instead, choose **Daily at a set time** under **Update check frequency** and enter a time on the 24-hour clock such as `03:00`; it is stored in `update_check_time`. The host then checks once a day, at the first moment it is free at or after that time on the PC's own clock, and with Automatic updates on **Install automatically** a new release installs after that check under the same idle rule. If the PC is off, asleep or streaming at that time, the check runs as soon as it can afterwards, not a day later. The time follows the PC's time zone and daylight saving time. While a time is set the interval's length is not used, and Automatic updates **Off** still turns scheduled checks off. A value that is not a time (`3am`, `25:00`) is reported in the host log and ignored, and the interval decides. An empty value, the default, keeps the interval.
 
+## AI troubleshooting
+
+In **Settings → Advanced → AI troubleshooting**, turn on troubleshooting to see **MCP troubleshooting timeout** (`mcp_troubleshooting_timeout_minutes`). Each new approval lasts 60 minutes by default. Set it to `0` to keep the same [assistant session](ai-troubleshooting.md) approved without a timer. Closing the console leaves access in place. By default a restart ends access. Enable **Automatically restore MCP access** and [configure a bot key](ai-troubleshooting.md#reconnect-an-always-on-bot) to resume read access until the original approval expires.
+
 ## Settings backup and restore
 
 **Advanced → Troubleshoot → Settings backup** saves the host's settings as one ZIP file and restores such a file, on this PC or another one. The tray offers the same: **Back up settings** saves a file without secrets to the signed-in user's `Documents\Rubylight` folder and shows where, and **Restore settings...** opens the console's panel.
@@ -1687,7 +1691,9 @@ The Games tab lists these as one row, Game sources, with a link to the Games pag
 | Console: Remembered sign-in duration | `remember_me_refresh_token_ttl_seconds` | `604800` s | How long Keep me signed in stays active in a browser (up to 366 days). Lower on shared PCs. |
 | Logging: Log level | `min_log_level` | `info` (Information) | Detail level written to the Rubylight log. Applies immediately; use Debug when reporting issues. |
 | Logging: Log file path | `log_path` | `logs/butterpollo.log` | File path for the Rubylight log. Relative paths are stored inside the configuration folder. |
-| AI troubleshooting: Let an AI assistant find stream problems | `mcp_troubleshooting_enabled` | `false` | An assistant on this PC may ask to read stream measurements and suggest settings. You allow each request here for one hour and apply every change yourself. |
+| AI troubleshooting: Let an AI assistant find stream problems | `mcp_troubleshooting_enabled` | `false` | An assistant on this PC may ask to read stream measurements and suggest settings. You approve access here and apply every change yourself. |
+| AI troubleshooting: MCP troubleshooting timeout | `mcp_troubleshooting_timeout_minutes` | `60` min | Choose how many minutes each new approval lasts. Set 0 for no time limit. |
+| AI troubleshooting: Automatically restore MCP access | `mcp_troubleshooting_restore` | `false` | Let a trusted bot reconnect after restarts until its approval expires. Requires --target host and a unique RUBYLIGHT_MCP_RESTORE_KEY. |
 | MCP computer use: Allow MCP Computer Use | `mcp_computer_use_enabled` | `false` | Let an AI assistant on this PC ask to see the screen and use the keyboard and mouse (MCP). Leave off unless you use one. |
 | MCP computer use: Require approval per MCP session | `mcp_require_session_approval` | `true` | Require explicit human approval before an MCP client can send input. Leave on unless running trusted unattended local automation. |
 | MCP computer use: MCP panic takeover hotkey | `mcp_panic_hotkey` | `Ctrl+Alt+Esc` | Global shortcut that immediately kills MCP control and releases all held keys and buttons. Leave blank to restore Ctrl+Alt+Esc. |

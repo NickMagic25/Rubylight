@@ -30,6 +30,7 @@ pub mod doctor;
 mod keys;
 pub mod measured;
 pub mod privacy;
+mod restore;
 pub mod tunables;
 
 use measured::{Live, Measured};
@@ -127,6 +128,7 @@ pub fn names(host: &dyn AssistHost) -> Names {
 pub struct Service {
     host: Arc<dyn AssistHost>,
     guard: Mutex<AssistGuard>,
+    restore: Mutex<restore::Restore>,
     proposals: Mutex<Proposals>,
     started: Instant,
 }
@@ -229,6 +231,7 @@ impl Service {
         Self {
             host,
             guard: Mutex::new(AssistGuard::new(enabled)),
+            restore: Mutex::default(),
             proposals: Mutex::new(Proposals::default()),
             started: Instant::now(),
         }
@@ -272,8 +275,27 @@ impl Service {
     ) -> Result<String, McpIpcError> {
         let (name, right) = (call.name(), call.right());
         let status = match &call {
-            AssistCall::Request { client, reason } => {
-                Some(lock(&self.guard).request(token, client, reason, now)?)
+            AssistCall::Request {
+                client,
+                reason,
+                restore_key,
+            } => {
+                let mut guard = lock(&self.guard);
+                let fresh = guard.snapshot(now).pending.is_none();
+                let status = guard.request(token, client, reason, now)?;
+                if fresh
+                    && let Some(pending) = guard.snapshot(now).pending
+                    && let Some(duration) = lock(&self.restore).request(
+                        pending.id.clone(),
+                        restore_key.as_ref(),
+                        self.host.now_unix_ms(),
+                    )
+                {
+                    guard.allow_for(&pending.id, now, duration);
+                    Some(guard.status(token, now))
+                } else {
+                    Some(status)
+                }
             }
             AssistCall::Status => Some(lock(&self.guard).status(token, now)),
             _ => {
@@ -590,7 +612,16 @@ impl Service {
                 .find(|device| device.uuid == uuid)
                 .map(|device| device.name.clone())
         };
-        let guard = lock(&self.guard).snapshot(now);
+        let (guard, offered, remembered) = {
+            let mut guard = lock(&self.guard);
+            let snapshot = guard.snapshot(now);
+            let restore = lock(&self.restore);
+            let offered = snapshot
+                .pending
+                .as_ref()
+                .is_some_and(|p| restore.offered(&p.id));
+            (snapshot, offered, restore.saved(self.host.now_unix_ms()))
+        };
         let proposals: Vec<_> = lock(&self.proposals)
             .list(now)
             .iter()
@@ -610,6 +641,8 @@ impl Service {
             })
             .collect();
         let mut value = json!(guard);
+        value["restore_offered"] = json!(offered);
+        value["remembered"] = json!(remembered);
         value["proposals"] = proposals.into();
         value["devices"] = marks.into();
         value
@@ -629,12 +662,6 @@ impl Service {
         lock(&self.guard).snapshot(now).grant.is_some()
     }
 
-    /// The owner allows request `id` for an hour, to read measurements and settings.
-    pub fn allow(&self, id: &str) -> bool {
-        lock(&self.guard).allow(id, self.now())
-    }
-
-    /// The owner turns one more right on or off for access `id`.
     pub fn set_right(&self, id: &str, right: AssistRight, on: bool) -> bool {
         lock(&self.guard).set_right(id, right, on, self.now())
     }
@@ -642,13 +669,6 @@ impl Service {
     /// The owner refuses request `id`.
     pub fn deny(&self, id: &str) -> bool {
         lock(&self.guard).deny(id, self.now())
-    }
-
-    /// The owner ends the access; what still waits goes with it.
-    pub fn end(&self) -> bool {
-        let ended = lock(&self.guard).end(self.now());
-        self.close_stale(self.now());
-        ended
     }
 
     pub fn decline(&self, id: &str) -> Result<(), Refusal> {

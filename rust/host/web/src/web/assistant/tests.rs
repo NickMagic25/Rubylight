@@ -52,6 +52,7 @@ fn assist(bridge: &StreamMcpBridge, call: AssistCall) -> Result<Value, String> {
 
 fn request(bridge: &StreamMcpBridge) {
     let call = AssistCall::Request {
+        restore_key: None,
         client: "Claude".into(),
         reason: "stutter".into(),
     };
@@ -78,6 +79,35 @@ async fn without_a_bridge_the_console_reads_off_and_a_click_is_refused() {
     assert_eq!(shown["enabled"], json!(false));
     let refused = click(&f, json!({"action": "allow", "id": "ask-1"})).await;
     assert_eq!(refused.status(), StatusCode::CONFLICT);
+}
+
+#[tokio::test]
+async fn approval_uses_the_saved_timeout_only_when_it_matches_the_prompt() {
+    let f = Fixture::new();
+    let bridge = bridge(&f, false);
+    request(&bridge);
+    for (raw, expected) in [("-1", 60), ("2", 2), ("0", 0)] {
+        f.host
+            .config
+            .write()
+            .unwrap()
+            .values
+            .insert("mcp_troubleshooting_timeout_minutes".into(), raw.into());
+        assert_eq!(run(&f.host, None).unwrap()["timeout_minutes"], expected);
+    }
+    let stale = click(&f, json!({"action": "allow", "id": "ask-1"})).await;
+    assert_eq!(stale.status(), StatusCode::CONFLICT);
+    let shown = value(
+        click(
+            &f,
+            json!({"action": "allow", "id": "ask-1", "expected_timeout_minutes": 0}),
+        )
+        .await,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(shown["grant"]["remaining_seconds"], 0);
+    let _ = remove_bridge(&f.host);
 }
 
 #[tokio::test]

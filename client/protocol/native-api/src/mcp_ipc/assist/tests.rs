@@ -18,6 +18,32 @@ fn allowed() -> AssistGuard {
 }
 
 #[test]
+fn custom_approval_expires_from_the_click_and_untimed_access_can_be_revoked() {
+    let mut guard = AssistGuard::new(true);
+    let mine = token('a');
+    guard.request(&mine, "Assistant", "stutter", 0).unwrap();
+    assert!(guard.allow_for("ask-1", 500, Some(120_000)));
+    assert_eq!(guard.status(&mine, 120_499).remaining_seconds, Some(1));
+    assert!(guard.authorize(&mine, &AssistCall::Live, 120_500).is_err());
+
+    guard
+        .request(&mine, "Assistant", "stutter", 121_000)
+        .unwrap();
+    assert!(guard.allow_for("ask-2", 121_000, None));
+    let later = 24 * GRANT_MS;
+    assert!(guard.authorize(&mine, &AssistCall::Live, later).is_ok());
+    assert!(
+        guard
+            .authorize(&token('b'), &AssistCall::Live, later)
+            .is_err()
+    );
+    assert_eq!(guard.status(&mine, later).remaining_seconds, None);
+    assert_eq!(guard.snapshot(later).grant.unwrap().remaining_seconds, 0);
+    assert!(guard.end(later));
+    assert!(guard.authorize(&mine, &AssistCall::Live, later).is_err());
+}
+
+#[test]
 fn off_by_default_refuses_even_a_request() {
     let mut guard = AssistGuard::default();
     let error = guard.request(&token('a'), "x", "y", 0).unwrap_err();

@@ -149,9 +149,13 @@ pub struct BridgeStart {
 /// Waits for the bridge's threads: not for an async task.
 pub fn sync_bridge(host: &Arc<Host>, start: &BridgeStart) -> Result<(), McpIpcError> {
     use butterpollo_session::config_ext::ConfigExt;
-    let (mut config, troubleshoot) = {
+    let (mut config, troubleshoot, restore) = {
         let config = host.config.read().unwrap_or_else(|e| e.into_inner());
-        (config.mcp_guard_config(), crate::assist::enabled(&config))
+        (
+            config.mcp_guard_config(),
+            crate::assist::enabled(&config),
+            crate::assist::restore_enabled(&config),
+        )
     };
     config.enabled |= start.control;
     let wanted = start.force || start.control || start.dev || config.enabled || troubleshoot;
@@ -159,6 +163,10 @@ pub fn sync_bridge(host: &Arc<Host>, start: &BridgeStart) -> Result<(), McpIpcEr
         Some(bridge) => {
             let _ = bridge.update_config(config);
             bridge.assist().set_enabled(troubleshoot);
+            bridge
+                .assist()
+                .configure_restore(crate::assist::restore_path(host), restore)
+                .map_err(|why| McpIpcError::new(McpErrorCode::Internal, why))?;
             if !wanted {
                 let _ = remove_bridge(host);
                 bridge.shutdown();
@@ -167,7 +175,10 @@ pub fn sync_bridge(host: &Arc<Host>, start: &BridgeStart) -> Result<(), McpIpcEr
         None if wanted => {
             StreamMcpBridge::start_server(host.clone(), config, start.dev, start.endpoint.clone())?;
         }
-        None => {}
+        None => {
+            butterpollo_session::state::remove_if_there(&crate::assist::restore_path(host))
+                .map_err(|err| McpIpcError::new(McpErrorCode::Internal, err.to_string()))?;
+        }
     }
     Ok(())
 }

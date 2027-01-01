@@ -20,11 +20,19 @@ const MAX_BODY: usize = 1024;
 /// button, give up control and so let the release finish the click.
 const AGENT_CLICK_MS: u64 = 10_000;
 
+fn default_timeout() -> u32 {
+    60
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 enum Click {
     Allow {
         id: String,
+        #[serde(default = "default_timeout")]
+        expected_timeout_minutes: u32,
+        #[serde(default)]
+        remember: bool,
     },
     /// One more right for the access `id`, on or off.
     Right {
@@ -100,22 +108,37 @@ fn run(h: &Shared, click: Option<Click>) -> Result<Value, String> {
         }
     }
     let service = bridge.assist();
+    let timeout = butterpollo_stream::assist::timeout_minutes(
+        &h.config
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+    );
     let gone = "This request is no longer open.";
     let answered = |open: bool| open.then_some(()).ok_or_else(|| gone.to_owned());
     match click {
         None => {}
-        Some(Click::Allow { id }) => answered(service.allow(&id))?,
+        Some(Click::Allow {
+            id,
+            expected_timeout_minutes,
+            remember,
+        }) => {
+            if expected_timeout_minutes != timeout {
+                return Err("The timeout changed. Check the new duration and try again.".into());
+            }
+            answered(service.approve(&id, timeout, remember)?)?;
+        }
         Some(Click::Right { id, right, on }) => answered(service.set_right(&id, right, on))?,
         Some(Click::Deny { id }) => answered(service.deny(&id))?,
         // Ending twice is what the owner wanted either way.
         Some(Click::End) => {
-            service.end();
+            service.end()?;
         }
         Some(Click::Apply { id }) => service.apply(&id).map_err(|why| why.to_string())?,
         Some(Click::Decline { id }) => service.decline(&id).map_err(|why| why.to_string())?,
         Some(Click::Undo { id }) => service.undo(&id).map_err(|why| why.to_string())?,
     }
     let mut value = service.console();
+    value["timeout_minutes"] = json!(timeout);
     value["status"] = json!(true);
     Ok(value)
 }
