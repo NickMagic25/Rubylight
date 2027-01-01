@@ -22,6 +22,10 @@ pub(super) fn handle(h: &Shared, method: &str, path: &str) -> anyhow::Result<Val
             butterpollo_stream::maintenance::trigger_update(h);
             json!({"status":true})
         }
+        // Both would leave the USB driver's installation to itself.
+        ("POST", "/api/restart" | "/api/quit") if h.usb_setup.running() => {
+            anyhow::bail!(butterpollo_stream::usb_setup::RUNNING)
+        }
         ("POST", "/api/restart") => {
             tracing::info!("host restart requested from the administration console");
             h.request_stop("console_restart", true);

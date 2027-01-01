@@ -20,6 +20,7 @@
 mod acl;
 mod detect;
 // Shared with the host's butterpollo-win-pnp, as is usb_driver.
+#[allow(dead_code, reason = "shared module via #[path]; setup uses a subset")]
 #[path = "../../windows/pnp/src/device_access.rs"]
 mod device_access;
 mod exit;
@@ -218,7 +219,7 @@ rubylight-setup.exe --repair [--quiet]\n\n\
 --repair-drivers sets the virtual display and gamepad drivers up again from this installation, or only those --driver names. The Rubylight service runs it by itself for a driver that went missing, at most once a day per driver and version, never during a stream and never for a driver left out with --no-display-driver or --no-gamepad-driver. --now is for a person: it shows progress and the result (with --quiet only its log and exit code do) and ignores those limits, though it still refuses while a stream runs.\n\n\
 --repair repairs the installed Rubylight once: it starts the service again when it is stopped or does not answer (or puts the service back when only the Apps entry and package remain), sets both drivers up again (without the daily limit, but never one left out at install) and puts back the Windows Firewall rule, the Start menu shortcut, the console certificate trust and the Apps entry.\n\n\
 A quiet setup refuses to install while Rubylight is streaming or a game or Work is still open; --end-streams ends that instead, and the client can reconnect once setup has finished.\n\n\
---usbip-driver installs the bundled Steam Deck and DualSense USB audio and haptics driver. It is optional, off by default, and its choice is kept for updates. --no-usbip-driver skips it without removing a shared driver.\n\n\
+--usbip-driver installs USB audio and haptics support for Rubylight Microphone without Steam, Steam Deck controllers, DualSense audio, and wheels, joysticks and drives plugged into your devices. It is optional, off by default, and its choice is kept for updates. --no-usbip-driver skips it without removing a shared driver.\n\n\
 --wake-on-lan turns on the wake settings of the wired network adapters, so a client can wake this PC from sleep. It is optional, off by default, and its choice is kept for updates. --no-wake-on-lan leaves the adapters as they are.\n\n\
 By default setup uninstalls Vibepollo, Apollo and Sunshine and imports their settings. --side-by-side keeps them instead: Rubylight installs alongside with its own service (RubylightService), its own ports and new settings, and clients add this PC with the port setup reports. Updates, repairs and uninstalling keep to that. Without another host on this PC it installs the same way, so another host can follow. An installed Rubylight that runs as ApolloService is refused: uninstall it first. Setup does not turn a side-by-side installation into a replacing one; uninstall it and delete its settings first.\n\n\
 --installed-by is for the packages of winget and Chocolatey. Setup remembers the name, so Rubylight can say which command updates it, and removing the package also removes Rubylight's drivers. Such a quiet setup never replaces another streaming host by itself: it stops with exit code 4 until --side-by-side or --replace-host says what to do.\n\n\
@@ -235,6 +236,15 @@ fn main() {
         };
         // SAFETY: `LOAD_LIBRARY_SEARCH_SYSTEM32` is a valid flag constant.
         let _ = unsafe { SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32) };
+    }
+    // Internal, read-only service task. Never enter setup or show a dialog.
+    if std::env::args_os()
+        .skip(1)
+        .eq([std::ffi::OsString::from("--check-display-idle")])
+    {
+        std::process::exit(i32::from(
+            !(system::is_local_system() && install::idle_for_display_restart()),
+        ));
     }
     // Before any window, so every dialog renders sharp on every monitor.
     ui_theme::per_monitor_dpi();
@@ -573,9 +583,7 @@ fn run_install(args: &Arguments) -> i32 {
     // Sampled for the dialogs below and re-probed before installing (see
     // the re-probe after them); a quiet run keeps this value.
     let mut activity = Activity::Idle;
-    // A quiet run applies the saved Wake-on-LAN choice; an update that did not ask leaves the
-    // adapters as they are, as an update from the console does.
-    let mut apply_wake = true;
+    let mut pages = questions::Pages::default();
     if !args.quiet {
         if !args.side_by_side
             && !args.replace_host
@@ -587,10 +595,10 @@ fn run_install(args: &Arguments) -> i32 {
                 &hosts.heading,
                 &hosts.text,
                 &hosts.replace,
-                Some(&hosts.keep),
+                &[&hosts.keep],
                 None,
             );
-            if choice.other {
+            if choice.other.is_some() {
                 side_by_side = true;
             } else if !choice.accepted {
                 return CANCELLED;
@@ -611,46 +619,29 @@ fn run_install(args: &Arguments) -> i32 {
             || (!side_by_side
                 && (!found.other_hosts().is_empty() || !found.other_services.is_empty()));
         let choosable = args.install_dir.is_none() && detect::folder_choosable(&found);
-        let every_page = questions::Pages::all(args.usbip_driver, args.wake_on_lan);
+        let every_page =
+            questions::Pages::all(args.no_gamepad_driver, args.usbip_driver, args.wake_on_lan);
+        let others = questions::others(choosable, every_page);
         let mut updating;
-        let mut pages;
         loop {
             updating = install::updates_in_place(&found, &folder);
-            pages = if updating {
-                every_page.unanswered(&install::profile())
-            } else {
-                every_page
-            };
             let mut text = detect::summary(&found, &folder, side_by_side, updating);
             if let Some(streams) = questions::streams(activity, updating, previous_host) {
                 text.push_str("\n\n");
                 text.push_str(streams);
             }
-            // One second button: an installation in place has no folder to change.
-            let options = !choosable && pages != every_page;
             let choice = ui::ask(
                 TITLE,
                 &questions::heading(updating),
                 &text,
-                if pages.any() {
-                    "Next"
-                } else {
-                    questions::start(updating)
-                },
-                if choosable {
-                    Some("Change folder…")
-                } else {
-                    options.then_some(questions::CHANGE_OPTIONS)
-                },
-                (!args.no_gamepad_driver).then_some((
-                    "Install the virtual gamepad driver for controllers",
-                    gamepad_driver,
-                )),
+                questions::start(updating),
+                &others,
+                None,
             );
-            gamepad_driver = !args.no_gamepad_driver && choice.checked;
-            if choice.other && options {
+            let other = choice.other.map(|index| others[index]);
+            if other == Some(questions::OPTIONS) {
                 pages = every_page;
-            } else if choice.other {
+            } else if other == Some(questions::CHANGE_FOLDER) {
                 if let Some(picked) = ui::pick_folder("Choose where to install Rubylight", &folder)
                 {
                     if system::local_drive(&picked) {
@@ -669,17 +660,36 @@ fn run_install(args: &Arguments) -> i32 {
             end_streams |= activity != Activity::Idle || previous_host;
             break;
         }
+        if pages.gamepad {
+            let [heading, text, checkbox] = questions::GAMEPAD;
+            let choice = ui::ask(
+                TITLE,
+                heading,
+                text,
+                if pages.usbip || pages.wake {
+                    "Next"
+                } else {
+                    questions::start(updating)
+                },
+                &[],
+                Some((checkbox, gamepad_driver)),
+            );
+            if !choice.accepted {
+                return CANCELLED;
+            }
+            gamepad_driver = choice.checked;
+        }
         if pages.usbip {
             let choice = ui::ask(
                 TITLE,
-                "Steam Deck and DualSense USB audio and haptics",
-                "The bundled usbip-win2 driver enables native Steam Deck controllers and DualSense USB audio for waveform haptics. A compatible client is required.\n\nInstalling it can reconnect USB devices and require a Windows restart. Setup never restarts Windows automatically. Existing USB/IP installations are kept, and this shared driver remains installed when Rubylight is removed.",
+                "USB support for controllers, wheels, joysticks and drives",
+                "The bundled usbip-win2 driver lets you use your device’s microphone without Steam. It also enables native Steam Deck controllers, DualSense USB audio for waveform haptics, and wheels, joysticks and drives plugged into your device. Those stay off until you press Set up once in the web console or in Nightjar. A compatible client is required.\n\nInstalling it can reconnect USB devices and require a Windows restart. Setup never restarts Windows automatically. Existing USB/IP installations are kept, and this shared driver remains installed when Rubylight is removed.",
                 if pages.wake {
                     "Next"
                 } else {
                     questions::start(updating)
                 },
-                None,
+                &[],
                 Some(("Install USB audio and haptics support", usbip_driver)),
             );
             if !choice.accepted {
@@ -687,7 +697,6 @@ fn run_install(args: &Arguments) -> i32 {
             }
             usbip_driver = choice.checked;
         }
-        apply_wake = pages.wake || args.wake_on_lan.is_some();
         if pages.wake {
             let adapters = wake::adapters().unwrap_or_else(|error| {
                 log::line(format!(
@@ -700,7 +709,7 @@ fn run_install(args: &Arguments) -> i32 {
                 "Wake this PC from a client",
                 &wake::question(&adapters),
                 questions::start(updating),
-                None,
+                &[],
                 Some(("Turn on Wake-on-LAN", wake_on_lan)),
             );
             if !choice.accepted {
@@ -727,7 +736,7 @@ fn run_install(args: &Arguments) -> i32 {
                 &questions::heading(updating),
                 text,
                 questions::start(updating),
-                None,
+                &[],
                 None,
             );
             if !choice.accepted {
@@ -736,9 +745,12 @@ fn run_install(args: &Arguments) -> i32 {
         }
         end_streams |= activity_now != Activity::Idle;
     }
-    // A quiet run asks nothing: without an option it gives no answer to save.
-    let usbip_answer = args.usbip_driver.or((!args.quiet).then_some(usbip_driver));
-    let wake_answer = args.wake_on_lan.or((!args.quiet).then_some(wake_on_lan));
+    // Whoever was not asked, by an option or a page, gave no answer to save.
+    let usbip_answer = args.usbip_driver.or(pages.usbip.then_some(usbip_driver));
+    let wake_answer = args.wake_on_lan.or(pages.wake.then_some(wake_on_lan));
+    // A quiet run applies the saved Wake-on-LAN choice; a window that did not ask leaves the
+    // adapters as they are, as an update from the console does.
+    let apply_wake = args.quiet || wake_answer.is_some();
     log::keep(&install::profile());
     let options = install::Options {
         install_dir: Some(folder),
@@ -851,7 +863,7 @@ fn run_uninstall(args: &Arguments) -> i32 {
                 "Streaming stops and the Rubylight service is removed. Drivers stay installed unless you run uninstall with --remove-drivers; shared USBip always stays installed and can be removed separately in Windows Settings."
             },
             "Remove Rubylight",
-            None,
+            &[],
             Some((
                 "Factory reset: delete all settings, paired devices, logs, clips, backups and co-op copies",
                 args.factory_reset,

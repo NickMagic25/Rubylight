@@ -3,21 +3,26 @@
 import type { Option, Setting } from '../settings-types';
 import { read, type Values } from './rules.gen';
 
+/** A Steam that runs already starts games with its own environment, not the one the host passes. */
+export const LIMITER_LAUNCH_OPTION = 'RUBYLIGHT_LIMITER=1 %command%';
+
 export const linuxWindowHint = 'Blank while waiting for the window or when minimized. You can show the desktop on focus loss or close.';
 
 const windowsOnly = new Set([
-  'install_steam_audio_drivers', 'virtual_display_d3d12', 'hdr_dynamic_metadata',
+  'microphone_device', 'install_steam_audio_drivers', 'virtual_display_d3d12', 'virtual_display_sizes', 'hdr_dynamic_metadata',
   'virtual_display_hdr_calibration', 'vulkan_hdr_layer', 'nvidia_virtual_display_vsync', 'capture_window_frame',
   'rtss_install_path', 'rtss_frame_limit_type', 'capture_gpu_priority', 'quicksync_d3d12_conversion',
   'keyboard_mode', 'mouse_mode', 'ds4_back_as_touchpad_click', 'sdl_gamepad_compatibility',
   'background_mode', 'nucleus_path', 'nucleus_coop_players', 'lossless_scaling_path',
-  'library_limit_battlenet', 'library_limit_ea', 'library_limit_microsoft', 'library_limit_playnite', 'library_limit_ubisoft',
   'library_microsoft_enabled', 'microsoft_exclude_games', 'library_battlenet_enabled', 'battlenet_exclude_games',
   'library_ea_enabled', 'ea_exclude_games', 'library_ubisoft_enabled', 'ubisoft_exclude_games',
 ]);
 
+// Hidden on other hosts, like the private Gamescope display.
+export const linuxOnly = (key: string): boolean => key.startsWith('gamescope') || key === 'stream_gpu_priority';
+
 // The Linux NVENC backend consumes these options. AMF's controls do not apply to VA-API.
-const nvenc = new Set(['nvenc_preset', 'nvenc_twopass', 'nvenc_high_refresh', 'nvenc_split_encode', 'nvenc_vbv_increase']);
+const nvenc = new Set(['nvenc_preset', 'nvenc_twopass', 'nvenc_split_encode', 'nvenc_vbv_increase']);
 
 export function linuxGamepad({ value }: Option): boolean {
   return !value.startsWith('vigem_') && value !== 'xinput_x360';
@@ -100,7 +105,11 @@ function adapt(setting: Setting): Setting {
     case 'frame_limiter_enable':
       return {
         ...setting, description: 'Limit Vulkan games to the stream rate. Also works with Vulkan games running through Proton.',
-        details: 'Install the Rubylight Vulkan layer before starting the game.',
+        details: 'Install the Rubylight Vulkan layer before starting the game. If a game has its own frame limit, put DISABLE_RUBYLIGHT_LIMITER=1 before %command% in its launch options instead.',
+        paste: {
+          text: 'If Steam was already open, games may start without the limit. Put this into the game’s launch options in Steam:',
+          value: LIMITER_LAUNCH_OPTION,
+        },
         control: options(setting, (items) => items.map((item) => item.value === 'off' ? { ...item, label: 'Off' } : item)),
       };
     case 'hdr_picture':
@@ -148,7 +157,7 @@ function adapt(setting: Setting): Setting {
     case 'stream_mic':
       return { ...setting, details: 'Select Rubylight’s virtual microphone in apps that use a fixed input.' };
     case 'usb_forwarding':
-      return { ...setting, description: 'Let permitted devices attach USB peripherals during a stream. Requires access to the Linux USB/IP controller.', details: undefined };
+      return { ...setting, description: 'Your devices can use a wheel, stick or drive plugged into them on this PC while they stream. This needs the USB/IP driver of your system; Troubleshoot shows how.' };
     case 'gamepad':
       return {
         ...setting, description: 'Choose the controller a game sees. Automatic uses the device’s controller type.',

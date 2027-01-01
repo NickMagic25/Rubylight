@@ -59,6 +59,13 @@ pub fn tunnelled(peer: SocketAddr) -> bool {
     rubylight_traverse::peers::is_tunnelled(peer)
 }
 
+/// The client a media datagram came from, by the address its launch has. Answers go to `from`.
+pub(crate) fn media_client(from: SocketAddr) -> IpAddr {
+    rubylight_traverse::host::media_peer(from)
+        .ip()
+        .to_canonical()
+}
+
 /// Whether any tunnelled peer uses `ip`, whatever its port (shared-address mode).
 pub fn tunnelled_ip(ip: IpAddr) -> bool {
     rubylight_traverse::peers::is_tunnelled_ip(ip)
@@ -374,9 +381,9 @@ fn default_gateways() -> Result<Vec<IpAddr>> {
 fn default_gateways() -> Result<Vec<IpAddr>> {
     Ok(vec![TEST_GATEWAY.parse()?])
 }
-/// The router of the test fixtures' 192.168.4.0/24, rather than this PC's.
+/// The router of the test fixtures' 192.168.6.0/24, rather than this PC's.
 #[cfg(any(test, feature = "test-support"))]
-pub const TEST_GATEWAY: &str = "192.168.4.1";
+pub const TEST_GATEWAY: &str = "192.168.6.1";
 #[cfg(test)]
 thread_local! {
     /// How often this thread read the gateways.

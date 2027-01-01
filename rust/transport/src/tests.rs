@@ -1,4 +1,5 @@
 //! Tests for UDP datagram retries, wait budgets, segmented batches, and socket waits.
+mod loopback;
 mod reply;
 
 use super::batch::segmented_retries_in_place;
@@ -380,6 +381,26 @@ fn control_wait_wakes_for_feedback_without_client_input() -> Result<()> {
 }
 
 #[test]
+fn gso_fallback_counts_only_eligible_batches_on_both_paths() -> Result<()> {
+    let sender = ReplySocket::bind("127.0.0.1:0")?;
+    let receiver = UdpSocket::bind("127.0.0.1:0")?;
+    let peer = receiver.local_addr()?;
+    let count = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let mut batch = Batch {
+        offload: false,
+        gso_fallback_batches: Some(count.clone()),
+        ..Batch::default()
+    };
+    batch.send_slab(&sender, &[0; 8], 8, 1, peer)?;
+    batch.send(&sender, &[vec![0; 4], vec![0; 8]], peer)?;
+    assert_eq!(count.load(std::sync::atomic::Ordering::Relaxed), 0);
+    batch.send_slab(&sender, &[0; 16], 8, 2, peer)?;
+    batch.send(&sender, &[vec![0; 8], vec![0; 4]], peer)?;
+    assert_eq!(count.load(std::sync::atomic::Ordering::Relaxed), 2);
+    Ok(())
+}
+
+#[test]
 fn native_udp_batches_preserve_datagrams_destinations_and_short_tail() -> Result<()> {
     for host in ["127.0.0.1:0", "[::1]:0"] {
         let sender = ReplySocket::bind(host)?;
@@ -394,7 +415,11 @@ fn native_udp_batches_preserve_datagrams_destinations_and_short_tail() -> Result
             batch.send(&sender, &packets, receiver.local_addr()?)?,
             7 * 512 + 13
         );
-        assert_eq!(batch.system_calls, 1, "{host}");
+        assert_eq!(
+            batch.system_calls,
+            if cfg!(target_os = "macos") { 8 } else { 1 },
+            "{host}"
+        );
         for expected in &packets {
             let mut buffer = [0u8; 2048];
             let (size, peer) = receiver.recv_from(&mut buffer)?;
@@ -462,7 +487,15 @@ fn a_batch_counts_equal_sizes_then_at_most_one_shorter() {
     // At most 64 datagrams, and the limit leaves no slot for a tail.
     assert_eq!(count(&[100; 70], 65507), 64);
     assert_eq!(count(&[512, 512, 13], 1024), 2);
+    // A tail can fit even when another full segment would cross the pacing boundary.
+    assert_eq!(count(&[512, 512, 13], 1036), 2);
+    assert_eq!(count(&[512, 512, 13], 1037), 3);
+    assert_eq!(count(&[512, 13], 511), 1);
+    let mut full = [100; 65];
+    full[64] = 1;
+    assert_eq!(count(&full, 65507), 64);
     // At most 65507 bytes, tail included.
+    assert_eq!(count(&[32753, 32753, 1], 65507), 3);
     assert_eq!(count(&[1200; 64], 65507), 54);
     assert_eq!(count(&[65507, 1], 65507), 1);
 }
@@ -513,15 +546,25 @@ fn segments_keep_mixed_datagrams_in_order_in_one_write_per_run() -> Result<()> {
             assert_eq!(from, sender.local_addr()?);
         }
         // 90; the four 1200s and their 350; the two 1100s and their 160; 1.
-        assert!(segments.offload, "{host}: segmentation stays on");
-        assert_eq!(segments.system_calls, 4, "{host}");
+        assert_eq!(segments.offload, !cfg!(target_os = "macos"), "{host}");
+        assert_eq!(
+            segments.system_calls,
+            if cfg!(target_os = "macos") { 10 } else { 4 },
+            "{host}"
+        );
         // Without segmentation, Linux batches the due datagrams with sendmmsg.
         segments.offload = false;
         let sent = segments.send(&sender, &packets[1..6], peer);
         assert_eq!(sent.datagrams, 5);
         assert_eq!(
             segments.system_calls,
-            if cfg!(target_os = "linux") { 5 } else { 9 },
+            if cfg!(target_os = "linux") {
+                5
+            } else if cfg!(target_os = "macos") {
+                15
+            } else {
+                9
+            },
             "{host}"
         );
         for expected in &packets[1..6] {
@@ -610,8 +653,11 @@ fn segments_count_a_failed_run_as_lost_and_go_on() -> Result<()> {
     let sent = segments.send(&sender, &packets, "[::1]:9".parse()?);
     assert_eq!((sent.datagrams, sent.failed), (0, 5));
     assert!(sent.error.is_some());
-    assert!(segments.offload);
-    assert_eq!(segments.system_calls, 6);
+    assert_eq!(segments.offload, !cfg!(target_os = "macos"));
+    assert_eq!(
+        segments.system_calls,
+        if cfg!(target_os = "macos") { 5 } else { 6 }
+    );
     Ok(())
 }
 
@@ -841,7 +887,11 @@ fn a_segmentation_failure_disables_offload_only_until_the_next_frame() {
     batch.disable_offload(TOO_LARGE);
     assert!(!batch.offload && batch.warned_offload);
     batch.begin_frame(std::time::Duration::from_millis(20));
-    assert!(batch.offload, "segmentation re-engages at the next frame");
+    assert_eq!(
+        batch.offload,
+        !cfg!(target_os = "macos"),
+        "segmentation re-engages at the next frame"
+    );
     assert!(batch.warned_offload, "the next frame must not warn again");
     batch.disable_offload(UNSUPPORTED);
     assert!(!batch.offload && batch.warned_offload);
@@ -849,7 +899,7 @@ fn a_segmentation_failure_disables_offload_only_until_the_next_frame() {
         std::time::Duration::from_millis(20),
         std::time::Duration::from_millis(30),
     );
-    assert!(batch.offload, "the ENOBUFS frame entry re-engages it too");
+    assert_eq!(batch.offload, !cfg!(target_os = "macos"));
 }
 
 #[test]

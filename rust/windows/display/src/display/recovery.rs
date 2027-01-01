@@ -14,7 +14,7 @@ pub use retained::Retained;
 pub use snapshot::Snapshot;
 #[cfg(test)]
 use snapshot::scale_moved;
-pub(crate) use snapshot::{over_if_refused, restore_was_incomplete, restore_was_refused};
+pub(crate) use snapshot::{restore_was_incomplete, restore_was_refused};
 
 type PositionChanges = std::collections::BTreeMap<
     String,
@@ -391,16 +391,26 @@ impl Snapshot {
         changed
     }
 
+    /// The HDR and scale a stream set on a display stay out of this layout: their guard puts
+    /// them back, and only while the display still has what it set. Here they would be the
+    /// stream's.
+    pub(crate) fn leave_leased_picture(&mut self) {
+        for (id, settings) in crate::lock_unpoisoned(&SETTINGS).iter() {
+            if settings.color.is_some() {
+                self.hdr.remove(id);
+            }
+            if settings.scale.is_some() {
+                self.scale.remove(id);
+            }
+        }
+    }
+
     /// The arrangement is captured after acquisition. Use the same
     /// snapshot for ownership and orientation until teardown rechecks both.
     pub(crate) fn physical_lease_modes(&mut self) {
         for node in self.nodes.iter_mut().filter(|n| n.active) {
             let id = &node.device_id;
-            let Some(settings) = crate::lock_unpoisoned(&SETTINGS)
-                .get(id)
-                .filter(|s| s.held.is_some())
-                .cloned()
-            else {
+            let Some(settings) = crate::lock_unpoisoned(&SETTINGS).get(id).cloned() else {
                 continue;
             };
             let mode = &mut node.mode;

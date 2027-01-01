@@ -340,7 +340,12 @@ pub fn paint_hint(ui: &Ui, left: Pos2, pieces: &[Piece]) -> f32 {
     let size = vec2((words.size().x + 2.0 * PAD).max(CAP.x), CAP.y);
     let cap = Rect::from_min_size(left - vec2(0.0, CAP.y / 2.0), size);
     let mut shapes = Vec::new();
-    crate::ui::glass::control(&mut shapes, ui.ctx(), cap, f32::from(radius::SMALL) - 2.0);
+    crate::ui::glass::control(
+        &mut shapes,
+        ui.ctx(),
+        cap,
+        f32::from(crate::theme::plugin_metrics::inset_u8(radius::SMALL)) - 2.0,
+    );
     ui.painter().extend(shapes);
     let at = centred_on_ink(&words, cap.center());
     ui.painter().galley(at, words, *ON_SURFACE);
@@ -373,7 +378,11 @@ fn paint_measured(
             _ => *ON_SURFACE,
         };
         match piece {
-            Piece::Key(_) => cap(ui, rect, f32::from(radius::SMALL)),
+            Piece::Key(_) => cap(
+                ui,
+                rect,
+                f32::from(crate::theme::plugin_metrics::inset_u8(radius::SMALL)),
+            ),
             Piece::Face(_) => cap(ui, rect, HEIGHT / 2.0),
             Piece::Pill(_) => cap(ui, rect.shrink2(vec2(0.0, 2.0)), HEIGHT / 2.0 - 2.0),
             Piece::DPad => {
@@ -451,7 +460,17 @@ pub enum Icon {
     More,
     Back,
     Leave,
+    /// The device's own apps: its Home Screen.
+    Apps,
     Magnifier,
+    Camera,
+    Muted,
+    /// The Control Center's modules without an icon among the others.
+    Quick,
+    Picture,
+    Clips,
+    Guests,
+    Split,
 }
 
 /// The launcher's icon for `icon`, for all but a few that only a stream needs.
@@ -478,6 +497,14 @@ pub(crate) fn shared_line(icon: Icon) -> Option<Line> {
         Icon::More => Line::Dots,
         Icon::Back => Line::Back,
         Icon::Leave => Line::Exit,
+        Icon::Apps => Line::Grid,
+        Icon::Camera => Line::Camera,
+        Icon::Muted => Line::SpeakerOff,
+        Icon::Quick => Line::Bolt,
+        Icon::Picture => Line::Picture,
+        Icon::Clips => Line::Video,
+        Icon::Guests => Line::Guests,
+        Icon::Split => Line::Split,
         Icon::Pause
         | Icon::Record
         | Icon::Corner

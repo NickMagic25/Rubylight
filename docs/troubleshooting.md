@@ -10,7 +10,7 @@ Start with the stream card on **Home**, **Help → Log analysis** and the host l
 | Connecting | [Pairing](#moonlight-cannot-find-or-pair-with-the-pc) · [Outside your network](#clients-outside-your-network-cannot-connect) · [Browser stream or guest link](#the-browser-stream-or-a-guest-link-fails-to-connect) · [os error 10035](#the-stream-disconnects-after-a-second-with-os-error-10035) · [Drops and timeouts](#the-stream-breaks-up-drops-or-times-out-on-the-network) |
 | Picture | [Stream card warnings](#what-the-stream-card-warnings-mean) · [Codec not available](#the-client-asks-for-a-codec-this-gpu-cannot-encode) · [Black screen](#black-picture-no-display-or-wgc-fails) · [HDR colour](#hdr-looks-washed-out-too-bright-or-different-between-clients) · [Rainbow bands](#rainbow-bands-or-wrong-colours-on-the-virtual-display-with-a-radeon-gpu) · [Blurred PyroWave](#pyrowave-shows-blurred-grey-blocks) · [Stutter](#low-latency-is-reported-but-motion-still-stutters) · [Frozen picture](#the-picture-freezes-while-audio-and-input-continue) · [GPU reset](#the-picture-freezes-and-the-gpu-resets-during-a-stream) |
 | Displays | [Layout not restored](#monitors-stay-on-or-the-display-layout-does-not-return) · [Mode refused](#windows-refuses-the-virtual-displays-requested-mode) · [Display not active](#virtual-display-did-not-become-active-before-the-deadline) |
-| Sound and input | [Audio](#audio-cuts-out-or-lags) · [Controllers](#a-controller-or-other-input-does-nothing) · [reWASD](#rewasd-or-another-tool-doesnt-see-the-virtual-controller) · [Two controllers in Steam](#steam-shows-two-controllers) · [DualSense keeps vibrating](#a-dualsense-keeps-vibrating-after-steam-stops-it) · [Xbox button prompts](#games-show-xbox-button-prompts-with-a-dualsense) · [Steam Deck](#a-steam-deck-has-no-gyro-trackpads-or-back-grips) |
+| Sound and input | [Audio](#audio-cuts-out-or-lags) · [Controllers](#a-controller-or-other-input-does-nothing) · [Numeric keypad](#the-numeric-keypad-moves-the-pointer) · [reWASD](#rewasd-or-another-tool-doesnt-see-the-virtual-controller) · [RPCS3](#rpcs3-says-a-dualsense-report-has-the-wrong-size) · [Two controllers in Steam](#steam-shows-two-controllers) · [DualSense keeps vibrating](#a-dualsense-keeps-vibrating-after-steam-stops-it) · [Xbox button prompts](#games-show-xbox-button-prompts-with-a-dualsense) · [Steam Deck](#a-steam-deck-has-no-gyro-trackpads-or-back-grips) |
 | Games | [Playnite](#playnite-does-not-launch) · [RTSS](#rtss-does-not-start-or-the-game-ignores-the-cap) · [Nightjar host control](#nightjar-cannot-close-a-game-or-change-radeon-settings) |
 | Reporting | [Logs and a useful report](#logs-and-a-useful-report) |
 
@@ -78,7 +78,7 @@ If there is a link on the way to the settings folder (`%PROGRAMDATA%\Butterpollo
 
 Under **Settings → This PC → Updates**, read the current phase and any error; the panel names the stream an update waits for, and **Install now** installs without waiting. Installation needs the installed Windows service and one minute without streams, pending connections, remote monitors or host apps. Quit a retained desktop or game session as well as disconnecting its video. A new connection defers the update.
 
-**Automatic updates** there is on **Notify only** by default; **Install automatically** is opt-in, and **Off** stops the automatic checks. **Include pre-releases** controls whether release candidates are offered. Manual checks remain available. Portable builds update through the release page.
+**Automatic updates** there is on **Notify only** by default; **Install automatically** is opt-in, and **Off** stops the automatic checks. **Beta releases** controls whether the daily beta releases are offered. Manual checks remain available. Portable builds update through the release page.
 
 On Linux, updates in the console need a release package and the user service. Run the [installation command](linux-install.md) again to update without them.
 
@@ -99,7 +99,7 @@ its local IP address to tell a discovery problem from a connection problem.
 - Confirm both devices are on the same local network, then try adding the host's local IP address in Moonlight. Guest networks and access-point isolation can keep devices from reaching each other.
 - Check **Settings → Network → Pairing → Allow pairing**. Open **Devices**, select **Pair a device** and enter the four-digit PIN **shown by Moonlight** for the device under **Use PIN**.
 - If discovery alone fails, check the discovery and listen-address settings in **Settings → Network** (**Discovery and internet**, and the collapsed **Ports and addresses**). An address restricted to `127.0.0.1` is reachable only from the host itself.
-- If Home in the console warns that a Windows Firewall rule blocks Rubylight, a block rule for `butterpollo.exe` (left when Windows asked whether to allow it and the prompt was closed) overrides setup's allow rule. Open Windows Defender Firewall, **Advanced settings**, **Inbound Rules**, and allow `butterpollo.exe` or delete the rule that blocks it.
+- If Home in the console says that Windows Firewall blocks Rubylight, choose **Allow Rubylight** there. A block rule for `butterpollo.exe` (left when Windows asked whether to allow it and the prompt was closed) overrides setup's allow rule: the button turns that rule off, adds setup's where it is missing and says which rules it turned off. To undo it, turn the rule on again under **Inbound Rules**. Rules you made for single ports, devices or networks stay as they are; if one closes a port every stream needs, Home names it under **Good to know**. Where the button can't help, such as on a portable host without administrator rights, open Windows Defender Firewall, **Advanced settings**, **Inbound Rules**, and allow `butterpollo.exe` or delete the rule that blocks it. On a PC your organization manages, only its administrator can allow Rubylight.
 - If setup reported a firewall-rule failure, read the setup log for the exact error and check that Windows Firewall allows the installed `butterpollo.exe` on your local network. Do not disable the whole firewall to diagnose one application.
 
 If the device pairs but cannot launch Desktop, select **Settings** beside it on **Devices** and check that **Allow this device to connect** is on and that **This device can** is set to **Play games** or **Everything** (or, under **Custom permissions**, that **List apps**, **View streams** and **Launch apps** are ticked). A device without mouse or keyboard permission can receive video without that input working.
@@ -144,6 +144,7 @@ The stream card shows the active encoder and warnings for the current session. E
 - **Desktop Duplication or capture interrupted:** WGC or its helper could not capture. UAC and lock screens can cause a temporary change. Unlock the desktop; if the warning persists, check the helper error. A display size change reopens capture.
 - **10-bit colours in an 8-bit picture (Radeon):** a Radeon driver option spoils the colours of the virtual display. See [Rainbow bands](#rainbow-bands-or-wrong-colours-on-the-virtual-display-with-a-radeon-gpu). Rubylight finds this in the captured pixels, so a very plain picture can delay the warning.
 - **Physical display, refresh, HDR or limiter:** the requested setup is unavailable, unsupported or owned by another stream. Check the actual display mode and RTSS. A 60 Hz source cannot supply 116 fresh pictures per second.
+- **The streamed display runs at only 60 Hz:** a game in fullscreen set the virtual display to the stream's own rate or below. Windows hands Rubylight one picture per refresh, so whenever the game and the display drift past each other, pictures get lost for a second or two. Choose borderless instead of fullscreen in the game, or set **Capture method** to **Windows Graphics Capture** in the app's settings. The warning does not appear when you chose the stream's rate for the display yourself, and it goes away once the display is fast again.
 - **Audio:** a missing virtual sink can send sound to the host's speakers. Device changes and capture failures can pause sound. The host-loss warning names what was lost: sound Windows dropped because the host's audio sender read too late (a busy CPU or a host problem, not bitrate), or audio packets the network adapter refused (lower the video bitrate or check the adapter).
 - **Bitrate, pacing or FEC:** the encoder or wire budget was limited, packets were dropped, or large frames lost FEC protection. Check **Maximum bitrate** and the client bitrate. Runtime bitrate updates are capped at 2 Gbps, or 8 Gbps with PyroWave. Leave headroom for audio, packet headers and FEC.
 - **AMF rate-control limit rejected:** the driver accepted the target bitrate but refused a peak-rate, buffer or frame-size limit. Later bitrate changes retry using that limit's last accepted scaling basis; an unreadable property does not clear its warning. If it persists, reconnect at the desired bitrate or update the AMD driver.
@@ -190,7 +191,7 @@ For a report, include the log from stream startup, especially `stream configured
 
 ## Rainbow bands or wrong colours on the virtual display with a Radeon GPU
 
-If text and layout are readable but smooth areas break into rainbow bands, and **Capture method → Desktop Duplication** looks right, check **AMD Software → Gaming → Graphics → Advanced → 10-Bit Pixel Format**. With it on, the virtual display's 8-bit picture can arrive with 10-bit colours in it. Turn it off, restart Windows and set **Capture method** back to **Automatic**. This fixed the picture on an RX 9060 XT ([#196](https://github.com/RamazanKara/Rubylight/issues/196)).
+If text and layout are readable but smooth areas break into rainbow bands, and **Capture method → Desktop Duplication** looks right, check **AMD Software → Gaming → Graphics → Advanced → 10-Bit Pixel Format**. With it on, the virtual display's 8-bit picture can arrive with 10-bit colours in it. Turn it off, restart Windows and set **Capture method** back to **Automatic**. This fixed the picture for the player who reported it ([#196](https://github.com/RamazanKara/Rubylight/issues/196)).
 
 ## PyroWave shows blurred grey blocks
 
@@ -252,7 +253,7 @@ Send the host log **from `CLIENT CONNECTED` through `CLIENT DISCONNECTED`**, plu
 
 Windows logs a `LiveKernelEvent` 141 (VIDEO_ENGINE_TIMEOUT_DETECTED), and the Radeon may stay in Device Manager error Code 31 until a reboot. This is the AMD driver's video encoder hanging inside an encode call. Rubylight's stall watch then logs `stream thread stopped making progress` with `phase=encoding`; its GPU query probe may answer, or wait about 3 s while Windows resets the engine. About 34 s later the encode call returns `DXGI_ERROR_DEVICE_RESET`. No host process can end a call blocked in the kernel driver, and ending the stream does not stop the reset.
 
-On the project's RX 7900 XT test host this happened with H.264, HEVC and AV1, SDR and HDR, with and without long-term references, at 63 to 399 Mbps, on drivers 32.0.31041.1004 and 32.0.32015.2008, and each time the driver then failed to bring the adapter back (live kernel events 193 and 1B0, Code 31).
+It can happen with H.264, HEVC and AV1, in SDR and HDR, with and without long-term references. The driver can then fail to bring the adapter back (live kernel events 193 and 1B0, Code 31).
 
 If it happens on your PC:
 
@@ -296,6 +297,12 @@ When all streams have ended, open **Advanced → Troubleshoot → Displays**. **
 After an interrupted stream, Rubylight puts the old layout back on its own. It stops once you turn a monitor, move it or give it another resolution in Windows, and after a few tries when a monitor keeps refusing its old resolution. A change in the first seconds after the start can still be undone: make it again then.
 
 The host guards against creating a virtual display waking a dormant monitor. If a monitor still turns on, report the client, chosen layout, active monitors and log time.
+
+## A game hitches only in exclusive fullscreen
+
+Update the virtual display driver first. Older ones listed 60 Hz beside the fast refresh, and an exclusive game could switch the virtual display to it: in a 60 fps stream pictures then get lost every few seconds. The current driver lists only the fast refresh. If it still happens, choose borderless in the game.
+
+If a game insists on 60 Hz and doesn't start, or stays black, in fullscreen, use a 60 fps stream and choose **Virtual display refresh rate → Off (match stream rate)** on the tile you actually start. If you start Playnite and pick a game inside it, change Playnite's settings or launch the game's own tile directly. The game's settings apply when you start its tile. In the host log, check the first `virtual display mode applied` line for the session. With Off, a 60 fps stream should start near 60 Hz. If the hitch remains, send a support bundle with the time of a hitch and the game's resolution and fullscreen setting.
 
 ## Windows refuses the virtual display's requested mode
 
@@ -342,13 +349,25 @@ Check the stream card in the console first.
 
 - **"…its device permissions do not allow it"**: the device lacks that input permission. Devices paired after the first get the permissions chosen at pairing (**Watch only** has no input), or view-only permissions when no choice was made. On **Devices**, select **Settings** beside the device, tick **Controllers** (or Touch, Pen, Mouse, Keyboard) under **Custom permissions**, select **Save** and reconnect.
 - **The stream card says nothing**: check that **Controller input** is on under **Settings → Sound & controls**, and in the settings of the device and of the game.
-- **"Virtual gamepad driver unavailable"**: the virtual gamepad driver could not be opened. If **Home** shows "Controllers don't work in games", select **Set up again** there; otherwise run the installer again with the gamepad driver selected.
+- **"Virtual gamepad driver unavailable"**: the virtual gamepad driver could not be opened. If **Home** shows "Controllers don't work in games", select **Set up again** there; otherwise run the installer again: it sets the driver up, unless its box behind **Options…** is clear.
 - **"Virtual controllers need administrator rights…"**: a portable host was started without them. Close it and start it with **Run as administrator**. An installed Rubylight needs nothing.
 - **"This Rubylight was started without administrator rights, so a stream with a controller can't start…"**: the same cause, on a device that has a controller and waits for it before the game starts. Start the host with **Run as administrator**, or install Rubylight.
 - **"Xbox 360 (ViGEmBus) controller unavailable"** or **"DualShock 4 (ViGEmBus) controller unavailable"**: that controller type is chosen and ViGEmBus could not be opened. The installer doesn't bring it: install [ViGEmBus](https://github.com/nefarius/ViGEmBus/releases), or choose another controller type.
 - **"Xbox 360 (works without focus) controller unavailable"**: that controller type is chosen, but the installed gamepad driver is older and doesn't have it. Run the installer again with the gamepad driver selected, or choose another controller type.
+- **"Games can't see controller 1: this Windows has no driver for Xbox One and Xbox Series controllers"**: usually Windows Server, which comes without that driver. Set **Virtual controller type** to **Xbox 360 (works without focus)** or **Automatic**, then reconnect. In Nightjar, the Control Center has a button for it during the stream. If the message says that the installed gamepad driver is too old, run the installer again with the gamepad driver selected first.
+- **"Games can't see controller 1: Windows couldn't start its device"** or **"…didn't list its device"**: Rubylight made the controller, but Windows didn't bring it up within ten seconds. Reconnect, then restart the PC if that doesn't help. The number is the one Device Manager shows for the device.
 - **An Xbox controller does nothing at the lock screen and in Windows' menus, but works in most games**: after a second Windows session has closed, for example the one behind "I forgot my PIN" or another person's, Windows can go on handing part of the controller's input to it. A Bluetooth controller, or one that Rubylight creates, is then silent in programs that use Raw Input too. Start a stream with a controller, or restart Rubylight: an installed Rubylight repairs this when it starts and before it creates a controller, and a controller that is already connected then works again at once. A portable host can't: restart the PC.
 - **The controller works only while the game is the window in front**: Windows' Xbox drivers can limit controllers to that window. Choose **Xbox 360 (works without focus)** for that game or device ([Controllers](configuration.md#controllers)). If it still stops, the game itself pauses or ignores input in the background.
+
+## The numeric keypad moves the pointer
+
+Windows' **Mouse Keys** turn the numeric keypad into pointer controls. On a PC without a mouse, hosts up to 8.1.7 turned them on during a stream to keep the pointer visible, which also caught the keypad of the virtual keyboard. From 8.2.0, Rubylight does not turn Mouse Keys on while a stream uses the virtual keyboard. If you turned them on yourself, they stay on.
+
+1. Update Rubylight and reconnect.
+2. In Windows, open **Settings → Accessibility → Mouse** (Windows 10: **Ease of Access → Mouse**) and turn off **Mouse Keys** if you don't use them.
+3. Check that **Keyboard driver mode** under **Settings → Sound & controls** is on **Automatic**, for the device and the game too. Without the virtual keyboard, for example with **Windows injection**, Rubylight can still use Mouse Keys to show the pointer on a PC without a mouse. It puts your own setting back after the stream.
+
+If the keypad sends arrows and **Home** or **End** instead of digits, turn on Num Lock.
 
 ## Only LT and RT work in a game or menu
 
@@ -368,8 +387,12 @@ Steam's `logs/controller.txt` shows each arrival. Rubylight uses ViGEmBus only w
 
 With the virtual DualSense from the virtual gamepad driver, Steam's rumble stop (after **Identify Controller**, for example) can be lost, because the driver reports it as the previous rumble. Until the driver is fixed, use one of these:
 
-- Run the installer again with **Install USB audio and haptics support** selected and choose **DualSense (USB/IP, waveform haptics)** as the [controller type](configuration.md#controllers). That DualSense stops when Steam stops it.
+- Run the installer again, select **Install USB audio and haptics support** behind **Options…**, and choose **DualSense (USB/IP, waveform haptics)** as the [controller type](configuration.md#controllers). That DualSense stops when Steam stops it.
 - Choose **DualShock 4** as the controller type.
+
+## RPCS3 says a DualSense report has the wrong size
+
+With its **DualSense** handler, RPCS3's log can say `hid_get_feature_report returned wrong size! Falling back to simple mode`. Windows tells it that the virtual DualSense filled the whole buffer, where a cabled one gives the length of its report. The driver can't change that number, and the report itself is complete. RPCS3 leaves simple mode again with the first input the controller sends and then reads its buttons, triggers and motion in full. If another program turns the controller away over this, choose **DualSense (USB/IP, waveform haptics)** as the [controller type](configuration.md#controllers): Windows sees that one as a USB controller and gives its own lengths. It needs the installer's **USB audio and haptics support**.
 
 ## Games show Xbox button prompts with a DualSense
 
@@ -377,7 +400,7 @@ With the DualSense [controller type](configuration.md#controllers), Windows sees
 
 - **Steam Input:** for a game started through Steam, Playnite launches of Steam games included, Steam Input hands a PlayStation pad to the game as a virtual Xbox 360 controller. Big Picture doesn't change that. Choose **Disable Steam Input** under the game's **Properties → Controller** in Steam: a game with its own DualSense support then sees the pad and switches prompts. A game without it stops seeing the controller; turn Steam Input back on for that one and pick the icon style in the game.
 - **Other remappers:** DS4Windows, DSX or a similar tool on the host can add its own Xbox pad. During a stream, Windows' Game Controllers panel (`joy.cpl`) should list only **Wireless Controller**.
-- **USB DualSense:** some games only treat a controller as a DualSense when it is a USB device, as a cabled one is. Run the installer again with **Install USB audio and haptics support** selected on the **Steam Deck and DualSense USB audio and haptics** page, then choose **DualSense (USB/IP, waveform haptics)** as the controller type. Windows then sees a USB DualSense with its audio interface. It works with any Moonlight client; waveform haptics need a client that sends them ([DualSense waveform haptics](dualsense-haptics.md)). Connect to Desktop first, wait for the controller, then start the game, and switch Windows' sound output back if it moves to the controller.
+- **USB DualSense:** some games only treat a controller as a DualSense when it is a USB device, as a cabled one is. Run the installer again, select **Install USB audio and haptics support** behind **Options…**, then choose **DualSense (USB/IP, waveform haptics)** as the controller type. Windows then sees a USB DualSense with its audio interface. It works with any Moonlight client; waveform haptics need a client that sends them ([DualSense waveform haptics](dualsense-haptics.md)). Connect to Desktop first, wait for the controller, then start the game, and switch Windows' sound output back if it moves to the controller.
 - **Order:** some games choose their prompts once, at launch. Connect the controller before starting the game.
 
 If none of these help, the game shows PlayStation prompts only through its own Sony-specific path; its icon setting is then the way to change them.
@@ -459,4 +482,4 @@ Choose a new output filename if that file already exists. The collector records 
 
 For a display-specific report, `butterpollo.exe --diagnostics` prints the detected displays and virtual-driver status without starting a stream. In a portable or user context its driver-access result can differ from the installed service's.
 
-Open an [issue](https://github.com/RamazanKara/Rubylight/issues) with the exact symptom and time, host and client versions, GPU and driver, wired or Wi-Fi connection, resolution, frame rate, codec and HDR settings, and the relevant log or support bundle. Include the environment report when the result seems hardware-specific.
+**Help → Open a report** opens the form for a new [issue](https://github.com/RamazanKara/Rubylight/issues), with your version, system and graphics card filled in; everyone can read it once you submit it. Say what happened and when, name the device and its app, and drop the support bundle in: it holds the rest, such as the driver, the codec, the resolution and the settings. Include the environment report when the result seems hardware-specific. Never run a script or a file that somebody posts as a fix in a comment: some of those are malware, and our fixes always come as a new release.

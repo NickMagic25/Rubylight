@@ -175,23 +175,24 @@ impl Launcher {
                 }
             }
             Dialog::PcSheet { current } => {
-                let (outcome, took) = pc_sheet(
-                    ctx,
-                    self.menu_anchor,
-                    &view.hosts.list,
-                    *current,
-                    focus_first,
-                );
+                let hosts: Vec<_> = view
+                    .hosts
+                    .list
+                    .iter()
+                    .filter(|h| self.in_library(h))
+                    .collect();
+                let (outcome, took) =
+                    pc_sheet(ctx, self.menu_anchor, &hosts, *current, focus_first);
                 focused = took;
                 match outcome {
-                    MenuOutcome::Chosen(n) if n == view.hosts.list.len() => {
+                    MenuOutcome::Chosen(n) if n == hosts.len() => {
                         next = Some(Dialog::AddHost {
                             text: String::new(),
                             error: None,
                         });
                     }
                     MenuOutcome::Chosen(n) => {
-                        let host = &view.hosts.list[n];
+                        let host = hosts[n];
                         // The switcher chooses a PC. Waking it or resuming a game is a separate
                         // action, including when switching between Games and Work.
                         host_clicked(host, false, commands);
@@ -215,15 +216,19 @@ impl Launcher {
                     .map(|menu| (host, menu))
                 }) {
                     Some((host, (title, mut actions))) => {
-                        if super::super::settings::starts_games(self.tv) {
-                            actions.extend(open_on_start_action(
-                                host,
-                                game,
-                                &self.favourites,
-                                self.open_game.as_ref(),
-                            ));
+                        self.read_monitors(ctx, host, "menu", commands);
+                        if self.has_play_on_row(ctx, host, game) {
+                            actions.insert(1, GameAction::PlayOn);
                         }
-                        let sources: Vec<Source> = view.hosts.list.iter().map(Source::of).collect();
+                        actions.extend(open_on_start_action(
+                            host,
+                            game,
+                            &self.favourites,
+                            self.open_game.as_ref().filter(|_| {
+                                self.settings.open_on_start == crate::config::OpenOnStart::Chosen
+                            }),
+                        ));
+                        let sources = self.library_sources(view.hosts);
                         // From a PC's own list it is for that PC's app alone.
                         let only_here = matches!(self.screen, Screen::Apps(_));
                         let games = self
@@ -250,7 +255,7 @@ impl Launcher {
                             .iter()
                             .enumerate()
                             .map(|(n, a)| {
-                                a.row(
+                                let row = a.row(
                                     keys && n == 0 && *a != GameAction::Library,
                                     keys && *a == GameAction::Unstar
                                         && matches!(
@@ -260,7 +265,14 @@ impl Launcher {
                                                 ..
                                             }
                                         ),
-                                )
+                                );
+                                match a {
+                                    GameAction::End => MenuRow {
+                                        label: host.quit_label(),
+                                        ..row
+                                    },
+                                    _ => row,
+                                }
                             })
                             .collect();
                         let target = match game {
@@ -274,7 +286,8 @@ impl Launcher {
                                         app.control,
                                     ))
                                 }),
-                            GameTarget::Library { .. } => None,
+                            // The monitors land while the menu is open and add a row.
+                            GameTarget::Library { app, .. } => Some(egui::util::hash((id, app))),
                         };
                         #[cfg(any(target_os = "ios", test))]
                         let native = if self.uses_touch_menus() {
@@ -362,31 +375,72 @@ impl Launcher {
                     None => close = true,
                 }
             }
+            Dialog::MonitorMenu { host, game, play } => {
+                let (id, game, play) = (*host, *game, *play);
+                // None once the PC is gone, or down to one monitor.
+                let shown = view
+                    .hosts
+                    .get(id)
+                    .map(|host| (host, self.monitors_for(host, game)))
+                    .filter(|(_, monitors)| !monitors.is_empty());
+                if let Some((host, monitors)) = shown {
+                    self.read_monitors(ctx, host, "monitors", commands);
+                    let picked = host.record.launch_monitor.as_deref();
+                    let (outcome, took) =
+                        monitor_sheet(ctx, self.menu_anchor, monitors, picked, focus_first);
+                    focused = took;
+                    match outcome {
+                        MenuOutcome::Chosen(n) => {
+                            commands.push(Command::PickMonitor {
+                                host: id,
+                                monitor: n.checked_sub(1).map(|n| monitors[n].id.clone()),
+                            });
+                            if play {
+                                next = self.play_from_menu(host, game, commands);
+                            }
+                            close = next.is_none();
+                        }
+                        MenuOutcome::Dismissed => close = true,
+                        MenuOutcome::Open => {}
+                    }
+                } else {
+                    close = true;
+                }
+            }
             Dialog::HomeView => {
                 // A row steps through its choices and Home changes behind the menu at once, so
                 // the menu stays open to try the next.
-                let s = &self.settings;
-                let sources: Vec<Source> = view.hosts.list.iter().map(Source::of).collect();
+                let mut s = self.home_view();
+                let layout = s.layout;
+                let sources = self.library_sources(view.hosts);
                 let library = self.library.get(&sources, &self.hidden_games);
                 let entries = library.shown();
                 let groups = console::offered_groups(entries);
-                let group = console::shown_group(s.home_group, entries);
+                let group = console::shown_group(s.group, entries);
                 let sorts = console::offered_sorts(entries);
-                let sort = console::Sort::shown(s, entries).by;
+                let sort = self.home_sort().available(entries).by;
                 let mut rows = vec![
-                    MenuRow::choice(Icon::Grid, en("Layout"), s.home_layout.label()),
+                    MenuRow::choice(Icon::Grid, en("Layout"), layout.label()),
                     MenuRow::choice(Icon::Folder, en("Group by"), group.label()),
                     MenuRow::choice(Icon::Sliders, en("Sort by"), sort.label()),
-                    MenuRow::choice(Icon::Down, en("Order"), s.home_order.label()),
+                    MenuRow::choice(Icon::Down, en("Order"), s.order.label()),
                 ];
                 // A list's lines have one size, so Card size shows only for the covers' layouts.
-                if s.home_layout != HomeLayout::List {
+                if layout != HomeLayout::List {
                     rows.push(MenuRow::choice(
                         Icon::Monitor,
                         en("Card size"),
-                        s.home_card_size.label(),
+                        s.size.label(),
                     ));
                 }
+                rows.push(MenuRow {
+                    icon: Icon::Moon,
+                    label: plugins::TITLE,
+                    hint: None,
+                    destructive: false,
+                    blocked: None,
+                    submenu: Some(String::new()),
+                });
                 let (outcome, took) = popover(
                     ctx,
                     "home-view",
@@ -399,16 +453,21 @@ impl Launcher {
                 );
                 focused = took;
                 match outcome {
+                    MenuOutcome::Chosen(n) if n + 1 == rows.len() => {
+                        close = true;
+                        self.open(Screen::Plugins);
+                    }
                     MenuOutcome::Chosen(n) => {
-                        let s = &mut self.settings;
                         match n {
-                            0 => s.home_layout = next_of(&HomeLayout::ALL, s.home_layout),
-                            1 => s.home_group = next_of(&groups, group),
-                            2 => s.home_sort = next_of(&sorts, sort),
-                            3 => s.home_order = next_of(&HomeOrder::ALL, s.home_order),
-                            _ => s.home_card_size = next_of(&CardSize::ALL, s.home_card_size),
+                            0 => {
+                                s.layout = next_of(&HomeLayout::ALL, layout);
+                            }
+                            1 => s.group = next_of(&groups, group),
+                            2 => s.sort = next_of(&sorts, sort),
+                            3 => s.order = next_of(&HomeOrder::ALL, s.order),
+                            _ => s.size = next_of(&CardSize::ALL, s.size),
                         }
-                        commands.push(Command::SaveSettings);
+                        self.change_view(s, commands);
                     }
                     MenuOutcome::Dismissed => close = true,
                     MenuOutcome::Open => {}
@@ -419,8 +478,8 @@ impl Launcher {
                 // a row stepped here changes Home and All games too, and the list behind the menu
                 // at once.
                 let host_id = *host;
-                let s = &self.settings;
-                let sources: Vec<Source> = view.hosts.list.iter().map(Source::of).collect();
+                let mut s = self.home_view();
+                let sources = self.library_sources(view.hosts);
                 let library = self.library.get(&sources, &self.hidden_games);
                 let sorts = match host_id {
                     Some(id) => console::pc_offered_sorts(
@@ -431,18 +490,15 @@ impl Launcher {
                 };
                 let effective = match host_id {
                     Some(_) => {
-                        let by = if sorts.contains(&s.home_sort) {
-                            s.home_sort
+                        let by = if sorts.contains(&s.sort) {
+                            s.sort
                         } else {
                             crate::config::HomeSort::Title
                         };
-                        nightjar_policy::console::Sort {
-                            by,
-                            order: s.home_order,
-                        }
+                        nightjar_policy::console::Sort { by, order: s.order }
                     }
                     None => {
-                        let base = console::Sort::shown(s, library.shown());
+                        let base = self.home_sort().available(library.shown());
                         console::effective_sort_for_filter(
                             &self.library_filter,
                             nightjar_policy::console::Sort {
@@ -470,15 +526,14 @@ impl Launcher {
                 focused = took;
                 match outcome {
                     MenuOutcome::Chosen(n) => {
-                        let s = &mut self.settings;
                         match n {
-                            0 => s.home_sort = next_of(&sorts, effective.by),
+                            0 => s.sort = next_of(&sorts, effective.by),
                             _ => {
-                                s.home_sort = effective.by;
-                                s.home_order = next_of(&HomeOrder::ALL, effective.order);
+                                s.sort = effective.by;
+                                s.order = next_of(&HomeOrder::ALL, effective.order);
                             }
                         }
-                        commands.push(Command::SaveSettings);
+                        self.change_view(s, commands);
                     }
                     MenuOutcome::Dismissed => close = true,
                     MenuOutcome::Open => {}
@@ -743,13 +798,19 @@ impl Launcher {
             }
             Dialog::ConfirmUnpair { host, name } => {
                 let id = *host;
+                let words = if view.hosts.get(id).is_some_and(pcs::replaced) {
+                    tr(
+                        "This PC can’t be asked any more, so only this device forgets the pairing. The PC and its settings stay in the list; pair again to stream.",
+                    )
+                } else {
+                    tr(
+                        "The PC drops this device and its saved library is forgotten. It stays in the list; pair again to stream.",
+                    )
+                };
                 modal(ctx, "confirm-unpair", |ui| {
                     fit_width(ui, 440.0);
                     dialog_title(ui, trf("Unpair {}?", &[&name]));
-                    ui.label(
-                        RichText::new(tr("The PC drops this device and its saved library is forgotten. It stays in the list; pair again to stream."))
-                            .color(ON_SURFACE_VARIANT),
-                    );
+                    ui.label(RichText::new(words).color(ON_SURFACE_VARIANT));
                     dialog_buttons(ui, |ui| {
                         if danger_button(ui, "Unpair").clicked() {
                             commands.push(Command::Unpair(id));
@@ -852,10 +913,26 @@ impl Launcher {
             // Android's PresetPreference: the preset's name, what it replaces, OK or Cancel.
             Dialog::ConfirmStreamReset if self.screen != Screen::Settings => close = true,
             Dialog::ConfirmStreamReset => {
+                let profile = self.active_profile().map(|p| {
+                    if self.profile_decided() {
+                        trf(
+                            "Streams on this network use the profile {}. Its values show at the settings it changes.",
+                            &[&p.name],
+                        )
+                    } else {
+                        trf(
+                            "This also turns off the profile {}. Undo brings both back.",
+                            &[&p.name],
+                        )
+                    }
+                });
                 modal(ctx, "confirm-stream-reset", |ui| {
                     fit_width(ui, 440.0);
                     dialog_title(ui, tr("Reset stream settings?"));
                     ui.label(RichText::new(tr("This replaces custom resolution, frame rate, bitrate, codec, HDR, smoothness and picture quality settings. Console mode stays the same.")).color(ON_SURFACE_VARIANT));
+                    if let Some(profile) = &profile {
+                        ui.label(RichText::new(profile).color(*ON_SURFACE));
+                    }
                     dialog_buttons(ui, |ui| {
                         let reset = primary_button(ui, "Reset");
                         let cancel = quiet_button(ui, "Cancel");
@@ -866,7 +943,7 @@ impl Launcher {
                         if cancel.clicked() {
                             close = true;
                         } else if reset.clicked() {
-                            self.reset_stream_settings(commands);
+                            self.reset_stream_settings(ctx, commands);
                             close = true;
                         }
                     });
@@ -885,7 +962,11 @@ impl Launcher {
                             focused = true;
                         }
                         if ok.clicked() {
-                            apply_preset(&mut self.settings, preset);
+                            apply_preset(
+                                &mut self.settings,
+                                preset,
+                                self.display.reported_refresh_hz(),
+                            );
                             (self.custom_size, self.custom_fps) = (None, None);
                             commands.push(Command::SaveSettings);
                             close = true;

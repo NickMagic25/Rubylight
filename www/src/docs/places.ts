@@ -36,6 +36,7 @@ export const places: Record<Product, Partial<Record<SectionId, readonly Place[]>
       ['docs/getting-started.md', 'Install and first stream'],
       ['docs/linux.md', 'Stream from Linux'],
       ['docs/linux-install.md', 'Install on Linux'],
+      ['docs/macos.md', 'Stream from a Mac'],
     ],
     'everyday-use': [
       ['docs/everyday-use.md', 'Games, devices and sharing'],
@@ -68,7 +69,8 @@ export const places: Record<Product, Partial<Record<SectionId, readonly Place[]>
       ['docs/ai-troubleshooting.md', 'AI troubleshooting'],
     ],
     reference: [
-      ['docs/configuration.md', 'All settings'],
+      ['docs/configuration.md', 'Settings by topic'],
+      ['docs/settings.md', 'All settings'],
       ['docs/features.md', 'All features'],
       ['docs/nvenc.md', 'NVIDIA encoder'],
       ['docs/quick-sync.md', 'Intel Quick Sync'],
@@ -112,6 +114,7 @@ export const places: Record<Product, Partial<Record<SectionId, readonly Place[]>
     'everyday-use': [
       ['client/docs/console.md', 'Home and the session menu'],
       ['client/docs/sharing.md', 'Clipboard, files and USB'],
+      ['client/plugins/README.md', 'Design your own look', 'plugins'],
       ['client/docs/FRONTENDS.md', 'Your own launcher', 'launchers'],
       ['client/docs/json-interface.md', 'JSON for other programs'],
     ],
@@ -170,6 +173,7 @@ export const descriptions: Readonly<Record<string, string>> = {
   'docs/browser-guests.md': 'Up to four friends watch your game in their own browsers, and play along if you let them. They need a link, but no app, no account and no pairing.',
   'docs/code-map.md': 'What Rubylight’s source doesn’t tell by itself: where to start, which test is the narrowest, what goes together and what went wrong before.',
   'docs/features.md': 'Everything Rubylight does, by area: picture, network, displays, sound, controllers, game library, playing together and the web console.',
+  'docs/linux-mcp.md': 'How to allow approved MCP computer use on an ordinary signed-in Linux desktop, what protocols it uses, and how to revoke control immediately.',
   'docs/performance-post-800.md': 'Where Rubylight and Nightjar spent time after 8.0.0, and what was changed: AV1, HDR, recording, error correction, rendering and queues.',
   'docs/quick-sync.md': 'Rubylight on a PC with Intel graphics: how to choose the GPU, which codecs Quick Sync offers, and why the first picture can take longer.',
   'docs/troubleshooting.md': 'Fixes for common problems with Rubylight: Windows warnings, pairing, a black screen, wrong colors, stutter, sound and controllers.',
@@ -180,6 +184,7 @@ export const descriptions: Readonly<Record<string, string>> = {
   'client/docs/devices.md': 'How fast Android devices decode video: the results so far, and how to measure your own device with Nightjar.',
   'client/docs/faq.md': 'Short answers about Nightjar: what you need, whether it works without Rubylight, which codec to choose, and how to play away from home.',
   'client/docs/mouse-pace.md': 'How Nightjar on Windows and Linux sends mouse motion, keys and clicks right away, even while a picture waits for the screen.',
+  'client/plugins/README.md': 'How to make a look for Nightjar from one small text file: copy an example, change colors, shapes and rows, and send it in on GitHub.',
   'client/docs/TROUBLESHOOTING.md': 'Fixes for common problems with Nightjar: a PC that isn’t found, pairing, picture, sound, delay, controllers and installation.',
   'client/docs/protocol/client-roaming.md': 'A protocol extension that keeps a stream going when the device’s address changes, for example when a phone leaves Wi-Fi for mobile data.',
   'client/docs/protocol/cursor-shape.md': 'A protocol extension: the PC sends the shape of its mouse pointer and the device draws it, so that the pointer moves without a round trip.',

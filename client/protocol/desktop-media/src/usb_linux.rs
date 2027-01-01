@@ -29,6 +29,10 @@ use nightjar_core::usb::{wire, Completion, TcpTunnel, Transfer, Tunnel, UsbDevic
 
 use crate::strings::{tr, trf};
 
+mod taken;
+pub use taken::give_back_in_background;
+pub(crate) use taken::note as note_taken;
+
 /// The helper script, as the packages install it and as the first attach installs it elsewhere.
 const SCRIPT: &str = include_str!("../../desktop/packaging/linux/usb/nightjar-usb-helper");
 /// The line an installed helper of this version carries.
@@ -55,8 +59,8 @@ pub enum Missing {
 impl Missing {
     pub fn message(&self) -> String {
         match self {
-            Self::Usbip => tr("Webcams and audio devices are forwarded by Linux’s USB/IP tools, which aren’t installed. Install your distribution’s usbip package (on Ubuntu: linux-tools-generic), then press Refresh.").to_owned(),
-            Self::Pkexec => tr("Webcams and audio devices need pkexec to ask for your password, which isn’t installed. Install your distribution’s pkexec or polkit package, then press Refresh.").to_owned(),
+            Self::Usbip => tr("Linux needs its USB/IP tools for this device. Install your distribution’s usbip package (on Ubuntu: linux-tools-generic).").to_owned(),
+            Self::Pkexec => tr("Linux needs pkexec to ask for your password. Install your distribution’s pkexec or polkit package.").to_owned(),
             Self::Flatpak => tr("Webcams and audio devices can’t be forwarded from the Flatpak. Use the .deb, .rpm or AppImage of Nightjar for them.").to_owned(),
         }
     }
@@ -156,6 +160,25 @@ impl System {
         self.read(&first, "bInterfaceClass").and_then(|s| u8::from_str_radix(&s, 16).ok()).unwrap_or(0)
     }
 
+    /// Whether the device stays with the helper while the PC is locked: a webcam or a headset,
+    /// which nobody plays with meanwhile. Taking it a second time would ask for the password
+    /// again. A controller with sound of its own is still a controller.
+    fn stays(&self, described: &wire::Device) -> bool {
+        let media = |interface: u8| {
+            let at = format!(
+                "{}:{}.{interface}",
+                described.busid,
+                described.configuration.max(1)
+            );
+            matches!(
+                self.read(&at, "bInterfaceClass").as_deref(),
+                Some("01" | "0e")
+            )
+        };
+        (0..described.interfaces).any(media)
+            && !crate::usb_arbitration::is_known_controller_vendor(described.vendor)
+    }
+
     fn is_installed(&self) -> bool {
         let [helper, policy, rule] = &self.installed;
         std::fs::read_to_string(helper).is_ok_and(|s| s.contains(VERSION_MARKER)) && policy.is_file() && rule.is_file()
@@ -224,7 +247,7 @@ impl System {
         if !self.is_installed() {
             if !by_hand {
                 password_failed();
-                return Err(tr("Forwarding this device needs your password, so it isn’t attached automatically. Press Attach to forward it.").to_owned());
+                return Err(tr("Linux asks for your password first. Choose “Use on PC”.").to_owned());
             }
             self.install()?;
         }
@@ -264,8 +287,15 @@ impl System {
             }
         });
         eprintln!("nightjar: USB {busid}: usbip-host has it");
-        let class = self.class(&described);
-        Ok(Arc::new(Kernel { described, class, connection, relayed: AtomicBool::new(false), held: Mutex::new(Some(child)) }))
+        let (class, stays) = (self.class(&described), self.stays(&described));
+        Ok(Arc::new(Kernel {
+            described,
+            class,
+            connection,
+            relayed: AtomicBool::new(false),
+            held: Mutex::new(Some(child)),
+            stays,
+        }))
     }
 }
 
@@ -285,7 +315,7 @@ fn failure(code: Option<i32>, stderr: &str) -> String {
         Some(126 | 127) => tr("Forwarding this device needs your password, and the prompt was cancelled or failed.").to_owned(),
         Some(3) => Missing::Usbip.message(),
         Some(4) => tr("Linux’s USB/IP module (usbip-host) could not be loaded. Install your distribution’s extra kernel modules (on Ubuntu: linux-modules-extra), then retry.").to_owned(),
-        Some(5) => tr("Another device was plugged in there meanwhile. Press Refresh and attach again.").to_owned(),
+        Some(5) => tr("Another device was plugged in there meanwhile. Try again.").to_owned(),
         Some(8) => tr("The device’s last connection didn’t let go. Unplug it, plug it in again and retry.").to_owned(),
         Some(10) => busy(),
         code => {
@@ -357,6 +387,8 @@ pub struct Kernel {
     relayed: AtomicBool,
     /// The helper, until it gave the device back.
     held: Mutex<Option<Child>>,
+    /// A webcam or a headset: see [`System::stays`].
+    stays: bool,
 }
 
 impl Kernel {
@@ -406,6 +438,14 @@ impl UsbDevice for Kernel {
 
     fn close(&self) {
         self.release(false);
+    }
+
+    fn give_back(&self) -> bool {
+        if self.stays {
+            return false;
+        }
+        self.release(false);
+        true
     }
 
     fn relay(&self) -> Option<std::io::Result<Arc<dyn Tunnel>>> {

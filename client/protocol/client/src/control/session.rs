@@ -1,5 +1,6 @@
 //! The control stream as a socket-free state machine: messages and times in, sealed
 //! datagrams and [`ControlEvent`]s out. [`super::driver`] runs it over ENet.
+//! Modified 2026-12-29 for [Rubylight](https://github.com/RamazanKara/Rubylight) to pace IDR retries.
 
 use std::collections::VecDeque;
 use std::time::Instant;
@@ -71,6 +72,9 @@ pub struct SessionOptions {
     pub capture_timing: bool,
     /// Derived 32-byte ChaCha20-Poly1305 session key when `x-rl-cipher.choice:2` was negotiated.
     pub chacha20_key: Option<[u8; 32]>,
+    /// Minimum interval between outbound `REQUEST_IDR_FRAME` (`0x0302`) control messages.
+    /// `Duration::ZERO` (the default) sends every request immediately.
+    pub idr_request_interval: Duration,
 }
 
 /// Wrap-safe 32-bit sequence ordering: whether `a` precedes `b` modulo 2^32.
@@ -104,6 +108,12 @@ pub struct ControlSession {
     events: Vec<ControlEvent>,
 
     idr_requested: bool,
+    /// Newest frame at the failure. Keep it through sending and timer retries so
+    /// a strictly newer decoded IDR can cancel the retry.
+    idr_requested_at_frame: Option<u32>,
+    /// When the last `REQUEST_IDR_FRAME` was queued for transmission, for enforcing
+    /// `options.idr_request_interval`.
+    last_idr_sent: Option<Instant>,
     reference_frames: VecDeque<ReferenceFrameControl>,
     fec_statuses: fec::FecStatuses,
     fec_reports: FecReports,
@@ -112,6 +122,8 @@ pub struct ControlSession {
 
     last_good_frame: Option<u32>,
     last_seen_frame: u32,
+    /// Local decoder backlog makes the last frame unreliable for measuring the network.
+    pub(crate) video_backlogged: bool,
     first_frame_at: Option<Instant>,
     interval_start: Option<Instant>,
     interval_good_frames: u32,
@@ -161,6 +173,8 @@ impl ControlSession {
             transmit: VecDeque::new(),
             events: Vec::new(),
             idr_requested: false,
+            idr_requested_at_frame: None,
+            last_idr_sent: None,
             reference_frames: VecDeque::new(),
             fec_statuses: fec::FecStatuses::default(),
             fec_reports: FecReports::default(),
@@ -168,6 +182,7 @@ impl ControlSession {
             next_ping: None,
             last_good_frame: None,
             last_seen_frame: 0,
+            video_backlogged: false,
             first_frame_at: None,
             interval_start: None,
             interval_good_frames: 0,
@@ -389,6 +404,14 @@ impl ControlSession {
                 }
                 .encode_bytes(),
             );
+        } else if matches!(message, ClientMessage::PeriodicPing)
+            && self.caps.progress_ping
+            && !self.video_backlogged
+            && self.caps.sunshine_extensions()
+        {
+            payload.extend_from_slice(&rubylight_protocol::control::progress_ping(
+                self.last_seen_frame,
+            ));
         } else {
             message.encode_payload_into(&mut payload);
         }
@@ -466,10 +489,14 @@ impl ControlSession {
         {
             let _ = self.send(ClientMessage::FrameWarpRequest(request));
         }
-        if self.idr_requested {
-            self.idr_requested = false;
-            self.reference_frames.clear();
-            self.queue(&ClientMessage::RequestIdrFrame);
+        let idr_wake = self.idr_due(now);
+        // Only a request actually sent supersedes newer RFI and LTR feedback.
+        if self.idr_requested && idr_wake.is_none() {
+            if self.queue(&ClientMessage::RequestIdrFrame) {
+                self.idr_requested = false;
+                self.last_idr_sent = Some(now);
+                self.reference_frames.clear();
+            }
         } else if !self.reference_frames.is_empty() {
             let mut range: Option<(u32, u32)> = None;
             while let Some(control) = self.reference_frames.pop_front() {
@@ -511,10 +538,10 @@ impl ControlSession {
             self.flush_fec_statuses(false);
             self.flush_fec_report(now, false);
         }
-        match (self.next_ping, self.lost_report_due(now)) {
-            (Some(ping), Some(report)) => Some(ping.min(report)),
-            (ping, report) => ping.or(report),
-        }
+        [self.next_ping, self.lost_report_due(now), idr_wake]
+            .into_iter()
+            .flatten()
+            .min()
     }
 
     /// The newest direct-input datagram the host confirmed since the last call.
@@ -677,6 +704,16 @@ impl ControlSession {
                 if extensions && self.caps.supports_control_message(ptype::STREAM_DVR) =>
             {
                 events::stream_dvr(p)
+            }
+            ptype::GUESTS_CHANGED
+                if extensions && self.caps.supports_control_message(ptype::GUESTS_CHANGED) =>
+            {
+                rubylight_protocol::guests_changed::decode(p).then_some(ControlEvent::GuestsChanged)
+            }
+            ptype::RUNNING_GAME
+                if extensions && self.caps.supports_control_message(ptype::RUNNING_GAME) =>
+            {
+                rubylight_protocol::running_game::decode(p).map(ControlEvent::RunningGame)
             }
             ptype::LAUNCH_CURTAIN
                 if extensions && self.caps.supports_control_message(ptype::LAUNCH_CURTAIN) =>

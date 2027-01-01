@@ -523,6 +523,9 @@ public class HostCapabilitiesTest {
         caps = caps.withNativeCapabilities(refused);
         assertReason(caps, USB_FORWARDING, Reason.USB_PERMISSION);
         assertReason(caps, SHARED_FOLDERS, Reason.FOLDER_PERMISSION);
+        // A PC that is one press of Set up away says so itself, whatever it lists.
+        assertReason(caps.withNativeCapabilities(offered.replace("\"api_version\":1,",
+                "\"api_version\":1,\"usb\":{\"version\":2,\"state\":\"needs_setup\"},")), USB_FORWARDING, Reason.USB_SETUP);
         // The image clipboard follows the clipboard permission.
         assertReason(caps(host + "<Permission>0</Permission>").withNativeCapabilities(offered), IMAGE_CLIPBOARD,
                 Reason.CLIPBOARD_PERMISSION);
@@ -686,6 +689,16 @@ public class HostCapabilitiesTest {
     private static HostCapabilities rubylightWithPyroWave(String version) {
         return caps("<RustHostVersion>" + version + "</RustHostVersion><ServerCodecModeSupport>" + 0x07800001 +
                 "</ServerCodecModeSupport>");
+    }
+
+    @Test
+    public void onlyHostDefaultInheritsThePcsVirtualDisplayForRotation() {
+        String fields = "<VirtualDisplayCapable>true</VirtualDisplayCapable>";
+        assertFalse(caps(fields).virtualDisplayDefault());
+        HostCapabilities offered = caps(fields + "<VirtualDisplayDefault>true</VirtualDisplayDefault>");
+        assertTrue(HostCapabilities.fromJson(offered.toJson()).virtualDisplayDefault());
+        assertTrue(com.limelight.preferences.HostDisplayChoice.HOST_DEFAULT.requestsVirtualDisplay(offered.virtualDisplayDefault()));
+        assertFalse(com.limelight.preferences.HostDisplayChoice.PHYSICAL.requestsVirtualDisplay(offered.virtualDisplayDefault()));
     }
 
     @Test

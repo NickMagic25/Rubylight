@@ -14,6 +14,7 @@
 // artwork, served from the console's own origin as the host serves app covers.
 // The pairing QR code is a pattern drawn here that encodes nothing.
 const fs = require('node:fs');
+const http = require('node:http');
 const path = require('node:path');
 const { createRequire } = require('node:module');
 const { pathToFileURL } = require('node:url');
@@ -38,12 +39,13 @@ const history = Array.from({ length: 120 }, (_, i) => ({
   rtt_ms: +(2.9 + Math.sin(i / 11) * 0.45 + Math.abs(jitter()) * 0.5 + (i === 71 ? 1.6 : 0)).toFixed(2),
   jitter_ms: +(0.35 + Math.abs(jitter()) * 0.25).toFixed(2),
 }));
-// Where a new picture's time goes on the host, in the last five seconds.
+// Where a new picture's time goes on the host, in the last five seconds. The phases add up as they are shown, in
+// milliseconds (0.25 + 0.15 + 2.3 + 0.30 = 3.0) and in percent (8 + 5 + 77 + 10).
 const timing = (mean_ms) => ({ mean_ms, p95_ms: +(mean_ms * 1.3).toFixed(2), p99_ms: +(mean_ms * 1.5).toFixed(2) });
 const stages = () => ({
-  frames: 600, window_seconds: 5, capture: timing(0.2), hold: timing(0.05), claim: timing(0.05),
-  convert: timing(0.15), encode: timing(2.3), queue: timing(0.05), packetize: timing(0.1), send_queue: timing(0.05),
-  send: timing(0.15), present_to_sent: timing(3.1), moonlight_host: timing(2.8),
+  frames: 600, window_seconds: 5, capture: timing(0.15), hold: timing(0.05), claim: timing(0.05),
+  convert: timing(0.15), encode: timing(2.25), queue: timing(0.05), packetize: timing(0.1), send_queue: timing(0.05),
+  send: timing(0.15), present_to_sent: timing(3), moonlight_host: timing(2.8),
 });
 // The measured frame rate follows the stream's own target (120 unless `extra.fps` says otherwise).
 const streamOf = (uuid, device_name, extra = {}, rate = (extra.fps ?? 120) / 120) => ({
@@ -52,7 +54,7 @@ const streamOf = (uuid, device_name, extra = {}, rate = (extra.fps ?? 120) / 120
   encoder_bitrate_kbps: 60000, fec_percent: 20, pyrowave_minimum_kbps: null, pyrowave_recommended_kbps: null,
   audio_channels: 2, frames_sent: 1, bytes_sent: 1, idr_requests: 0, uptime_seconds: 2537, warnings: [],
   performance: {
-    fps: +(119.9 * rate).toFixed(1), bitrate_mbps: 58, encode_mean_ms: 2.6, encode_p95_ms: 3.4, encode_p99_ms: 3.9,
+    fps: +(119.9 * rate).toFixed(1), bitrate_mbps: 58, encode_mean_ms: 2.3, encode_p95_ms: 3, encode_p99_ms: 3.5,
     host_processing_mean_ms: 2.8, host_processing_p95_ms: 3.5, host_processing_p99_ms: 4.1, host_processing_max_ms: 5.2,
     frame_age_mean_ms: 4.6, frame_age_p95_ms: 5.8, present_to_send_mean_ms: 1, send_interval_p99_ms: 9,
     sample_frames: 240, history: history.map((sample) => ({ ...sample, fps: sample.fps * rate })), stages: stages(),
@@ -368,8 +370,25 @@ async function shoot(browser, base, name, { width, height: frame, scale, file })
   return boxes;
 }
 
-/** The console from rust/web on a local port, and a browser to open it in. */
-async function serve() {
+const MIME = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml', '.json': 'application/json',
+  '.woff2': 'font/woff2', '.webp': 'image/webp', '.png': 'image/png', '.ico': 'image/x-icon', '.wasm': 'application/wasm' };
+
+/** A finished build (`npm run build` writes rust/web/dist), served as the host does: a path without a file gets its app's page. */
+async function serveBuild(dir) {
+  const server = http.createServer((request, response) => {
+    const { pathname } = new URL(request.url, 'http://127.0.0.1');
+    const asked = path.join(dir, path.normalize(decodeURIComponent(pathname)));
+    const app = ['guest', 'play', 'work'].find((name) => pathname.startsWith(`/${name}/`)) ?? '';
+    const file = asked.startsWith(dir) && fs.existsSync(asked) && fs.statSync(asked).isFile() ? asked : path.join(dir, app, 'index.html');
+    response.writeHead(200, { 'content-type': MIME[path.extname(file)] ?? 'application/octet-stream' });
+    fs.createReadStream(file).pipe(response);
+  });
+  await new Promise((resolve) => { server.listen(0, '127.0.0.1', resolve); });
+  return { port: server.address().port, close: () => { server.closeAllConnections(); server.close(); } };
+}
+
+/** The console compiled from rust/web as its pages are opened. */
+async function serveSource() {
   const { createServer } = await import(pathToFileURL(fromWeb.resolve('vite')).href);
   const { svelte } = await import(pathToFileURL(fromWeb.resolve('@sveltejs/vite-plugin-svelte')).href);
   const { texts } = await import(pathToFileURL(path.join(web, 'i18n/plugin.mjs')).href);
@@ -379,11 +398,16 @@ async function serve() {
     server: { host: '127.0.0.1', port: 0, hmr: false },
   });
   await server.listen();
-  const base = `http://127.0.0.1:${server.httpServer.address().port}`;
-  const browser = await chromium.launch({ headless: true,
-    ...(process.env.CHROMIUM_EXECUTABLE ? { executablePath: process.env.CHROMIUM_EXECUTABLE } : {}),
-  });
-  return { base, browser, close: async () => { await browser.close(); await server.close(); } };
+  return { port: server.httpServer.address().port, close: () => server.close() };
+}
+
+const LAUNCH = { headless: true, ...(process.env.CHROMIUM_EXECUTABLE ? { executablePath: process.env.CHROMIUM_EXECUTABLE } : {}) };
+
+/** The console on a local port, and a browser to open it in. CONSOLE_DIST=<dir> takes a finished build, which is quicker on a busy PC. */
+async function serve() {
+  const { port, close } = process.env.CONSOLE_DIST ? await serveBuild(path.resolve(process.env.CONSOLE_DIST)) : await serveSource();
+  const browser = await chromium.launch(LAUNCH);
+  return { base: `http://127.0.0.1:${port}`, browser, close: async () => { await browser.close(); await close(); } };
 }
 
 async function main() {
@@ -407,7 +431,7 @@ async function main() {
 
 // capture_readme.cjs takes the made-up host from here.
 module.exports = { repo, covers, metadata, clients, library, discovery, radeon, coop, coopGame, coopStreams, streamOf,
-  playing, pairingCodes, answer, serve, HIDE_VERSION };
+  playing, pairingCodes, answer, serve, LAUNCH, HIDE_VERSION };
 
 if (require.main === module) {
   main().catch((error) => {

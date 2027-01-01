@@ -1,7 +1,9 @@
+/** Tests for the in-stream menu's content, state and actions. */
 package com.limelight.ui;
 
 import android.app.Activity;
 import android.app.Application;
+import android.view.View;
 
 import com.limelight.R;
 import com.limelight.nativeapi.NativeApiFixtures;
@@ -36,6 +38,34 @@ import static org.junit.Assert.*;
 @RunWith(RobolectricTestRunner.class)
 @Config(sdk = 29, application = Application.class)
 public class StreamMenuTest {
+    @Test
+    public void returningFromSettingsWithoutCatalogItemsRestoresControllerFocus() {
+        try (var controller = Robolectric.buildActivity(Activity.class).setup().visible()) {
+            Activity activity = controller.get();
+            activity.setTheme(R.style.StreamTheme);
+            StreamMenu.Options state = options("rubylight-serverinfo.xml", NvApp.Role.STREAM);
+            state.padPresetSwitch = state.overlayCustomize = () -> {};
+            StreamMenu menu = new StreamMenu(activity, () -> state, item -> {});
+            menu.show();
+            menu.select(ControlCenterModel.CONTROLLER);
+            assertPickerRestoresFocus(menu, R.string.pad_preset_switch_title);
+            menu.open(StreamMenu.Page.OVERLAY);
+            assertPickerRestoresFocus(menu, R.string.hud_customize_title);
+            menu.sheet().dismiss();
+        }
+    }
+
+    private static void assertPickerRestoresFocus(StreamMenu menu, int title) {
+        View row = menu.sheet().panel().findViewWithTag(title);
+        assertTrue(row.requestFocusFromTouch());
+        Runnable restore = menu.returnToSetting();
+        menu.sheet().dismiss();
+        restore.run();
+        menu.sheet().show();
+        org.robolectric.shadows.ShadowLooper.idleMainLooper();
+        assertTrue(menu.sheet().panel().findViewWithTag(title).hasFocus());
+    }
+
     @Test public void curtainShowsExplicitFailedStateUntilAtLeastOneMonitorIsCovered() throws Exception {
         try (var controller = Robolectric.buildActivity(Activity.class).setup().visible()) {
             Activity activity = controller.get();
@@ -239,23 +269,23 @@ public class StreamMenuTest {
     }
 
     @Test
-    public void imageClipboardRowsNeedTheHostFeatureAndTheTextClipboardPermissions() {
+    public void clipboardActionsAreUnifiedAcrossTextAndImageCapabilities() {
         StreamMenu.Options options = options("rubylight-serverinfo.xml", NvApp.Role.STREAM);
         options.imageClipboard = true;
-        assertEquals(Arrays.asList(SERVER_COMMANDS, CLIPBOARD_SEND, CLIPBOARD_RECEIVE, IMAGE_CLIPBOARD_SEND,
-                IMAGE_CLIPBOARD_RECEIVE, HOST_WEB_UI, HOST_STATUS), sections(StreamMenu.mainPage(options)).get(StreamMenu.Section.HOST));
-        // Remote Monitor never writes to the PC; it reads images where it reads text.
+        assertEquals(Arrays.asList(SERVER_COMMANDS, CLIPBOARD_SEND, CLIPBOARD_RECEIVE, HOST_WEB_UI, HOST_STATUS),
+                sections(StreamMenu.mainPage(options)).get(StreamMenu.Section.HOST));
+        // Remote Monitor never writes to the PC; it only reads the clipboard.
         StreamMenu.Options monitor = options("rubylight-serverinfo.xml", NvApp.Role.REMOTE_MONITOR);
         monitor.imageClipboard = true;
         List<StreamMenu.Item> monitorItems = items(StreamMenu.mainPage(monitor));
-        assertFalse(monitorItems.contains(IMAGE_CLIPBOARD_SEND));
-        assertEquals(monitorItems.contains(CLIPBOARD_RECEIVE), monitorItems.contains(IMAGE_CLIPBOARD_RECEIVE));
-        // Without the clipboard permissions the feature alone shows nothing.
+        assertFalse(monitorItems.contains(CLIPBOARD_SEND));
+        assertTrue(monitorItems.contains(CLIPBOARD_RECEIVE));
+        // Without clipboard permissions, neither clipboard tile is offered.
         StreamMenu.Options sunshine = options("sunshine-serverinfo.xml", NvApp.Role.STREAM);
         sunshine.imageClipboard = true;
         List<StreamMenu.Item> sunshineItems = items(StreamMenu.mainPage(sunshine));
-        assertFalse(sunshineItems.contains(IMAGE_CLIPBOARD_SEND));
-        assertFalse(sunshineItems.contains(IMAGE_CLIPBOARD_RECEIVE));
+        assertFalse(sunshineItems.contains(CLIPBOARD_SEND));
+        assertFalse(sunshineItems.contains(CLIPBOARD_RECEIVE));
     }
 
     @Test
@@ -297,8 +327,8 @@ public class StreamMenuTest {
             if (entry.section != StreamMenu.Section.OVERLAY_STYLE && entry.section != StreamMenu.Section.OVERLAY_POSITION) entries.add(entry);
         }
         assertTrue(items(entries).containsAll(Arrays.asList(TOUCH_MODE, MOUSE_CURSOR, ONSCREEN_CONTROLS, CONTROLS_LAYOUT,
-                MIC_BUTTON, GAME_CONTROLS, KEYBOARD_KEYS, VIDEO_SCALING, DEVICE_FRAME_GENERATION, PICTURE_POSITION, FLIP_SCREEN, ZOOM, ZOOM_RESET, MAGNIFIER, PICTURE_IN_PICTURE, VIDEO_OUTPUT,
-                OVERLAY_COPY, STREAM_HEALTH, LATENCY_TEST, USB_DEVICES, IMAGE_CLIPBOARD_SEND, IMAGE_CLIPBOARD_RECEIVE)));
+                MIC_BUTTON, GAME_CONTROLS, KEYBOARD_KEYS, VIDEO_SCALING, FRAME_GENERATION, PICTURE_POSITION, FLIP_SCREEN, ZOOM, MAGNIFIER, PICTURE_IN_PICTURE, VIDEO_OUTPUT,
+                OVERLAY_COPY, STREAM_HEALTH, LATENCY_TEST, USB_DEVICES, CLIPBOARD_SEND, CLIPBOARD_RECEIVE)));
         Map<Integer, StreamMenu.Item> seen = new LinkedHashMap<>();
         for (StreamMenu.Entry entry : entries) {
             StreamMenu.Item before = seen.put(entry.icon, entry.item);
@@ -454,7 +484,7 @@ public class StreamMenuTest {
         StreamMenu.Entry hide = entry(StreamMenu.mainPage(options), MIC_BUTTON);
         assertEquals(StreamMenu.Section.INPUT, hide.section);
         assertEquals(R.string.stream_mic_button_hide, hide.label);
-        assertFalse("Showing or hiding the button closes the menu", hide.keepsMenuOpen());
+        assertTrue("Showing or hiding the button keeps the menu open", hide.keepsMenuOpen());
         options.micButtonShown = false;
         assertEquals(R.string.stream_mic_button_show, entry(StreamMenu.mainPage(options), MIC_BUTTON).label);
         // It is a touch control: nothing to tap without input.
@@ -489,9 +519,9 @@ public class StreamMenuTest {
         options.pictureInPicture = true;
         options.externalDisplays = true;
         Map<StreamMenu.Section, List<StreamMenu.Item>> menu = sections(StreamMenu.mainPage(options));
-        assertEquals(Arrays.asList(TOUCH_MODE, MOUSE_CURSOR, ONSCREEN_CONTROLS, CONTROLS_LAYOUT, GAME_CONTROLS, KEYBOARD_KEYS, CONTROLLER_SETTINGS),
+        assertEquals(Arrays.asList(TOUCH_MODE, MOUSE_CURSOR, ONSCREEN_CONTROLS, CONTROLS_BELOW, CONTROLS_LAYOUT, GAME_CONTROLS, KEYBOARD_KEYS, CONTROLLER_SETTINGS),
                 menu.get(StreamMenu.Section.INPUT));
-        assertEquals(Arrays.asList(VIDEO_SCALING, ZOOM, ZOOM_RESET, MAGNIFIER, OVERLAY_PAGE, PICTURE_IN_PICTURE, VIDEO_OUTPUT),
+        assertEquals(Arrays.asList(VIDEO_SCALING, ZOOM, MAGNIFIER, OVERLAY_PAGE, PICTURE_IN_PICTURE, VIDEO_OUTPUT),
                 menu.get(StreamMenu.Section.DISPLAY));
         // Video on an external display: this device is a touchpad, so its own display items go.
         options.localOutput = false;
@@ -535,6 +565,28 @@ public class StreamMenuTest {
     }
 
     @Test
+    public void belowPictureFollowsTheControlsAndShowsTheSavedChoice() {
+        StreamMenu.Options o = options("rubylight-serverinfo.xml", NvApp.Role.STREAM);
+        assertFalse(items(StreamMenu.mainPage(o)).contains(CONTROLS_BELOW));
+        o.onscreenControls = true;
+        assertEquals(Boolean.FALSE, entry(StreamMenu.mainPage(o), CONTROLS_BELOW).checked);
+        o.controlsBelow = true;
+        assertEquals(Boolean.TRUE, entry(StreamMenu.mainPage(o), CONTROLS_BELOW).checked);
+    }
+
+    @Test
+    public void coverToggleNeedsBothRearPresentationAndInput() {
+        StreamMenu.Options o = options("rubylight-serverinfo.xml", NvApp.Role.STREAM);
+        assertFalse(items(StreamMenu.mainPage(o)).contains(COVER_CONTROLS));
+        o.coverAvailable = true;
+        assertEquals(Boolean.FALSE, entry(StreamMenu.mainPage(o), COVER_CONTROLS).checked);
+        o.coverEnabled = true;
+        assertEquals(Boolean.TRUE, entry(StreamMenu.mainPage(o), COVER_CONTROLS).checked);
+        o.canSendInput = false;
+        assertFalse(items(StreamMenu.mainPage(o)).contains(COVER_CONTROLS));
+    }
+
+    @Test
     public void everyExistingActionIsStillReachable() {
         Set<StreamMenu.Item> reachable = EnumSet.noneOf(StreamMenu.Item.class);
         for (NvApp.Role role : NvApp.Role.values()) {
@@ -542,6 +594,7 @@ public class StreamMenuTest {
             StreamMenu.Options withControl = options(nativeApiHost(), role);
             withControl.nativeHostControl = true;
             withControl.hostMenu = true;
+            withControl.coverAvailable = true;
             withControl.usbForwarding = true;
             withControl.imageClipboard = true;
             withControl.sessionGuests = true;
@@ -551,7 +604,8 @@ public class StreamMenuTest {
             withControl.partyAudioOffered = true;
             withControl.dvr = new StreamMenuDvrSection(null, (id, op, secs) -> true, text -> { }, () -> 0);
             withControl.frameGeneration = StreamMenuFrameGenerationTest.running();
-            // The Picture page draws the game's own frame rate as a row under its tiles.
+            // The Picture page draws the device method and game's own frame rate as sub-rows under Frame generation.
+            reachable.add(DEVICE_FRAME_GENERATION);
             reachable.add(withControl.frameGeneration.baseRow().item);
             reachable.addAll(items(StreamMenu.mainPage(withControl)));
             reachable.addAll(items(StreamMenu.nativePage(withControl)));
@@ -582,10 +636,49 @@ public class StreamMenuTest {
                 StreamMenu.Item.STREAM_MUTE, StreamMenu.Item.SWITCH_DISPLAY, StreamMenu.Item.SCREENSHOT,
                 StreamMenu.Item.KEEP_PLAYING, StreamMenu.Item.SPLIT_SELECTOR, StreamMenu.Item.SPLIT_LAYOUT,
                 StreamMenu.Item.SPLIT_OUTPUT, StreamMenu.Item.SPLIT_MICROPHONE));
+        // Rows the menu itself adds: the first page's way to the picture on a PC whose bitrate cannot be set, and the
+        // first row's editor.
+        assertFalse(reachable.contains(StreamMenu.Item.PICTURE));
+        reachable.addAll(shownOnTheMenuItself());
+        assertTrue(reachable.contains(StreamMenu.Item.PICTURE));
         // Older shortcuts to Automatic bitrate open the Bitrate editor.
         assertFalse(reachable.contains(AUTOMATIC_BITRATE));
         reachable.add(AUTOMATIC_BITRATE);
         assertEquals(EnumSet.allOf(StreamMenu.Item.class), reachable);
+    }
+
+    // Opens the first page over a PC that takes no other bitrate, presses its Picture tile, then shows Quick's page. Answers
+    // the items it saw.
+    private static EnumSet<StreamMenu.Item> shownOnTheMenuItself() {
+        EnumSet<StreamMenu.Item> found = EnumSet.noneOf(StreamMenu.Item.class);
+        try (var controller = Robolectric.buildActivity(Activity.class).setup().visible()) {
+            Activity activity = controller.get();
+            activity.setTheme(R.style.StreamTheme);
+            StreamMenu.Options options = options("sunshine-serverinfo.xml", NvApp.Role.STREAM);
+            options.scalingAvailable = true;
+            StreamMenu menu = new StreamMenu(activity, () -> options, item -> { });
+            menu.show();
+            ControlCenterTest.layOut(activity, menu);
+            assertNull("no bitrate to set", menu.row(RATE_CHANGE));
+            assertNull("no bitrate to set", menu.row(BITRATE));
+            com.google.android.material.button.MaterialButton picture = menu.row(StreamMenu.Item.PICTURE);
+            assertNotNull(picture);
+            assertTrue(picture.isShown());
+            assertTrue(menu.sheet().line().endTiles().contains(picture));
+            assertTrue(picture.performClick());
+            ControlCenterTest.layOut(activity, menu);
+            assertNull("no slider", menu.track());
+            assertNull("its module's page", menu.sheet().line());
+            assertEquals(ControlCenterModel.PICTURE, menu.module());
+            found.add(StreamMenu.Item.PICTURE);
+            // Quick's page opens the editor of the first row; GameStreamMenuTest follows it there and back.
+            menu.select(ControlCenterModel.QUICK);
+            ControlCenterTest.layOut(activity, menu);
+            assertTrue(menu.row(StreamMenu.Item.FIRST_ROW).isShown());
+            found.add(StreamMenu.Item.FIRST_ROW);
+            menu.sheet().dismiss();
+        }
+        return found;
     }
 
     @Test

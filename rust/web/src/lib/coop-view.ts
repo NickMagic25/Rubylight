@@ -8,7 +8,7 @@ import { neutral } from './neutral';
  * The three states of the brief: `setup` (co-op isn't set up), `handler` (no handler for this game, or
  * the game not added in Nucleus Co-op yet) and `ready`. Around them: `hidden` (the app starts nothing,
  * or the host is older), `unavailable` (this PC can't run co-op: setting it up would be for nothing),
- * `launcher` (a launcher's link starts the app, so no handler can match it), `failed` (the folder chosen
+ * `launcher` (a launcher link can offer split screen but other modes need the game’s .exe), `failed` (the folder chosen
  * can't run Nucleus Co-op, and why), `broken` (the handlers didn't load), `taken` (another app of the same
  * name already lists the co-op entry, so the library shows this one's nowhere), `anti_cheat` (the game
  * ships anti-cheat, so neither co-op nor background streams hook it) and `refused` (Rubylight's own handler
@@ -59,6 +59,12 @@ export function nucleusRelease(status: CoopStatus): { version: string; page: str
  * administrators may change, which a folder under Program Files is.
  */
 export const UNPACK_WHERE = 'Unpack it in a folder under C:\\Program Files, then choose that folder here.';
+
+/** Nucleus Co-op warns about Program Files by default, even when run elevated through Rubylight. */
+export const PROGRAM_FILES_WARNING = 'If the co-op helper warns about Program Files, that warning is expected and harmless when Rubylight runs it as administrator.';
+
+/** One-time first-run UAC note for one-TV split-screen entries. */
+export const SPLIT_SCREEN_FIRST_RUN = 'On the first start, Windows may ask once for administrator approval while the co-op helper sets up the game instances.';
 
 /** Why the folder chosen can't run Nucleus Co-op, as a title; the host's reason says more. */
 export function folderTitle(problem: CoopInstall['problem']): string {
@@ -140,7 +146,13 @@ export function gameOf(status: CoopStatus, app: string): CoopGame | undefined {
 /** Never copy the source game's ID, launcher metadata, commands or per-device settings. */
 export function splitScreenApp(status: CoopStatus, uuid: string): App | null {
   const game = gameOf(status, uuid);
-  if (status.opened || !status.available || !status.elevates || game?.status !== 'ready' || !game.split_screen) return null;
+  if (
+    status.opened
+    || !status.available
+    || !status.elevates
+    || (game?.status !== 'ready' && game?.status !== 'launcher')
+    || !game.split_screen
+  ) return null;
   return {
     name: `${game.name} (Split screen)`,
     cmd: game.split_screen.cmd,
@@ -168,7 +180,9 @@ export function playTogether(status: CoopStatus, app: string): PlayTogetherView 
   if (game.status === 'launcher') {
     return {
       kind: 'launcher',
-      text: `Co-op finds a game by its .exe, and ${game.name} starts through a launcher. To play it together, put the game’s .exe in Program or command above and save.`,
+      text: splitScreenApp(status, app)
+        ? 'You can set up split screen on one TV now. For other co-op modes only, enter the game’s .exe in Program or command above and save.'
+        : `Co-op finds a game by its .exe, and ${game.name} starts through a launcher. To play it together, put the game’s .exe in Program or command above and save.`,
     };
   }
   switch (status.install.state) {
@@ -199,7 +213,7 @@ export function playTogether(status: CoopStatus, app: string): PlayTogetherView 
         kind: 'ready',
         players: `Up to ${players} ${players === 1 ? 'player' : 'players'}.`,
         entry: game.entry,
-        start: `Start “${game.entry}” from Nightjar or Moonlight. Each device that starts it next joins as the next player.`,
+        start: `Start “${game.entry}” from Nightjar or Moonlight. One copy of the game starts for each possible player, even if fewer devices join: Max co-op players in the settings lowers that. Each device that starts it next joins as the next player.`,
         // The hub handler runs it, and a hub handler always runs elevated.
         runs: refusal || !helper ? null : RUNS_ELEVATED,
         refusal,

@@ -212,6 +212,37 @@ pub fn bitrate_slider_bar_for(
     bitrate_slider_inner(ui, value, max_kbps, enabled, false, focus_first)
 }
 
+/// The bitrate on the Control Center's tuning line ([`crate::ui::control_center::scale`]). `auto` is whether
+/// it is chosen by itself, where it can be. Answers whether the new value should be sent, and whether Auto was
+/// pressed.
+pub fn bitrate_on_line(
+    ui: &mut egui::Ui,
+    value: &mut u32,
+    max_kbps: u32,
+    enabled: bool,
+    auto: Option<bool>,
+    auto_enabled: bool,
+    focus_first: bool,
+) -> (bool, bool) {
+    let shown = bitrate_label(*value);
+    let mut toggled = false;
+    let send = scrubbed(ui, value, max_kbps, enabled, false, |ui, at, steps| {
+        let scale = crate::ui::control_center::Scale {
+            label: tr("Bitrate"),
+            shown: &shown,
+            last: steps.last(),
+            auto,
+            auto_enabled,
+            enabled,
+            focus_first,
+        };
+        let (slider, pressed) = crate::ui::control_center::scale(ui, at, &scale);
+        toggled = pressed;
+        slider
+    });
+    (send && !toggled, toggled)
+}
+
 fn bitrate_slider_inner(
     ui: &mut egui::Ui,
     value: &mut u32,
@@ -220,21 +251,8 @@ fn bitrate_slider_inner(
     show_label: bool,
     focus_first: bool,
 ) -> bool {
-    let ceiling = ceiling_for(max_kbps);
-    // Keep an off-step value exact until an edit. Rounding on display would repeatedly send
-    // the PC's own answer back, and would swallow a typed change to the nearest whole step.
-    let held = *value;
-    let before = position_for(held, ceiling);
-    let mut at = before;
-    let mbps = move |at: f64| {
-        f64::from(if at == before {
-            held
-        } else {
-            kbps_for(at, ceiling)
-        }) / 1000.0
-    };
-    let response = ui
-        .horizontal(|ui| {
+    let draw = |ui: &mut egui::Ui, at: &mut f64, steps: Steps| {
+        ui.horizontal(|ui| {
             if show_label {
                 ui.add_space(menu_style::PAD);
                 ui.label(tr("Bitrate"));
@@ -242,25 +260,73 @@ fn bitrate_slider_inner(
             ui.add_enabled_ui(enabled, |ui| {
                 crate::theme::column_slider(
                     ui,
-                    &mut at,
-                    0.0..=f64::from(positions_for(ceiling)),
+                    at,
+                    0.0..=steps.last(),
                     1.0,
-                    |at| trf("{} Mbps", &[&mbps(at)]),
+                    |at| trf("{} Mbps", &[&steps.mbps(at)]),
                     |rail| rail.step_by(1.0).clamping(egui::SliderClamping::Edits),
                     |field| {
                         field
                             .speed(0.25)
                             .suffix(" Mbps")
-                            .custom_formatter(move |at, _| mbps(at).to_string())
+                            .custom_formatter(move |at, _| steps.mbps(at).to_string())
                             .custom_parser(move |text| {
-                                parse_bitrate_for(text, ceiling).map(|k| position_for(k, ceiling))
+                                parse_bitrate_for(text, steps.ceiling)
+                                    .map(|k| position_for(k, steps.ceiling))
                             })
                     },
                 )
             })
             .inner
         })
-        .inner;
+        .inner
+    };
+    scrubbed(ui, value, max_kbps, enabled, focus_first, draw)
+}
+
+/// The steps of a bitrate slider.
+#[derive(Clone, Copy)]
+struct Steps {
+    /// The bitrate as it was, and where on the steps that is. It stays exact until an edit: rounding on
+    /// display would repeatedly send the PC's own answer back, and would swallow a typed change to the
+    /// nearest whole step.
+    held: u32,
+    before: f64,
+    ceiling: u32,
+}
+
+impl Steps {
+    fn last(self) -> f64 {
+        f64::from(positions_for(self.ceiling))
+    }
+
+    fn mbps(self, at: f64) -> f64 {
+        f64::from(if at == self.before {
+            self.held
+        } else {
+            kbps_for(at, self.ceiling)
+        }) / 1000.0
+    }
+}
+
+/// Moves `value` with the slider that `draw` shows along its steps; true when the new value should be sent.
+fn scrubbed(
+    ui: &mut egui::Ui,
+    value: &mut u32,
+    max_kbps: u32,
+    enabled: bool,
+    focus_first: bool,
+    draw: impl FnOnce(&mut egui::Ui, &mut f64, Steps) -> egui::Response,
+) -> bool {
+    let ceiling = ceiling_for(max_kbps);
+    let before = position_for(*value, ceiling);
+    let mut at = before;
+    let steps = Steps {
+        held: *value,
+        before,
+        ceiling,
+    };
+    let response = draw(ui, &mut at, steps);
     ui.ctx()
         .accesskit_node_builder(response.id, |node| node.set_label(tr("Bitrate")));
     if focus_first && enabled {
@@ -478,64 +544,7 @@ fn guest_rows(
     });
 }
 
-/// Pure UI view of one plugged-in USB device.
-#[derive(Clone, Debug)]
-pub struct UsbDeviceView {
-    pub busid: String,
-    pub vid: u16,
-    pub pid: u16,
-    pub name: String,
-    pub blocked_message: Option<String>,
-    /// Windows has another driver on it and usbipd-win lists it: it may go through usbipd-win.
-    pub usbipd: bool,
-    pub can_auto: bool,
-    pub auto_on: bool,
-    pub ignored: bool,
-    pub opening: bool,
-    pub active: Option<(u32, String)>,
-}
-
-/// Pure UI view of a finished/failed USB attachment notice.
-#[derive(Clone, Debug)]
-pub struct UsbFailedAttachment {
-    pub busid: String,
-    pub name: String,
-    pub phase_label: String,
-}
-
-/// Pure UI view of the stream menu's USB section.
-#[derive(Clone, Debug, Default)]
-pub struct UsbPanelView {
-    pub devices: Vec<UsbDeviceView>,
-    pub failed_attachments: Vec<UsbFailedAttachment>,
-    pub error: Option<String>,
-    /// The shares Nightjar left in usbipd-win when it stopped, and whether they are being given back.
-    pub usbipd_left: usize,
-    pub usbipd_giving_back: bool,
-    /// macOS: Nightjar's USB helper is installed, which takes the devices the user allowed it
-    /// without a password, and whether it is being removed.
-    pub helper_installed: bool,
-    pub helper_removing: bool,
-}
-
-/// Action triggered by the stream menu's USB section.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum UsbUiAction {
-    Refresh,
-    Attach(String),
-    /// Forward through usbipd-win, which the user asked for on a device another driver has.
-    AttachUsbipd(String),
-    Detach(u32),
-    SetAuto(String, bool),
-    SetIgnored(String, bool),
-    /// Give back what Nightjar left shared in usbipd-win (Windows asks for administrator rights).
-    GiveBackUsbipd,
-    /// Remove Nightjar's USB helper and the devices it was allowed (macOS asks for an
-    /// administrator's password).
-    RemoveHelper,
-}
-
-/// The stream controls' USB section when the setting is on but the PC offers nothing: why.
+/// The stream controls' USB section when the PC takes no USB devices yet: why.
 pub fn usb_show_refusal(ui: &mut egui::Ui, why: &str) {
     menu_style::name(ui, tr("USB devices"));
     menu_style::problem(ui, tr(why));
@@ -567,130 +576,20 @@ pub fn usb_leftover_notice(ui: &mut egui::Ui, left: usize, giving_back: bool) ->
     .clicked()
 }
 
-/// The stream controls' USB section rendered from a pure `UsbPanelView`.
-pub fn usb_show(ui: &mut egui::Ui, view: &UsbPanelView) -> Vec<UsbUiAction> {
-    let mut actions = Vec::new();
-    let visible: Vec<&UsbDeviceView> = view.devices.iter().filter(|d| !d.ignored).collect();
-    let hidden: Vec<&UsbDeviceView> = view.devices.iter().filter(|d| d.ignored).collect();
-    if view.devices.is_empty() {
-        menu_style::note(ui, tr("No USB devices are plugged in here."));
-    } else if visible.is_empty() {
-        menu_style::note(ui, tr("All plugged-in USB devices are hidden."));
-    }
-    menu_style::buttons(ui, |ui| {
-        if menu_style::button(ui, tr("Refresh")).clicked() {
-            actions.push(UsbUiAction::Refresh);
-        }
-    });
-    for device in visible {
-        usb_device(ui, device, &mut actions);
-    }
-    if !hidden.is_empty() {
-        let label = trf("Hidden devices ({})", &[&hidden.len()]);
-        menu_style::fold(ui, "usb-hidden", &label, |ui| {
-            for device in hidden {
-                menu_style::name(ui, &device.name);
-                menu_style::note(ui, &format!("{:04x}:{:04x}", device.vid, device.pid));
-                menu_style::buttons(ui, |ui| {
-                    let show = menu_style::button(ui, tr("Show"));
-                    if clicked_for(&show, ("usb-show", &device.busid)) {
-                        actions.push(UsbUiAction::SetIgnored(device.busid.clone(), false));
-                    }
-                });
-            }
-        });
-    }
-    if usb_leftover_notice(ui, view.usbipd_left, view.usbipd_giving_back) {
-        actions.push(UsbUiAction::GiveBackUsbipd);
-    }
-    for failed in &view.failed_attachments {
-        menu_style::problem(ui, &format!("{}: {}", failed.name, failed.phase_label));
-    }
-    if let Some(error) = &view.error {
-        menu_style::problem(ui, error);
-    }
-    if view.helper_removing && view.helper_installed {
+/// macOS: Nightjar's USB helper is installed, which takes the devices the user allowed it without a
+/// password. Answers whether it is to be removed; `removing` while macOS asks for the password.
+pub fn usb_helper(ui: &mut egui::Ui, removing: bool) -> bool {
+    if removing {
         menu_style::note(ui, tr("Waiting for your password"));
-    } else if view.helper_installed {
-        menu_style::buttons(ui, |ui| {
-            if menu_style::button(ui, tr("Remove the USB helper"))
-                .on_hover_text(tr("Nightjar’s USB helper takes the devices you allowed from macOS without asking for your password. Removing it forgets them, and takes your password."))
-                .clicked()
-            {
-                actions.push(UsbUiAction::RemoveHelper);
-            }
-        });
+        return false;
     }
-    actions
-}
-
-/// One plugged-in device: its name, what the system calls it and how it stands, and what can be done.
-fn usb_device(ui: &mut egui::Ui, device: &UsbDeviceView, actions: &mut Vec<UsbUiAction>) {
-    menu_style::name(ui, &device.name);
-    let mut facts = format!("{:04x}:{:04x} · {}", device.vid, device.pid, device.busid);
-    let phase = if device.opening {
-        Some(tr("Waiting for your password"))
-    } else {
-        device.active.as_ref().map(|(_, phase)| phase.as_str())
-    };
-    if let Some(phase) = phase {
-        facts.push_str(" · ");
-        facts.push_str(phase);
-    }
-    menu_style::note(ui, &facts);
-    if let Some(blocked) = &device.blocked_message {
-        menu_style::problem(ui, blocked);
-    }
-    if device.can_auto {
-        let mut on = device.auto_on;
-        // The whole row takes the switch's press, so it is known by its device, not its place.
-        let id = egui::Id::unique(("usb-auto", &device.busid));
-        if ui
-            .scope_builder(egui::UiBuilder::new().scope_id(id), |ui| {
-                menu_style::switch(ui, crate::glyphs::Icon::Usb, tr("Automatic"), &mut on)
-                    .on_hover_text(tr(
-                        "Attach this device to the PC whenever it is plugged in during a stream.",
-                    ))
-                    .changed()
-            })
-            .inner
-        {
-            actions.push(UsbUiAction::SetAuto(device.busid.clone(), on));
-        }
-    }
-    if device.opening {
-        return;
-    }
+    let mut remove = false;
     menu_style::buttons(ui, |ui| {
-        match (&device.active, device.blocked_message.is_some()) {
-            (Some((request_id, _)), _) => {
-                let detach = menu_style::button(ui, tr("Detach"));
-                if clicked_for(&detach, ("usb-detach", *request_id)) {
-                    actions.push(UsbUiAction::Detach(*request_id));
-                }
-            }
-            (None, true) if device.usbipd => {
-                let forward = menu_style::button(ui, tr("Forward with usbipd-win"))
-                    .on_hover_text(tr("Windows keeps its own driver on the device: usbipd-win lends it to the PC while it is attached. Windows asks for administrator rights to share it, and again to stop."));
-                if clicked_for(&forward, ("usb-forward", &device.busid)) {
-                    actions.push(UsbUiAction::AttachUsbipd(device.busid.clone()));
-                }
-            }
-            (None, blocked) => {
-                let attach = ui
-                    .add_enabled_ui(!blocked, |ui| menu_style::button(ui, tr("Attach")))
-                    .inner;
-                if clicked_for(&attach, ("usb-attach", &device.busid)) {
-                    actions.push(UsbUiAction::Attach(device.busid.clone()));
-                }
-            }
-        }
-        let hide = menu_style::button(ui, tr("Hide"))
-            .on_hover_text(tr("Never offer this USB device model for forwarding."));
-        if clicked_for(&hide, ("usb-hide", &device.busid)) {
-            actions.push(UsbUiAction::SetIgnored(device.busid.clone(), true));
-        }
+        remove = menu_style::button(ui, tr("Remove the USB helper"))
+            .on_hover_text(tr("Nightjar’s USB helper takes the devices you allowed from macOS without asking for your password. Removing it forgets them, and takes your password."))
+            .clicked();
     });
+    remove
 }
 
 #[cfg(test)]
@@ -1057,132 +956,6 @@ mod tests {
         );
     }
 
-    /// Long USB device names, controls, and Spanish/German/Japanese errors wrap cleanly inside a
-    /// narrow Control Center fold without expanding the enclosing group or pushing buttons off-screen
-    /// (issue #217).
-    #[test]
-    fn usb_devices_wrap_inside_narrow_fold_without_horizontal_overflow() {
-        use crate::strings::{Lang, with_lang};
-        crate::theme::own_palette();
-        let panel = UsbPanelView {
-            devices: vec![
-                UsbDeviceView {
-                    busid: "3-2".into(),
-                    vid: 0x054c,
-                    pid: 0x0ce6,
-                    name: "Sony Interactive Entertainment DualSense Wireless Controller".into(),
-                    blocked_message: Some(
-                        "Reenviar este dispositivo necesita tu contraseña del sistema, pero no hay ningún indicador gráfico de contraseña disponible aquí."
-                            .into(),
-                    ),
-                    usbipd: false,
-                    can_auto: true,
-                    auto_on: false,
-                    ignored: false,
-                    opening: false,
-                    active: None,
-                },
-                UsbDeviceView {
-                    busid: "1-4".into(),
-                    vid: 0x045e,
-                    pid: 0x02ea,
-                    name: "Microsoft Corp. Xbox One S Controller".into(),
-                    blocked_message: Some("Another driver holds this device.".into()),
-                    usbipd: true,
-                    can_auto: true,
-                    auto_on: true,
-                    ignored: false,
-                    opening: false,
-                    active: None,
-                },
-                UsbDeviceView {
-                    busid: "2-1".into(),
-                    vid: 0x046d,
-                    pid: 0xc52b,
-                    name: "Logitech, Inc. Unifying Receiver".into(),
-                    blocked_message: None,
-                    usbipd: false,
-                    can_auto: true,
-                    auto_on: false,
-                    ignored: false,
-                    opening: false,
-                    active: Some((7, "Attached".into())),
-                },
-            ],
-            // macOS's row that removes the USB helper wraps with the rest.
-            helper_installed: true,
-            ..Default::default()
-        };
-        let drawer_w = 312.0f32;
-        for lang in [Lang::Es, Lang::De, Lang::Ja] {
-            with_lang(lang, || {
-                let ctx = egui::Context::default();
-                crate::theme::apply(&ctx);
-                let mut group_rect = egui::Rect::NOTHING;
-                let mut shapes = Vec::new();
-                for _ in 0..3 {
-                    let input = egui::RawInput {
-                        screen_rect: Some(egui::Rect::from_min_size(
-                            egui::Pos2::ZERO,
-                            egui::vec2(360.0, 900.0),
-                        )),
-                        ..Default::default()
-                    };
-                    let mut output = ctx.run_ui(input, |ui| {
-                        egui::Area::new(egui::Id::unique(("usb-wrap", lang)))
-                            .fixed_pos(egui::Pos2::new(8.0, 8.0))
-                            .show(ui.ctx(), |ui| {
-                                ui.set_width(drawer_w);
-                                ui.set_max_width(drawer_w);
-                                group_rect = ui
-                                    .scope(|ui| {
-                                        crate::menu_style::group(ui, |ui| {
-                                            egui::Frame::new()
-                                                .inner_margin(egui::Margin { left: 42, right: 12, top: 4, bottom: 8 })
-                                                .show(ui, |ui| {
-                                                    let w = ui.available_width().max(40.0);
-                                                    ui.set_width(w);
-                                                    ui.set_max_width(w);
-                                                    usb_show(ui, &panel);
-                                                });
-                                            crate::menu_style::note(
-                                                ui,
-                                                tr("Opening controller settings leaves the stream; the game keeps running on the PC."),
-                                            );
-                                        });
-                                    })
-                                    .response
-                                    .rect;
-                            });
-                    });
-                    output.textures_delta.clear();
-                    shapes = output.shapes;
-                }
-                assert!(
-                    group_rect.width() <= drawer_w + 1.0,
-                    "{lang:?}: USB list expanded group past {drawer_w}: {group_rect:?}"
-                );
-                let mut text_count = 0usize;
-                for clipped in &shapes {
-                    if let egui::Shape::Text(text) = &clipped.shape {
-                        text_count += 1;
-                        let bounds = text.visual_bounding_rect();
-                        assert!(
-                            bounds.right() <= group_rect.right() + 1.0,
-                            "{lang:?}: {:?} overflowed group right ({}): {bounds:?}",
-                            text.galley.text(),
-                            group_rect.right()
-                        );
-                    }
-                }
-                assert!(
-                    text_count >= 8,
-                    "{lang:?}: expected USB devices, controls and note to render ({text_count})"
-                );
-            });
-        }
-    }
-
     /// One frame of `draw`, with where each label was painted.
     fn frame<A>(
         ctx: &egui::Context,
@@ -1318,37 +1091,5 @@ mod tests {
             ),
             "{next:?}"
         );
-    }
-
-    /// A device unplugged while a button of another is held leaves that press with nobody.
-    #[test]
-    fn a_press_never_lands_on_the_usb_device_that_moved_into_its_place() {
-        let device = |busid: &str| UsbDeviceView {
-            busid: busid.into(),
-            vid: 1,
-            pid: 2,
-            name: busid.into(),
-            blocked_message: None,
-            usbipd: false,
-            can_auto: true,
-            auto_on: false,
-            ignored: false,
-            opening: false,
-            active: None,
-        };
-        let draw = |devices: Vec<UsbDeviceView>| {
-            let view = UsbPanelView {
-                devices,
-                ..Default::default()
-            };
-            move |ui: &mut Ui| usb_show(ui, &view)
-        };
-        let two = vec![device("1-1"), device("1-2")];
-        for label in ["Attach", "Hide", "Automatic"] {
-            let held = pressed_across(label, draw(two.clone()), draw(two.clone()));
-            assert_eq!(held.len(), 1, "{label} on an unchanged list: {held:?}");
-            let moved = pressed_across(label, draw(two.clone()), draw(two[1..].to_vec()));
-            assert!(moved.is_empty(), "{label}: {moved:?}");
-        }
     }
 }

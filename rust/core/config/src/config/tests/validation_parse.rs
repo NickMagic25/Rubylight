@@ -305,6 +305,23 @@ fn amd_gpu_priority_setting_is_kept_and_overridable() {
     }
 }
 
+#[test]
+fn linux_choices_are_automatic_until_saved_and_refuse_other_words() {
+    for (key, choices) in [
+        ("gamescope_provider", &["system", "auto"][..]),
+        ("stream_gpu_priority", &["normal", "high", "auto"]),
+    ] {
+        assert!(!super::override_allowed(key) && !super::RESTART_KEYS.contains(&key));
+        let mut config = Config::default();
+        assert_eq!(config.get(key, "auto"), "auto");
+        for choice in choices {
+            change(&mut config, key, choice).unwrap();
+            assert_eq!(config.get(key, "auto"), *choice);
+        }
+        assert!(change(&mut config, key, "fastest").is_err(), "{key}");
+    }
+}
+
 /// On by default on every GPU make, as before the setting existed (#315). One value for the
 /// host: streams share a capture and its device.
 #[test]
@@ -318,6 +335,15 @@ fn capture_gpu_priority_setting_is_kept_and_on_by_default() {
     let (config, retired) = Config::parse_retiring(&format!("{key} = false\n")).unwrap();
     assert!(!config.boolean(key, true));
     assert!(retired.is_empty());
+}
+
+#[test]
+fn frame_warp_analysis_defaults_to_a_separate_queue_and_keeps_a_saved_opt_out() {
+    assert!(Config::default().frame_warp_separate_analysis());
+    let (config, retired) =
+        Config::parse_retiring("frame_warp_separate_analysis = false\n").unwrap();
+    assert!(retired.is_empty());
+    assert!(!config.frame_warp_separate_analysis());
 }
 
 #[test]
@@ -441,6 +467,25 @@ fn files_saved_as_utf16_or_in_the_ansi_code_page_load() {
 }
 
 #[test]
+fn a_default_that_an_older_host_refuses_is_not_written() {
+    let mut config = Config::parse("amd_enforce_hrd = auto\nport = 47989").unwrap();
+    config
+        .update(serde_json::json!({"port": 48989}).as_object().unwrap())
+        .unwrap();
+    assert!(!config.text().contains("amd_enforce_hrd"));
+    for (sent, written) in [("enabled", true), ("auto", false), ("disabled", true)] {
+        config
+            .update(
+                serde_json::json!({"amd_enforce_hrd": sent})
+                    .as_object()
+                    .unwrap(),
+            )
+            .unwrap();
+        assert_eq!(config.text().contains("amd_enforce_hrd"), written, "{sent}");
+    }
+}
+
+#[test]
 fn update_is_transactional_and_rejects_injection() {
     let mut c = Config::default();
     assert!(
@@ -489,27 +534,16 @@ fn quoted_paths_virtual_display_mode_log_level_and_case_insensitive_enums_parse_
 }
 
 #[test]
-fn pyrowave_fec_invalid_update_is_rejected_without_erasing_saved_value() {
-    let mut cfg = Config::parse("pyrowave_critical_fec_percentage = 40\n").unwrap();
-    assert!(
-        cfg.update(
-            serde_json::json!({"pyrowave_critical_fec_percentage": "not-a-number"})
-                .as_object()
-                .unwrap()
-        )
-        .is_err()
-    );
-    assert_eq!(cfg.pyrowave_fec_percentage(), 40);
-
-    // Valid value equal to fec_percentage still deduplicates after validation.
+fn pyrowave_fec_removed_key_is_dropped_on_update_without_affecting_fec_percentage() {
+    let mut cfg = Config::parse("fec_percentage = 35\n").unwrap();
     cfg.update(
-        serde_json::json!({"pyrowave_critical_fec_percentage": 20})
+        serde_json::json!({"pyrowave_critical_fec_percentage": 40})
             .as_object()
             .unwrap(),
     )
     .unwrap();
     assert!(!cfg.values.contains_key("pyrowave_critical_fec_percentage"));
-    assert_eq!(cfg.pyrowave_fec_percentage(), 20);
+    assert_eq!(cfg.pyrowave_fec_percentage(), 35);
 }
 
 #[test]
@@ -537,14 +571,6 @@ fn null_or_empty_override_layers_do_not_clobber_inherited_settings() {
         .clone();
     assert!(!migrate_overrides(&mut hdr));
     assert_eq!(hdr["dd_hdr_request_override"], "force_on");
-
-    let mut fec =
-        serde_json::json!({"fec_percentage": null, "pyrowave_critical_fec_percentage": 20})
-            .as_object()
-            .unwrap()
-            .clone();
-    assert!(!migrate_overrides(&mut fec));
-    assert_eq!(fec["pyrowave_critical_fec_percentage"], 20);
 
     let mut bitrate =
         serde_json::json!({"link_rate_adaptation": false, "congestion_control": null})

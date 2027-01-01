@@ -114,7 +114,13 @@ final class StreamMenuCatalog {
             }
             entries.add(entry(Section.INPUT, Item.ONSCREEN_CONTROLS, o.onscreenControls ?
                     R.string.stream_controls_hide : R.string.stream_controls_show, R.drawable.ic_gamepad, o.onscreenControls));
+            if (o.coverAvailable) {
+                entries.add(entry(Section.INPUT, Item.COVER_CONTROLS, R.string.cover_controls,
+                        R.drawable.ic_gamepad, o.coverEnabled));
+            }
             if (o.onscreenControls) {
+                entries.add(entry(Section.INPUT, Item.CONTROLS_BELOW, R.string.title_osc_below,
+                        R.drawable.ic_controls_below, o.controlsBelow));
                 entries.add(action(Section.INPUT, Item.CONTROLS_LAYOUT, R.string.stream_controls_layout, R.drawable.ic_edit));
             }
             if (o.microphoneOffered && o.micButtonAvailable) {
@@ -139,9 +145,6 @@ final class StreamMenuCatalog {
             if (o.scalingAvailable && o.localOutput) {
                 entries.add(action(Section.DISPLAY, Item.VIDEO_SCALING, R.string.video_scaling_title, R.drawable.ic_stretch));
             }
-            if (o.deviceFrameGeneration && o.role == NvApp.Role.STREAM) {
-                entries.add(action(Section.DISPLAY, Item.DEVICE_FRAME_GENERATION, R.string.title_frame_generation, R.drawable.ic_view_rows));
-            }
             if (o.picturePositionAvailable && o.localOutput) {
                 entries.add(action(Section.DISPLAY, Item.PICTURE_POSITION, R.string.picture_position_title, R.drawable.ic_picture_position));
             }
@@ -150,10 +153,8 @@ final class StreamMenuCatalog {
             }
             if (o.localOutput) {
                 entries.add(entry(Section.DISPLAY, Item.ZOOM, o.zoomEnabled ?
-                        R.string.desktop_zoom_disable : R.string.desktop_zoom_enable, R.drawable.ic_zoom_in, o.zoomEnabled));
-                if (o.zoomEnabled || o.zoomed) {
-                    entries.add(action(Section.DISPLAY, Item.ZOOM_RESET, R.string.desktop_zoom_reset, R.drawable.ic_zoom_out));
-                }
+                        R.string.desktop_zoom_disable : R.string.desktop_zoom_enable, R.drawable.ic_zoom_in,
+                        o.zoomEnabled || o.zoomed));
                 // Also where this stream cannot show it: the tile then says which setting to change.
                 entries.add(entry(Section.DISPLAY, Item.MAGNIFIER, R.string.stream_tile_magnifier,
                         R.drawable.ic_magnifier, o.magnifierOpen));
@@ -203,13 +204,6 @@ final class StreamMenuCatalog {
         if (host.canReadClipboard()) {
             entries.add(action(Section.HOST, Item.CLIPBOARD_RECEIVE, R.string.stream_clipboard_receive, R.drawable.ic_clipboard_receive));
         }
-        // Images ride the same permissions as text, on a host that offers them.
-        if (o.imageClipboard && o.role != NvApp.Role.REMOTE_MONITOR && host.canWriteClipboard()) {
-            entries.add(action(Section.HOST, Item.IMAGE_CLIPBOARD_SEND, R.string.stream_clipboard_image_send, R.drawable.ic_image_send));
-        }
-        if (o.imageClipboard && host.canReadClipboard()) {
-            entries.add(action(Section.HOST, Item.IMAGE_CLIPBOARD_RECEIVE, R.string.stream_clipboard_image_receive, R.drawable.ic_image_receive));
-        }
         if (o.role != NvApp.Role.REMOTE_MONITOR && o.usbForwarding) {
             entries.add(action(Section.HOST, Item.USB_DEVICES, R.string.stream_usb_devices, R.drawable.ic_usb));
         }
@@ -239,8 +233,9 @@ final class StreamMenuCatalog {
 
     /** Leave is always available, including when the host could not identify the game to quit. */
     private static Entry disconnect(Section section, Options o) {
-        return o.disconnectQuits
-                ? new Entry(section, Item.DISCONNECT, R.string.stream_leave_and_quit, R.drawable.ic_stop, null, true)
+        if (o.disconnectQuits) return new Entry(section, Item.DISCONNECT, R.string.stream_leave_and_quit, R.drawable.ic_stop, null, true);
+        // The one way out is as easy to find as Quit game is beside Leave.
+        return o.leavesDesktop() ? new Entry(section, Item.DISCONNECT, R.string.stream_disconnect, R.drawable.ic_close, null, true)
                 : action(section, Item.DISCONNECT, R.string.stream_disconnect, R.drawable.ic_close);
     }
 
@@ -261,7 +256,7 @@ final class StreamMenuCatalog {
         if (nativeHost && o.nativeRestorePc && o.gameQuitTarget.canRestorePc()) {
             entries.add(new Entry(section, Item.END_HOST_SESSION, R.string.stream_end_session, R.drawable.ic_stop, null, true));
         }
-        if (section == Section.NATIVE_SESSION && o.disconnectQuits) return;
+        if (o.leavesDesktop() || section == Section.NATIVE_SESSION && o.disconnectQuits) return;
         entries.add(nativeHost && o.nativeHostControl
                 ? new Entry(section, Item.CLOSE_GAME, R.string.stream_close_game, R.drawable.ic_stop, null, true)
                 : new Entry(section, Item.QUIT_GAME, R.string.stream_quit_game, R.drawable.ic_stop, null, true));
@@ -322,8 +317,8 @@ final class StreamMenuCatalog {
 
     /** What only a touch screen can use: a television's Control Center leaves it out. */
     static final java.util.Set<Item> TOUCH_ONLY = Collections.unmodifiableSet(java.util.EnumSet.of(Item.TOUCH_MODE,
-            Item.ONSCREEN_CONTROLS, Item.CONTROLS_LAYOUT, Item.MIC_BUTTON, Item.MENU_BUTTON, Item.GAME_CONTROLS,
-            Item.ZOOM, Item.ZOOM_RESET, Item.MAGNIFIER));
+            Item.ONSCREEN_CONTROLS, Item.CONTROLS_BELOW, Item.COVER_CONTROLS, Item.CONTROLS_LAYOUT, Item.MIC_BUTTON, Item.MENU_BUTTON, Item.GAME_CONTROLS,
+            Item.ZOOM, Item.MAGNIFIER));
 
     static boolean television(Context context) {
         return (context.getResources().getConfiguration().uiMode & android.content.res.Configuration.UI_MODE_TYPE_MASK)
@@ -470,7 +465,12 @@ final class StreamMenuCatalog {
 
     static String buttonChoice(String saved) {
         if ("end_host_session".equals(saved)) return "default";
-        return "close_game".equals(saved) ? "quit_game" : saved;
+        if ("close_game".equals(saved)) return "quit_game";
+        if ("image_clipboard_send".equals(saved)) return "clipboard_send";
+        if ("image_clipboard_receive".equals(saved)) return "clipboard_receive";
+        if ("zoom_reset".equals(saved)) return "zoom";
+        if ("stream_health".equals(saved) || "export_statistics".equals(saved)) return "overlay_page";
+        return saved;
     }
 
     static void upgradeButtonChoices(SharedPreferences prefs) {
@@ -514,8 +514,8 @@ final class StreamMenuCatalog {
         if (entry.checked != null) return entry.icon != R.drawable.ic_check;
         switch (entry.item) {
             case KEYBOARD: case PC_KEYBOARD: case KEYBOARD_KEYS: case MOUSE_CURSOR: case MIC_BUTTON: case MENU_BUTTON:
-            case FLIP_SCREEN: case ZOOM_RESET: case PICTURE_IN_PICTURE: case HOST_MENU:
-            case CLIPBOARD_SEND: case CLIPBOARD_RECEIVE: case IMAGE_CLIPBOARD_SEND: case IMAGE_CLIPBOARD_RECEIVE:
+            case FLIP_SCREEN: case PICTURE_IN_PICTURE: case HOST_MENU:
+            case CLIPBOARD_SEND: case CLIPBOARD_RECEIVE:
             case SUSPEND_GAME: case RESUME_GAME: case SAVE_CLIP: case RECORD: case OVERLAY_COPY:
             case RECONNECT: case NATIVE_RESUME: case DISCONNECT: case END_HOST_SESSION: case END_SESSION: case CLOSE_GAME: case QUIT_GAME:
                 return true;

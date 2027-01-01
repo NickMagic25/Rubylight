@@ -181,6 +181,20 @@ pub(in crate::stream) fn hlg_through_planes(info: &FrameInfo, gpu_renderer: bool
         )
 }
 
+/// Whether a picture read into memory (NVDEC's or VAAPI's when neither can be copied into the
+/// renderer's Vulkan images) goes to the plane shader although it is not HLG: SDL's `"gpu"`
+/// renderer decodes every P010 texture as PQ whatever its colorspace says, which shows 10-bit SDR
+/// far too bright. `pq` is `hdr_pq_frame`.
+// Linux and macOS (unix) upload hardware pictures from memory; tested everywhere.
+#[cfg(any(unix, test))]
+pub(in crate::stream) fn sdr_p010_through_planes(
+    info: &FrameInfo,
+    pq: bool,
+    gpu_renderer: bool,
+) -> bool {
+    gpu_renderer && !pq && info.kind == media::FRAME_P010
+}
+
 /// YCbCr BT.2020 SDR colorspaces (`SDL_TRANSFER_CHARACTERISTICS_BT2020_10BIT` instead of `PQ`,
 /// matching SDL3's `SDL_DEFINE_COLORSPACE` layout: `type=YCBCR(2)`, `range=LIMITED(1)/FULL(2)`,
 /// `chroma=LEFT(1)`, `primaries=BT2020(9)`, `transfer=BT2020_10BIT(14)`, `matrix=BT2020_NCL(9)`).
@@ -360,11 +374,32 @@ pub(super) struct HdrProperties {
 /// scRGB baseline.
 pub(super) const MACOS_PQ_SDR_WHITE_LEVEL: f32 = 203.0 / 80.0;
 
+/// iOS only. Store the stream's white level in the same 80-nit units as the shader uniforms.
+#[cfg(target_os = "ios")]
+const HDR_WHITE_PROPERTY: &std::ffi::CStr = c"nightjar.renderer.hdr_white_level";
+
+/// Set the reference white once per stream, including when a reconnect reuses the renderer.
+///
+/// # Safety
+/// `renderer` must be a live `SDL_Renderer` owned by the presenting thread.
+#[cfg(target_os = "ios")]
+pub unsafe fn set_hdr_white_nits(renderer: *mut SDL_Renderer, nits: u32) {
+    // SAFETY: Caller guarantees the renderer is live on the presenting thread.
+    unsafe {
+        SDL_SetFloatProperty(
+            SDL_GetRendererProperties(renderer),
+            HDR_WHITE_PROPERTY.as_ptr(),
+            nightjar_policy::hdr_white::level(nits),
+        );
+    }
+}
+
 /// Converts the renderer's reported `SDL_PROP_RENDERER_SDR_WHITE_POINT_FLOAT` into Nightjar's
-/// 80-nit-unit `white_level` for PQ/HLG shaders and `hdr_properties`.
-pub(super) fn hdr_white_level_for(reported: f32, macos: bool) -> f32 {
-    if macos && (reported - 1.0).abs() < 1e-4 {
-        MACOS_PQ_SDR_WHITE_LEVEL
+/// 80-nit-unit `white_level` for PQ/HLG shaders and `hdr_properties`. `edr_white` is the white
+/// level taken where EDR reports 1.0.
+pub(super) fn hdr_white_level_for(reported: f32, apple: bool, edr_white: f32) -> f32 {
+    if apple && (reported - 1.0).abs() < 1e-4 {
+        edr_white
     } else {
         reported.max(0.001)
     }
@@ -375,14 +410,18 @@ pub(super) fn hdr_white_level_for(reported: f32, macos: bool) -> f32 {
 /// # Safety
 /// `renderer` must be a live `SDL_Renderer` owned by the presenting thread.
 pub(in crate::stream) unsafe fn hdr_white_level(renderer: *mut SDL_Renderer) -> f32 {
+    let reported = crate::sdl::drawn_white(renderer);
+    #[cfg(target_os = "ios")]
     // SAFETY: Caller guarantees `renderer` is live on the presenting thread.
-    let reported = unsafe {
+    let edr_white = unsafe {
         SDL_GetFloatProperty(
             SDL_GetRendererProperties(renderer),
-            SDL_PROP_RENDERER_SDR_WHITE_POINT_FLOAT,
-            1.0,
+            HDR_WHITE_PROPERTY.as_ptr(),
+            MACOS_PQ_SDR_WHITE_LEVEL,
         )
     };
+    #[cfg(not(target_os = "ios"))]
+    let edr_white = MACOS_PQ_SDR_WHITE_LEVEL;
     hdr_white_level_for(
         reported,
         cfg!(any(
@@ -390,6 +429,7 @@ pub(in crate::stream) unsafe fn hdr_white_level(renderer: *mut SDL_Renderer) -> 
             target_os = "ios",
             target_os = "tvos"
         )),
+        edr_white,
     )
 }
 

@@ -2,8 +2,10 @@
 mod headless;
 mod steam_profile;
 
+pub use headless::gamescope_available;
+
 use super::{
-    Target,
+    Target, addresses,
     inspect::{find_program, pidfd, wait_fd},
     job::{Job, MARKER},
     shell_command,
@@ -61,6 +63,11 @@ pub fn user_environment() -> Result<BTreeMap<String, String>> {
     Ok(std::env::vars_os()
         .filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)))
         .filter(|(name, _)| !HOST_ONLY.contains(&name.as_str()))
+        .chain(
+            addresses::newer_desktop()
+                .into_iter()
+                .filter_map(|(name, value)| Some((name.to_owned(), value.into_string().ok()?))),
+        )
         .collect())
 }
 
@@ -157,6 +164,9 @@ impl Process {
         let headless = matches!(lifetime, Lifetime::Gamescope(..));
         for name in HOST_ONLY {
             command.env_remove(name);
+        }
+        if !headless {
+            command.envs(addresses::newer_desktop());
         }
         for (key, value) in extras {
             if key.is_empty() || key.contains(['=', '\0']) || value.contains('\0') {

@@ -31,6 +31,7 @@ public final class PyroWaveDecoderRenderer {
     private DecoderPerformanceHints performanceHints;
     private Thread submissionThread;
     private Context maxClocksContext;
+    private Context clocksPausedForHeat;
     private Context driverContext;
     private GpuDriverStore.Driver customDriver;
     private String driverStatus = "";
@@ -701,6 +702,13 @@ public final class PyroWaveDecoderRenderer {
         }
     }
 
+    /** Hidden, the compositor may keep every buffer: no reason to give "Direct to screen" up. */
+    void setInView(boolean inView) {
+        synchronized (nativeLock) {
+            if (handle != 0) nativeSetInView(handle, inView);
+        }
+    }
+
     /** The magnifier to draw over each picture, {@link MagnifierLens#CLOSED} for none. */
     void setLens(MagnifierLens lens) {
         synchronized (nativeLock) {
@@ -809,9 +817,23 @@ public final class PyroWaveDecoderRenderer {
                 customDriver = null;
             }
             driverContext = null;
+            clocksPausedForHeat = null;
             restoreClocks();
         }
         return retiredHints;
+    }
+
+    /** Only resume a boost this very renderer had applied. Cleanup forgets it on replacement. */
+    synchronized boolean restClocks(boolean rest) {
+        if (rest && maxClocksContext != null) {
+            clocksPausedForHeat = maxClocksContext;
+            restoreClocks();
+        } else if (!rest && clocksPausedForHeat != null) {
+            Context context = clocksPausedForHeat;
+            clocksPausedForHeat = null;
+            if (handle != 0) setMaxClocks(context, true);
+        }
+        return clocksPausedForHeat != null;
     }
 
     /** Hands GPU clocks back to the driver if this stream forced them to maximum. */
@@ -865,6 +887,7 @@ public final class PyroWaveDecoderRenderer {
                                              float spotX, float spotY, float zoom);
     private static native void nativeSetColorLut(long handle, int size, float[] domainMin, float[] domainMax,
                                                  byte[] rgba16f, boolean forHdr, boolean enabled, long revision);
+    private static native void nativeSetInView(long handle, boolean inView);
     private static native void nativeSetColorLutEnabled(long handle, boolean enabled);
     private static native void nativeClearColorLut(long handle, long revision);
     private static native long nativeColorLutStatusPacked(long handle);

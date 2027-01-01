@@ -2,6 +2,7 @@
 //! capture/encode/audio/input workers, and hardware/process orchestration.
 pub mod assist;
 pub mod auto_lock;
+pub mod auto_rate;
 pub mod continue_here;
 pub mod controller_sessions;
 pub mod couch_menu;
@@ -15,10 +16,12 @@ pub mod game_files;
 pub mod game_settings;
 pub mod game_updates;
 #[cfg_attr(target_os = "linux", path = "gamepad_driver/linux.rs")]
+#[cfg_attr(target_os = "macos", path = "gamepad_driver/macos.rs")]
 pub mod gamepad_driver;
 pub mod gamescope;
 pub mod host_warnings;
 pub mod hub_store;
+mod idle_memory;
 pub mod internet_play;
 pub mod invites;
 pub mod launch_curtain;
@@ -37,6 +40,7 @@ pub mod nucleus;
 pub mod nvhttp;
 pub mod nvidia_component;
 pub mod nvidia_enhance;
+pub mod outbound;
 pub mod pairing_approvals;
 pub mod pc_access;
 pub mod playnite;
@@ -82,6 +86,8 @@ pub mod tls;
 pub mod updater;
 pub mod usb_doctor;
 pub mod usb_forward;
+pub mod usb_notice;
+pub mod usb_setup;
 pub mod video_send;
 pub mod wake;
 pub mod wake_relay;

@@ -244,6 +244,12 @@ public final class ActionSheet extends BottomSheetDialog {
         if (!panel) heading.setPadding(0, spacing, spacing, shown ? 0 : spacing);
     }
 
+    /** What stays under the rows when they scroll, such as a question's two answers. They are its ways out, so the X goes. */
+    void setFoot(android.view.View foot) {
+        body.findViewById(R.id.action_sheet_close).setVisibility(android.view.View.GONE);
+        body.addView(foot, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+    }
+
     CharSequence heading() {
         return heading.getText();
     }
@@ -566,6 +572,11 @@ public final class ActionSheet extends BottomSheetDialog {
                 && !insets.isVisible(WindowInsetsCompat.Type.navigationBars());
     }
 
+    /** Where a hinge or a crease leaves the shown sheet. */
+    AdaptiveLayout layout() {
+        return AdaptiveLayout.attachBottomSheet(getOwnerActivity(), body);
+    }
+
     @Override
     protected void onStart() {
         super.onStart();
@@ -594,8 +605,21 @@ public final class ActionSheet extends BottomSheetDialog {
                 if (view.getBackground() != glass) view.setBackground(glass);
             });
         }
+        if (sheet != null && !television) FoldHalf.follow(this, half -> stand(sheet, half));
         if (getWindow() != null) getWindow().setDimAmount(GlassPanelDrawable.backdropDim(getContext()));
         if (!content.isInTouchMode() && firstAction != null) firstAction.requestFocus();
+    }
+
+    /** On a half-open screen the sheet rises in one half and ends below the fold. */
+    private void stand(android.view.View sheet, android.graphics.Rect half) {
+        android.view.View window = (android.view.View) sheet.getParent();
+        android.util.DisplayMetrics screen = getContext().getResources().getDisplayMetrics();
+        int width = window.getWidth() > 0 ? window.getWidth() : screen.widthPixels;
+        android.view.ViewGroup.MarginLayoutParams at = (android.view.ViewGroup.MarginLayoutParams) sheet.getLayoutParams();
+        at.leftMargin = half == null ? 0 : half.left;
+        at.rightMargin = half == null ? 0 : Math.max(0, width - half.right);
+        getBehavior().setMaxHeight(half == null || half.top == 0 ? -1 : half.height());
+        sheet.setLayoutParams(at);
     }
 
     /** The gap a TV's sheet keeps from the screen's top and bottom edges. */
@@ -635,6 +659,7 @@ public final class ActionSheet extends BottomSheetDialog {
         behavior.setState(BottomSheetBehavior.STATE_EXPANDED);
         if (getWindow() != null) getWindow().setDimAmount(GlassPanelDrawable.backdropDim(getContext()));
         android.view.View sheet = findViewById(com.google.android.material.R.id.design_bottom_sheet);
+        FoldHalf.follow(this, frame::setHalf);
         if (sheet != null) {
             sheet.getLayoutParams().height = android.view.ViewGroup.LayoutParams.MATCH_PARENT;
             sheet.setBackground(null);

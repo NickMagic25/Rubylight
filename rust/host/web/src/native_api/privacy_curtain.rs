@@ -34,6 +34,8 @@ fn to_wire_status(snap: CurtainSnapshot) -> PrivacyCurtainStatus {
         emergency_dismissed: snap.emergency_dismissed,
         can_toggle: snap.can_toggle,
         monitors_covered: snap.monitors_covered,
+        monitors_total: Some(snap.monitors_total),
+        coverage_complete: Some(snap.coverage_complete),
     }
 }
 
@@ -97,7 +99,10 @@ pub async fn toggle(
     let toggled = tokio::task::spawn_blocking(move || -> Result<CurtainSnapshot, Failure> {
         let client = caller(&h, &c)?;
         require_toggle(&h, &client)?;
-        Ok(h.privacy_curtain.set_mode(mode, &h.directory))
+        let own = butterpollo_stream::pc_access::own_streams(&h, &client.uuid);
+        let requester = own.first().map(|s| s.launch.id.as_str());
+        Ok(h.privacy_curtain
+            .set_mode_for(requester, mode, &h.directory))
     })
     .await
     .map_err(|_| {

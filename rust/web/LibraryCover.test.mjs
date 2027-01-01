@@ -5,7 +5,7 @@ import { createTestServer } from './test-server.mjs';
 
 globalThis.location = new URL('http://localhost/');
 globalThis.window = new EventTarget();
-let server, render, appMod, gen, AppCover, covers, coverSearchPath;
+let Grid, server, render, appMod, gen, AppCover, covers, coverSearchPath;
 before(async () => {
   server = await createTestServer();
   ({ render } = await server.ssrLoadModule('svelte/server'));
@@ -14,6 +14,7 @@ before(async () => {
   covers = await server.ssrLoadModule('/src/components/library/covers.ts');
   ({ coverSearchPath } = await server.ssrLoadModule('/src/lib/api.ts'));
   ({ default: AppCover } = await server.ssrLoadModule('/src/components/library/AppCover.svelte'));
+  ({ default: Grid } = await server.ssrLoadModule('/src/components/library/LibraryGrid.svelte'));
 });
 after(() => server?.close());
 
@@ -37,6 +38,10 @@ test('a cover without art keeps its tint per game and draws the Desktop and Big 
   assert.equal(portal.icon, null);
   assert.equal(placeholder('Desktop').icon, 'monitor');
   assert.equal(placeholder('Steam Big Picture').icon, 'gamepad');
+  assert.equal(placeholder('Playnite (Fullscreen)').icon, 'library');
+  assert.equal(placeholder(' playnite big picture ').icon, 'library');
+  assert.equal(gen.resolveCoverStyle('Playnite (Fullscreen)'), 'emblem');
+  assert.match(gen.generateCoverSvg({ name: 'Playnite Fullscreen' }), /<rect x="-45"/);
   const hues = new Set(['Portal 2', 'Fortnite', 'Diablo IV', 'Hades II', 'Forza Horizon 5', 'Alan Wake 2'].map((name) => placeholder(name).hue));
   assert.ok(hues.size > 2, 'different games get different tints');
   for (const hue of hues) assert.ok(hue >= 0 && hue < 360);
@@ -212,4 +217,16 @@ test('without its cover Desktop goes back to the picture other clients show, a g
     assert.equal(coverPath({ 'image-path': broughtPicture(name) }), '', 'and counts as no cover of its own');
   }
   assert.match(picker, /setCover\(savedPath \? broughtPicture\(draft\.app\.name\)/);
+});
+
+test('a remounted Games grid uses the page’s query, launcher and order together', () => {
+  const apps = [
+    { uuid: 'b', name: 'Race 10', 'steam-id': '10' },
+    { uuid: 'a', name: 'Race 2', 'steam-id': '2' },
+    { uuid: 'c', name: 'Race 3' },
+    { uuid: 'd', name: 'Puzzle', 'steam-id': '4' },
+  ];
+  const out = render(Grid, { props: { apps, status: null, query: 'race', filter: 'steam', sort: 'name' } }).body;
+  assert.match(out, /href="\/library\/a"[\s\S]*href="\/library\/b"/);
+  assert.doesNotMatch(out, /href="\/library\/[cd]"/);
 });

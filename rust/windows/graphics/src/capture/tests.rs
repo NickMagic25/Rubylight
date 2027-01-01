@@ -821,3 +821,42 @@ fn isolated_late_callback_on_steady_future_dwm_leads_preserves_bias() {
 
 mod gpu_selection_tests;
 mod native_tests;
+
+/// Windows' answers for a display it takes after `known_after`, or never: how long was waited, and
+/// whether the display was taken.
+fn asked_until(known_after: Option<Duration>, refused_before: bool) -> (Duration, bool) {
+    let waited = std::cell::Cell::new(Duration::ZERO);
+    let taken = wgc::once_known(
+        wgc::patience(refused_before),
+        || match known_after {
+            Some(after) if waited.get() >= after => Ok(()),
+            _ => Err(windows::Win32::Foundation::E_INVALIDARG.into()),
+        },
+        |step| waited.set(waited.get() + step),
+    );
+    (waited.get(), taken.is_ok())
+}
+
+#[test]
+fn a_display_windows_only_just_lists_is_waited_for() {
+    let ms = Duration::from_millis;
+    // Taken at once: no wait.
+    assert_eq!(asked_until(Some(ms(0)), false), (ms(0), true));
+    // A virtual display that Windows took 1.9 s after its layout (#247).
+    assert_eq!(asked_until(Some(ms(1900)), false), (ms(1900), true));
+    // A PC that takes none waits once; after that it falls back as soon as it always did.
+    assert_eq!(asked_until(None, false), (ms(3000), false));
+    assert_eq!(asked_until(None, true), (ms(500), false));
+    // Another answer is no matter of time.
+    let mut asked = 0;
+    let denied = wgc::once_known(
+        wgc::patience(false),
+        || {
+            asked += 1;
+            Err::<(), _>(windows::Win32::Foundation::E_ACCESSDENIED.into())
+        },
+        |_| panic!("waited for an answer that does not change"),
+    );
+    assert!(denied.is_err());
+    assert_eq!(asked, 1);
+}

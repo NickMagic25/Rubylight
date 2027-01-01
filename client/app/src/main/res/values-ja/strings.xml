@@ -4,7 +4,7 @@
     <string name="title_frame_warp">Frame Warp</string>
     <string name="summary_frame_warp">カメラの向きを変える反応を速くします。PC から次のフレームが届く前に、マウスやスティックに合わせて画面が動きます。Rubylight が最初に各ゲームを学習するため、少しプレイすると動作し始めます。アップスケーリングを置き換えることがあります。対応する PC が必要です。</string>
     <string name="title_motion_cover">失われたフレームを補う</string>
-    <string name="summary_motion_cover">弱い Wi-Fi やモバイル回線向けです。フレームが失われたとき、最後のフレームが止まらずカメラに合わせて動き続けます。画面の端がぼやけることがあります。安定した回線では何もしません。対応する PC が必要です。</string>
+    <string name="summary_motion_cover">対応 PC では短い通信の途切れでもカメラの動きが続きます。通信が安定していても Vulkan または OpenGL ES により遅延や消費電力が増え、アップスケーリングや Dolby Vision が無効になる場合があります。</string>
     <string name="motion_cover_unavailable">このストリームでは「失われたフレームを補う」はオフです: %1$s</string>
     <string name="motion_cover_replaces_upscaling">「失われたフレームを補う」ではアップスケーリングなしで映像を描画します。</string>
     <string name="frame_warp_overlay_mouse">Frame Warp: 確定 %1$s px/カウント、遅延 %2$s ms、シフト %3$s px（最大 %4$s）</string>
@@ -13,7 +13,7 @@
     <string name="frame_warp_overlay_not_offered">Frame Warp: PC が対応していません</string>
     <string name="frame_warp_overlay_off">Frame Warp: このストリームではオフ</string>
     <string name="frame_warp_unavailable">このストリームでは Frame Warp はオフです: %1$s</string>
-    <string name="frame_warp_reason_hdr">このデバイスは HDR をデコーダーから直接しか表示できません</string>
+    <string name="frame_warp_reason_hdr">この色形式を維持するには直接出力が必要です</string>
     <string name="frame_warp_reason_full_chroma">フルクロマがオンです</string>
     <string name="frame_warp_reason_renderer">GPU による描画を開始できませんでした</string>
     <string name="frame_warp_replaces_upscaling">Frame Warp はアップスケーリングなしで映像を描画します。</string>
@@ -35,7 +35,6 @@
     <string name="pair_pc_offline">PC をウェイクしてストリーミングアプリを起動してください。\n同じネットワークに接続してから再試行してください。</string>
     <string name="pair_pc_ingame">PC のストリームを停止してから、もう一度ペアリングしてください。</string>
     <string name="pair_pairing_title">PC とペアリング</string>
-    <string name="pair_pairing_help">PC でストリーミングアプリのウェブ UI を開き、ペアリング要求を確認してください。</string>
     <string name="pair_incorrect_pin">PIN が拒否されました。もう一度ペアリングを開始し、新しい PIN を PC に入力してください。</string>
     <string name="pair_fail">PIN が時間内に入力されなかったなどの理由で、PC がペアリングを終了しました。もう一度ペアリングを始め、新しい PIN を PC に入力してください。</string>
     <string name="pair_already_in_progress">別のペアリング要求が保留中です。PC で完了するか、有効期限が切れるのを待ってから、もう一度お試しください。</string>
@@ -57,12 +56,12 @@
     <string name="error_usb_prohibited">デバイスの管理者が USB アクセスをブロックしています。</string>
     <string name="unable_to_pin_shortcut">お使いのランチャーはショートカットを追加できません。</string>
     <string name="video_decoder_init_failed">このデバイスでは映像を開始できませんでした。</string>
-    <string name="no_video_received_error">PC は応答しましたが、映像が届きませんでした。ファイアウォールがストリームをブロックしている可能性があります。</string>
-    <string name="no_frame_received_error">PC から完全なフレームが届きませんでした。</string>
+    <string name="no_video_received_error">PC は応答しましたが、映像が届きませんでした。ファイアウォールがストリームをブロックしている可能性があります。\nPC のファイアウォールで配信アプリを許可してから、もう一度お試しください。</string>
+    <string name="no_frame_received_error">PC から完全なフレームが届きませんでした。\nネットワークでデータが失われています。このデバイスか PC を有線で接続するか、ルーターに近づいてください。</string>
     <string name="early_termination_error">PC で保護された動画が表示されているため、ストリーミングできません。PC でその動画を閉じてから、ストリームをもう一度開始してください。</string>
     <string name="early_stop_error">最初の映像の前に PC がストリームを終了しました。\nゲームが終了した可能性があります。もう一度起動してください。</string>
     <string name="host_failure_reason">PC からの報告: %1$s</string>
-    <string name="frame_conversion_error">PC で映像を準備できませんでした。</string>
+    <string name="frame_conversion_error">PC で映像を準備できませんでした。\nもう一度お試しください。繰り返し起きる場合は、PC を再起動し、グラフィックスドライバーを更新してください。</string>
     <string name="check_ports_msg">PC のファイアウォールで許可するポート（インターネット経由でプレイする場合はルーターでも転送）：</string>
     <string name="conn_establishing_title">接続中</string>
     <string name="conn_establishing_msg">接続を開始しています</string>
@@ -70,7 +69,7 @@
     <string name="conn_starting">開始しています</string>
     <string name="conn_error_title">接続できませんでした</string>
     <string name="conn_terminated_title">ストリームが終了しました</string>
-    <string name="ip_hint">IP アドレスまたは PC 名</string>
+    <string name="ip_hint">PC のアドレスまたは名前</string>
     <string name="searching_pc">PC を検索しています…</string>
     <string name="yes">はい</string>
     <string name="lost_connection">PC との接続が切断されました</string>
@@ -101,13 +100,17 @@
     <string name="applist_menu_cancel">キャンセル</string>
     <string name="applist_menu_details">詳細を表示</string>
     <string name="applist_menu_scut">ショートカットを作成</string>
+    <string name="hide_device">デバイスを非表示にする</string>
+    <string name="unhide_device">デバイスを再表示する</string>
+    <string name="show_hidden_devices">非表示のデバイスを表示 (%1$d)</string>
+    <string name="show_fewer_devices">表示を減らす (%1$d)</string>
     <string name="applist_menu_hide_app">ゲームを非表示</string>
     <string name="applist_quit_app">終了しています</string>
     <string name="applist_quit_success">終了しました</string>
     <string name="applist_quit_confirmation">PC 上のゲームを終了しますか？\n実行中のゲームの保存していない進行状況は失われます。</string>
     <string name="title_add_pc">PC を追加</string>
     <string name="msg_add_pc">PC に接続しています…</string>
-    <string name="addpc_fail">Nightjar は PC の配信アプリに接続できませんでした。</string>
+    <string name="addpc_fail">このアドレスで応答した PC はありません。\nアドレスと、PC の電源が入っていてストリーミングアプリが起動していることを確認してください。</string>
     <string name="addpc_success">PC を追加しました</string>
     <string name="addpc_unknown_host">このアドレスに PC が見つかりませんでした。</string>
     <string name="addpc_enter_ip">IP アドレスまたは PC 名を入力してください</string>
@@ -279,7 +282,7 @@
     <string name="latency_csv_failed">遅延の CSV を保存できませんでした。</string>
     <string name="latency_csv_lost">処理の遅れで失われた CSV の行: %1$d</string>
     <string name="title_phone_performance_hints">スマートフォンのパフォーマンス ヒント</string>
-    <string name="summary_phone_performance_hints">デコードが追いつかないときに CPU クロックが上がるよう、デコード時間を Android に通知します。デフォルトではオフです。デコードが遅れる場合に、オンにして試してください。</string>
+    <string name="summary_phone_performance_hints">デコード時間を Android に伝えます。Vulkan の描画目標時間を 2 ミリ秒からフレーム間隔に変更します。</string>
     <string name="title_fractional_vsync">分数V-Sync</string>
     <string name="summary_fractional_vsync">ストリーム fps の2〜4倍の固定リフレッシュ画面（120 Hz で 60 fps など）で、各フレームを均等に保持してわずかな遅延でカクつきを抑えます。1:1、非整数倍、または VRR 画面では効果も遅延もありません。</string>
     <string name="stream_menu">ストリーム</string>
@@ -397,6 +400,13 @@
     <string name="keyboard_shortcuts_save">保存</string>
     <string name="keyboard_shortcuts_delete">削除</string>
     <string name="keyboard_shortcuts_name">ボタン名</string>
+    <string name="macro_add">ステップを追加</string>
+    <string name="macro_remove">ステップを削除</string>
+    <string name="macro_step">ステップ %1$d</string>
+    <string name="macro_hold">長押し（ミリ秒）</string>
+    <string name="macro_wait">待機（ミリ秒）</string>
+    <string name="macro_limits">1～16 ステップで、長押しは 10～5000 ミリ秒、待機は 0～10000 ミリ秒、合計 30 秒以内にしてください。</string>
+    <string name="macro_hotkeys">Ctrl + Alt + Shift + 1～9 でリストの先頭から 9 個のマクロを実行します。停止するには数字を 0 にします。</string>
     <string name="keyboard_shortcuts_chord">キー（例: CTRL + C）</string>
     <string name="keyboard_shortcuts_invalid">名前と、重複のない 1～8 個の対応キーを入力してください。</string>
     <string name="keyboard_shortcuts_import">ショートカットをインポート</string>
@@ -444,6 +454,7 @@
     <string name="scut_unreadable">このショートカットを読み取れません。代わりに PC 一覧からゲームを起動してください。</string>
     <string name="scut_which_pc">どの PC ですか？</string>
     <string name="pair_unverified">PC が識別情報の確認に失敗したため、ペアリングは行われませんでした。このネットワーク上の別のデバイスが PC になりすましている可能性があります。信頼できるネットワークでのみペアリングしてください。</string>
+    <string name="pair_older_way">この PC の Rubylight を更新してください。安全なペアリング方法を利用できなくなっています。</string>
     <string name="conn_stage_finding">PC を探しています</string>
     <string name="conn_stage_setup">ストリームを準備しています</string>
     <string name="conn_stage_stream">ストリームを開始しています</string>
@@ -502,8 +513,7 @@
     <string name="settings_section_simple">おすすめ</string>
     <string name="settings_section_simple_summary">滑らかさ、映像、サウンド、操作</string>
     <string name="summary_simple_hdr">HDR ディスプレイでより明るいハイライトと豊かな色彩を有効にします。自動は画面・デコーダー・PC のすべてが対応している時のみ HDR をオンにします。</string>
-    <string name="home_setup_title">このデバイスと %1$s に合わせて設定しました</string>
-    <string name="home_setup_codec_auto">コーデックはストリーム開始時に選択</string>
+    <string name="home_setup_title">準備ができました</string>
     <string name="home_setup_dismiss">閉じる</string>
     <string name="help_loading_error">WebView またはブラウザーがないためヘルプを開けません。</string>
     <string name="summary_hdr_shield_firmware_update">HDR を有効にするには NVIDIA SHIELD Android TV のファームウェアを更新してください</string>
@@ -521,6 +531,7 @@
     <string name="hdr_format_auto">自動</string>
     <string name="hdr_format_no_dolby_vision">Dolby Vision なし</string>
     <string name="hdr_format_hdr10">HDR10 のみ</string>
+    <string name="hdr_format_hdr10_plus">HDR10+（遅延増）</string>
     <string name="host_error_next_step">対処方法: %1$s</string>
     <string name="host_error_technical_detail">技術的な詳細: %1$s</string>
     <string name="stream_dvr_title">インスタントリプレイ</string>
@@ -672,7 +683,6 @@
     <string name="widget_wake_sent">%1$s に Wake-on-LAN パケットを送信しました</string>
     <string name="widget_config_title">PCウィジェットを設定</string>
     <string name="widget_config_empty">このウィジェットを追加する前に、NightjarでPCをペアリングしてください。</string>
-    <string name="pc_list_not_seen_hint">PC が見つからない場合は、両方のデバイスが同じネットワークにあることを確認するか、「PC を追加」を選んでください。</string>
     <string name="widget_config_prompt">ホーム画面にピン留めするペアリング済みの PC を選択してください：</string>
     <string name="widget_quick_app_none">実行中のゲームを再開またはライブラリを開く</string>
     <string name="widget_config_pick_app_title">クイック起動の動作を選択</string>
@@ -1103,7 +1113,7 @@
     <string name="low_latency_release_fast_vsync">高速 V-Sync</string>
     <string name="low_latency_release_immediate">即時</string>
     <string name="tag_unused_fast_vsync_rate">ストリームと画面のレートの一致が必要</string>
-    <string name="stream_ended_by_pc_error">PC がストリームを停止しました。\n%1$s</string>
+    <string name="stream_ended_by_pc_error">PC が予期せずストリームを終了しました。\nPC の配信アプリを確認してください（%1$s）。</string>
     <string name="library_unpaired">%1$s はこのデバイスを認識しなくなりました。ゲームを表示するには、もう一度ペアリングしてください。</string>
     <string name="backup_restore_not_saved">一部の設定をこのデバイスに保存できなかったため、復元は完了していません。ストレージの空き容量を増やしてから、もう一度バックアップを復元してください。</string>
     <string name="applist_quit_other_device_confirm">別のデバイスがこのゲームを開いています。\nPC 上で終了しますか？保存していない進行状況は失われます。</string>
@@ -1175,7 +1185,7 @@
     <string name="frame_generation_reconnects">%1$s（ストリームに再接続します）</string>
     <string name="frame_generation_both">PC でもフレームを生成しています。小さな乱れが重なるため、通常はどちらか一方で十分です。</string>
     <string name="stream_auto_smoother">ゲームを滑らかにするため、ビットレートを %1$.1f Mbps に下げました。</string>
-    <string name="stream_video_safe">映像が止まったため、Nightjar は画質設定を簡素化して再接続しました。</string>
+    <string name="stream_video_safe">映像が止まったため、このストリームは簡素な画質で表示しています。次回は元の設定に戻ります。</string>
     <string name="stream_video_restored">映像が止まったため、Nightjar は直前の自動変更を取り消しました。</string>
     <string name="ws_device_access">デバイスのアクセス権 · %1$s</string>
     <string name="ws_access_view">表示</string>
@@ -1192,4 +1202,20 @@
     <string name="wake_relay_host_running">バックグラウンドで実行中。</string>
     <string name="wake_relay_host_paused">ストリーミング中は一時停止中。</string>
     <string name="wake_relay_host_turn_off">オフにする</string>
+    <string name="title_custom_decoder_flags">カスタムデコーダーフラグ</string>
+    <string name="summary_custom_decoder_flags">設定前に追加の Android MediaFormat キーをハードウェアビデオデコーダーへ送信し、組み込みの低遅延およびベンダーフラグを上書きします。誤った値は遅延の増加、HDR の破損、デコード不能の原因になるため、特定のキーを確認する場合以外は空にしてください。</string>
+    <string name="custom_decoder_flags_dialog_help">設定前に追加の Android MediaFormat キーをハードウェアビデオデコーダーへ送信し、Nightjar の低遅延およびベンダーフラグを上書きします。誤ったキーや値は遅延の増加、HDR の破損、デコード不能の原因になるため、特定のキーを確認する場合以外は空にしてください。\n\n1 行に 1 項目（カンマまたはセミコロン区切りも可）：\n• key=value（整数、小数、L 付き long、または文字列）\n• -key でフラグを削除\n• # コメント</string>
+    <string name="custom_decoder_flags_none">オフ</string>
+    <string name="custom_decoder_flags_count">%1$d 個のフラグ</string>
+    <string name="custom_decoder_flags_with_invalid">%1$s（%2$d 件をスキップ）</string>
+    <string name="custom_decoder_flags_clear">クリア</string>
+    <string name="custom_decoder_flags_invalid">無効な項目：%1$s</string>
+    <string name="custom_decoder_flags_dropped_notice">デコーダーがカスタムデコーダーフラグを拒否したため、Nightjar はフラグなしで開始しました。</string>
+    <string name="perf_overlay_custom_decoder_flags">カスタムデコーダーフラグ：%1$s</string>
+    <string name="perf_overlay_custom_decoder_flags_dropped">カスタムデコーダーフラグ：スキップ（デコーダーにより拒否）</string>
+    <string name="title_hdr_window_color_mode">HDR ウィンドウカラーモード</string>
+    <string name="summary_hdr_window_color_mode">HDR ストリーミング中に Android 14 以降へ HDR ウィンドウを要求します。GPU コンポジションの負荷が増えたり、オーバーレイの明るさが変わったりする場合があります。HDR が白っぽく見える・暗い場合以外はオフのままにしてください。</string>
+    <string name="stream_video_safe_after_crash">前回映像が止まったため、このストリームは簡素な画質で表示しています。次回は元の設定に戻ります。</string>
+    <string name="wake_relay_no_path">このネットワークからはウェイクリレー (%1$s) への直接の経路が開きません。プロバイダーが対応していれば自宅で IPv6 をオンにするか、別のネットワークからもう一度お試しください。</string>
+    <string name="wake_relay_host_hard_to_reach">モバイルデータ通信中のデバイスは、お使いのルーター越しにこのリレーへ接続できない場合があります。ルーターで IPv6 をオンにすると改善することがあります。</string>
 </resources>

@@ -11,6 +11,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
+pub mod command;
+pub mod entry;
+
 /// Steam URI that enters Big Picture mode.
 pub const OPEN_URI: &str = "steam://open/bigpicture";
 /// Steam URI that exits Big Picture mode cleanly.
@@ -89,19 +92,22 @@ pub fn should_enter(
 }
 
 fn already_opens_big_picture(app: &Value) -> bool {
-    let mentions_bp = |cmd: &str| {
-        let lower = cmd.to_ascii_lowercase();
-        lower.contains("steam://open/bigpicture")
-            || lower.contains("-bigpicture")
-            || lower.contains("-gamepadui")
-    };
     app.get("cmd")
         .and_then(Value::as_str)
-        .is_some_and(mentions_bp)
+        .is_some_and(mentions_big_picture)
         || app
             .get("detached")
             .and_then(Value::as_array)
-            .is_some_and(|cmds| cmds.iter().filter_map(Value::as_str).any(mentions_bp))
+            .is_some_and(|cmds| {
+                cmds.iter()
+                    .filter_map(Value::as_str)
+                    .any(mentions_big_picture)
+            })
+}
+
+fn mentions_big_picture(cmd: &str) -> bool {
+    let lower = cmd.to_ascii_lowercase();
+    lower.contains(OPEN_URI) || lower.contains("-bigpicture") || lower.contains("-gamepadui")
 }
 
 /// Pure lifecycle state machine for stream-scoped Steam Big Picture.

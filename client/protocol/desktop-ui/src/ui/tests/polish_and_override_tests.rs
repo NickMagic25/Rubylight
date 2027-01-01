@@ -16,6 +16,11 @@ fn a_menu_stays_inside_the_window_flipping_where_it_would_not_fit() {
         place(Anchor::Below(low), size, screen).y,
         low.top() - 6.0 - size.y
     );
+    // Under a button at the start of its row, left edges lined up, and above it near the bottom.
+    let at = place(Anchor::Under(dots), size, screen);
+    assert_eq!((at.x, at.y), (dots.left(), dots.bottom() + 6.0));
+    let at = place(Anchor::Under(low), size, screen);
+    assert_eq!((at.x, at.y), (low.left(), low.top() - 6.0 - size.y));
     // Beside a card, on its left near the right edge.
     let card = Rect::from_min_size(Pos2::new(1100.0, 100.0), vec2(170.0, 250.0));
     assert_eq!(
@@ -112,7 +117,7 @@ fn the_library_page_opens_a_games_menu_with_play_and_its_settings() {
     assert!(
         shows(&f, "Play")
             && shows(&f, "Game settings")
-            && shows(&f, "Open this when Nightjar starts"),
+            && shows(&f, "Open when Nightjar starts"),
         "{:?}",
         f.drawn
     );
@@ -730,7 +735,7 @@ fn a_link_from_outside_pairs_only_when_pair_is_chosen() {
         "names the PC"
     );
     assert!(
-        f.drawn.iter().any(|t| t == "Address: 192.168.4.2:47989"),
+        f.drawn.iter().any(|t| t == "Address: 192.168.6.2:47989"),
         "and its address, on a line that says so"
     );
     assert!(
@@ -885,7 +890,7 @@ fn a_link_that_hides_its_name_is_shown_plainly() {
         "{:?}",
         f.drawn
     );
-    assert!(f.drawn.iter().any(|t| t == "Address: 192.168.4.2:47989"));
+    assert!(f.drawn.iter().any(|t| t == "Address: 192.168.6.2:47989"));
 }
 
 #[test]
@@ -1043,4 +1048,40 @@ fn the_pc_menu_says_what_the_pc_page_says() {
     f.settle();
     assert!(shows(&f, "Online"), "its status under its name");
     assert!(!shows(&f, "Paired"), "being paired is not news");
+}
+
+#[test]
+fn the_tv_game_menu_can_choose_playnite_or_a_game_for_startup() {
+    for title in ["Playnite (Fullscreen)", "Amber Trail"] {
+        let mut entry = game(15);
+        entry.name = title.into();
+        entry.uuid = "menu".into();
+        let mut f = Frames::with(
+            record("Desk", true, true),
+            Reach::Online,
+            Some(answer(true, 0)),
+            vec![entry],
+        );
+        let host = f.hosts.list[0].id;
+        // A game kept for the settings picker is not active after choosing Home.
+        f.l.open_game = Some(crate::config::OpenGame {
+            host: "Desk".into(),
+            install_id: "menu".into(),
+            app_id: 15,
+            title: title.into(),
+        });
+        f.l.tv = true;
+        f.l.open(Screen::Apps(host));
+        f.settle();
+        f.l.ask(Dialog::GameMenu {
+            host,
+            game: GameTarget::Classic { app: 15 },
+        });
+        f.settle();
+        let commands = click_text(&mut f, "Open when Nightjar starts");
+        assert!(commands.iter().any(|cmd| {
+            matches!(cmd, Command::OpenOnStart(Some(game)) if game.host == "Desk"
+                && game.install_id == "menu" && game.app_id == 15 && game.title == title)
+        }));
+    }
 }

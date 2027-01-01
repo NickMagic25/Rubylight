@@ -81,6 +81,19 @@ pub(super) fn cursor_mode_asked(ask: CursorAsk) -> CursorMode {
     }
 }
 
+/// Whether the PC goes on leaving its cursor out of the video although the stream gave up the
+/// mouse: a menu has it for now, and this device's own pointer over that menu would be a second
+/// one beside the PC's. `left_out`: the PC leaves it out so far. Where the system shows no pointer
+/// the PC's cursor goes back into the video, as it does for every other release.
+pub(super) fn keeps_cursor_out(ask: CursorAsk, left_out: bool, menu_has_mouse: bool) -> bool {
+    left_out
+        && menu_has_mouse
+        && !ask.captured
+        && ask.setting
+        && ask.sdl_cursor_shows
+        && !ask.overlay_only
+}
+
 /// Why automatic mouse mode does not run, while its setting is on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Blocked {
@@ -102,6 +115,16 @@ pub(super) fn automatic_blocked(ask: CursorAsk) -> Option<Blocked> {
         Some(Blocked::DirectScanout)
     } else {
         None
+    }
+}
+
+/// Whether the pointer is the desktop's, and no game's. `held` is what the PC says of its cursor;
+/// touch alone never switches the input, so `absolute` may lag behind it. A Mac says nothing and
+/// takes only relative input in Automatic (`mac`): its pointer counts as free.
+pub(super) fn pointer_is_free(absolute: bool, held: Option<bool>, mac: bool) -> bool {
+    match held {
+        Some(held) => absolute && !held,
+        None => absolute || mac,
     }
 }
 

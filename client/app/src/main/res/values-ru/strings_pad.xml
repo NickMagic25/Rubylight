@@ -78,6 +78,8 @@
     <string name="pad_zone_preset_custom">Своя область</string>
     <string name="pad_zone_auto_sprint">Автоспринт при отклонении</string>
     <string name="pad_zone_deadzone">Мёртвая зона</string>
+    <string name="pad_zone_game_deadzone">Пропускать мёртвую зону игры</string>
+    <string name="pad_zone_game_deadzone_hint">Увеличивайте, пока медленное движение пальца не начнёт чуть поворачивать камеру.</string>
     <string name="pad_zone_sensitivity">Чувствительность</string>
     <string name="pad_zone_invert_y">Инвертировать Y</string>
     <string name="pad_zone_accel_linear">Кривая: Линейная</string>
@@ -206,4 +208,6 @@
     <string name="pad_slider_spring">Возвращать при отпускании</string>
     <string name="pad_slider_lt">Левый курок</string>
     <string name="pad_slider_rt">Правый курок</string>
+    <string name="title_osc_below">Управление под изображением</string>
+    <string name="summary_osc_below">Изображение сдвигается вверх и при необходимости уменьшается, чтобы кнопки были под ним и не закрывали игру.</string>
 </resources>

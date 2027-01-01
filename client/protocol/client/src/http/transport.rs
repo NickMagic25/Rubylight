@@ -10,10 +10,11 @@ pub(crate) use tls::{io_tls_error, tls_config, tls_config_observe_server_cert, t
 use transfer::{CONTINUE_WAIT, ContinueBy, continue_elapsed};
 #[cfg(test)]
 use transfer::{PROGRESS_BYTES, Throttle, is_continue_elapsed, send_upload};
-pub(crate) use transfer::{Upload, download, download_optional, upload};
+pub(crate) use transfer::{Upload, download, download_checked, download_optional, upload};
 
 use super::Error;
 use super::wire::{Reader, read_response_with_headers};
+use rubylight_traverse::overlay::{self, Destination};
 use rubylight_traverse::tunnel::{Protocol, local_end};
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ClientConnection, StreamOwned};
@@ -42,14 +43,52 @@ pub(super) fn user_agent() -> &'static str {
     USER_AGENT.get().map_or("Nightjar", String::as_str)
 }
 
+#[derive(Clone, Debug)]
+enum Route {
+    Native,
+    Bridge(Destination),
+}
+
+#[derive(Debug, Default)]
+struct Routes {
+    confirmed: Option<Route>,
+    // A pairing or launch can span several connections. Keep even a
+    // transient fallback fixed until the last overlapping operation ends.
+    pinned: Option<Route>,
+    pins: usize,
+}
+
+pub(super) struct RoutePin<'a>(&'a Mutex<Routes>);
+
+impl Drop for RoutePin<'_> {
+    fn drop(&mut self) {
+        let mut routes = self.0.lock().unwrap();
+        routes.pins -= 1;
+        if routes.pins == 0 {
+            routes.pinned = None;
+        }
+    }
+}
+
 /// A host address: an IP literal (IPv6 may carry a `%scope`, the number of an interface or, except
 /// on Windows, its name) or a host name.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub(crate) struct Host {
     /// Without brackets or scope.
     pub name: String,
     pub scope_id: u32,
+    route: Arc<Mutex<Routes>>,
 }
+
+// Idle-connection settings are keyed by host, port and certificate.
+// The last probe result is not part of the address.
+impl PartialEq for Host {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name && self.scope_id == other.scope_id
+    }
+}
+
+impl Eq for Host {}
 
 impl Host {
     pub fn parse(address: &str) -> Result<Self, Error> {
@@ -82,7 +121,78 @@ impl Host {
             },
             Err(_) => name.to_owned(),
         };
-        Ok(Self { name, scope_id })
+        Ok(Self {
+            name,
+            scope_id,
+            route: Arc::default(),
+        })
+    }
+
+    pub(super) fn pin_route(&self) -> RoutePin<'_> {
+        self.route.lock().unwrap().pins += 1;
+        RoutePin(&self.route)
+    }
+
+    fn invalidate(&self, peer: &Destination) {
+        let mut routes = self.route.lock().unwrap();
+        if matches!(&routes.confirmed, Some(Route::Bridge(current)) if current == peer) {
+            routes.confirmed = None;
+        }
+    }
+
+    // A peer-map match alone includes system Tailscale and LAN namesakes.
+    // Confirm the embedded bridge before sending any application data.
+    fn select_route(
+        &self,
+        port: u16,
+        budget: Duration,
+    ) -> (Option<Destination>, Option<TcpStream>) {
+        self.select_route_with(budget, |timeout| {
+            overlay::tailscale_connect(&self.name, None, port, timeout)
+        })
+    }
+
+    fn select_route_with(
+        &self,
+        budget: Duration,
+        dial: impl FnOnce(Duration) -> std::io::Result<(Destination, TcpStream)>,
+    ) -> (Option<Destination>, Option<TcpStream>) {
+        let mut routes = self.route.lock().unwrap();
+        let mut first = None;
+        if routes.pinned.is_none() && routes.confirmed.is_none() {
+            let timeout = budget.min(Duration::from_secs(2));
+            let started = std::time::Instant::now();
+            if let Ok((peer, mut tcp)) = dial(timeout) {
+                // A sleeping PC, a slow relay or a profile still starting
+                // must get another chance on the next poll.
+                routes.confirmed =
+                    match confirm_bridge(&mut tcp, timeout.saturating_sub(started.elapsed())) {
+                        Ok(true) => {
+                            first = Some(tcp);
+                            Some(Route::Bridge(peer))
+                        }
+                        Ok(false) => Some(Route::Native),
+                        Err(_) => None,
+                    };
+            }
+        }
+        let route = routes
+            .pinned
+            .as_ref()
+            .or(routes.confirmed.as_ref())
+            .cloned()
+            .unwrap_or(Route::Native);
+        if routes.pins != 0 {
+            routes.pinned = Some(route.clone());
+        }
+        match route {
+            Route::Native => (None, None),
+            Route::Bridge(peer) => (Some(peer), first),
+        }
+    }
+
+    pub(super) fn launch_peer(&self, port: u16) -> Option<Destination> {
+        self.select_route(port, super::LONG_CONNECT_TIMEOUT).0
     }
 
     /// The host as it appears in a URL or Host header.
@@ -110,6 +220,17 @@ impl Host {
         }
         Ok((self.name.as_str(), port).to_socket_addrs()?.collect())
     }
+}
+
+fn confirm_bridge(tcp: &mut TcpStream, timeout: Duration) -> std::io::Result<bool> {
+    let mut reply = [0; 5];
+    tcp.set_write_timeout(Some(timeout))?;
+    tcp.set_read_timeout(Some(timeout))?;
+    tcp.write_all(&[0])?;
+    tcp.read_exact(&mut reply)?;
+    tcp.set_read_timeout(None)?;
+    tcp.set_write_timeout(None)?;
+    Ok(&reply == b"RLTS1")
 }
 
 /// Percent-encodes a query component.
@@ -185,7 +306,14 @@ impl HostClientCanceller {
         self.0.cancel();
     }
 
-    /// Whether [`Self::cancel`] or [`super::HostClient::cancel_pending_requests`] was triggered.
+    /// Signal a short-lived worker to stop without blocking on socket
+    /// shutdown. Outstanding I/O keeps its deadline. Use [`Self::cancel`]
+    /// when the caller must interrupt a blocking read.
+    pub fn cancel_nowait(&self) {
+        self.0.cancelled.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether [`Self::cancel`], [`Self::cancel_nowait`] or [`super::HostClient::cancel_pending_requests`] was triggered.
     pub fn is_cancelled(&self) -> bool {
         self.0.is_cancelled()
     }
@@ -307,6 +435,28 @@ pub(crate) struct Request<'a> {
 
 pub(crate) fn get(request: &Request<'_>, cancel: &Cancel) -> Result<Response, Error> {
     send(request, cancel, None)
+}
+
+/// A GET whose answer may take as long as it needs, with or without a stated length: only a
+/// stall of the read timeout ends it. A host may pace a large clipboard image for minutes.
+/// `transfer` ends only this one, at once.
+pub(crate) fn get_while_moving(
+    request: &Request<'_>,
+    cancel: &Cancel,
+    transfer: &Cancel,
+) -> Result<Response, Error> {
+    connection(
+        request,
+        &[cancel, transfer],
+        Deadline::idle(request),
+        Some(write_timeout(request)),
+        &request_head(request, None),
+        None,
+        |stream, _| {
+            stream.flush().map_err(io_tls_error)?;
+            read_response_with_headers(stream, request.body_limit, &mut |_, _| Ok(()))
+        },
+    )
 }
 
 /// A POST body and its media type.
@@ -494,14 +644,19 @@ pub(crate) fn probe(
     send_inner(None, request, cancel, &[], None, Some(timeout), headers)
 }
 
+/// Hands the body over as it arrives, with or without a stated length. `timeout` bounds the
+/// whole answer; without one it fails only once nothing moved for the read timeout.
 pub(crate) fn probe_stream(
     request: &Request<'_>,
     cancel: &Cancel,
-    timeout: Duration,
+    timeout: Option<Duration>,
     headers: &mut HeaderHook<'_>,
     on_chunk: &mut dyn FnMut(&[u8]) -> Result<(), Error>,
 ) -> Result<u64, Error> {
-    let deadline = Deadline::At(std::time::Instant::now() + timeout);
+    let deadline = timeout.map_or_else(
+        || Deadline::idle(request),
+        |timeout| Deadline::At(std::time::Instant::now() + timeout),
+    );
     let head_str = request_head(request, None);
     let too_large = || {
         Error::Malformed(format!(
@@ -598,7 +753,7 @@ pub(crate) fn probe_stream(
     )
 }
 
-fn send_inner(
+pub(super) fn send_inner(
     method: Option<&str>,
     request: &Request<'_>,
     cancel: &Cancel,
@@ -754,6 +909,32 @@ pub(crate) fn connect_with_cancels(
     deadline: Option<std::time::Instant>,
     cancels: &[&Cancel],
 ) -> Result<TcpStream, Error> {
+    if cancels.iter().any(|c| c.is_cancelled()) {
+        return Err(Error::Cancelled);
+    }
+    let budget = deadline.map_or(timeout, |d| {
+        timeout.min(d.saturating_duration_since(std::time::Instant::now()))
+    });
+    let (peer, first) = host.select_route(port, budget);
+    if cancels.iter().any(|c| c.is_cancelled()) {
+        return Err(Error::Cancelled);
+    }
+    if let Some(peer) = peer {
+        let result = first.map_or_else(
+            || {
+                overlay::tailscale_connect(&host.name, Some(&peer), port, budget)
+                    .map(|(_, tcp)| tcp)
+            },
+            Ok,
+        );
+        if result.is_err() {
+            host.invalidate(&peer);
+        }
+        if cancels.iter().any(|c| c.is_cancelled()) {
+            return Err(Error::Cancelled);
+        }
+        return result.map_err(Error::Io);
+    }
     let mut addresses = host.socket_addrs(port)?;
     for address in &mut addresses {
         *address = local_end(*address, Protocol::Tcp);

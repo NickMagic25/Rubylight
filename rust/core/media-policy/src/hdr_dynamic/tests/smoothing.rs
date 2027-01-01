@@ -121,10 +121,10 @@ fn a_picture_that_keeps_jumping_does_not_snap_with_every_jump() {
     assert!(first.scene_cut);
     assert_eq!(first.stats, bright);
 
-    // Back at once: smoothed, a step of ALPHA instead of the whole way.
+    // Back at once: as far as the speed limit lets it, not all of the way.
     let back = smoother.update_at(&dark, at(16)).unwrap();
     assert!(!back.scene_cut);
-    assert!((back.stats.mean_pq - (0.5 - StatsSmoother::ALPHA * 0.2)).abs() < 1e-5);
+    assert!((back.stats.mean_pq - (0.5 - StatsSmoother::RISE * 0.008)).abs() < 1e-5);
     assert_eq!(smoother.held_cuts(), 1);
 
     // The last moment within the gap still holds a jump; samples in between don't move it.
@@ -158,7 +158,8 @@ fn a_picture_that_keeps_jumping_does_not_snap_with_every_jump() {
 #[test]
 fn smoothing_follows_slowly_and_snaps_at_a_scene_cut() {
     let mut smoother = StatsSmoother::default();
-    let first = smoother.update(&sample()).unwrap();
+    let start = Instant::now();
+    let first = smoother.update_at(&sample(), start).unwrap();
     assert!(first.scene_cut, "the first sample is taken as it is");
     assert_eq!(first.stats, sample());
 
@@ -166,16 +167,17 @@ fn smoothing_follows_slowly_and_snaps_at_a_scene_cut() {
     let mut brighter = sample();
     brighter.mean_pq += 0.03;
     brighter.percentiles_pq[8] += 0.05;
-    let step = smoother.update(&brighter).unwrap();
+    let later = start + Duration::from_millis(5);
+    let step = smoother.update_at(&brighter, later).unwrap();
     assert!(!step.scene_cut);
-    let expected = sample().mean_pq + StatsSmoother::ALPHA * 0.03;
+    let expected = sample().mean_pq + StatsSmoother::RISE * 0.005;
     assert!((step.stats.mean_pq - expected).abs() < 1e-6);
     assert!(step.stats.percentiles_pq[8] < brighter.percentiles_pq[8]);
 
     // A lone peak (cursor, subtitle) is not a cut either.
     let mut peak = brighter;
     peak.max_pq = 1.;
-    assert!(!smoother.update(&peak).unwrap().scene_cut);
+    assert!(!smoother.update_at(&peak, later).unwrap().scene_cut);
 
     // Cut to a dark scene: snaps to the new statistics.
     let dark = FrameStats {
@@ -198,7 +200,10 @@ fn smoothing_follows_slowly_and_snaps_at_a_scene_cut() {
     assert_eq!(smoother.update(&bright_but_broken), None);
     let after = smoother.update(&dark).unwrap();
     assert!(!after.scene_cut, "compared with the last valid sample");
-    assert_eq!(after.stats, dark);
+    assert_eq!(
+        frame_units(Codec::Hevc, &after.stats),
+        frame_units(Codec::Hevc, &dark)
+    );
 
     smoother.reset();
     let fresh = smoother.update(&sample()).unwrap();
@@ -264,7 +269,8 @@ fn writer_keeps_the_last_sample_until_the_next() {
         writer.units(),
         frame_units(Codec::Hevc, &FrameStats::from_static(&metadata)).unwrap()
     );
-    assert!(writer.sample(&sample()).unwrap().scene_cut);
+    let start = Instant::now();
+    assert!(writer.sample_at(&sample(), start).unwrap().scene_cut);
     assert!(writer.measured());
     assert_eq!(writer.units(), frame_units(Codec::Hevc, &sample()).unwrap());
     // After it, measurements stand.
@@ -279,7 +285,8 @@ fn writer_keeps_the_last_sample_until_the_next() {
     // A small change is smoothed into the units, not taken as it is.
     let mut brighter = sample();
     brighter.mean_pq += 0.03;
-    let step = writer.sample(&brighter).unwrap();
+    let later = start + Duration::from_millis(5);
+    let step = writer.sample_at(&brighter, later).unwrap();
     assert!(!step.scene_cut);
     assert_eq!(
         writer.units(),

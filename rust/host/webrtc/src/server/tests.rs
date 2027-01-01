@@ -14,7 +14,7 @@ fn a_pages_connection_failure_reaches_a_default_log_once_per_session() {
     assert!(!reported);
     assert_eq!(
         client_line_is_loud(
-            "connection failed: no-answer, offered 192.168.4.69:8001, Firefox/159.0",
+            "connection failed: no-answer, offered 192.168.6.69:8001, Firefox/159.0",
             &mut reported,
             &mut throttle
         ),
@@ -143,7 +143,7 @@ fn a_pairing_name_may_not_hide_reorder_or_break_its_text() {
         '\u{e0001}',
         '\u{e0041}',
     ] {
-        let name = format!("{c}Pairing request from 192.168.4.20");
+        let name = format!("{c}Pairing request from 192.168.6.20");
         assert_eq!(
             name_problem("4821", &name),
             Some("clientName may not contain format or line separator characters"),
@@ -1059,7 +1059,13 @@ async fn continue_from_is_reserved_for_a_signed_in_console_socket() {
     out.clear();
     state.signed_in_console = true;
     state.startup(&mut out);
-    assert!(out.iter().any(|message| matches!(message,ServerMessage::Capabilities(body) if body.extensions.continue_here == Some(true))));
+    assert!(out.iter().any(|message| matches!(
+        message,
+        ServerMessage::Capabilities(body)
+            if body.extensions.continue_here == Some(true)
+                && !body.video_modes.is_empty()
+                && (!cfg!(target_os = "macos") || body.extensions.audio_channels == [2])
+    )));
 }
 
 #[test]

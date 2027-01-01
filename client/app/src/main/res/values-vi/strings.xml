@@ -4,7 +4,7 @@
     <string name="title_frame_warp">Frame Warp</string>
     <string name="summary_frame_warp">Làm cảm giác xoay camera nhanh hơn. Hình ảnh di chuyển theo chuột hoặc cần điều khiển trước khi khung hình tiếp theo từ PC đến. Rubylight học từng trò chơi trước, nên bắt đầu hoạt động sau một lúc chơi. Có thể thay thế tính năng phóng to. Cần PC tương thích.</string>
     <string name="title_motion_cover">Bù khung hình bị mất</string>
-    <string name="summary_motion_cover">Dành cho kết nối Wi-Fi hoặc di động yếu. Khi mất khung hình, hình ảnh vẫn chuyển động theo camera thay vì đứng yên. Phần rìa có thể bị mờ. Không có tác dụng với kết nối ổn định. Cần PC tương thích.</string>
+    <string name="summary_motion_cover">Với PC tương thích, máy quay tiếp tục di chuyển khi kết nối gián đoạn trong chốc lát. Ngay cả khi kết nối tốt, Vulkan hoặc OpenGL ES có thể tăng độ trễ và mức tiêu thụ điện, đồng thời thay thế tính năng nâng độ phân giải hoặc Dolby Vision.</string>
     <string name="motion_cover_unavailable">“Bù khung hình bị mất” đang tắt cho luồng này: %1$s</string>
     <string name="motion_cover_replaces_upscaling">“Bù khung hình bị mất” vẽ hình ảnh mà không nâng tỷ lệ.</string>
     <string name="frame_warp_overlay_mouse">Frame Warp: đã khớp %1$s px/đơn vị, độ trễ %2$s ms, dịch %3$s px (cao nhất %4$s)</string>
@@ -13,7 +13,7 @@
     <string name="frame_warp_overlay_not_offered">Frame Warp: PC không cung cấp</string>
     <string name="frame_warp_overlay_off">Frame Warp: tắt cho stream này</string>
     <string name="frame_warp_unavailable">Frame Warp đã tắt cho stream này: %1$s</string>
-    <string name="frame_warp_reason_hdr">thiết bị này chỉ hiển thị HDR trực tiếp từ bộ giải mã</string>
+    <string name="frame_warp_reason_hdr">cần xuất trực tiếp để giữ định dạng màu này</string>
     <string name="frame_warp_reason_full_chroma">sắc độ đầy đủ đang bật</string>
     <string name="frame_warp_reason_renderer">đường xử lý GPU không khởi động được</string>
     <string name="frame_warp_replaces_upscaling">Frame Warp hiển thị hình ảnh mà không nâng độ phân giải.</string>
@@ -35,7 +35,6 @@
     <string name="pair_pc_offline">Hãy đánh thức PC và khởi động ứng dụng stream của PC.\nDùng cùng một mạng rồi thử lại.</string>
     <string name="pair_pc_ingame">Hãy dừng stream trên PC rồi ghép đôi lại.</string>
     <string name="pair_pairing_title">Ghép đôi với PC</string>
-    <string name="pair_pairing_help">Trên PC, mở giao diện web của ứng dụng stream rồi tìm yêu cầu ghép đôi.</string>
     <string name="pair_incorrect_pin">Mã PIN bị từ chối. Hãy bắt đầu ghép đôi lại và nhập mã PIN mới trên PC.</string>
     <string name="pair_fail">PC đã kết thúc ghép đôi, chẳng hạn vì mã PIN không được nhập kịp. Hãy bắt đầu ghép đôi lại và nhập mã PIN mới trên PC.</string>
     <string name="pair_already_in_progress">Đang có một yêu cầu ghép đôi khác. Hãy hoàn tất trên PC hoặc chờ yêu cầu hết hạn rồi thử lại.</string>
@@ -57,12 +56,12 @@
     <string name="error_usb_prohibited">Quản trị viên thiết bị đã chặn quyền truy cập USB.</string>
     <string name="unable_to_pin_shortcut">Trình khởi chạy của bạn không thể thêm lối tắt.</string>
     <string name="video_decoder_init_failed">Không thể bắt đầu phát video trên thiết bị này.</string>
-    <string name="no_video_received_error">PC đã trả lời nhưng không có video nào đến. Có thể tường lửa đang chặn stream.</string>
-    <string name="no_frame_received_error">Không nhận được khung hình hoàn chỉnh nào từ PC.</string>
+    <string name="no_video_received_error">PC đã trả lời nhưng không có video nào đến. Có thể tường lửa đang chặn stream.\nHãy cho phép ứng dụng phát trong tường lửa của PC rồi thử lại.</string>
+    <string name="no_frame_received_error">Không nhận được khung hình hoàn chỉnh nào từ PC.\nMạng đang mất dữ liệu. Hãy nối thiết bị này hoặc PC bằng cáp, hoặc đến gần router hơn.</string>
     <string name="early_termination_error">PC đang hiển thị video được bảo vệ nên không thể stream. Hãy đóng video đó trên PC rồi bắt đầu lại stream.</string>
     <string name="early_stop_error">PC đã kết thúc stream trước khi có hình ảnh đầu tiên.\nCó thể trò chơi đã đóng. Hãy khởi động lại.</string>
     <string name="host_failure_reason">PC báo: %1$s</string>
-    <string name="frame_conversion_error">PC không thể chuẩn bị video.</string>
+    <string name="frame_conversion_error">PC không thể chuẩn bị video.\nHãy thử lại. Nếu vẫn xảy ra, hãy khởi động lại PC và cập nhật trình điều khiển đồ họa.</string>
     <string name="check_ports_msg">Các cổng cần cho phép trong tường lửa của PC, và cần chuyển tiếp trên router nếu bạn chơi qua Internet:</string>
     <string name="conn_establishing_title">Đang kết nối</string>
     <string name="conn_establishing_msg">Đang bắt đầu kết nối</string>
@@ -70,7 +69,7 @@
     <string name="conn_starting">Đang bắt đầu</string>
     <string name="conn_error_title">Không thể kết nối</string>
     <string name="conn_terminated_title">Đã kết thúc stream</string>
-    <string name="ip_hint">Địa chỉ IP hoặc tên PC</string>
+    <string name="ip_hint">Địa chỉ hoặc tên của PC</string>
     <string name="searching_pc">Đang tìm PC…</string>
     <string name="yes">Có</string>
     <string name="lost_connection">Mất kết nối với PC</string>
@@ -101,13 +100,17 @@
     <string name="applist_menu_cancel">Hủy</string>
     <string name="applist_menu_details">Xem chi tiết</string>
     <string name="applist_menu_scut">Tạo lối tắt</string>
+    <string name="hide_device">Ẩn thiết bị</string>
+    <string name="unhide_device">Bỏ ẩn thiết bị</string>
+    <string name="show_hidden_devices">Hiện thiết bị đã ẩn (%1$d)</string>
+    <string name="show_fewer_devices">Hiện ít hơn (%1$d)</string>
     <string name="applist_menu_hide_app">Ẩn trò chơi</string>
     <string name="applist_quit_app">Đang thoát</string>
     <string name="applist_quit_success">Thoát thành công</string>
     <string name="applist_quit_confirmation">Thoát trò chơi trên PC?\nTiến trình chưa lưu trong trò chơi đang chạy sẽ bị mất.</string>
     <string name="title_add_pc">Thêm PC</string>
     <string name="msg_add_pc">Đang kết nối với PC…</string>
-    <string name="addpc_fail">Nightjar không kết nối được với ứng dụng phát trên PC.</string>
+    <string name="addpc_fail">Không có PC nào trả lời ở địa chỉ này.\nHãy kiểm tra địa chỉ, và PC đang bật cùng ứng dụng stream của nó đang chạy.</string>
     <string name="addpc_success">Đã thêm PC</string>
     <string name="addpc_unknown_host">Nightjar không tìm thấy PC ở địa chỉ này.</string>
     <string name="addpc_enter_ip">Nhập địa chỉ IP hoặc tên PC</string>
@@ -279,7 +282,7 @@
     <string name="latency_csv_failed">Không thể lưu CSV độ trễ.</string>
     <string name="latency_csv_lost">Số dòng CSV bị mất do tồn đọng: %1$d</string>
     <string name="title_phone_performance_hints">Gợi ý hiệu năng của điện thoại</string>
-    <string name="summary_phone_performance_hints">Báo thời gian giải mã cho Android để tăng xung CPU khi giải mã chậm nhịp. Mặc định tắt; bật lên để thử khi giải mã bị chậm.</string>
+    <string name="summary_phone_performance_hints">Báo thời gian giải mã cho Android. Với Vulkan, dùng khoảng thời gian giữa hai khung hình làm mục tiêu kết xuất thay cho 2 ms.</string>
     <string name="title_fractional_vsync">V-Sync phân số</string>
     <string name="summary_fractional_vsync">Giữ mỗi khung hình đều nhau trên màn hình tần số cố định chạy ở 2x-4x fps luồng (như 60 fps trên 120 Hz) để giảm giật với thêm chút độ trễ. Không có tác dụng hay độ trễ trên màn hình 1:1, không bội số hoặc VRR.</string>
     <string name="stream_menu">Stream</string>
@@ -397,6 +400,13 @@
     <string name="keyboard_shortcuts_save">Lưu</string>
     <string name="keyboard_shortcuts_delete">Xóa</string>
     <string name="keyboard_shortcuts_name">Tên nút</string>
+    <string name="macro_add">Thêm bước</string>
+    <string name="macro_remove">Xóa bước</string>
+    <string name="macro_step">Bước %1$d</string>
+    <string name="macro_hold">Giữ (ms)</string>
+    <string name="macro_wait">Chờ (ms)</string>
+    <string name="macro_limits">Dùng 1–16 bước, giữ 10–5000 ms, chờ 0–10000 ms, tổng cộng tối đa 30 giây.</string>
+    <string name="macro_hotkeys">Ctrl + Alt + Shift + 1–9 chạy chín macro đầu tiên theo thứ tự danh sách. Dùng số 0 để dừng.</string>
     <string name="keyboard_shortcuts_chord">Phím, ví dụ CTRL + C</string>
     <string name="keyboard_shortcuts_invalid">Nhập tên và 1–8 phím được hỗ trợ, không trùng lặp.</string>
     <string name="keyboard_shortcuts_import">Nhập phím tắt</string>
@@ -444,6 +454,7 @@
     <string name="scut_unreadable">Không thể đọc lối tắt này. Hãy khởi động trò chơi từ mục PC.</string>
     <string name="scut_which_pc">PC nào?</string>
     <string name="pair_unverified">PC không vượt qua bước kiểm tra danh tính nên chưa ghép đôi gì cả. Một thiết bị khác trong mạng này có thể đang giả làm PC của bạn: chỉ ghép đôi trên mạng bạn tin cậy.</string>
+    <string name="pair_older_way">Hãy cập nhật Rubylight trên PC này. PC không còn cung cấp cách ghép đôi an toàn.</string>
     <string name="conn_stage_finding">Đang tìm PC</string>
     <string name="conn_stage_setup">Đang thiết lập stream</string>
     <string name="conn_stage_stream">Đang bắt đầu stream</string>
@@ -502,8 +513,7 @@
     <string name="settings_section_simple">Đề xuất</string>
     <string name="settings_section_simple_summary">Độ mượt, hình ảnh, âm thanh và điều khiển</string>
     <string name="summary_simple_hdr">Bật vùng sáng rực rỡ và màu sắc phong phú hơn trên màn hình HDR. Tự động chỉ bật HDR khi màn hình, bộ giải mã và PC đều hỗ trợ.</string>
-    <string name="home_setup_title">Đã thiết lập cho thiết bị này và %1$s</string>
-    <string name="home_setup_codec_auto">codec được chọn khi bắt đầu truyền</string>
+    <string name="home_setup_title">Mọi thứ đã sẵn sàng</string>
     <string name="home_setup_dismiss">Bỏ qua</string>
     <string name="help_loading_error">Không thể mở trợ giúp khi không có WebView hoặc trình duyệt.</string>
     <string name="summary_hdr_shield_firmware_update">Cập nhật phần mềm hệ thống (firmware) của NVIDIA SHIELD Android TV để bật HDR</string>
@@ -521,6 +531,7 @@
     <string name="hdr_format_auto">Tự động</string>
     <string name="hdr_format_no_dolby_vision">Không dùng Dolby Vision</string>
     <string name="hdr_format_hdr10">Chỉ HDR10</string>
+    <string name="hdr_format_hdr10_plus">HDR10+ (trễ hơn)</string>
     <string name="host_error_next_step">Cách khắc phục: %1$s</string>
     <string name="host_error_technical_detail">Chi tiết kỹ thuật: %1$s</string>
     <string name="stream_dvr_title">Phát lại tức thì</string>
@@ -672,7 +683,6 @@
     <string name="widget_wake_sent">Đã gửi gói đánh thức tới %1$s</string>
     <string name="widget_config_title">Cấu hình tiện ích PC</string>
     <string name="widget_config_empty">Hãy ghép đôi PC trong Nightjar trước khi thêm tiện ích này.</string>
-    <string name="pc_list_not_seen_hint">Không thấy PC? Kiểm tra xem hai thiết bị có cùng mạng hay không hoặc chọn Thêm PC.</string>
     <string name="widget_config_prompt">Chọn PC đã ghép đôi để ghim lên màn hình chính:</string>
     <string name="widget_quick_app_none">Tiếp tục trò chơi đang chạy hoặc mở thư viện</string>
     <string name="widget_config_pick_app_title">Chọn thao tác khởi chạy nhanh</string>
@@ -1103,7 +1113,7 @@
     <string name="low_latency_release_fast_vsync">V-Sync nhanh</string>
     <string name="low_latency_release_immediate">Xuất ngay</string>
     <string name="tag_unused_fast_vsync_rate">Cần FPS stream khớp tần số màn hình</string>
-    <string name="stream_ended_by_pc_error">PC đã dừng luồng phát.\n%1$s</string>
+    <string name="stream_ended_by_pc_error">PC đã bất ngờ kết thúc luồng phát.\nKiểm tra ứng dụng phát trên PC (%1$s).</string>
     <string name="library_unpaired">%1$s không còn nhận ra thiết bị này. Hãy ghép đôi lại để xem trò chơi.</string>
     <string name="backup_restore_not_saved">Không thể lưu một số cài đặt trên thiết bị này nên việc khôi phục chưa hoàn tất. Hãy giải phóng dung lượng rồi khôi phục lại bản sao lưu.</string>
     <string name="applist_quit_other_device_confirm">Một thiết bị khác đang mở trò chơi này.\nThoát trò chơi trên PC? Tiến trình chưa lưu sẽ bị mất.</string>
@@ -1175,7 +1185,7 @@
     <string name="frame_generation_reconnects">%1$s (stream sẽ kết nối lại)</string>
     <string name="frame_generation_both">PC cũng đang tạo khung hình. Các lỗi nhỏ cộng dồn, nên thường chỉ cần một trong hai.</string>
     <string name="stream_auto_smoother">Đã giảm tốc độ bit xuống %1$.1f Mbps để chơi mượt hơn.</string>
-    <string name="stream_video_safe">Video đã dừng nên Nightjar đã kết nối lại với cài đặt hình ảnh đơn giản hơn.</string>
+    <string name="stream_video_safe">Video đã dừng nên stream này dùng hình ảnh đơn giản hơn. Stream sau sẽ dùng lại cài đặt của bạn.</string>
     <string name="stream_video_restored">Nightjar đã hoàn tác thay đổi tự động gần nhất sau khi video dừng.</string>
     <string name="ws_device_access">Quyền truy cập thiết bị · %1$s</string>
     <string name="ws_access_view">Xem</string>
@@ -1192,4 +1202,20 @@
     <string name="wake_relay_host_running">Đang chạy ở chế độ nền.</string>
     <string name="wake_relay_host_paused">Đã tạm dừng khi đang phát.</string>
     <string name="wake_relay_host_turn_off">Tắt</string>
+    <string name="title_custom_decoder_flags">Cờ bộ giải mã tùy chỉnh</string>
+    <string name="summary_custom_decoder_flags">Gửi thêm khóa Android MediaFormat tới bộ giải mã video phần cứng trước khi thiết lập, ghi đè cờ độ trễ thấp tích hợp và cờ của hãng. Giá trị sai có thể tăng độ trễ, làm hỏng HDR hoặc ngăn giải mã; hãy để trống trừ khi cần kiểm tra khóa cụ thể.</string>
+    <string name="custom_decoder_flags_dialog_help">Gửi thêm khóa Android MediaFormat tới bộ giải mã video phần cứng trước khi thiết lập, ghi đè cờ độ trễ thấp và cờ của hãng từ Nightjar. Khóa hoặc giá trị sai có thể tăng độ trễ, làm hỏng HDR hoặc ngăn giải mã; hãy để trống trừ khi cần kiểm tra khóa cụ thể.\n\nMỗi mục một dòng (hoặc ngăn cách bằng dấu phẩy/chấm phẩy):\n• key=value (số nguyên, số thập phân, long có L hoặc văn bản)\n• -key để gỡ bỏ một cờ\n• # chú thích</string>
+    <string name="custom_decoder_flags_none">Tắt</string>
+    <string name="custom_decoder_flags_count">%1$d cờ</string>
+    <string name="custom_decoder_flags_with_invalid">%1$s (bỏ qua %2$d)</string>
+    <string name="custom_decoder_flags_clear">Xóa</string>
+    <string name="custom_decoder_flags_invalid">Mục không hợp lệ: %1$s</string>
+    <string name="custom_decoder_flags_dropped_notice">Bộ giải mã đã từ chối cờ tùy chỉnh của bạn nên Nightjar đã khởi chạy mà không dùng chúng.</string>
+    <string name="perf_overlay_custom_decoder_flags">Cờ bộ giải mã tùy chỉnh: %1$s</string>
+    <string name="perf_overlay_custom_decoder_flags_dropped">Cờ bộ giải mã tùy chỉnh: đã bỏ qua (bộ giải mã từ chối)</string>
+    <string name="title_hdr_window_color_mode">Chế độ màu HDR cửa sổ</string>
+    <string name="summary_hdr_window_color_mode">Yêu cầu Android 14+ dùng cửa sổ HDR khi phát HDR; có thể tăng tải ghép hình GPU hoặc ảnh hưởng độ sáng lớp phủ. Hãy để tắt trừ khi HDR bị nhợt nhạt hoặc tối.</string>
+    <string name="stream_video_safe_after_crash">Lần trước video đã dừng nên stream này dùng hình ảnh đơn giản hơn. Stream sau sẽ dùng lại cài đặt của bạn.</string>
+    <string name="wake_relay_no_path">Không mở được đường trực tiếp tới thiết bị chuyển tiếp đánh thức (%1$s) từ mạng này. Hãy bật IPv6 ở nhà nếu nhà mạng có hỗ trợ, hoặc thử lại từ mạng khác.</string>
+    <string name="wake_relay_host_hard_to_reach">Các thiết bị dùng dữ liệu di động có thể không tới được thiết bị chuyển tiếp này qua router của bạn. Bật IPv6 trong router có thể giúp ích.</string>
 </resources>

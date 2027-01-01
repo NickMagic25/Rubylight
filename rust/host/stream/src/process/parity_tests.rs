@@ -55,7 +55,7 @@ fn sdl_gamepad_hint_reaches_the_game_and_its_child_but_not_hooks() {
                 folder.join(name).display()
             )
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         format!(
             "env | grep '^SDL_JOYSTICK_' | sort >\"{}\"",
             folder.join(name).display()
@@ -186,11 +186,20 @@ fn close_on_disconnect_inherits_the_global_default_and_preserves_app_overrides()
                 let mut running =
                     launch_with_environment(&fixture.host, &app, &HashMap::new(), environment)
                         .unwrap();
-                assert!(!running.connection_state(false), "not connected yet");
-                assert!(!running.connection_state(true));
-                assert!(!running.connection_state(true), "still connected");
-                assert_eq!(running.connection_state(false), expected);
-                assert!(!running.connection_state(false), "already disconnected");
+                assert!(
+                    !running.connection_state(false, Instant::now()),
+                    "not connected yet"
+                );
+                assert!(!running.connection_state(true, Instant::now()));
+                assert!(
+                    !running.connection_state(true, Instant::now()),
+                    "still connected"
+                );
+                assert_eq!(running.connection_state(false, Instant::now()), expected);
+                assert!(
+                    !running.connection_state(false, Instant::now()),
+                    "already disconnected"
+                );
                 assert_eq!(serde_json::to_value(&app).unwrap(), saved);
                 if !signed_in {
                     assert_eq!(
@@ -224,7 +233,7 @@ fn stopping_an_app_ends_its_state_commands_and_runs_undo() {
             "undo": format!("echo queued-pause>\"{}\"", pause.display()), "elevated": elevated}]
     })).unwrap();
     let mut running = RunningApp::with_environment(&app, BTreeMap::new()).unwrap();
-    running.connection_state(true);
+    running.connection_state(true, Instant::now());
     let deadline = std::time::Instant::now() + Duration::from_secs(3);
     while !ready.exists() {
         assert!(
@@ -233,8 +242,8 @@ fn stopping_an_app_ends_its_state_commands_and_runs_undo() {
         );
         std::thread::sleep(Duration::from_millis(5));
     }
-    running.connection_state(false);
-    running.connection_state(true);
+    running.connection_state(false, Instant::now());
+    running.connection_state(true, Instant::now());
     running.stop();
     // Pause and resume commands start detached (c094b5c1c), so `state-cmd`
     // writes to its own files to avoid concurrent-append races with `prep-cmd`
@@ -478,6 +487,37 @@ fn preparation_undo_and_failed_preparation_keep_global_order_and_rollback() {
         ["global", "app", "undo-app", "undo-global"]
     );
     std::fs::write(&trace, "").unwrap();
+    #[cfg(target_os = "linux")]
+    {
+        for cancel in [false, true] {
+            let error = super::launch_after_prep(&f.host, &app, &HashMap::new(), || {
+                assert_eq!(std::fs::read_to_string(&trace).unwrap(), "global\napp\n");
+                if cancel {
+                    butterpollo_win_display::display::after_display_commands(
+                        "DP-1",
+                        false,
+                        || true,
+                    )?;
+                }
+                anyhow::bail!("display never appeared")
+            })
+            .err()
+            .unwrap();
+            assert_eq!(
+                error.to_string(),
+                if cancel {
+                    super::LAUNCH_STOPPED
+                } else {
+                    "display never appeared"
+                }
+            );
+            assert_eq!(
+                std::fs::read_to_string(&trace).unwrap(),
+                "global\napp\nundo-app\nundo-global\n"
+            );
+            std::fs::write(&trace, "").unwrap();
+        }
+    }
     app.prep.push(PrepCommand {
         r#do: if cfg!(windows) { "exit /b 7" } else { "exit 7" }.into(),
         undo: command("must-not-run"),
@@ -759,7 +799,7 @@ fn application_executable_paths_preserve_shell_environment_expansion() {
     let system_root = std::env::var("SystemRoot").unwrap();
     #[cfg(windows)]
     let command = format!("\"{system_root}\\%RUBYLIGHT_TEST_SYSTEM32%\\cmd.exe\" /d /c exit 0");
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     let command = r#""/$RUBYLIGHT_TEST_SYSTEM32/sh" -c 'exit 0'"#;
     let app: App = serde_json::from_value(json!({
         "name":"Shell expansion",
@@ -943,7 +983,7 @@ fn natural_exit_leaves_foreign_game_running_while_explicit_stop_closes_it() {
                 .creation_flags(0x0800_0000);
             command
         };
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         let mut command = {
             let mut command = Command::new("sleep");
             command.arg("30");
@@ -996,6 +1036,39 @@ fn natural_exit_leaves_foreign_game_running_while_explicit_stop_closes_it() {
                 "{reason:?} must close externally started foreign games"
             );
             std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+proptest::proptest! {
+    /// An app that closes on pause is closed once per absence, at the first look
+    /// that finds its devices gone for the whole delay, and never otherwise.
+    #[test]
+    fn an_app_closes_only_after_its_whole_delay_without_a_device(
+        closes: bool,
+        delay in 0_u64..120,
+        looks in proptest::collection::vec((0_u64..90, proptest::bool::ANY), 0..40),
+    ) {
+        let app: App = serde_json::from_value(json!({"name":"Game"})).unwrap();
+        let mut running = RunningApp::with_environment(&app, BTreeMap::new()).unwrap();
+        running.terminate_on_pause = closes;
+        running.close_delay = Duration::from_secs(delay);
+        let start = Instant::now();
+        let (mut now, mut there, mut left, mut closed) = (0, false, None, false);
+        for (wait, connected) in looks {
+            now += wait;
+            if connected {
+                (left, closed) = (None, false);
+            } else if there {
+                left = Some(now);
+            }
+            there = connected;
+            let due = closes && !closed && left.is_some_and(|left| now - left >= delay);
+            closed |= due;
+            proptest::prop_assert_eq!(
+                running.connection_state(connected, start + Duration::from_secs(now)),
+                due
+            );
         }
     }
 }

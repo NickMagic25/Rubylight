@@ -78,6 +78,8 @@
     <string name="pad_zone_preset_custom">Eigenes Feld</string>
     <string name="pad_zone_auto_sprint">Auto-Sprint beim Drücken</string>
     <string name="pad_zone_deadzone">Totzone</string>
+    <string name="pad_zone_game_deadzone">Totzone des Spiels überspringen</string>
+    <string name="pad_zone_game_deadzone_hint">Erhöhen, bis langsames Wischen die Kamera gerade so dreht.</string>
     <string name="pad_zone_sensitivity">Empfindlichkeit</string>
     <string name="pad_zone_invert_y">Y invertieren</string>
     <string name="pad_zone_accel_linear">Kurve: Linear</string>
@@ -206,4 +208,6 @@
     <string name="pad_slider_spring">Beim Loslassen zurückspringen</string>
     <string name="pad_slider_lt">Linker Trigger</string>
     <string name="pad_slider_rt">Rechter Trigger</string>
+    <string name="title_osc_below">Steuerung unter dem Bild</string>
+    <string name="summary_osc_below">Das Bild rückt nach oben und wird bei Bedarf kleiner, damit die Steuerung darunter liegt und das Spiel nicht verdeckt.</string>
 </resources>

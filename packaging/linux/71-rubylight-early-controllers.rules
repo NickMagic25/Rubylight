@@ -1,0 +1,19 @@
+# Controllers of streams before anybody signs in at the PC, for the group "rubylight-input" (see
+# 45-rubylight-early-input.rules). The PC's real keyboards, mice and controllers are never matched.
+# Between 70-uaccess.rules, which hands every controller to whoever sits at the PC, and
+# 73-seat-late.rules, which acts on that.
+ACTION=="remove", GOTO="rubylight_early_end"
+
+# A game that streams before sign-in keeps its controllers to itself: whoever signs in at the PC
+# meanwhile doesn't get them, and their touchpads don't move the pointer there.
+SUBSYSTEM=="input", KERNEL=="event*|js*", ATTRS{phys}=="rubylight/input-early*", ENV{RUBYLIGHT_EARLY}="1"
+# The kernel's drivers for PlayStation and Nintendo controllers leave the path to the HID device.
+SUBSYSTEM=="input|hidraw", KERNEL=="event*|js*|hidraw*", ATTRS{uevent}=="*HID_PHYS=rubylight/input-early*", ENV{RUBYLIGHT_EARLY}="1"
+ENV{RUBYLIGHT_EARLY}=="1", GROUP="rubylight-input", MODE="0660", TAG-="uaccess", ENV{LIBINPUT_IGNORE_DEVICE}="1"
+
+# The controller Steam Input makes for its games (28de:11ff is never a real one). It doesn't say
+# whose Steam made it, so on a PC with a member the group and whoever sits at the PC share all of
+# them. While the group is empty it stays as the system has it.
+SUBSYSTEM=="input", KERNEL=="event*|js*", DEVPATH=="/devices/virtual/input/*", ATTRS{id/vendor}=="28de", ATTRS{id/product}=="11ff", PROGRAM=="/usr/bin/getent group rubylight-input", RESULT=="rubylight-input:*:*:?*", GROUP="rubylight-input", MODE="0660"
+
+LABEL="rubylight_early_end"

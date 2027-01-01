@@ -35,7 +35,7 @@ export const areas = [
     id: 'controls',
     name: { en: 'Controls', de: 'Steuerung' },
     lead: { en: 'Controller, touch, mouse, pen, or your phone in mid-air.', de: 'Controller, Touch, Maus, Stift oder dein Handy in der Luft.' },
-    best: ['dualsense', 'gyro', 'touch-controls', 'controllers'],
+    best: ['dualsense', 'gyro', 'touch-controls', 'live-controller', 'controllers'],
   },
   {
     id: 'games',
@@ -59,7 +59,7 @@ export const areas = [
     id: 'away',
     name: { en: 'Away from home', de: 'Unterwegs' },
     lead: { en: 'Your PC stays at home. Your games come along.', de: 'Dein PC bleibt zu Hause. Deine Spiele kommen mit.' },
-    best: ['internet', 'reconnect', 'roaming', 'adaptive-bitrate'],
+    best: ['internet', 'private-networks', 'reconnect', 'adaptive-bitrate'],
   },
   {
     id: 'work',
@@ -84,7 +84,7 @@ export interface Feature {
   text: Text
   on: Where
   /** The system it takes on the PC, if not every one will do. */
-  pc?: 'windows' | 'windows11' | 'editions' | 'linux'
+  pc?: 'windows' | 'windows11' | 'editions' | 'linux' | 'mac'
   /** The guide behind /docs/, with its heading. */
   guide: string
   /** The version that brought it, for the mark "New in ...". Only the current one is shown. */
@@ -98,8 +98,8 @@ export const features: Feature[] = [
     area: 'picture',
     name: { en: 'Up to 8K, in HDR', de: 'Bis zu 8K, in HDR' },
     text: {
-      en: 'From a phone to an 8K screen, with the bright highlights and rich colors of HDR. Nightjar picks AV1, HEVC or H.264, whichever suits your PC and your device best.',
-      de: 'Vom Handy bis zum 8K-Bildschirm, mit strahlenden Lichtern und satten Farben. Nightjar wählt AV1, HEVC oder H.264, je nachdem, was am besten zu PC und Gerät passt.',
+      en: 'From a phone to an 8K screen, with bright highlights and rich colors. Nightjar picks AV1, HEVC or H.264 for you.',
+      de: 'Vom Handy bis zum 8K-Bildschirm, mit strahlenden Lichtern und satten Farben. Nightjar wählt AV1, HEVC oder H.264 für dich.',
     },
     on: 'apps',
     guide: 'getting-started/#choose-your-stream-format',
@@ -109,8 +109,8 @@ export const features: Feature[] = [
     area: 'picture',
     name: { en: 'A screen in your device’s shape', de: 'Ein Bildschirm in der Form deines Geräts' },
     text: {
-      en: 'The PC creates a display in exactly your device’s resolution, with a refresh rate to match: ultrawide, handheld, or a phone held upright.',
-      de: 'Der PC legt ein Display in genau der Auflösung deines Geräts an, mit passender Bildwiederholrate: ultrabreit, für den Handheld oder für das Handy im Hochformat.',
+      en: 'The PC adds a display in exactly your device’s resolution and refresh rate: ultrawide, handheld, or a phone held upright.',
+      de: 'Der PC legt ein Display in genau der Auflösung und Bildwiederholrate deines Geräts an: ultrabreit, für den Handheld oder für das Handy im Hochformat.',
     },
     on: 'apps',
     guide: 'picture-and-smoothness/#displays',
@@ -191,8 +191,8 @@ export const features: Feature[] = [
     area: 'picture',
     name: { en: '60 fps, smoother on 120 Hz', de: '60 fps, flüssiger auf 120 Hz' },
     text: {
-      en: 'Turn on frame generation in Nightjar to fill the gaps between pictures. It uses more battery and can make mistakes in fast scenes. Your controls respond just as before.',
-      de: 'Schalte die Zwischenbilder in Nightjar ein, damit Bewegungen flüssiger wirken. Das kostet Akku und kann in schnellen Szenen Bildfehler zeigen. Die Steuerung reagiert wie zuvor.',
+      en: 'Nightjar fills the gaps between pictures, and your controls respond as before. It uses more battery and can make mistakes in fast scenes.',
+      de: 'Nightjar zeichnet Bilder dazwischen, und die Steuerung reagiert wie zuvor. Das kostet Akku und kann in schnellen Szenen Bildfehler zeigen.',
     },
     on: [...both, 'ios', 'appletv'],
     guide: 'nightjar/video-and-latency/#frame-generation-on-this-device',
@@ -226,11 +226,23 @@ export const features: Feature[] = [
     area: 'picture',
     name: { en: 'Pictures that arrive on the dot', de: 'Bilder, die pünktlich ankommen' },
     text: {
-      en: 'Rubylight times each picture to arrive just before your screen refreshes, so you see it right away.',
-      de: 'Rubylight schickt jedes Bild so los, dass es kurz vor dem nächsten Bildwechsel ankommt und du es sofort siehst.',
+      en: 'Rubylight times each picture to arrive just before your screen refreshes, so you see it right away. On LG TVs, you turn it on yourself.',
+      de: 'Rubylight schickt jedes Bild so los, dass es kurz vor dem nächsten Bildwechsel ankommt und du es sofort siehst. Auf LG-Fernsehern schaltest du es selbst ein.',
+    },
+    on: 'nightjar',
+    guide: 'picture-and-smoothness/#smooth-motion',
+  },
+  {
+    id: 'exact-rate',
+    area: 'picture',
+    name: { en: 'In step to the last decimal', de: 'Im Takt bis auf die Nachkommastelle' },
+    text: {
+      en: 'Some 120 Hz screens really run at 119.73. Rubylight measures that while you play, and from the next stream on, the pictures from your PC keep exactly that beat.',
+      de: 'Hinter 120 Hz stecken manchmal 119,73. Rubylight misst das beim Spielen, und ab dem nächsten Stream kommen die Bilder vom PC genau in diesem Takt.',
     },
     on: [...both, 'ios', 'appletv'],
-    guide: 'picture-and-smoothness/#smooth-motion',
+    guide: 'configuration/#displays-and-rtss',
+    since: '8.2',
   },
   {
     id: 'busy-card',
@@ -250,12 +262,24 @@ export const features: Feature[] = [
     area: 'picture',
     name: { en: 'Smooth over Wi-Fi on your TV', de: 'Flüssig im WLAN am Fernseher' },
     text: {
-      en: 'Your TV concentrates on the stream: on Android 13 and newer, it stops looking for other devices while you play. On a TCL TV, 54 pauses a minute became 3.',
-      de: 'Dein Fernseher konzentriert sich auf den Stream: Mit Android 13 oder neuer hört er auf, beim Spielen nach anderen Geräten zu suchen. Auf einem TCL wurden aus 54 Pausen pro Minute 3.',
+      en: 'Some TVs look for other devices while you play. On Android 13 and newer, Nightjar notices and asks the TV to stop, which can reduce short pauses.',
+      de: 'Manche Fernseher suchen beim Spielen nach anderen Geräten. Ab Android 13 merkt Nightjar das und bittet den Fernseher aufzuhören. Das kann kurze Aussetzer verringern.',
     },
     on: ['android'],
     guide: 'nightjar/stream-health/#a-tv-that-listens-for-other-devices',
     since: '8.1',
+  },
+  {
+    id: 'lg-decoder',
+    area: 'picture',
+    name: { en: 'A shorter way on LG TVs', de: 'Ein kürzerer Weg auf LG-Fernsehern' },
+    text: {
+      en: 'From webOS 5 on, picture and sound go straight to the TV’s own decoder, and so does surround in 5.1.',
+      de: 'Ab webOS 5 gehen Bild und Ton direkt an den Decoder des Fernsehers, auch Surround in 5.1.',
+    },
+    on: ['lg'],
+    guide: 'nightjar/webos/#what-it-does',
+    since: '8.2',
   },
   {
     id: 'even-motion',
@@ -273,8 +297,8 @@ export const features: Feature[] = [
     area: 'picture',
     name: { en: 'Even motion from the first start', de: 'Von Anfang an gleichmäßig' },
     text: {
-      en: 'On Android phones and TVs, Nightjar now starts with “Balanced”, and motion is more even. If you already play with it, Nightjar asks you once.',
-      de: 'Auf Android-Handys und Fernsehern startet Nightjar jetzt mit „Ausgewogen“, und Bewegungen laufen gleichmäßiger. Spielst du schon damit, fragt Nightjar dich einmal.',
+      en: 'On Android phones and TVs, Nightjar starts with “Balanced”, and motion stays even. If yours comes from an older version, it asks you once.',
+      de: 'Auf Android-Handys und Fernsehern startet Nightjar mit „Ausgewogen“, und Bewegungen laufen gleichmäßig. Kommt deins von einer älteren Version, fragt es dich einmal.',
     },
     on: ['android'],
     guide: 'nightjar/video-and-latency/#refresh-rate-and-vrr',
@@ -285,8 +309,8 @@ export const features: Feature[] = [
     area: 'picture',
     name: { en: 'Ultra low latency', de: 'Ultraniedrige Latenz' },
     text: {
-      en: 'Every millisecond counts? This new choice shows each picture as soon as it can. In our measurements on Android at 120 fps, that was about 4 ms sooner.',
-      de: 'Jede Millisekunde zählt? Diese neue Wahl zeigt jedes Bild, sobald es geht. In unseren Messungen auf Android mit 120 fps war das etwa 4 ms früher.',
+      en: 'Every millisecond counts? This choice shows each picture as soon as it can and holds none back to even out motion. Good for fast games, where your reaction decides.',
+      de: 'Jede Millisekunde zählt? Diese Einstellung zeigt jedes Bild, sobald es geht, und hält keins zurück, um Bewegungen zu glätten. Gut für schnelle Spiele, in denen deine Reaktion entscheidet.',
     },
     on: ['android', 'windows', 'linux'],
     guide: 'nightjar/video-and-latency/#what-ultra-low-latency-leaves-out',
@@ -404,6 +428,18 @@ export const features: Feature[] = [
     guide: 'nightjar/video-and-latency/#client-side-3d-lut-calibration',
   },
   {
+    id: 'hdr-white',
+    area: 'picture',
+    name: { en: 'Brighter HDR on iPhone and iPad', de: 'Helleres HDR auf iPhone und iPad' },
+    text: {
+      en: 'Does HDR look too dark? Lower the “HDR white level”, for everything or for one game, and the whole picture gets brighter.',
+      de: 'HDR wirkt zu dunkel? Stell den „HDR-Weißpegel“ niedriger, für alles oder für ein einzelnes Spiel, und das ganze Bild wird heller.',
+    },
+    on: ['ios'],
+    guide: 'nightjar/ios/#what-it-does',
+    since: '8.2',
+  },
+  {
     id: 'second-screen',
     area: 'picture',
     name: { en: 'A picture for the second screen, too', de: 'Auch der zweite Bildschirm bekommt sein Bild' },
@@ -419,8 +455,8 @@ export const features: Feature[] = [
     area: 'picture',
     name: { en: 'Unfold it, and the game follows', de: 'Klapp es auf, und das Spiel macht mit' },
     text: {
-      en: 'Open or close a foldable while you play, and the PC’s screen takes the new shape without a new connection.',
-      de: 'Klapp dein Foldable beim Spielen auf oder zu, und der Bildschirm am PC nimmt die neue Form an, ohne neu zu verbinden.',
+      en: 'Open or close a foldable while you play, and the PC’s screen takes the new shape right away. On supported Android phones, the outer screen gives you four extra buttons.',
+      de: 'Klapp dein Foldable beim Spielen auf oder zu, und der Bildschirm am PC macht mit. Auf unterstützten Android-Handys gibt dir der Außenbildschirm vier zusätzliche Tasten.',
     },
     on: ['android'],
     guide: 'nightjar/video-and-latency/#foldables',
@@ -449,6 +485,18 @@ export const features: Feature[] = [
     guide: 'nightjar/controls/#tablet-zoom-and-external-displays',
   },
   {
+    id: 'tv-profile',
+    area: 'picture',
+    name: { en: 'A profile for the big screen', de: 'Ein Profil für den großen Bildschirm' },
+    text: {
+      en: 'Plug your phone, handheld or laptop into a TV, and the next stream uses the profile you chose for it. Unplug, and your usual one is back.',
+      de: 'Steck Handy, Handheld oder Laptop an den Fernseher, und der nächste Stream nimmt das Profil, das du dafür gewählt hast. Zieh das Kabel ab, und dein übliches ist zurück.',
+    },
+    on: both,
+    guide: 'nightjar/settings/#profiles',
+    since: '8.2',
+  },
+  {
     id: 'presets',
     area: 'picture',
     name: { en: 'Choose a preset and play', de: 'Vorgabe wählen und losspielen' },
@@ -459,6 +507,18 @@ export const features: Feature[] = [
     on: 'any',
     guide: 'configuration/#stream-presets',
   },
+  {
+    id: 'preset-preview',
+    area: 'picture',
+    name: { en: 'See what a preset changes', de: 'Sehen, was eine Vorgabe ändert' },
+    text: {
+      en: 'Nightjar shows the old and the new values side by side before you press “Apply”. If you liked it better before, one press brings it back.',
+      de: 'Nightjar zeigt alte und neue Werte nebeneinander, bevor du auf „Anwenden“ drückst. Gefiel es dir vorher besser, holt ein Knopfdruck alles zurück.',
+    },
+    on: [...computers, 'ios', 'appletv', 'lg'],
+    guide: 'nightjar/settings/#presets',
+    since: '8.2',
+  },
 
   /* ---- Sound ---- */
   {
@@ -466,8 +526,8 @@ export const features: Feature[] = [
     area: 'sound',
     name: { en: 'Surround up to 7.1.4', de: 'Surround bis 7.1.4' },
     text: {
-      en: 'Hear what is beside, behind and above you. “Audio passthrough” brings it to your speakers lossless; on Android, 5.1 also reaches your receiver as Dolby Digital Plus.',
-      de: 'Hör, was neben, hinter und über dir passiert. „Audio-Passthrough“ bringt den Ton verlustfrei zu deinen Lautsprechern; auf Android geht 5.1 auch als Dolby Digital Plus an den Receiver.',
+      en: 'Hear what is beside, behind and above you, lossless with “Audio passthrough”. On Android, 5.1 also reaches your receiver as Dolby Digital Plus.',
+      de: 'Hör, was neben, hinter und über dir passiert, mit „Audio-Passthrough“ verlustfrei. Auf Android geht 5.1 auch als Dolby Digital Plus an den Receiver.',
     },
     on: ['android', 'windows'],
     guide: 'nightjar/video-and-latency/#sound',
@@ -511,8 +571,8 @@ export const features: Feature[] = [
     area: 'sound',
     name: { en: 'Join the voice chat', de: 'Beim Sprachchat mitreden' },
     text: {
-      en: 'The microphone in your phone, headset or laptop works on the PC as if it were plugged in there.',
-      de: 'Das Mikrofon von Handy, Headset oder Laptop funktioniert am PC, als wäre es dort eingesteckt.',
+      en: 'The microphone in your phone, headset or laptop works on the PC as if it were plugged in there, on Windows even without Steam.',
+      de: 'Das Mikrofon von Handy, Headset oder Laptop funktioniert am PC, als wäre es dort eingesteckt, unter Windows auch ohne Steam.',
     },
     on: [...both, 'ios'],
     guide: 'microphone/',
@@ -574,7 +634,7 @@ export const features: Feature[] = [
       en: 'Music and voices play on evenly: Nightjar learns how late sound arrives on your network and keeps just enough of it ready.',
       de: 'Musik und Stimmen laufen ruhig weiter: Nightjar lernt, wie spät der Ton in deinem Netz ankommt, und hält gerade genug davon bereit.',
     },
-    on: [...computers, 'ios', 'appletv', 'lg'],
+    on: 'nightjar',
     guide: 'nightjar/video-and-latency/#sound',
     since: '8.1',
   },
@@ -590,6 +650,18 @@ export const features: Feature[] = [
     },
     on: 'any',
     guide: 'controllers/',
+  },
+  {
+    id: 'live-controller',
+    area: 'controls',
+    name: { en: 'Your controller, live in the settings', de: 'Dein Controller, live in den Einstellungen' },
+    text: {
+      en: 'Press a stick, trigger or button, and its settings open right below. You drag the dead zones in the picture.',
+      de: 'Drück einen Stick, einen Trigger oder eine Taste, und darunter steht, was dazugehört. Die Totzonen ziehst du direkt im Bild.',
+    },
+    on: 'nightjar',
+    guide: 'nightjar/controls/#the-controller-editor',
+    since: '8.2',
   },
   {
     id: 'more-rumble',
@@ -653,8 +725,8 @@ export const features: Feature[] = [
     area: 'controls',
     name: { en: 'Make every button do what you want', de: 'Jede Taste neu belegen' },
     text: {
-      en: 'Give buttons, sticks and triggers new tasks, set the dead zones, and see right away what changes.',
-      de: 'Gib Tasten, Sticks und Triggern neue Aufgaben, stell die Totzonen ein und sieh sofort, was sich ändert.',
+      en: 'Give buttons, sticks, triggers and back paddles new tasks, for every game or for just one, and try them right away.',
+      de: 'Gib Tasten, Sticks, Triggern und Rücktasten neue Aufgaben, für alle Spiele oder für ein einzelnes, und probier sie gleich aus.',
     },
     on: 'nightjar',
     guide: 'nightjar/controls/#controllers-and-buttons',
@@ -664,19 +736,31 @@ export const features: Feature[] = [
     area: 'controls',
     name: { en: 'Touch controls, built your way', de: 'Bildschirmtasten, wie du sie willst' },
     text: {
-      en: 'Move, resize and mirror them, hide what you don’t need, and keep one layout for landscape and one for portrait.',
-      de: 'Verschieb, vergrößere und spiegle sie, blende aus, was du nicht brauchst, und behalte je ein Layout für Quer- und Hochformat.',
+      en: 'Move, resize and mirror them, hide what you don’t need, and keep a layout for each game.',
+      de: 'Verschieb, vergrößere und spiegle sie, blende aus, was du nicht brauchst, und behalte für jedes Spiel ein Layout.',
     },
     on: mobile,
     guide: 'nightjar/controls/#on-screen-controls',
+  },
+  {
+    id: 'controls-below',
+    area: 'controls',
+    name: { en: 'Buttons below the picture', de: 'Tasten unter dem Bild' },
+    text: {
+      en: 'The picture moves up and the touch controls sit below it, with a layout of their own. Nothing covers the game, on a foldable, a phone or a tablet.',
+      de: 'Das Bild rückt nach oben, die Bildschirmtasten liegen mit eigenem Layout darunter. So verdeckt nichts das Spiel, auf Foldable, Handy oder Tablet.',
+    },
+    on: mobile,
+    guide: 'nightjar/controls/#on-screen-controls',
+    since: '8.3',
   },
   {
     id: 'touch-zones',
     area: 'controls',
     name: { en: 'Touch zones for shooters', de: 'Touch-Zonen für Shooter' },
     text: {
-      en: 'Put your left thumb down anywhere on the left to walk, look around with the right one, aim by turning the phone, and keep a layout for each game.',
-      de: 'Setz den linken Daumen irgendwo links auf und lauf los, sieh dich mit dem rechten um, ziel durch Drehen des Handys, und behalte ein Layout für jedes Spiel.',
+      en: 'Put your left thumb down anywhere on the left to walk, look around with the right one at up to eight times the speed, aim by turning the phone, and keep a layout for each game.',
+      de: 'Setz den linken Daumen irgendwo links auf und lauf los, sieh dich mit dem rechten bis zu achtmal so schnell um, ziel durch Drehen des Handys, und behalte ein Layout für jedes Spiel.',
     },
     on: ['android'],
     guide: 'nightjar/controls/#on-screen-controls',
@@ -698,8 +782,8 @@ export const features: Feature[] = [
     area: 'controls',
     name: { en: 'Eight shortcuts under your thumb', de: 'Acht Kürzel unter dem Daumen' },
     text: {
-      en: 'Hold Start to open the wheel. Choose a Control Center action with the stick and release Start to run it. You pick what goes where.',
-      de: 'Halte Start gedrückt, wähl mit dem Stick eine Aktion aus dem Kontrollzentrum und lass Start los. Welche Aktion wo im Rad liegt, bestimmst du.',
+      en: 'Hold Start or Guide to open the wheel, choose an action with the stick, and let go to run it. You pick what goes where.',
+      de: 'Halte Start oder Guide gedrückt, wähl mit dem Stick eine Aktion und lass los. Was wo im Rad liegt, bestimmst du.',
     },
     on: [...both, 'ios', 'appletv'],
     guide: 'nightjar/controls/#hold-start-radial-wheel',
@@ -714,6 +798,18 @@ export const features: Feature[] = [
     since: '8.1',
   },
   {
+    id: 'macros',
+    area: 'controls',
+    name: { en: 'Macros with up to 16 steps', de: 'Makros mit bis zu 16 Schritten' },
+    text: {
+      en: 'Chain key presses with your own timing, and run them all with one press in the Control Center. On computers and Android, a hotkey or two buttons on the controller do it, too.',
+      de: 'Reih Tastendrücke mit eigenem Timing aneinander und starte sie mit einem Druck im Kontrollzentrum. Auf Android und am Computer geht das auch per Kürzel oder mit zwei Controller-Tasten.',
+    },
+    on: [...both, 'lg'],
+    guide: 'nightjar/controls/#custom-keyboard-shortcuts',
+    since: '8.2',
+  },
+  {
     id: 'pointer',
     area: 'controls',
     name: { en: 'A mouse pointer that keeps up', de: 'Ein Mauszeiger, der mitkommt' },
@@ -723,6 +819,18 @@ export const features: Feature[] = [
     },
     on: [...both, 'ios', 'browser'],
     guide: 'nightjar/controls/#mouse-modes',
+  },
+  {
+    id: 'try-pointer',
+    area: 'controls',
+    name: { en: 'Try the mouse before you play', de: 'Die Maus vorher ausprobieren' },
+    text: {
+      en: 'A small PC screen in the settings shows how your mouse and your fingers move the pointer, with every choice you make.',
+      de: 'Ein kleiner PC-Bildschirm in den Einstellungen zeigt bei jeder Wahl, wie Maus und Finger den Zeiger bewegen.',
+    },
+    on: computers,
+    guide: 'nightjar/controls/#mouse-modes',
+    since: '8.2',
   },
   {
     id: 'pc-keyboard',
@@ -746,6 +854,18 @@ export const features: Feature[] = [
     on: both,
     guide: 'nightjar/controls/#system-keys-here-or-on-the-pc',
     since: '8.1',
+  },
+  {
+    id: 'android-keys',
+    area: 'controls',
+    name: { en: 'Alt+Tab from a keyboard on Android', de: 'Alt+Tab von der Tastatur am Android-Gerät' },
+    text: {
+      en: 'On Android 16.1 and newer, and on many Samsung devices, Alt+Tab and the Windows key go to the PC. On others, you can turn on a keyboard service that only the app from GitHub has.',
+      de: 'Ab Android 16.1 und auf vielen Samsung-Geräten gehen Alt+Tab und die Windows-Taste an den PC. Auf anderen schaltest du einen Tastaturdienst ein, den nur die App von GitHub hat.',
+    },
+    on: ['android'],
+    guide: 'nightjar/settings/#keyboard',
+    since: '8.2',
   },
   {
     id: 'keyboard-follows',
@@ -802,6 +922,18 @@ export const features: Feature[] = [
     },
     on: 'nightjar',
     guide: 'control-messages/#0x5554-numbered-input',
+  },
+  {
+    id: 'last-moment',
+    area: 'controls',
+    name: { en: 'Read at the last moment', de: 'Im letzten Moment gelesen' },
+    text: {
+      en: 'Nightjar checks keyboard and mouse once more while a picture waits for the screen, so your move reaches the game sooner.',
+      de: 'Nightjar schaut noch einmal nach Tastatur und Maus, während ein Bild auf den Bildschirm wartet. So ist deine Bewegung früher im Spiel.',
+    },
+    on: computers,
+    guide: 'nightjar/controls/#mouse-and-keyboard',
+    since: '8.2',
   },
   {
     id: 'without-focus',
@@ -862,12 +994,25 @@ export const features: Feature[] = [
     guide: 'everyday-use/#games-and-apps',
   },
   {
+    id: 'mac-host',
+    area: 'games',
+    name: { en: 'Stream from your Mac', de: 'Streame von deinem Mac' },
+    text: {
+      en: 'Play your games from Steam, Epic, GOG and Heroic, or use the whole desktop. A virtual display takes on the size and refresh rate of your device.',
+      de: 'Spiel deine Spiele aus Steam, Epic, GOG und Heroic oder nutz den ganzen Desktop. Ein virtuelles Display übernimmt Größe und Bildrate deines Geräts.',
+    },
+    on: 'any',
+    guide: 'macos/',
+    pc: 'mac',
+    since: '8.3',
+  },
+  {
     id: 'linux-pc',
     area: 'games',
     name: { en: 'Your Linux PC streams, too', de: 'Auch dein Linux-PC streamt' },
     text: {
-      en: 'One line installs Rubylight on Ubuntu, Debian, Fedora, openSUSE, Arch or SteamOS. Then your games, or the whole desktop, are on every screen. New versions install right from Nightjar.',
-      de: 'Eine Zeile installiert Rubylight auf Ubuntu, Debian, Fedora, openSUSE, Arch oder SteamOS. Danach sind deine Spiele oder dein Desktop auf jedem Bildschirm. Updates startest du aus Nightjar.',
+      en: 'One line installs Rubylight on Ubuntu, Debian, Fedora, openSUSE, Arch or SteamOS. New versions install right from Nightjar.',
+      de: 'Eine Zeile installiert Rubylight auf Ubuntu, Debian, Fedora, openSUSE, Arch oder SteamOS. Updates startest du aus Nightjar.',
     },
     on: 'any',
     guide: 'linux-install/',
@@ -888,12 +1033,39 @@ export const features: Feature[] = [
     since: '8.1',
   },
   {
+    // rust/decky/README.md, "Rubylight in Quick Access"
+    id: 'host-decky',
+    area: 'games',
+    name: { en: 'Rubylight in Quick Access', de: 'Rubylight im Schnellzugriff' },
+    text: {
+      en: 'With the optional Decky plugin, you start Rubylight, pair a device and see who is playing without leaving Game Mode.',
+      de: 'Mit dem optionalen Decky-Plugin startest du Rubylight, koppelst Geräte und siehst, wer gerade spielt, ohne den Spielmodus zu verlassen.',
+    },
+    on: 'any',
+    guide: 'linux-install/#decky-loader-plugin',
+    pc: 'linux',
+    since: '8.2',
+  },
+  {
     id: 'last-game',
     area: 'games',
     name: { en: 'Your last game is waiting', de: 'Dein letztes Spiel wartet schon' },
     text: { en: 'Open Nightjar and press once. If the PC is asleep, it wakes up first.', de: 'Öffne Nightjar und drück einmal. Schläft der PC, wacht er vorher auf.' },
     on: 'nightjar',
     guide: 'nightjar/console/#home',
+  },
+  {
+    id: 'playnite',
+    area: 'games',
+    name: { en: 'Playnite on the big screen', de: 'Playnite auf dem großen Bildschirm' },
+    text: {
+      en: 'Playnite Fullscreen appears in your library by itself. Pick a game with your controller, and when you quit it, you’re back in Playnite.',
+      de: 'Playnite Fullscreen steht von selbst in deiner Bibliothek. Wähl ein Spiel mit dem Controller, und wenn du es beendest, bist du zurück in Playnite.',
+    },
+    on: 'any',
+    pc: 'windows',
+    guide: 'configuration/#when-a-playnite-game-closes',
+    since: '8.3',
   },
   {
     id: 'all-pcs',
@@ -1007,6 +1179,30 @@ export const features: Feature[] = [
     since: '8.1',
   },
   {
+    id: 'siri',
+    area: 'games',
+    name: { en: 'Siri brings your last game back', de: 'Siri holt dein letztes Spiel zurück' },
+    text: {
+      en: 'Say “Continue my last game in Nightjar”, find it in Spotlight, or build it into your own shortcuts.',
+      de: 'Sag „Mein letztes Spiel in Nightjar fortsetzen“, such es in Spotlight, oder bau es in deine eigenen Kurzbefehle ein.',
+    },
+    on: ['ios'],
+    guide: 'nightjar/ios/#what-it-does',
+    since: '8.2',
+  },
+  {
+    id: 'top-shelf',
+    area: 'games',
+    name: { en: 'Your games on the Apple TV Home Screen', de: 'Deine Spiele auf dem Startbildschirm des Apple TV' },
+    text: {
+      en: 'Put Nightjar in the top row, and up to 12 games you played recently appear above it. Choose one, and its page opens.',
+      de: 'Leg Nightjar in die oberste Reihe, und darüber erscheinen bis zu 12 zuletzt gespielte Spiele. Wähl eins aus, und seine Seite öffnet sich.',
+    },
+    on: ['appletv'],
+    guide: 'nightjar/tvos/#top-shelf',
+    since: '8.2',
+  },
+  {
     id: 'front-ends',
     area: 'games',
     name: { en: 'Play from the launcher you already use', de: 'Spielen aus dem Launcher, den du schon nutzt' },
@@ -1071,8 +1267,8 @@ export const features: Feature[] = [
     area: 'playing',
     name: { en: 'Half a second from Play to picture', de: 'Eine halbe Sekunde bis zum ersten Bild' },
     text: {
-      en: 'On our handheld over Wi-Fi, the first picture of a running game arrived 0.53 seconds after pressing “Play”.',
-      de: 'Auf unserem Handheld im WLAN war das erste Bild eines laufenden Spiels 0,53 Sekunden nach „Spielen“ da.',
+      en: 'Press “Play”, and the first picture of a running game can be there about half a second later, even over Wi-Fi.',
+      de: 'Drück „Spielen“, und das erste Bild eines laufenden Spiels kann schon etwa eine halbe Sekunde später da sein, auch im WLAN.',
     },
     on: 'nightjar',
     guide: 'everyday-use/#start-leave-and-end-a-game',
@@ -1105,19 +1301,20 @@ export const features: Feature[] = [
     area: 'playing',
     name: { en: 'The Control Center', de: 'Das Kontrollzentrum' },
     text: {
-      en: 'Open the keyboard, adjust quality or pause a supported game. Choose “More” for sound, clips, guests and other controls.',
-      de: 'Blende die Tastatur ein, ändere die Qualität oder pausiere ein unterstütztes Spiel. Unter „Mehr“ findest du Ton, Clips, Gäste und weitere Optionen.',
+      en: 'One row along the bottom, and the game stays bright behind it. Change the picture and see it at once, or choose “More” for sound, clips, guests and the rest.',
+      de: 'Eine Reihe am unteren Rand, und das Spiel bleibt dahinter hell. Änder das Bild und sieh es sofort, oder wähl „Mehr“ für Ton, Clips, Gäste und alles andere.',
     },
     on: 'nightjar',
     guide: 'nightjar/controls/#the-control-center',
+    since: '8.2',
   },
   {
     id: 'clips',
     area: 'playing',
     name: { en: 'Keep what just happened', de: 'Festhalten, was gerade passiert ist' },
     text: {
-      en: 'Save up to the last two minutes as a clip, or record as long as you like. Fetch it to your phone to watch and share it.',
-      de: 'Speichere die letzten Momente als Clip, bis zu zwei Minuten lang, oder nimm auf, solange du willst. Zum Ansehen und Teilen holst du ihn dir aufs Handy.',
+      en: 'Save up to the last two minutes as a clip, or record as long as you like, and fetch it to your phone.',
+      de: 'Speichere die letzten Momente als Clip, bis zu zwei Minuten lang, oder nimm auf, solange du willst, und hol ihn dir aufs Handy.',
     },
     on: 'nightjar',
     guide: 'configuration/#stream-dvr-and-clips',
@@ -1168,6 +1365,18 @@ export const features: Feature[] = [
     since: '8.1',
   },
   {
+    id: 'picture-check',
+    area: 'playing',
+    name: { en: 'Why text looks soft', de: 'Warum Schrift weich wirkt' },
+    text: {
+      en: 'Nightjar compares the size you asked for, the one that arrived and the one on your screen. At 1:1, every pixel of the PC is one of yours.',
+      de: 'Nightjar vergleicht die Größe, die du wolltest, mit der angekommenen und der auf deinem Bildschirm. Bei 1:1 ist jeder Pixel vom PC auch einer bei dir.',
+    },
+    on: 'nightjar',
+    guide: 'nightjar/video-and-latency/#performance-overlay',
+    since: '8.2',
+  },
+  {
     id: 'live-changes',
     area: 'playing',
     name: { en: 'Change it while you play', de: 'Ändern, während du spielst' },
@@ -1183,8 +1392,8 @@ export const features: Feature[] = [
     area: 'playing',
     name: { en: 'More frames than the game draws', de: 'Mehr Bilder, als das Spiel zeichnet' },
     text: {
-      en: 'Lossless Scaling on your PC fills in the frames between. Switch it on in Nightjar while you play, and the PC remembers it for each game.',
-      de: 'Lossless Scaling auf deinem PC ergänzt die Bilder dazwischen. Schalte es beim Spielen in Nightjar ein, und der PC merkt es sich für jedes Spiel.',
+      en: 'Lossless Scaling on your PC fills in the frames between. Choose “The PC” under “Frame generation” while you play, and it’s remembered for each game.',
+      de: 'Lossless Scaling auf deinem PC ergänzt die Bilder dazwischen. Wähl beim Spielen unter „Bildgenerierung“ „Der PC“, und er merkt es sich für jedes Spiel.',
     },
     on: 'any',
     guide: 'picture-and-smoothness/#smooth-motion',
@@ -1228,6 +1437,18 @@ export const features: Feature[] = [
     guide: 'nightjar/video-and-latency/#performance-overlay',
   },
   {
+    id: 'pick-monitor',
+    area: 'playing',
+    name: { en: 'Pick the monitor before you play', de: 'Den Monitor schon vor dem Start wählen' },
+    text: {
+      en: 'When your PC streams its own monitors, press the button beside “Play” and choose one: the first picture already comes from there. Nightjar remembers your pick for that PC.',
+      de: 'Streamt dein PC seine eigenen Monitore, drück die Taste neben „Spielen“ und wähl einen: Schon das erste Bild kommt von dort. Nightjar merkt sich die Wahl für diesen PC.',
+    },
+    on: [...computers, 'ios', 'appletv'],
+    guide: 'configuration/#keyboard-touch-pen-and-cursor',
+    since: '8.2',
+  },
+  {
     id: 'switch-monitors',
     area: 'playing',
     name: { en: 'Jump between monitors', de: 'Zwischen Monitoren springen' },
@@ -1260,6 +1481,18 @@ export const features: Feature[] = [
     on: ['android'],
     guide: 'nightjar/settings/#other-streaming-settings',
   },
+  {
+    id: 'connection-check',
+    area: 'playing',
+    name: { en: 'Checked before you press Play', de: 'Geprüft, bevor du auf „Spielen“ drückst' },
+    text: {
+      en: 'While you choose a game at home, Nightjar checks what your network can carry. With “Auto”, the picture starts at a bitrate that fits and gets better from there.',
+      de: 'Während du zu Hause ein Spiel aussuchst, prüft Nightjar, was dein Netz schafft. Mit „Auto“ startet das Bild mit passender Bitrate und wird dann noch besser.',
+    },
+    on: [...both, 'ios', 'appletv'],
+    guide: 'nightjar/video-and-latency/#lower-bitrate-when-the-network-is-busy',
+    since: '8.3',
+  },
 
   /* ---- Together ---- */
   {
@@ -1267,8 +1500,8 @@ export const features: Feature[] = [
     area: 'together',
     name: { en: 'They play, and the PC stays yours', de: 'Andere spielen, und der PC bleibt deiner' },
     text: {
-      en: 'A game from your PC runs in the background for the tablet in the next room, with its own picture, sound and controller. Your screen, your sound and your programs stay with you.',
-      de: 'Ein Spiel deines PCs läuft im Hintergrund für das Tablet nebenan, mit eigenem Bild, Ton und Controller. Dein Bildschirm, dein Ton und deine Programme bleiben bei dir.',
+      en: 'A game from your PC runs in the background for the tablet in the next room, with its own picture, sound and controller.',
+      de: 'Ein Spiel deines PCs läuft im Hintergrund für das Tablet nebenan, mit eigenem Bild, Ton und Controller.',
     },
     on: 'nightjar',
     guide: 'play-together/#background-streaming',
@@ -1280,8 +1513,8 @@ export const features: Feature[] = [
     area: 'together',
     name: { en: 'Bring a friend in with a link', de: 'Hol einen Freund per Link dazu' },
     text: {
-      en: 'They open it in Nightjar, you let them in, and you are both in the game. They see that game, not your library. No PIN, and nothing to set up on the router.',
-      de: 'Er öffnet ihn in Nightjar, du lässt ihn rein, und ihr seid beide im Spiel. Er sieht dieses Spiel, nicht deine Bibliothek. Ohne PIN und ohne etwas am Router einzustellen.',
+      en: 'They open it in Nightjar, you let them in, and you are both in the game. No PIN, and nothing to set up on the router.',
+      de: 'Er öffnet ihn in Nightjar, du lässt ihn rein, und ihr seid beide im Spiel. Ohne PIN und ohne etwas am Router einzustellen.',
     },
     on: [...both, 'ios'],
     guide: 'multiclient/#invite-a-friend-over-the-internet',
@@ -1313,8 +1546,8 @@ export const features: Feature[] = [
     area: 'together',
     name: { en: 'Split screen, unsplit', de: 'Geteilter Bildschirm, ungeteilt' },
     text: {
-      en: 'With Nucleus Co-op, up to four players each get a whole picture, their own sound and their own controller.',
-      de: 'Mit Nucleus Co-op bekommen bis zu vier Spieler je ein ganzes Bild, eigenen Ton und einen eigenen Controller.',
+      en: 'With the co-op helper on the PC, up to four players each get a whole picture, their own sound and their own controller.',
+      de: 'Mit dem Koop-Helfer am PC bekommen bis zu vier Spieler je ein ganzes Bild, eigenen Ton und einen eigenen Controller.',
     },
     on: 'any',
     guide: 'nucleus-coop/',
@@ -1355,6 +1588,31 @@ export const features: Feature[] = [
     },
     on: 'nightjar',
     guide: 'internet-play/',
+  },
+  {
+    // docs/internet-play.md, "Private networks"
+    id: 'private-networks',
+    area: 'away',
+    name: { en: 'Tailscale and ZeroTier, built in', de: 'Tailscale und ZeroTier, schon eingebaut' },
+    text: {
+      en: 'Rubylight and Nightjar join your private networks themselves, up to eight of them, with no VPN app beside them.',
+      de: 'Rubylight und Nightjar treten deinen privaten Netzwerken selbst bei, bis zu acht davon, ohne VPN-App daneben.',
+    },
+    on: 'nightjar',
+    guide: 'internet-play/#private-networks',
+    since: '8.1',
+  },
+  {
+    id: 'pair-away',
+    area: 'away',
+    name: { en: 'Pair from anywhere', de: 'Koppeln, auch von unterwegs' },
+    text: {
+      en: 'Enter your PC’s Tailscale name or address under “Add PC” and pair with the usual PIN, even when you’re far from home.',
+      de: 'Gib unter „PC hinzufügen“ den Tailscale-Namen oder die Adresse deines PCs ein und kopple ihn wie gewohnt mit der PIN, auch fern von zu Hause.',
+    },
+    on: 'nightjar',
+    guide: 'internet-play/#private-networks',
+    since: '8.2',
   },
   {
     id: 'reconnect',
@@ -1404,8 +1662,8 @@ export const features: Feature[] = [
     area: 'away',
     name: { en: 'A picture that fits the connection', de: 'Ein Bild, das zur Leitung passt' },
     text: {
-      en: 'Nightjar uses recent connection measurements to choose a starting bitrate. Rubylight can adjust it as you play.',
-      de: 'Nightjar wählt die Startbitrate anhand aktueller Messwerte deiner Verbindung. Rubylight kann sie beim Spielen anpassen.',
+      en: 'If the network gets tight while you play, Rubylight lowers the bitrate and raises it again once there’s room.',
+      de: 'Wird es beim Spielen im Netz eng, senkt Rubylight die Bitrate und hebt sie wieder an, sobald Platz ist.',
     },
     on: 'any',
     guide: 'configuration/#lower-bitrate-when-the-link-cannot-carry-it',
@@ -1483,6 +1741,18 @@ export const features: Feature[] = [
     since: '8.1',
   },
   {
+    id: 'desktop-text',
+    area: 'work',
+    name: { en: 'A preset for reading and working', de: 'Eine Vorgabe zum Lesen und Arbeiten' },
+    text: {
+      en: '“Desktop text” brings the PC’s desktop in your screen’s own resolution, at up to 60 fps.',
+      de: '„Desktop-Text“ holt den Desktop des PCs in der Auflösung deines Bildschirms, mit bis zu 60 Bildern pro Sekunde.',
+    },
+    on: 'nightjar',
+    guide: 'nightjar/settings/#presets',
+    since: '8.2',
+  },
+  {
     id: 'app-windows',
     area: 'work',
     name: { en: 'Single programs, as windows', de: 'Einzelne Programme als Fenster' },
@@ -1520,8 +1790,8 @@ export const features: Feature[] = [
     area: 'work',
     name: { en: 'Your tablet as an extra monitor', de: 'Dein Tablet als zusätzlicher Monitor' },
     text: {
-      en: 'Put it beside the PC, and Windows 11 gets one more screen for the chat, the map or a guide. It stays where you arranged it.',
-      de: 'Stell es neben den PC, und Windows 11 hat einen Bildschirm mehr für den Chat, die Karte oder einen Guide. Er bleibt, wo du ihn angeordnet hast.',
+      en: 'Put it beside the PC, and Windows 11 gets one more screen for the chat, the map or a guide.',
+      de: 'Stell es neben den PC, und Windows 11 hat einen Bildschirm mehr für den Chat, die Karte oder einen Guide.',
     },
     on: 'apps',
     guide: 'nightjar/controls/#display-arrangement-and-administration',
@@ -1574,12 +1844,24 @@ export const features: Feature[] = [
     area: 'yours',
     name: { en: 'Set it up from your phone', de: 'Vom Handy aus eingerichtet' },
     text: {
-      en: 'Rubylight’s settings open in the browser, now in 15 languages, with a search that finds everything.',
-      de: 'Die Einstellungen von Rubylight öffnen sich im Browser, jetzt in 15 Sprachen, auch auf Deutsch, mit einer Suche, die alles findet.',
+      en: 'Rubylight’s settings open in the browser, in 15 languages. Every page is there at once, the search finds everything, and pictures show what a choice changes.',
+      de: 'Die Einstellungen von Rubylight öffnen sich im Browser, in 15 Sprachen, auch auf Deutsch. Jede Seite ist sofort da, die Suche findet alles, und Bilder zeigen, was eine Wahl verändert.',
     },
     on: 'any',
     guide: 'everyday-use/#the-console',
     since: '8.1',
+  },
+  {
+    id: 'route-preview',
+    area: 'yours',
+    name: { en: 'See the whole route before you save', de: 'Den ganzen Weg sehen, bevor du speicherst' },
+    text: {
+      en: 'Display, capture method, graphics card, encoder and audio path stand together in Rubylight’s settings, and you see what a choice changes before you save it.',
+      de: 'Bildschirm, Aufnahmeart, Grafikkarte, Encoder und der Weg des Tons stehen in den Einstellungen beisammen. So siehst du vor dem Speichern, was eine Wahl verändert.',
+    },
+    on: 'any',
+    guide: 'configuration/#graphics-card-and-capture-method',
+    since: '8.2',
   },
   {
     id: 'take-over',
@@ -1629,11 +1911,11 @@ export const features: Feature[] = [
     area: 'yours',
     name: { en: 'Nobody at the PC sees what you do', de: 'Am PC liest niemand mit' },
     text: {
-      en: 'A black screen or a picture of your choice covers the PC’s monitors, while your stream goes on underneath.',
-      de: 'Ein schwarzes Bild oder eins deiner Wahl verdeckt die Monitore am PC, und dein Stream läuft darunter weiter.',
+      en: 'A black screen or a picture of your choice covers every monitor on the PC, while your stream goes on underneath. Nightjar shows you that all of them are covered.',
+      de: 'Ein schwarzes Bild oder eins deiner Wahl verdeckt alle Monitore am PC, und dein Stream läuft darunter weiter. Nightjar zeigt dir, dass alle verdeckt sind.',
     },
     on: 'any',
-    guide: 'configuration/#this-pc',
+    guide: 'settings/#this-pc',
   },
   {
     id: 'sleep-after',
@@ -1719,7 +2001,7 @@ export const features: Feature[] = [
     area: 'yours',
     name: { en: 'A lock for small hands', de: 'Eine Sperre für kleine Hände' },
     text: { en: 'A PIN protects the whole app or every stream.', de: 'Eine PIN schützt die ganze App oder jeden Stream.' },
-    on: [...both, 'ios'],
+    on: [...both, 'ios', 'appletv'],
     guide: 'nightjar/settings/#app',
   },
   {
@@ -1754,6 +2036,30 @@ export const features: Feature[] = [
     },
     on: [...both, 'ios'],
     guide: 'nightjar/console/#accessibility-on-android',
+  },
+  {
+    id: 'looks',
+    area: 'yours',
+    name: { en: 'Five new looks for Nightjar', de: 'Fünf neue Designs für Nightjar' },
+    text: {
+      en: 'One big Play button, soft colors, a night at the arcade, a quick list or a page for each game: try a look and keep the one you like. On Android 11 and newer.',
+      de: 'Ein großer Spielen-Knopf, sanfte Farben, eine Nacht in der Spielhalle, eine schnelle Liste oder eine Seite pro Spiel: Probier ein Design aus und behalte es. Auf Android ab 11.',
+    },
+    on: 'nightjar',
+    guide: 'nightjar/plugins/',
+    since: '8.3',
+  },
+  {
+    id: 'your-own-look',
+    area: 'yours',
+    name: { en: 'Design a look yourself', de: 'Gestalte dein eigenes Design' },
+    text: {
+      en: 'Copy one small text file, change colors, shapes and rows, and send it in on GitHub. Once we accept it, it comes with Nightjar for everybody.',
+      de: 'Kopier eine kleine Textdatei, änder Farben, Formen und Reihen und reich sie auf GitHub ein. Nehmen wir sie auf, kommt sie mit Nightjar zu allen.',
+    },
+    on: 'nightjar',
+    guide: 'nightjar/plugins/',
+    since: '8.3',
   },
   {
     id: 'no-account',

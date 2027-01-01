@@ -12,13 +12,15 @@ import {
   NVIDIA_ENHANCEMENTS,
   NVIDIA_REASONS,
   VIRTUAL_DISPLAY_OS,
+  VIRTUAL_DISPLAY_SIZES,
   componentGate,
   type Aliases,
   type Setting,
 } from '../../lib/settings-types';
 import { covered } from '../../lib/stream-presets';
 import { percent } from '../../lib/i18n';
-import { linuxHost } from '../../lib/platform';
+import { posixHost } from '../../lib/platform';
+import { storedSizes } from '../../lib/display-sizes';
 import { readFolders, storedFolders } from '../../lib/shared-folders';
 import { readRomProfiles, storedRomProfiles } from '../../lib/rom-profiles';
 
@@ -42,7 +44,13 @@ export interface ServerCommand {
 const RATES: ReadonlySet<string> = new Set(['frame_limiter_fps_limit', 'dd_manual_refresh_rate']);
 
 export function settingsOnly(config: Config): Config {
-  return Object.fromEntries(Object.entries(config).filter(([key]) => !NOT_SETTINGS.has(key)));
+  const settings = Object.fromEntries(Object.entries(config).filter(([key]) => !NOT_SETTINGS.has(key)));
+  // GET decodes JSON. A stored array was hand-written bracketed text, which OpenWith rejects.
+  // Only edits use arrays here. The host stores a lone comma when all switches are off.
+  if (Array.isArray(settings.couch_menu_open_with)) {
+    settings.couch_menu_open_with = JSON.stringify(settings.couch_menu_open_with);
+  }
+  return settings;
 }
 
 /** The settings saved since the host started that it still runs without (GET /api/config). */
@@ -93,6 +101,7 @@ export function numberError(setting: Setting, text: string, badInput = false): s
   if (value === null) return 'Enter a valid number.';
   if (setting.key === 'max_bitrate') return bitrateError(text);
   if (setting.key === 'sleep_after_idle_minutes' && value > 0 && value < 5) return 'Enter 0 (off) or 5 to 1440 minutes.';
+  if (setting.key === 'minimum_fps_target' && value === -1) return '';
   const { min, max, step } = setting.control;
   if ((min !== undefined && value < min) || (max !== undefined && value > max)) {
     if (min !== undefined && max !== undefined) return `Enter a number from ${min} to ${max}.`;
@@ -126,7 +135,7 @@ export function textError(setting: Setting, text: string): string {
       ? ''
       : `“${clip(text.trim(), 20)}” is not a time of day. Enter one as HH:MM on the 24-hour clock, for example 03:00.`;
   }
-  if (setting.key === 'packet_pacing' && !/^(?:always|auto|off)$/i.test(text.trim())) return bitrateError(text);
+  if (setting.key === 'packet_pacing' && !/^(?:always|auto|none|off)$/i.test(text.trim())) return bitrateError(text);
   if (setting.key === 'gamescope_steam_profile') {
     return /^[a-zA-Z0-9_-]{1,64}$/.test(text) && !['__proto__', 'prototype', 'constructor'].includes(text)
       ? '' : 'Use a Steam profile name with up to 64 letters, numbers, underscores or hyphens.';
@@ -168,6 +177,18 @@ export function toList(value: unknown): string[] {
     .split(',')
     .map(unquote)
     .filter((item) => item !== '');
+}
+
+function flagItems(value: ConfigValue | undefined): string[] {
+  const items = Array.isArray(value) ? value : toText(value).split(',');
+  return items.map((item) => toText(item).trim().toLowerCase()).filter(Boolean);
+}
+
+/** OpenWith::read keeps all defaults if even one entry is unknown. A valid empty list disables all. */
+export function couchTriggers(value: ConfigValue | undefined): string[] {
+  const defaults = ['controller', 'keyboard', 'touch'];
+  const items = flagItems(value);
+  return value == null || items.some((item) => !defaults.includes(item)) ? defaults : items;
 }
 
 function objects(value: unknown): Record<string, unknown>[] {
@@ -212,13 +233,33 @@ const COMPARE: Record<NonNullable<Aliases['match']>, (text: string) => string> =
 };
 
 /**
+ * Map a saved `rtx_video_intensity` value (0..100) to NVIDIA's discrete VSR
+ * quality bucket (`0`, `25`, `50`, `75`, `100`), matching
+ * `nvidia_enhance::quality_for` in `rust/core/media-policy/src/nvidia_enhance.rs`.
+ * Unparseable or out-of-range values are returned as text untouched.
+ */
+export function rtxVideoIntensityLevel(value: unknown): string {
+  const text = toText(value).trim();
+  if (text === '') return '';
+  const num = toNumber(text);
+  if (num === null || !Number.isInteger(num) || num < 0 || num > 100) return text;
+  if (num === 0) return '0';
+  if (num <= 25) return '25';
+  if (num <= 50) return '50';
+  if (num <= 75) return '75';
+  return '100';
+}
+
+/**
  * The select option the host reads `text` as: the option itself, or the one
  * an alias means. Anything else is returned as it is, and shows as a saved
  * custom choice.
  */
 export function choice(setting: Setting, text: string): string {
   const { control, aliases } = setting;
-  if (control.kind !== 'select' || !aliases || text.trim() === '') return text;
+  if (control.kind !== 'select' || text.trim() === '') return text;
+  if (setting.key === 'rtx_video_intensity') return rtxVideoIntensityLevel(text);
+  if (!aliases) return text;
   if (control.options.some((option) => option.value === text)) return text;
   const compare = COMPARE[aliases.match ?? 'exact'];
   const wanted = compare(text);
@@ -245,9 +286,10 @@ export function normalise(setting: Setting, value: ConfigValue | undefined): Con
     case 'number':
       return toNumber(value);
     case 'list':
+    case 'display-sizes':
       return toList(value);
     case 'flags':
-      return toList(value);
+      return setting.key === 'couch_menu_open_with' ? couchTriggers(value) : toList(value);
     case 'commands':
       return toCommands(value);
     case 'server-commands':
@@ -274,15 +316,12 @@ export const automaticNumbers: ReadonlySet<string> = new Set(['fec_percentage', 
 // Explicit choices can pin a preset value, disable wired FEC or lost-connection
 // adjustments, or require a driver property even when the displayed value matches.
 export const explicitSettings: ReadonlySet<string> = new Set([
-  ...covered, ...automaticNumbers, 'pyrowave_critical_fec_percentage', 'amd_rc', 'amd_enforce_hrd',
+  ...covered, ...automaticNumbers, 'amd_rc',
 ]);
 
 /** The edited value, else the stored one, else the default. */
 export function effective(setting: Setting, edits: Edits, stored: Config): ConfigValue {
   const value = has(edits, setting.key) ? edits[setting.key] : stored[setting.key];
-  if (setting.key === 'pyrowave_critical_fec_percentage' && value == null) {
-    return (has(edits, 'fec_percentage') ? edits.fec_percentage : stored.fec_percentage) ?? setting.default;
-  }
   return value ?? setting.default;
 }
 
@@ -332,20 +371,34 @@ export function withHostGates(values: Record<string, ConfigValue>, metadata: Met
   values[NVIDIA_REASONS] = metadata?.nvidia_enhancements?.errors ?? {};
   const os = metadata?.features?.virtual_display_os;
   if (typeof os === 'boolean') values[VIRTUAL_DISPLAY_OS] = os;
+  const sizes = metadata?.features?.virtual_display_sizes;
+  if (typeof sizes === 'boolean') values[VIRTUAL_DISPLAY_SIZES] = sizes;
   return values;
+}
+
+/** The PCI vendor of the card each maker's encoder runs on. */
+const ENCODER_CARD: Readonly<Record<string, number>> = { amf: 0x1002, nvenc: 0x10de, qsv: 0x8086 };
+
+/** Whether this PC may have the card `encoder` needs; so it may while the host lists no cards. */
+export function cardFor(encoder: 'amf' | 'nvenc' | 'qsv', metadata: Metadata | null | undefined): boolean {
+  return !metadata?.gpus?.length || metadata.gpus.some((gpu) => gpu.vendor === ENCODER_CARD[encoder]);
 }
 
 /**
  * The setting with only the choices this PC can run: Direct driver push needs a Windows that loads the
- * virtual display driver, AMD Direct Capture a Radeon. What is chosen stays listed, and so does
- * everything while the host does not say.
+ * virtual display driver, AMD Direct Capture a Radeon, and each maker's encoder a card of theirs. What
+ * is chosen stays listed, and so does everything while the host does not say.
  */
-export function offeredHere(setting: Setting, value: unknown, metadata: Metadata | null | undefined, linux = linuxHost): Setting {
+export function offeredHere(setting: Setting, value: unknown, metadata: Metadata | null | undefined, linux = posixHost): Setting {
   const { control } = setting;
-  if (setting.key !== 'capture' || control.kind !== 'select' || linux) return setting;
+  if (control.kind !== 'select') return setting;
   const left: string[] = [];
-  if (metadata?.features?.virtual_display_os === false) left.push('idd-push');
-  if (metadata?.gpus?.length && !metadata.gpus.some((gpu) => gpu.vendor === 0x1002)) left.push('amd');
+  if (setting.key === 'encoder') {
+    for (const encoder of ['amf', 'nvenc', 'qsv'] as const) if (!cardFor(encoder, metadata)) left.push(encoder);
+  } else if (setting.key === 'capture' && !linux) {
+    if (metadata?.features?.virtual_display_os === false) left.push('idd-push');
+    if (!cardFor('amf', metadata)) left.push('amd');
+  }
   const options = control.options.filter((option) => !left.includes(option.value) || option.value === value);
   return options.length === control.options.length ? setting : { ...setting, control: { ...control, options } };
 }
@@ -422,6 +475,8 @@ export function describeDefault(setting: Setting): DefaultText {
       const n = readRomProfiles(value).profiles.length;
       return word(n === 0 ? 'None' : n === 1 ? '1 profile' : `${n} profiles`);
     }
+    case 'display-sizes':
+      return literal(toList(value).join(', '), 'None');
     case 'json':
       if (value === null || value === '') return word('Not set');
       if (Array.isArray(value)) return word(value.length ? `${value.length} entries` : 'None');
@@ -480,9 +535,7 @@ export function patchValue(setting: Setting | undefined, value: ConfigValue | un
         setting.default,
       );
     case 'flags': {
-      const items = toList(value)
-        .map((item) => item.trim())
-        .filter((item) => item !== '');
+      const items = flagItems(value);
       // An empty list must stay an empty list: the PATCH and the configuration
       // file both drop an empty value, which would fall back to the default.
       // The host reads a lone comma as "every option off" (config's
@@ -503,6 +556,8 @@ export function patchValue(setting: Setting | undefined, value: ConfigValue | un
           .filter((command) => command.name || command.cmd),
         setting.default,
       );
+    case 'display-sizes':
+      return listValue(storedSizes(toList(value)), setting.default);
     case 'folders':
       return listValue(storedFolders(readFolders(value).folders), setting.default);
     case 'rom-profiles':

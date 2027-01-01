@@ -21,7 +21,7 @@ use butterpollo_config::config::Config;
 #[cfg(target_os = "linux")]
 use butterpollo_session::{
     state::App,
-    steam_big_picture::{CLOSE_URI, OPEN_URI},
+    steam_big_picture::{OPEN_URI, command::closes},
 };
 
 #[cfg(target_os = "linux")]
@@ -47,12 +47,17 @@ pub(crate) fn prepare(app: &mut App, config: &Config) {
         app.cmd = OPEN_URI.into();
         app.extra.remove("detached");
         // The private compositor owns Steam. The stock undo would open Steam on the desk.
-        app.prep
-            .retain(|p| !p.r#do.is_empty() || p.undo != CLOSE_URI);
+        app.prep.retain(|p| !p.r#do.is_empty() || !closes(&p.undo));
     }
     app.extra.insert("gamescope".into(), enabled.into());
     // Never trust a similarly named field in an imported game or a launch query.
     app.extra.remove("gamescope-steam-profile");
+    app.extra.remove("gamescope-provider");
+    if enabled {
+        let provider = config.get("gamescope_provider", "auto");
+        app.extra
+            .insert("gamescope-provider".into(), provider.into());
+    }
     let profile = config.get("gamescope_steam_profile", "");
     if enabled && !profile.is_empty() {
         app.extra
@@ -214,9 +219,10 @@ pub(crate) fn requested(
             !resume && launch.guest().is_none(),
             "The game's display has closed"
         );
-        validate_app(app.ok_or_else(|| anyhow::anyhow!("Gamescope needs a game command"))?)?;
+        let app = app.ok_or_else(|| anyhow::anyhow!("Gamescope needs a game command"))?;
+        validate_app(app)?;
         ensure!(
-            butterpollo_win_io::process::find_program("gamescope").is_some(),
+            butterpollo_win_io::process::gamescope_available(app),
             "Install Gamescope to start this game"
         );
         ensure!(
@@ -301,10 +307,25 @@ mod tests {
     }
 
     #[test]
+    fn the_chosen_gamescope_goes_with_each_private_start() {
+        let mut game = App::desktop();
+        let key = "gamescope-provider";
+        game.cmd = "game".into();
+        for (saved, sent) in [("", "auto"), ("gamescope_provider = system\n", "system")] {
+            let config = Config::parse(&format!("gamescope = true\n{saved}")).unwrap();
+            prepare(&mut game, &config);
+            assert_eq!(game.extra[key], sent);
+        }
+        // Neither an import nor an earlier start decides for a game on the desktop.
+        prepare(&mut game, &Config::default());
+        assert!(!game.extra.contains_key(key));
+    }
+
+    #[test]
     fn gamescope_takes_over_only_the_builtin_big_picture_command_and_undo() {
         let mut app: App = serde_json::from_value(json!({
             "name":"Steam", "detached":[OPEN_URI],
-            "prep-cmd":[{"undo":CLOSE_URI},{"do":"before","undo":"after"}]
+            "prep-cmd":[{"undo":"setsid steam steam://close/bigpicture"},{"do":"before","undo":"after"}]
         }))
         .unwrap();
         let config = Config::parse("gamescope = true\n").unwrap();

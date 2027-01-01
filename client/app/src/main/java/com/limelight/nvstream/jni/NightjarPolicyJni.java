@@ -13,6 +13,9 @@ public final class NightjarPolicyJni {
     private NightjarPolicyJni() {
     }
 
+    /** Offline plugin cards, look or lifecycle event as JSON. */
+    public static native String plugin(String request);
+
     // One choice for the starting target and adjustments. Zero means a computed target.
     public static native String bitrateMode(int targetKbps, String lower);
     public static native String bitrateAdjustment(String mode, int manualKbps);
@@ -41,6 +44,7 @@ public final class NightjarPolicyJni {
     public static native void powerAdd(long handle, long nowMs, boolean onBattery, int drawMw, int leftMwh);
     public static native int powerDrawMw(long handle);
     public static native int powerMinutesLeft(long handle);
+    public static native boolean powerHeatRest(long handle, long nowMs, int thermalLevel);
     public static native boolean powerHeatNotice(long handle, long nowMs, int thermalLevel);
 
     // The word about a network that may charge for data (nightjar_policy::metered): 0 none, 1 plain, 2 naming the limit,
@@ -64,6 +68,10 @@ public final class NightjarPolicyJni {
     public static native void clientHintResumeFrom(long handle, int kbps);
     public static native void clientHintSetThermalLevel(long handle, int thermalLevel);
     public static native void clientHintSyncHostLink(long handle, int hostCurrentKbps, int hostCeilingKbps);
+    public static native void clientHintAskFirst(long handle);
+    public static native int clientHintHostRunsAt(long handle, int kbps);
+    /** {kbps, countsAsStart, askFirst}; see {@code nightjar_policy::own_rate}. */
+    public static native int[] ownRate(int runningKbps, int ownKbps, int launchedKbps, boolean mayHoldCut);
     public static native int clientHintSample(long handle, long nowMs, boolean recentVideo,
                                               float lossPercent, float queueMs);
     public static native void clientHintApplied(long handle, int kbps, long nowMs);
@@ -171,13 +179,13 @@ public final class NightjarPolicyJni {
     public static native boolean semVerIsNewer(String candidate, String current);
     public static native String semVerNormalize(String text);
     public static native String releaseInfoParse(String json);
-    public static native boolean releaseInfoIsUpdateFor(String releaseJson, String currentVersion);
+    public static native boolean releaseInfoIsUpdateFor(String releaseJson, String currentVersion, boolean beta);
     public static native String checksumFileFind(String sums, String fileName);
     public static native String checksumFileHex(byte[] bytes);
     public static native String releaseNotesPlain(String markdown, int maxChars);
     public static native boolean updatePolicyIsCheckDue(boolean autoCheck, long lastCheckMs, long nowMs);
     public static native boolean updatePolicyShouldOffer(String releaseJson, String currentVersion,
-                                                         String skippedVersion);
+                                                         String skippedVersion, boolean beta);
     public static native boolean updatePolicyIsSelfUpdateAvailable(String installerPackage,
                                                                    boolean githubDistribution);
 
@@ -283,9 +291,13 @@ public final class NightjarPolicyJni {
     public static native boolean exitQuitsOnLeave(boolean quitOnLeaveChosen, int roleOrdinal, boolean connected, boolean secondScreen);
     public static native boolean exitTerminationNeedsAction(int errorCode, boolean portTestBlocked,
                                                               boolean networkGraceGaveUp, boolean recoveryExhausted);
-    public static native boolean exitHostEndedStream(int errorCode);
+    /** {@code keepsWhy}: no picture was shown yet, on a PC that keeps why a stream failed. */
+    public static native boolean exitHostMaySayWhy(int errorCode, boolean keepsWhy);
     public static native int exitCodeAfterSilence(String reason);
     public static native boolean exitRefusedInHandshake(String stage);
+
+    /** Whether a copy that may also hold a picture goes as its text (nightjar-policy clipboard.rs); null does not. */
+    public static native boolean clipboardGoesAsText(String text);
 
     public static native int inputOnlyMode(boolean anyHostEnabled, boolean remoteSessionTiles, boolean hostListsInputOnly);
     public static native int inputOnlySmallStreamBlocker(boolean paired, long permission);
@@ -343,7 +355,7 @@ public final class NightjarPolicyJni {
 
     public static native int displayIntGate(int op, int a, int b, int c, int d, int e, int f, boolean flag, float hz);
     public static native boolean displayBoolGate(int op, int sdk, boolean a, boolean b, boolean c,
-                                                 boolean d, boolean e, boolean f);
+                                                 boolean d, boolean e);
     public static native float displayRateCalc(int op, float a, float b, float c, boolean mayReduce, float[] seamlessHz);
     public static native int displayWindowModeForVote(int sdk, float voteHz, int flags, int[] activeMeta, float activeHz,
                                                       float[] activeAlts, int[] modeIds, int[] modeWs, int[] modeHs,
@@ -389,7 +401,7 @@ public final class NightjarPolicyJni {
     public static native boolean displayQueueApplies(boolean settingOn, boolean latencyOrBalanced,
                                                      boolean scheduled, boolean renderCallbacks,
                                                      boolean vrr, int streamFrameRateMilliHz, long refreshNs);
-    public static native long displayQueueOp(int op, long handle, long a, long b, boolean flag);
+    public static native long displayQueueOp(int op, long handle, long a, long b, long c);
     public static native String displayQueueTakeEvent(long handle);
     public static native long compositorWatchOp(int op, long handle, long a, long b, boolean flag);
     public static native String compositorWatchTakeEvent(long handle);
@@ -446,19 +458,13 @@ public final class NightjarPolicyJni {
             int colorRangeCode, int rawColorRange, boolean hasColorAspects);
     public static native boolean fullRangeCanUseVulkanSdk(int sdkInt);
 
-    public static native boolean videoRendererNeedsVulkanProbe(
-            boolean vulkanPreferred, boolean pyroWave, int sdkInt, boolean packed444,
-            boolean frameWarp);
     public static native boolean videoRendererNeedsVulkanProbeWithLut(
             boolean vulkanPreferred, boolean pyroWave, int sdkInt, boolean packed444,
             boolean frameWarp, boolean upscalingOn, boolean hdrOrTenBit, boolean colorLut);
-    public static native int videoRendererChoose(
-            boolean vulkanPreferred, boolean pyroWave, int sdkInt, boolean vulkanSupported,
-            boolean packed444, boolean upscalingOn, boolean frameWarp, boolean hdrOrTenBit);
     public static native int videoRendererChooseWithLut(
             boolean vulkanPreferred, boolean pyroWave, int sdkInt, boolean vulkanSupported,
             boolean packed444, boolean upscalingOn, boolean frameWarp, boolean hdrOrTenBit,
-            boolean colorLut);
+            boolean colorLut, boolean glesPq);
 
     public static native int sdr10Refusal(
             boolean mediaStream, boolean enabled, boolean hdrGranted, boolean hevcMain10,
@@ -527,6 +533,13 @@ public final class NightjarPolicyJni {
     public static native String videoTenBitOutputIssue(boolean displayHdr10, boolean gpuTenBitOutput);
     public static native String videoPictureReport(
             int format, boolean packed, boolean offered444, String without444, String hdr);
+    /**
+     * The diagnostics report's "Picture check" ({@code nightjar_policy::picture_diagnostics}): {@code sizes} holds width
+     * and height of the requested, received and drawn picture. An unknown size or rate is 0 or less and is left out.
+     */
+    public static native String videoPictureCheck(
+            int format, boolean packed, boolean offered444, String without444, int[] sizes,
+            float requestedFps, float receivedFps, int sessionKbps, int encoderKbps, float receivedMbps);
     public static native int videoCapabilitiesFor(
             int format, boolean sdr10, boolean hasRunner, byte runnerSlices, boolean runnerDirectSubmit,
             byte slices8, byte slices10, boolean directSubmit8, boolean rfiAvc, boolean rfiHevc,
@@ -585,6 +598,11 @@ public final class NightjarPolicyJni {
      * {@code {"report", "host", "stream", "device", "abilities"}} answers {@code {"ok": <Diagnosis>}} or
      * {@code {"error": "invalid", "detail"}}.
      */
+    public static native void packetPath(String dir, String pc, String network, int linkMbps, boolean enabled);
+    public static native long packetGeneration();
+    public static native boolean acceptPacketResult(long generation);
+    /** Worker only. Bit 0 requests reconnect, bit 1 reports a failed save. */
+    public static native int packetOperation(long generation, int kbps, boolean change);
     public static native String doctorDiagnose(String request);
 
     /**

@@ -47,12 +47,19 @@ fn for_this_system(name: &str) -> bool {
         || (name.starts_with("rubylight-") && name.ends_with("-windows-x64.zip"))
         || (name.starts_with("rubylight-setup-") && name.ends_with(".exe"))
 }
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 fn for_this_system(name: &str) -> bool {
     // Release candidates carry their packages under names no host installs.
     name.starts_with("rubylight-")
         && !name.starts_with("rubylight-rc-")
         && name.contains("-linux-x86_64.")
+}
+
+#[cfg(target_os = "macos")]
+fn for_this_system(name: &str) -> bool {
+    name.starts_with("rubylight-")
+        && !name.starts_with("rubylight-rc-")
+        && name.ends_with("-macos-arm64.dmg")
 }
 
 fn release_metadata(mut release: Value) -> Value {
@@ -95,20 +102,18 @@ pub fn trigger_update(h: &Shared) {
         return;
     }
     state["checking"] = json!(true);
+    state["recheck"] = json!(false);
     drop(state);
     let h = h.clone();
     tokio::spawn(async move {
+        let betas = h
+            .config
+            .read()
+            .unwrap()
+            .boolean("notify_pre_releases", false);
         let result = async {
             let client = crate::updater::client(Duration::from_secs(35))?;
-            let releases = crate::updater::release_list(&client).await?;
-            // This executable must never advertise an installer for the former C++ host.
-            Ok::<_, anyhow::Error>(
-                releases
-                    .into_iter()
-                    .filter(|r| compatible_release(r, &h.config.read().unwrap()))
-                    .map(release_metadata)
-                    .collect::<Vec<_>>(),
-            )
+            crate::updater::release_list(&client, betas).await
         }
         .await;
         let _ = tokio::task::spawn_blocking(move || {
@@ -116,41 +121,12 @@ pub fn trigger_update(h: &Shared) {
             record_check(&mut state, &result);
             match result {
                 Ok(releases) => {
-                    let current = env!("CARGO_PKG_VERSION");
-                    let latest = releases
-                        .iter()
-                        .filter_map(|r| r["tag_name"].as_str())
-                        .filter(|tag| newer(tag, current))
-                        .max_by(|a, b| {
-                            if newer(a, b) {
-                                std::cmp::Ordering::Greater
-                            } else if newer(b, a) {
-                                std::cmp::Ordering::Less
-                            } else {
-                                std::cmp::Ordering::Equal
-                            }
-                        })
-                        .map(str::to_owned);
-                    state["current_version"] = json!(current);
-                    state["update_available"] = json!(latest.is_some());
-                    state["latest_version"] = json!(latest);
-                    state["releases"] = json!(releases);
+                    let latest = offer(&mut state, releases, &h.config.read().unwrap());
                     drop(state);
-                    crate::updater::remember_check(&h);
-                    tracing::info!(current, latest = ?latest, "release check succeeded");
-                    butterpollo_win_io::tray::show_update(
-                        latest.as_deref().map(|tag| tag.trim_start_matches('v')),
-                    );
-                    if let Some(latest) = latest {
-                        announce(&h, &latest);
-                        let automatic = h.config.read().unwrap().updates()
-                            == butterpollo_config::config::UpdatesMode::Install;
-                        if automatic
-                            && let Err(error) = crate::updater::queue(&h, true, false, None)
-                        {
-                            tracing::warn!(error = %format!("{error:#}"), "automatic update could not be queued");
-                        }
-                    }
+                    crate::updater::remember_check(&h, betas);
+                    tracing::info!(current = env!("CARGO_PKG_VERSION"), latest = ?latest, "release check succeeded");
+                    name_update(&h, latest.as_deref());
+                    install_update(&h, latest.as_deref());
                 }
                 Err(error) => {
                     tracing::warn!(error = %format!("{error:#}"), "release check failed");
@@ -159,6 +135,100 @@ pub fn trigger_update(h: &Shared) {
         })
         .await;
     });
+}
+/// At start: what the last check found counts until the next one is due, so a restart doesn't ask
+/// GitHub again. Without such a result, as after an update from a version that didn't keep it, the
+/// host checks at once.
+pub fn resume_check(h: &Shared) {
+    let Some((checked_at, releases)) = crate::updater::remembered_result(h) else {
+        return;
+    };
+    let mut state = h.updates.lock().unwrap();
+    state["checked_at"] = json!(checked_at);
+    let latest = offer(&mut state, releases, &h.config.read().unwrap());
+    drop(state);
+    tracing::info!(checked_at, latest = ?latest, "the last release check still counts");
+    name_update(h, latest.as_deref());
+    // With a time of day an automatic installation follows the check at that time: a PC switched on
+    // in the evening doesn't install then.
+    if h.config.read().unwrap().update_check_time().is_none() {
+        install_update(h, latest.as_deref());
+    }
+}
+/// Name the newer release in the tray's menu, or none.
+fn name_update(h: &Shared, latest: Option<&str>) {
+    butterpollo_win_io::tray::show_update(latest.map(|tag| tag.trim_start_matches('v')));
+    if let Some(latest) = latest {
+        announce(h, latest);
+    }
+}
+/// Queue the newer release, when there is one and updates install themselves.
+fn install_update(h: &Shared, latest: Option<&str>) {
+    let automatic =
+        h.config.read().unwrap().updates() == butterpollo_config::config::UpdatesMode::Install;
+    if latest.is_some()
+        && automatic
+        && let Err(error) = crate::updater::queue(h, true, false, None)
+    {
+        tracing::warn!(error = %format!("{error:#}"), "automatic update could not be queued");
+    }
+}
+/// Offer the newest of `releases` that this host may install by its settings of now: they may have
+/// changed since the check began.
+fn offer(
+    state: &mut Value,
+    mut releases: Vec<Value>,
+    config: &butterpollo_config::config::Config,
+) -> Option<String> {
+    let current = env!("CARGO_PKG_VERSION");
+    // This executable must never advertise an installer for the former C++ host.
+    releases.retain(|release| compatible_release(release, config));
+    let releases: Vec<_> = releases.into_iter().map(release_metadata).collect();
+    let latest = releases
+        .iter()
+        .filter_map(|r| r["tag_name"].as_str())
+        .filter(|tag| newer(tag, current))
+        .max_by(|a, b| {
+            if newer(a, b) {
+                std::cmp::Ordering::Greater
+            } else if newer(b, a) {
+                std::cmp::Ordering::Less
+            } else {
+                std::cmp::Ordering::Equal
+            }
+        })
+        .map(str::to_owned);
+    state["current_version"] = json!(current);
+    state["update_available"] = json!(latest.is_some());
+    state["latest_version"] = json!(latest);
+    state["releases"] = json!(releases);
+    latest
+}
+/// Beta releases was switched, when it differs from `before`: off, a beta found or queued before is
+/// no longer offered anywhere. Either way a check is due now, or after the stream that runs.
+pub fn settings_saved(h: &Shared, before: &butterpollo_config::config::Config) {
+    let betas =
+        |config: &butterpollo_config::config::Config| config.boolean("notify_pre_releases", false);
+    let config = h.config.read().unwrap().clone();
+    if betas(&config) == betas(before) {
+        return;
+    }
+    let mut state = h.updates.lock().unwrap();
+    state["recheck"] = json!(true);
+    if !betas(&config) {
+        crate::updater::give_up_beta(&mut state);
+        let releases = state["releases"].as_array().cloned().unwrap_or_default();
+        let latest = offer(&mut state, releases, &config);
+        drop(state);
+        butterpollo_win_io::tray::show_update(
+            latest.as_deref().map(|tag| tag.trim_start_matches('v')),
+        );
+    } else {
+        drop(state);
+    }
+    if crate::updater::check_due(h) {
+        trigger_update(h);
+    }
 }
 /// Note the outcome of a release check in the update state.
 fn record_check(state: &mut Value, result: &Result<Vec<Value>>) {
@@ -328,7 +398,8 @@ fn ensure_display_idle<'a>(h: &'a Shared, verb: &str) -> Result<std::sync::Mutex
 
 pub fn capture_golden(h: &Shared) -> Result<Value> {
     let _transition = ensure_display_idle(h, "saving")?;
-    if butterpollo_win_display::display_recovery::has_pending() {
+    // What waits for a monitor that is off is none of the layout shown now.
+    if crate::display_session::displays_going_back() {
         bail!(DISPLAYS_SETTLING);
     }
     butterpollo_session::state::write_json(
@@ -429,6 +500,7 @@ pub fn integration_status(h: &Shared) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(not(target_os = "macos"))]
     use butterpollo_config::config::Config;
 
     #[test]
@@ -476,6 +548,7 @@ mod tests {
         assert!(state["check_error"].is_null());
     }
 
+    #[cfg(any(windows, target_os = "linux"))]
     #[test]
     fn release_metadata_keeps_notes_and_verified_installer_fields() {
         let release = json!({
@@ -509,6 +582,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(target_os = "macos"))]
     fn release_notifications_require_a_rust_package_and_prereleases_require_opt_in() {
         #[cfg(windows)]
         let (ours, theirs) = (
@@ -554,6 +628,34 @@ mod tests {
             Config::default().updates(),
             butterpollo_config::config::UpdatesMode::TellMe
         );
+    }
+
+    #[test]
+    #[cfg(not(target_os = "macos"))]
+    fn a_check_offers_what_the_settings_of_its_end_allow() {
+        let release = |tag: &str| {
+            let version = tag.trim_start_matches('v');
+            json!({"tag_name":tag,"draft":false,"prerelease":tag.contains('-'),"assets":[
+                {"name":format!("rubylight-setup-{version}.exe")},
+                {"name":format!("rubylight-{version}-linux-x86_64.deb")}]})
+        };
+        let betas = Config::parse("notify_pre_releases=true").unwrap();
+        let found = |tags: &[&str], config: &Config| {
+            let mut state = json!({});
+            let latest = offer(
+                &mut state,
+                tags.iter().map(|t| release(t)).collect(),
+                config,
+            );
+            assert_eq!(state["update_available"], latest.is_some());
+            latest
+        };
+        let out = ["v900.0.1-beta.10", "v900.0.1-beta.9", "v900.0.0"];
+        assert_eq!(found(&out, &betas).unwrap(), "v900.0.1-beta.10");
+        // Switched off while GitHub was asked.
+        assert_eq!(found(&out, &Config::default()).unwrap(), "v900.0.0");
+        let current = format!("v{}", env!("CARGO_PKG_VERSION"));
+        assert_eq!(found(&[&current], &betas), None);
     }
 
     #[test]

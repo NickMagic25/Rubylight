@@ -55,6 +55,9 @@ final class PadCustomInspector {
     private SwitchCompat autoSprintSwitch;
     private SeekBar deadzoneBar;
     private TextView deadzoneValue;
+    private LinearLayout gameDeadzoneGroup;
+    private SeekBar gameDeadzoneBar;
+    private TextView gameDeadzoneValue;
     private View lookGroup;
     private SeekBar sensitivityBar;
     private TextView sensitivityValue;
@@ -191,6 +194,24 @@ final class PadCustomInspector {
                     sensitivityValue.setText(sens + "%");
                 });
 
+        gameDeadzoneGroup = new LinearLayout(context);
+        gameDeadzoneGroup.setOrientation(LinearLayout.VERTICAL);
+        gameDeadzoneValue = new TextView(context);
+        gameDeadzoneBar = makeSeekRow(gameDeadzoneGroup, context.getString(R.string.pad_zone_game_deadzone),
+                gameDeadzoneValue, PadTouchZone.MAX_GAME_DEADZONE,
+                progress -> {
+                    PadTouchZone z = editor.selectedZone();
+                    if (z == null) return;
+                    z.setGameDeadzonePercent(progress);
+                    gameDeadzoneValue.setText(progress + "%");
+                });
+        TextView hint = new TextView(context);
+        hint.setText(R.string.pad_zone_game_deadzone_hint);
+        hint.setTextColor(ContextCompat.getColor(context, R.color.nj_surface_control_center_label_secondary));
+        hint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        gameDeadzoneGroup.addView(hint, marginLp(0, 0, 0, gap));
+        lookCol.addView(gameDeadzoneGroup);
+
         invertYSwitch = makeSwitch(context.getString(R.string.pad_zone_invert_y), checked -> {
             if (binding) return;
             PadTouchZone z = editor.selectedZone();
@@ -256,10 +277,10 @@ final class PadCustomInspector {
         gyroOptions.setOrientation(LinearLayout.VERTICAL);
         gyroValue = new TextView(context);
         gyroSensitivity = makeSeekRow(gyroOptions, context.getString(R.string.touch_gyro_sensitivity),
-                gyroValue, PadTouchZone.MAX_SENSITIVITY - PadTouchZone.MIN_SENSITIVITY, progress -> {
+                gyroValue, PadGyroConfig.MAX_SENSITIVITY - PadGyroConfig.MIN_SENSITIVITY, progress -> {
                     PadTouchZone z = editor.selectedZone();
                     if (z == null || z.gyro == null) return;
-                    z.gyro = z.gyro.tune(progress + PadTouchZone.MIN_SENSITIVITY, z.gyro.curve);
+                    z.gyro = z.gyro.tune(progress + PadGyroConfig.MIN_SENSITIVITY, z.gyro.curve);
                 });
         String gyroCurveTitle = context.getString(R.string.touch_gyro_accel);
         gyroOptions.addView(makeSectionLabel(gyroCurveTitle), marginLp(0, gap, 0, dp(4)));
@@ -490,7 +511,7 @@ final class PadCustomInspector {
             gyroMode.setText(PadGyroPicker.label(context, zone.gyro));
             gyroOptions.setVisibility(zone.gyro == null ? View.GONE : View.VISIBLE);
             if (zone.gyro != null) {
-                gyroSensitivity.setProgress(zone.gyro.sensitivity - PadTouchZone.MIN_SENSITIVITY);
+                gyroSensitivity.setProgress(zone.gyro.sensitivity - PadGyroConfig.MIN_SENSITIVITY);
                 gyroValue.setText(java.text.NumberFormat.getPercentInstance().format(zone.gyro.sensitivity / 100d));
                 for (PadGyroCurve curve : PadGyroCurve.values()) {
                     setChipSelected(gyroCurveChips[curve.ordinal()], curve == zone.gyro.curve);
@@ -501,6 +522,9 @@ final class PadCustomInspector {
                     zone.sensitivityPercent - PadTouchZone.MIN_SENSITIVITY));
             sensitivityBar.setProgress(sensProg);
             sensitivityValue.setText(zone.sensitivityPercent + "%");
+            gameDeadzoneGroup.setVisibility(zone.kind == PadTouchZone.Kind.LOOK_STICK ? View.VISIBLE : View.GONE);
+            gameDeadzoneBar.setProgress(zone.gameDeadzonePercent);
+            gameDeadzoneValue.setText(zone.gameDeadzonePercent + "%");
             invertYSwitch.setChecked(zone.invertY);
             String[] curves = {
                     PointerAcceleration.LINEAR, PointerAcceleration.GENTLE,

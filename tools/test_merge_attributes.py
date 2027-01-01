@@ -189,17 +189,17 @@ class GeneratedDocs(unittest.TestCase):
         self.assertFalse(generated_docs.conflicts_inside(f'{markers[0]}\n{markers[1]}\n', markers))
 
     def test_dev_check_runs_the_doc_check_for_its_sources(self):
-        paths = ['client/app/src/main/res/xml/preferences.xml', 'client/site/data/device-results.json', 'docs/configuration.md']
+        paths = ['client/app/src/main/res/xml/preferences.xml', 'client/site/data/device-results.json', 'docs/settings.md']
         self.assertEqual(
             [d.path for d in generated_docs.affected(paths)],
-            ['client/docs/settings.md', 'client/docs/devices.md', 'docs/configuration.md'],
+            ['client/docs/settings.md', 'client/docs/devices.md', 'docs/settings.md'],
         )
-        self.assertEqual([d.path for d in generated_docs.affected(['docs/configuration.md'])], ['docs/configuration.md'])
+        self.assertEqual([d.path for d in generated_docs.affected(['docs/settings.md'])], ['docs/settings.md'])
         self.assertEqual(generated_docs.affected(['docs/architecture.md']), [])
         toml_targets = [d.path for d in generated_docs.affected(['rust/core/config/settings.toml'])]
         self.assertIn('rust/core/config/src/config/catalog_gen.rs', toml_targets)
         self.assertIn('rust/web/src/lib/schema/rules.gen.ts', toml_targets)
-        self.assertIn('docs/configuration.md', toml_targets)
+        self.assertIn('docs/settings.md', toml_targets)
         nj_targets = [d.path for d in generated_docs.affected(['client/protocol/policy/settings.toml'])]
         self.assertEqual(
             set(nj_targets),
@@ -213,7 +213,7 @@ class GeneratedDocs(unittest.TestCase):
         )
 
     def test_configuration_md_conflict_inside_markers_merges_cleanly(self):
-        self.doc = 'docs/configuration.md'
+        self.doc = 'docs/settings.md'
         self.repo.write(self.doc, GENERATED.format(intro='base', a='1', b='1', outro='base'))
         self.repo.commit('add configuration.md')
         out = self.two(dict(intro='base', a='2', b='1', outro='base'), dict(intro='base', a='3', b='1', outro='theirs'))

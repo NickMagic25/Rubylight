@@ -40,6 +40,37 @@ struct TextField {
 /// How long the remote's select is held to be More.
 const HOLD_OK: std::time::Duration = std::time::Duration::from_millis(500);
 
+/// Whether this is a finger on a Mac's trackpad or on the Siri Remote's clickpad: on neither is it at
+/// a place of the screen. The trackpad is a mouse here already, and the clickpad's swipes come as
+/// arrows. The raw contacts belong to streams.
+pub(crate) fn beside_the_screen(event: &SDL_Event) -> bool {
+    // SAFETY: the finger member matches the event types. For an unknown touch ID SDL checks the video
+    // driver's ResetTouch callback, and standalone events (including the GUI tests) may have no
+    // video driver.
+    unsafe {
+        matches!(
+            SDL_EventType(event.r#type),
+            SDL_EVENT_FINGER_DOWN
+                | SDL_EVENT_FINGER_MOTION
+                | SDL_EVENT_FINGER_UP
+                | SDL_EVENT_FINGER_CANCELED
+        ) && SDL_WasInit(SDL_INIT_VIDEO) != 0
+            && is_pad(
+                std::env::consts::OS,
+                SDL_GetTouchDeviceType(event.tfinger.touchID),
+            )
+    }
+}
+
+/// Whether `os` reports its trackpad or remote as this kind of touch device.
+fn is_pad(os: &str, device: SDL_TouchDeviceType) -> bool {
+    matches!(os, "macos" | "tvos")
+        && matches!(
+            device,
+            SDL_TOUCH_DEVICE_INDIRECT_ABSOLUTE | SDL_TOUCH_DEVICE_INDIRECT_RELATIVE
+        )
+}
+
 pub struct Gui {
     pub ctx: egui::Context,
     textures: HashMap<TextureId, *mut SDL_Texture>,
@@ -352,6 +383,22 @@ fn holds(ui: &egui::Ui, response: &egui::Response) -> bool {
 }
 
 impl Gui {
+    /// The stream overlay's zoom on the current window while the Control Center is closed.
+    pub(crate) fn overlay_zoom(window: *mut SDL_Window, ui_zoom: u32) -> f32 {
+        use nightjar_desktop_ui::ui::viewport_scale;
+        let percent = if ui_zoom != 0 {
+            viewport_scale::zoom_percent(ui_zoom, None, 1.0)
+        } else {
+            let height = screen::monitor_size(window).map(|size| size.y);
+            viewport_scale::zoom_percent(ui_zoom, height, screen::system_scale(window))
+        };
+        let percent = viewport_scale::fitted(percent, || {
+            let scale = Scale::of(window);
+            Some(scale.point(scale.size.x, scale.size.y).to_vec2())
+        });
+        percent as f32 / 100.0
+    }
+
     /// Sizes the stream overlay pass for the current window: at `center` percent while the Control
     /// Center is open, which has a size of its own and scales neither the stream nor the launcher,
     /// otherwise at `ui_zoom` (including Auto for the active display mode).
@@ -361,20 +408,10 @@ impl Gui {
         ui_zoom: u32,
         center: Option<f32>,
     ) -> f32 {
-        use nightjar_desktop_ui::ui::viewport_scale;
-        let percent = center.unwrap_or_else(|| {
-            let percent = if ui_zoom != 0 {
-                viewport_scale::zoom_percent(ui_zoom, None, 1.0)
-            } else {
-                let height = screen::monitor_size(window).map(|size| size.y);
-                viewport_scale::zoom_percent(ui_zoom, height, screen::system_scale(window))
-            };
-            viewport_scale::fitted(percent, || {
-                let scale = Scale::of(window);
-                Some(scale.point(scale.size.x, scale.size.y).to_vec2())
-            }) as f32
-        });
-        let zoom = percent / 100.0;
+        let zoom = center.map_or_else(
+            || Self::overlay_zoom(window, ui_zoom),
+            |percent| percent / 100.0,
+        );
         if (self.ctx.zoom_factor() - zoom).abs() > f32::EPSILON {
             self.ctx.set_zoom_factor(zoom);
         }
@@ -802,6 +839,20 @@ impl Gui {
         });
     }
 
+    pub(crate) fn settings_select(&mut self, down: bool) -> bool {
+        if !crate::ui::hold_settings_key(&self.ctx, down) {
+            return false;
+        }
+        self.events.push(Event::Key {
+            key: Key::Enter,
+            physical_key: None,
+            pressed: down,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        });
+        true
+    }
+
     /// A press and release of `key`, as a key the launcher binds would send them.
     fn push_key(&mut self, key: Key) {
         for pressed in [true, false] {
@@ -1000,16 +1051,7 @@ impl Gui {
                 | SDL_EVENT_FINGER_UP
                 | SDL_EVENT_FINGER_CANCELED => {
                     let f = event.tfinger;
-                    // The Mac trackpad is already a mouse here. Its raw contacts belong to streams.
-                    // For an unknown touch ID SDL checks the video driver's ResetTouch callback.
-                    // Standalone events (including the GUI tests) may have no video driver.
-                    #[cfg(target_os = "macos")]
-                    if SDL_WasInit(SDL_INIT_VIDEO) != 0
-                        && matches!(
-                            SDL_GetTouchDeviceType(f.touchID),
-                            SDL_TOUCH_DEVICE_INDIRECT_ABSOLUTE | SDL_TOUCH_DEVICE_INDIRECT_RELATIVE
-                        )
-                    {
+                    if beside_the_screen(event) {
                         return false;
                     }
                     let at = point(f.x * scale.size.x, f.y * scale.size.y);
@@ -1098,6 +1140,9 @@ impl Gui {
                     }
                     // tvOS: the remote's select is Go when let go of, More once held (Hold Select).
                     if cfg!(target_os = "tvos") && remote && key_of(k.key) == Some(Key::Enter) {
+                        if self.settings_select(k.down) {
+                            return true;
+                        }
                         if k.down {
                             if !k.repeat {
                                 self.text_field.held = Some(std::time::Instant::now());
@@ -1397,6 +1442,12 @@ impl Gui {
         unsafe { SDL_GetCurrentRenderOutputSize(renderer, &mut w, &mut h) };
         let scale = Scale::of(window).for_output(w);
         ((w, h), scale * self.ctx.zoom_factor())
+    }
+
+    /// A frame without an overlay supersedes even a cached toast or menu.
+    #[cfg(target_os = "windows")]
+    pub fn overlay_hidden(&mut self) {
+        self.overlay.digest = None;
     }
 
     /// The digest of the overlay pass that drew last, if any.

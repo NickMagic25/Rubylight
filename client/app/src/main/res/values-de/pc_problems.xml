@@ -2,6 +2,7 @@
 <resources>
     <string name="pc_problem_picture_stopped">Das Bild ist auf dem PC stehen geblieben, und der PC startet es neu. Bewegt es sich nach einer halben Minute nicht, verbinde dich neu.</string>
     <string name="pc_problem_display_lost">Der Bildschirm, den dieser Stream zeigt, ist auf dem PC verschwunden. Der PC wartet, bis er wieder da ist. Kommt er nicht zurück, verbinde dich neu.</string>
+    <string name="pc_problem_window_lost">Das Spielfenster, das dieser Stream zeigt, ist auf dem PC verschwunden. Der PC wartet, bis es wieder da ist. Kommt es nicht zurück, starte das Spiel auf dem PC neu und verbinde dich neu.</string>
     <string name="pc_problem_sound_stopped">Der PC sendet keinen Ton mehr. Verbinde dich neu, um ihn zurückzuholen.</string>
     <string name="pc_problem_sound_unavailable">Der PC kann seinen Ton gerade nicht aufnehmen, deshalb ist der Stream stumm. Er versucht es weiter. Bleibt der Ton weg, prüfe die Tonausgabe am PC und verbinde dich neu.</string>
     <string name="pc_problem_sound_not_connected">Die Tonverbindung dieses Geräts hat den PC nicht erreicht. Verbinde dich neu. Bleibt es stumm, blockiert sie vielleicht eine Firewall oder ein VPN.</string>
@@ -23,4 +24,14 @@
     <string name="pc_colour_plays_on_hdr_display">Ab dem nächsten Start spielt der PC dieses Spiel auf seinem HDR-Bildschirm. Das ist für das Spiel gespeichert.</string>
     <string name="pc_colour_button_read_as_hdr10">Als HDR10 lesen</string>
     <string name="pc_colour_button_play_on">Nächstes Mal auf %1$s spielen</string>
+    <string name="pc_problem_controller_admin">Starte Rubylight auf dem PC als Administrator oder nutze den installierten Dienst, um Controller zu verwenden.</string>
+    <string name="pc_problem_controller_unavailable">Der PC kann deinen Controller gerade nicht verwenden. Verbinde dich neu und versuche es noch einmal.</string>
+    <string name="pc_problem_controller_unseen">Windows auf dem PC zeigt deinen virtuellen Controller den Spielen nicht. Verbinde dich neu. Hilft das nicht, starte den PC neu.</string>
+    <string name="pc_problem_xbox_controller_unseen">Spiele sehen deinen Controller nicht, weil Windows auf dem PC keinen Treiber für Xbox-One- und Xbox-Series-Controller hat oder ihn nicht geladen hat. Windows Server bringt keinen mit. Öffne am PC die Web-UI der Streaming-App, wähle dieses Gerät unter „Geräte“ aus und stelle „Typ des virtuellen Controllers“ auf „Xbox 360 (funktioniert ohne Fokus)“. Verbinde dich dann neu.</string>
+    <string name="pc_problem_xbox_stand_in">Dein Controller spielt als Xbox 360 (funktioniert ohne Fokus), weil Windows auf dem PC keinen Treiber für Xbox-One- und Xbox-Series-Controller hat. Jedes offene Spiel, das Xbox-Controller liest, bekommt seine Eingaben, nicht nur das im Vordergrund.</string>
+    <string name="pc_pad_unseen">Spiele sehen deinen Controller nicht, weil Windows auf dem PC keinen Treiber für Xbox-One- und Xbox-Series-Controller hat oder ihn nicht geladen hat. Windows Server bringt keinen mit. Der Typ Xbox 360 (funktioniert ohne Fokus) braucht keinen.</string>
+    <string name="pc_pad_instead">In diesem Stream spielt dein Controller als Xbox 360 (funktioniert ohne Fokus). Soll das so bleiben, stelle am PC diesen Controllertyp für dieses Gerät ein.</string>
+    <string name="pc_pad_needs_setup">Spiele sehen deinen Controller nicht, weil Windows auf dem PC keinen Treiber für Xbox-One- und Xbox-Series-Controller hat oder ihn nicht geladen hat. Der Gamepad-Treiber auf dem PC ist zu alt für den Typ, der keinen braucht. Starte am PC das Setup der Streaming-App noch einmal und wähle den Gamepad-Treiber aus.</string>
+    <string name="pc_pads_full">Spiele sehen einen deiner Controller nicht. Windows zeigt Spielen höchstens vier Xbox-Controller, und vier sind schon in Benutzung. Trenne zuerst einen davon.</string>
+    <string name="pc_pad_button">Xbox 360 (funktioniert ohne Fokus) verwenden</string>
 </resources>

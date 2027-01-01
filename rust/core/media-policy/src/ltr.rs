@@ -52,6 +52,45 @@ pub struct Repair {
     pub confirmed: Vec<u64>,
 }
 
+/// Tells a device that can't decode a stream from one that loses pictures of it.
+///
+/// A device that reports lost pictures does so when it lost some. If it asks for one keyframe
+/// after another from the start instead, no picture gets through its decoder, and the references an
+/// encoder keeps for repairs may be why: a phone never showed HEVC from an Intel card that kept
+/// some, and played H.264 and AV1 from it, which keep none.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Unseen {
+    asked: u32,
+    /// The picture the last one counted was asked for with.
+    last: u64,
+    loses: bool,
+}
+
+impl Unseen {
+    const KEYFRAMES: u32 = 4;
+    const SECONDS: u64 = 10;
+
+    /// The device reported a lost picture, so it decodes the others.
+    pub fn lost_some(&mut self) {
+        self.loses = true;
+    }
+
+    /// A keyframe is asked for with the encoder's picture number `picture`. True once, when the
+    /// device most likely shows nothing. Requests less than a quarter of a second apart are one.
+    pub fn keyframe(&mut self, picture: u64, fps_millihz: u32) -> bool {
+        let second = u64::from(fps_millihz.div_ceil(1000).max(1));
+        if self.loses
+            || picture > Self::SECONDS * second
+            || (self.asked > 0 && picture < self.last + second.div_ceil(4))
+        {
+            return false;
+        }
+        self.asked += 1;
+        self.last = picture;
+        self.asked == Self::KEYFRAMES
+    }
+}
+
 impl AckedRefs {
     /// The link lost a frame (a reference invalidation or keyframe request for loss).
     pub fn on_loss(&mut self, now: Instant) {
@@ -175,6 +214,14 @@ const MAX_MARK_EVERY: u64 = 32;
 /// and negligible bitrate overhead, whether or not long-term references are
 /// active.
 pub const HEVC_POC_ROLLOVER_FRAMES: u64 = 30_000;
+
+/// Prefer an unchanged picture in the last 600 frames (10 s at 60 fps).
+/// The refresh can then take longer to send without delaying motion. A
+/// continuously changing stream still resets at the original hard limit.
+pub const fn hevc_rollover_frames(repeat: bool) -> u64 {
+    HEVC_POC_ROLLOVER_FRAMES - if repeat { 600 } else { 0 }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Plan {
     pub mark: Option<usize>,
@@ -265,10 +312,10 @@ impl References {
     ///
     /// Returns `false` for codecs whose counter does not depend on HEVC POC
     /// ([`Counter::Explicit`]), or before the first IDR has been accepted.
-    pub fn needs_idr_rollover(&self, frame: u64) -> bool {
+    pub fn needs_idr_rollover(&self, frame: u64, repeat: bool) -> bool {
         self.counter == Counter::PictureOrder
             && self.last_idr > 0
-            && frame.saturating_sub(self.last_idr) >= HEVC_POC_ROLLOVER_FRAMES
+            && frame.saturating_sub(self.last_idr) >= hevc_rollover_frames(repeat)
     }
     pub fn disable(&mut self) {
         let counter = self.counter;

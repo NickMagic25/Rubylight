@@ -319,6 +319,105 @@ fn a_client_that_takes_the_bitrate_over_is_told_it_is_no_longer_lowered() {
     assert_eq!((notice.ceiling_kbps, notice.current_kbps), (12_000, 12_000));
 }
 #[test]
+fn a_measured_start_and_its_probes_are_silent_but_a_later_cut_is_reported() {
+    let (s, at) = link_session(0, true);
+    ask_for_notices(&s);
+    s.start_measured(9_000);
+    let initial = s.bitrate.load(Ordering::Acquire);
+    assert!(initial < 20_000);
+    assert_eq!(s.info()["link_rate"]["reason"], "rate_check");
+    assert_eq!(notice_at(&s, at), None);
+    for ms in (8..=3_000).step_by(8) {
+        recovery_tick(&s, at, ms, 5, true);
+        assert_eq!(notice_at(&s, at + Duration::from_millis(ms)), None);
+    }
+    assert!(s.bitrate.load(Ordering::Acquire) > initial);
+
+    let (s, at) = link_session(0, true);
+    s.start_measured(15_000);
+    ask_for_notices(&s);
+    assert_eq!(notice_at(&s, at), None);
+    let now = at + Duration::from_secs(1);
+    for frame in 20..25 {
+        s.link_rate.lock().unwrap().rate.on_send_loss(frame, now);
+    }
+    s.tick_link_rate(now, Duration::from_millis(5)).unwrap();
+    assert!(notice_at(&s, now).unwrap().limited());
+}
+
+/// What a device that asks hears: the stream's own bitrate stays, while what it runs at climbs.
+#[test]
+fn a_measured_start_and_its_climb_leave_the_streams_own_bitrate() {
+    let rates = |s: &Session| (s.bitrate.load(Ordering::Acquire), s.own_bitrate());
+    let (s, at) = link_session(0, true);
+    ask_for_notices(&s);
+    assert_eq!(rates(&s), (20_000, 20_000));
+    s.start_measured(9_000);
+    let (initial, own) = rates(&s);
+    assert!(initial < 20_000);
+    assert_eq!(own, 20_000);
+    for ms in (8..=3_000).step_by(8) {
+        recovery_tick(&s, at, ms, 5, true);
+        assert_eq!(notice_at(&s, at + Duration::from_millis(ms)), None);
+        assert_eq!(s.own_bitrate(), 20_000);
+    }
+    let (climbed, _) = rates(&s);
+    assert!(climbed > initial);
+    // Another picture size keeps both.
+    let mut mode = s.config.clone();
+    (mode.width, mode.height) = (1280, 720);
+    s.rebuild_mode_rates(&mode, true, 0, (false, false));
+    let (after, own) = rates(&s);
+    assert!(after < 20_000 && own == 20_000, "{after} of {own}");
+    // A bitrate the device sets is the stream's own from then on.
+    s.set_client_bitrate(12_000);
+    assert_eq!(rates(&s), (12_000, 12_000));
+}
+
+#[test]
+fn the_streams_own_bitrate_stands_beside_a_cut_and_under_congestion_control() {
+    let (s, end) = link_session(60, true);
+    lose_frames(&s, 50..=54);
+    let at = end + Duration::from_millis(200);
+    let (_, cut) = s.tick_link_rate(at, Duration::from_millis(10)).unwrap();
+    assert!(cut < 20_000);
+    assert_eq!(s.own_bitrate(), 20_000);
+
+    let (s, _) = link_session(0, true);
+    s.configure_congestion(true, 0, false);
+    s.start_measured(9_000);
+    assert!(s.bitrate.load(Ordering::Acquire) < 20_000);
+    assert_eq!(s.own_bitrate(), 20_000);
+}
+
+/// A host limit set during the stream counts as one set before it: the answer to the
+/// bitrate question never names more, and names the full rate again without it.
+#[test]
+fn a_host_limit_moved_after_a_careful_start_bounds_the_streams_own_bitrate() {
+    let rates = |s: &Session| (s.bitrate.load(Ordering::Acquire), s.own_bitrate());
+    for congestion in [false, true] {
+        let (s, _) = link_session(0, true);
+        s.configure_congestion(congestion, 0, false);
+        s.start_measured(9_000);
+        let (initial, own) = rates(&s);
+        assert!(initial < 18_000 && own == 20_000, "{initial} of {own}");
+        // Above the bitrate in use: only what it returns to moves.
+        for (maximum, own) in [(18_000, 18_000), (30_000, 20_000), (19_000, 19_000)] {
+            assert!(s.move_bitrate_ceiling(&s.config, maximum));
+            assert_eq!(rates(&s), (initial, own), "{maximum}");
+        }
+        // Below it the limit is the stream's own, and lifting it gives the full rate back.
+        let below = initial - 500;
+        for (maximum, own) in [(below, below), (0, 20_000)] {
+            assert!(!s.move_bitrate_ceiling(&s.config, maximum), "{maximum}");
+            s.rebuild_link_rate(&s.config, true, maximum);
+            s.configure_congestion(congestion, maximum, false);
+            assert_eq!(rates(&s), (own, own), "{maximum}");
+        }
+    }
+}
+
+#[test]
 fn every_controller_change_has_its_notice() {
     use butterpollo_media_policy::link_notice::{LinkReason, LinkState};
     use butterpollo_media_policy::link_rate::{Change, ChangeKind, Evidence};
@@ -855,6 +954,112 @@ fn recovery_tick(
     s.tick_link_rate(now, Duration::from_millis(rtt_ms))
 }
 
+/// Under a host cap of 5 Mbps the network dips once. Removing the cap while the
+/// stream is still held lower, after it recovered, or after Stream Doctor's step
+/// and its undo gives back the 20 Mbps the stream was asked for.
+#[test]
+fn lifting_a_host_cap_gives_the_full_bitrate_back_after_a_dip_under_it() {
+    let cap = |s: &Session, kbps, congestion| {
+        s.rebuild_link_rate(&s.config, true, kbps);
+        s.rebuild_congestion(&s.config, congestion, kbps, false);
+    };
+    for congestion in [false, true] {
+        for recovered in [false, true] {
+            for doctor in [false, true] {
+                let case = format!("congestion {congestion} recovered {recovered} doctor {doctor}");
+                let s = Session::new(
+                    launch("capped-dip", Role::Stream),
+                    Negotiated {
+                        bitrate_kbps: 20_000,
+                        configured_bitrate_kbps: 20_000,
+                        ..Default::default()
+                    },
+                );
+                let live = || s.bitrate.load(Ordering::Acquire);
+                s.configure_link_rate(true, 0);
+                s.configure_congestion(congestion, 0, false);
+                cap(&s, 5_000, congestion);
+                assert_eq!(live(), 5_000, "{case}");
+                let start = Instant::now();
+                s.record_control_ping(start, &[4, 0, 0, 0, 0, 0, 0, 0]);
+                for _ in 0..3 {
+                    s.link_request();
+                }
+                let (from, cut) = s.tick_link_rate(start, Duration::from_millis(3)).unwrap();
+                assert!(from == 5_000 && cut < 5_000, "{case}: {from} to {cut}");
+                if recovered {
+                    (8..120_000)
+                        .step_by(8)
+                        .find(|&ms| {
+                            recovery_tick(&s, start, ms, 3, true);
+                            live() == 5_000
+                        })
+                        .unwrap_or_else(|| panic!("{case}: no recovery"));
+                }
+                if doctor {
+                    let (before, left) = (live(), s.left_bitrate());
+                    assert!(s.set_client_bitrate_from(before, before * 4 / 5, 0));
+                    assert_eq!(live(), before * 4 / 5, "{case}");
+                    assert!(s.undo_client_bitrate_from(before * 4 / 5, left));
+                    assert_eq!(live(), before, "{case}");
+                }
+                cap(&s, 0, congestion);
+                assert_eq!(live(), 20_000, "{case}");
+            }
+        }
+    }
+}
+
+/// Weak Wi-Fi holds the stream lower. Another host limit above that must not send
+/// it back to the full rate, only to find the network's limit again.
+#[test]
+fn moving_a_host_cap_above_the_bitrate_in_use_keeps_what_was_learned() {
+    for congestion in [false, true] {
+        let s = Session::new(
+            launch("moved-cap", Role::Stream),
+            Negotiated {
+                bitrate_kbps: 100_000,
+                configured_bitrate_kbps: 100_000,
+                ..Default::default()
+            },
+        );
+        let live = || s.bitrate.load(Ordering::Acquire);
+        s.configure_link_rate(true, 95_000);
+        s.configure_congestion(congestion, 95_000, false);
+        assert_eq!(live(), 95_000);
+        let start = Instant::now();
+        s.record_control_ping(start, &[4, 0, 0, 0, 0, 0, 0, 0]);
+        for _ in 0..3 {
+            s.link_request();
+        }
+        let (_, cut) = s.tick_link_rate(start, Duration::from_millis(3)).unwrap();
+        assert!(cut < 90_000, "{cut}");
+        // At or below the bitrate in use, or without one, the controllers start again.
+        assert!(!s.move_bitrate_ceiling(&s.config, cut));
+        assert!(!s.move_bitrate_ceiling(&s.config, 0));
+        let learned = |s: &Session| {
+            let state = s.link_rate_snapshot();
+            (state["state"].clone(), state["steps_down"].clone())
+        };
+        let before = learned(&s);
+        assert!(s.move_bitrate_ceiling(&s.config, 90_000));
+        assert_eq!(live(), cut);
+        assert_eq!(learned(&s), before);
+        assert_eq!(s.link_rate_snapshot()["ceiling_kbps"], 90_000);
+        let mut highest = 0;
+        let full = (8..120_000).step_by(8).any(|ms| {
+            recovery_tick(&s, start, ms, 3, true);
+            highest = highest.max(live());
+            s.link_rate_snapshot()["state"] == "full"
+        });
+        assert!(full);
+        assert_eq!((highest, live()), (90_000, 90_000));
+        // Nothing holds it now: a higher limit counts at once.
+        assert!(s.move_bitrate_ceiling(&s.config, 98_000));
+        assert_eq!(live(), 98_000);
+    }
+}
+
 #[test]
 fn a_cap_on_the_final_probe_cannot_release_an_unsent_rate_when_feedback_expires() {
     use butterpollo_media_policy::congestion::ChangeKind;
@@ -1288,4 +1493,190 @@ fn roaming_invalidates_old_sends_and_keeps_transport_sequence_order() {
     assert_eq!(s.bitrate.load(Ordering::Acquire), 20_000);
     assert!(s.record_transport_feedback_at(&report(9, 200), now));
     assert_eq!(s.congestion_snapshot()["feedback_seen"], true);
+}
+
+#[test]
+fn only_unrepaired_ordinary_pictures_after_the_opening_keyframe_can_cut_early() {
+    for (enabled, changed, repaired, expected) in [
+        (true, false, false, true),
+        (false, false, false, false),
+        (true, true, false, false),
+        (true, false, true, false),
+    ] {
+        let (s, start) = link_session(0, enabled);
+        let end = start + Duration::from_millis(255);
+        s.stats.video_frame.store(17, Ordering::Release);
+        s.configure_keyframe_loss(true);
+        ask_for_notices(&s);
+        {
+            let mut guard = s.keyframe_loss.lock().unwrap();
+            for frame in 1..=16 {
+                if changed && frame == 2 {
+                    guard.host_keyframe();
+                }
+                let at = start + Duration::from_millis(17 * u64::from(frame - 1));
+                guard.sending_at(frame, frame == 1 || (changed && frame == 2), at);
+                s.record_link_sent_at(frame, 100, 112_600, at);
+            }
+        }
+        // These reports are delivered together. Only the original send
+        // timestamps establish how long the client has been losing pictures.
+        for frame in 3..=16 {
+            s.record_fec_status(&fec_report(frame, if repaired { 9 } else { 3 }, 1));
+        }
+        let now = end + Duration::from_millis(80);
+        let change = s.tick_link_rate(now, Duration::from_millis(5));
+        assert_eq!(change.is_some(), expected, "{enabled} {changed} {repaired}");
+        assert_eq!(notice_at(&s, now).is_some(), expected);
+        // No new route memory or pacing change from these reports.
+        assert!(!s.keyframe_loss_ever_latched());
+    }
+}
+
+#[test]
+fn bursty_startup_delivery_with_no_loss_never_lowers_the_rate() {
+    // At 100 Hz a radio can release four, six or eight pictures together.
+    // Tick the link between batches and feed every real FEC status only
+    // when the batch arrives, with all its data and parity accounted for.
+    for batch in [4_u32, 6, 8] {
+        let (s, start) = link_session(0, true);
+        s.configure_keyframe_loss(true);
+        ask_for_notices(&s);
+        for frame in 1..=48 {
+            let at = start + Duration::from_millis(u64::from(frame) * 10);
+            s.stats
+                .video_frame
+                .store(u64::from(frame + 1), Ordering::Release);
+            s.keyframe_loss
+                .lock()
+                .unwrap()
+                .sending_at(frame, frame == 1, at);
+            s.record_link_sent_at(frame, 12, 13_512, at);
+            if frame % batch == 0 {
+                for arrived in frame - batch + 1..=frame {
+                    s.record_fec_status(&fec_report(arrived, 10, 2));
+                }
+            }
+            assert_eq!(s.tick_link_rate(at, Duration::from_millis(5)), None);
+        }
+        let end = start + Duration::from_millis(620);
+        assert_eq!(s.tick_link_rate(end, Duration::from_millis(5)), None);
+        assert_eq!(s.bitrate.load(Ordering::Acquire), 20_000);
+        assert!(!s.keyframe_loss_ever_latched());
+        assert!(notice_at(&s, end).is_none());
+    }
+}
+
+fn wifi_session() -> Arc<Session> {
+    let s = Session::new(
+        launch("progress", Role::Stream),
+        Negotiated {
+            client_wireless: true,
+            fps: 120,
+            bitrate_kbps: 50_188,
+            configured_bitrate_kbps: 50_188,
+            ..Default::default()
+        },
+    );
+    s.configure_link_rate(true, 0);
+    s
+}
+
+fn progress_cut(s: &Session) -> Option<u32> {
+    use rubylight_protocol::control::progress_ping;
+
+    let start = Instant::now();
+    let rtt = Duration::from_millis(7);
+    s.tick_link_rate(start, rtt);
+    // Warm up the traffic sample, then send 12 frames per ping interval.
+    // The first ping beats the next tick. Then the client falls behind.
+    let mut cut = None;
+    for frame in 1..=156u32 {
+        let now = start + Duration::from_micros(u64::from(frame) * 1_000_000 / 120);
+        s.record_link_sent_at(frame, 48, 69_000, now);
+        s.stats.frames.fetch_add(1, Ordering::Relaxed);
+        s.stats.bytes.fetch_add(69_000, Ordering::Relaxed);
+        if frame >= 120 && frame.is_multiple_of(12) {
+            s.record_control_ping(now, &progress_ping(120 + (frame - 120) / 3));
+        }
+        if let Some((from, to)) = s.tick_link_rate(now, rtt) {
+            assert!(to < from);
+            cut = Some(frame);
+            break;
+        }
+    }
+    cut
+}
+
+#[test]
+fn progress_ping_can_name_a_picture_sent_since_the_previous_tick() {
+    assert_eq!(
+        progress_cut(&wifi_session()),
+        Some(156),
+        "four pings in 300 ms"
+    );
+}
+
+#[test]
+fn only_an_address_change_retires_wifi_progress_even_after_a_mode_rebuild() {
+    for changed in [false, true] {
+        let s = wifi_session();
+        let ip = if changed { "127.0.0.2" } else { "127.0.0.1" };
+        s.roamed(ip.parse().unwrap(), Instant::now());
+        s.roamed(ip.parse().unwrap(), Instant::now()); // Another port before the next ping.
+        assert_eq!(s.new_network_path(), changed);
+        let mut mode = s.config.clone();
+        mode.width = 1920;
+        mode.height = 1080;
+        s.rebuild_link_rate(&mode, true, 0);
+        assert_eq!(progress_cut(&s), (!changed).then_some(156));
+    }
+}
+
+#[test]
+fn a_new_resolution_keeps_the_measured_wire_rate_and_can_probe_again() {
+    let s = Session::new(
+        launch("measured-mode", Role::Stream),
+        Negotiated {
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            bitrate_kbps: 60_000,
+            configured_bitrate_kbps: 60_000,
+            ..Default::default()
+        },
+    );
+    s.configure_link_rate(true, 0);
+    s.start_measured(15_000);
+    let initial = s.encoder_bitrate(true);
+    assert!((1..15_000).contains(&initial));
+    let mut mode = s.config.clone();
+    mode.width = 1280;
+    mode.height = 720;
+    s.set_applied_mode(butterpollo_media_policy::reconfigure::Mode::applied(&mode));
+    s.rebuild_mode_rates(&mode, true, 0, (false, false));
+    assert_eq!(s.encoder_bitrate(true), initial);
+    assert_eq!(s.link_rate.lock().unwrap().rate.ceiling_kbps(), 60_000);
+    let start = Instant::now();
+    for ms in (8..=3_000).step_by(8) {
+        recovery_tick(&s, start, ms, 5, true);
+    }
+    assert!(s.encoder_bitrate(false) > initial);
+    s.roamed("127.0.0.2".parse().unwrap(), Instant::now());
+    assert!(s.new_network_path());
+    s.rebuild_link_rate(&mode, true, 0);
+    assert_eq!(s.encoder_bitrate(true), 60_000);
+}
+
+#[test]
+fn a_mode_change_during_a_reported_cut_does_not_announce_a_false_recovery() {
+    let (s, end) = link_session(60, true);
+    ask_for_notices(&s);
+    lose_frames(&s, 50..=54);
+    let at = end + Duration::from_millis(200);
+    let (_, cut) = s.tick_link_rate(at, Duration::from_millis(10)).unwrap();
+    assert!(notice_at(&s, at).unwrap().limited());
+    s.rebuild_mode_rates(&s.config, true, 0, (false, false));
+    assert!(s.bitrate.load(Ordering::Acquire).abs_diff(cut) <= 1);
+    assert!(notice_at(&s, at + Duration::from_secs(2)).is_none_or(|n| n.limited()));
 }

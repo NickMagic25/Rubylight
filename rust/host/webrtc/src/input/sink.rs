@@ -1,7 +1,7 @@
 //! Input sink trait, native/co-op injector implementations, summary and delay histogram.
 
 use anyhow::{Context, Result};
-use butterpollo_input_policy::input::Input;
+use butterpollo_input_policy::{first_pointer::FirstPointer, input::Input};
 use butterpollo_stream::{
     controller_sessions,
     nucleus::Player,
@@ -63,6 +63,8 @@ pub(super) struct NativeSink {
     h: Shared,
     pads: PadsWait,
     can_suspend: bool,
+    /// None where the player looks at the PC's own monitors too.
+    first_pointer: Option<FirstPointer>,
 }
 
 impl NativeSink {
@@ -109,6 +111,8 @@ impl NativeSink {
             h: h.clone(),
             pads: pads_wait,
             can_suspend,
+            first_pointer: (s.launch.role == butterpollo_session::session::Role::Stream)
+                .then(FirstPointer::default),
         }))
     }
 }
@@ -116,10 +120,13 @@ impl NativeSink {
 impl Sink for NativeSink {
     fn apply(&mut self, events: &[Input]) -> Vec<anyhow::Error> {
         butterpollo_stream::mcp_bridge::note_stream_input(&self.h, events);
-        if self.pads.retry_at().is_none() {
-            return self.injector.apply_all(events);
-        }
         let mut events = events.to_vec();
+        if let Some(first) = &mut self.first_pointer {
+            first.bring(&mut events, || self.injector.pointer_elsewhere());
+        }
+        if self.pads.retry_at().is_none() {
+            return self.injector.apply_all(&events);
+        }
         self.pads.hold(&mut events);
         self.injector.apply_all(&events)
     }

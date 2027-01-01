@@ -11,6 +11,9 @@ on:
     paths:
       - 'client/protocol/**'
       - 'client/design/sounds/**'
+      - 'client/plugins/**'
+      - 'client/app/src/main/res/font/plugin_*'
+      - 'client/app/src/main/assets/PluginFonts-OFL.txt'
       - 'client/scripts/**'
       - 'client/packaging/homebrew/**'
       - 'client/app/build.gradle'
@@ -36,11 +39,16 @@ on:
       - 'rust/codec-patches/pyrowave/**'
       - '.config/nextest.toml'
       - '.github/workflows/nightjar-macos.yml'
-  # Same paths as push, so a pull request is gated before it lands.
+  # Only when the maintainer asks with the label `full checks`, for the commit the pull request is at then
+  # (docs/building.md, "What a pull request runs"). A later push runs nothing here and stops what still runs.
   pull_request:
+    types: [labeled, synchronize]
     paths:
       - 'client/protocol/**'
       - 'client/design/sounds/**'
+      - 'client/plugins/**'
+      - 'client/app/src/main/res/font/plugin_*'
+      - 'client/app/src/main/assets/PluginFonts-OFL.txt'
       - 'client/scripts/**'
       - 'client/packaging/homebrew/**'
       - 'client/app/build.gradle'
@@ -81,7 +89,7 @@ on:
 concurrency:
   group: >-
     nightjar-macos-${{ github.ref }}${{ github.event_name == 'schedule' && '-weekly' ||
-    startsWith(github.event.head_commit.message, 'release(') && github.sha || '' }}
+    startsWith(github.event.head_commit.message, 'release(') && github.sha || '' }}${{ github.event.action == 'labeled' && github.event.label.name != 'full checks' && github.run_id || '' }}
   cancel-in-progress: true
 
 permissions:
@@ -97,6 +105,7 @@ env:
 jobs:
   # Seconds: whether this commit already passed here (.github/actions/already-green).
   gate:
+    if: github.event_name != 'pull_request' || github.event.label.name == 'full checks'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -158,7 +167,7 @@ jobs:
           fi
           echo "Changed files:"
           echo "$changed"
-          if grep -Eq '^(client/protocol/desktop-media/(macos-vulkan|macos-deps\.sh|pyrowave-sdk\.pin|build\.rs|Cargo\.toml|pyrowave|ffmpeg-patches/macos/|src/(metal/|pyrowave|stream/(vulkan|pyrowave|macos_|metalfx|metal)|native_decode/vk_))|client/protocol/Cargo\.lock$|client/protocol/vendor/sdl3-src/|client/protocol/desktop/(package-macos|tests/(macos_vulkan_probe\.py|pyrowave_mac_smoke\.sh|verify_macos_bundle\.py))|client/scripts/(build-pyrowave-sdk\.sh|pyrowave-macos/)|client/app/src/main/jni/pyrowave-renderer/patches/|rust/codec-patches/pyrowave/|\.github/workflows/nightjar-macos\.yml$)' <<< "$changed"; then
+          if grep -Eq '^(client/protocol/desktop-media/(macos-vulkan|macos-deps\.sh|pyrowave-sdk\.pin|build\.rs|Cargo\.toml|pyrowave|ffmpeg-patches/macos/|src/(metal/|pyrowave|stream/(vulkan|pyrowave|macos_|metalfx|metal)|native_decode/vk_))|client/protocol/Cargo\.lock$|client/protocol/vendor/sdl3-src/|client/protocol/desktop/(package-macos|tests/(macos_icns\.py|macos_vulkan_probe\.py|pyrowave_mac_smoke\.sh|verify_macos_bundle\.py))|client/scripts/(build-pyrowave-sdk\.sh|pyrowave-macos/)|client/app/src/main/jni/pyrowave-renderer/patches/|rust/codec-patches/pyrowave/|\.github/workflows/nightjar-macos\.yml$)' <<< "$changed"; then
             echo "kosmickrisp=true" >> "$GITHUB_OUTPUT"
           else
             echo "kosmickrisp=false" >> "$GITHUB_OUTPUT"
@@ -169,6 +178,10 @@ jobs:
     if: needs.gate.outputs.green != 'true'
     name: Desktop on ${{ matrix.runner }}
     runs-on: ${{ matrix.runner }}
+    # Pull requests get one Mac at a time here, so that a release finds the others free.
+    concurrency:
+      group: ${{ github.event_name == 'pull_request' && 'pull-request-macos' || format('{0}-desktop-{1}', github.run_id, matrix.runner) }}
+      queue: max
     timeout-minutes: 90
     strategy:
       fail-fast: false
@@ -269,6 +282,10 @@ jobs:
     if: needs.gate.outputs.green != 'true'
     name: Universal DMG on macos-26
     runs-on: macos-26
+    # Pull requests get one Mac at a time here, so that a release finds the others free.
+    concurrency:
+      group: ${{ github.event_name == 'pull_request' && 'pull-request-macos' || format('{0}-universal', github.run_id) }}
+      queue: max
     timeout-minutes: 90
     env:
       MEDIA_ARCH: x86_64
@@ -339,12 +356,16 @@ jobs:
     name: KosmicKrisp on macos-26
     needs: [gate, changes]
     if: >-
-      !cancelled() && needs.gate.outputs.green != 'true' && (
+      !cancelled() && needs.gate.result != 'skipped' && needs.gate.outputs.green != 'true' && (
         github.event_name == 'schedule' ||
         needs.changes.result != 'success' ||
         needs.changes.outputs.kosmickrisp == 'true'
       )
     runs-on: macos-26
+    # Pull requests get one Mac at a time here, so that a release finds the others free.
+    concurrency:
+      group: ${{ github.event_name == 'pull_request' && 'pull-request-macos' || format('{0}-kosmickrisp', github.run_id) }}
+      queue: max
     timeout-minutes: 150
     env:
       MEDIA_ARCH: arm64

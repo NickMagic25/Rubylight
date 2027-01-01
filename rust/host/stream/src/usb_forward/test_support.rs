@@ -1,12 +1,13 @@
 //! Test-harness fake VHCI driver for USB/IP forwarding tests.
-use super::{Vhci, wire};
+use super::{Rules, Vhci, wire};
 use anyhow::{Context, Result, bail};
+use butterpollo_session::usbip_doctor::{DevnodeProbe, Driver, ServiceProbe, UsbipProbe, diagnose};
 use std::{
     io::{Read, Write},
     net::{Ipv4Addr, SocketAddr},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc,
     },
     time::{Duration, Instant},
@@ -42,9 +43,68 @@ pub fn client(allow_usb: bool) -> butterpollo_session::state::Client {
     }
 }
 
+/// The rules of a host that takes `limit` USB devices, for a client that may.
+pub fn rules(limit: u8) -> Rules {
+    Rules {
+        enabled: true,
+        permitted: true,
+        limit,
+        network_adapters: false,
+    }
+}
+
+/// What the doctor finds on a PC whose driver works.
+pub fn working_driver() -> UsbipProbe {
+    UsbipProbe {
+        client_exe_present: true,
+        ude_service: ServiceProbe {
+            present: true,
+            running: true,
+            ..Default::default()
+        },
+        vhci_devnodes: vec![DevnodeProbe {
+            hardware_id: r"ROOT\USBIP_WIN2\UDE".into(),
+            problem_code: 0,
+            started: true,
+        }],
+        ..no_driver()
+    }
+}
+/// On one without a driver.
+pub fn no_driver() -> UsbipProbe {
+    UsbipProbe {
+        installer_bundle_present: true,
+        ..Default::default()
+    }
+}
+/// What an installer leaves behind that failed halfway: its program is there, the driver is not.
+pub fn broken_driver() -> UsbipProbe {
+    UsbipProbe {
+        client_exe_present: true,
+        ..no_driver()
+    }
+}
+
+/// How an installation ends: what the doctor finds then, and whether the installer itself failed.
+pub type Installation = (UsbipProbe, Result<()>);
+
 /// A driver that imports the device like usbip-win2 does and hands its connection to the test.
 pub struct FakeVhci {
-    ready: bool,
+    /// What the doctor finds. An installation leaves its own here.
+    pub found: Mutex<UsbipProbe>,
+    /// Whether the PC is locked.
+    pub locked: AtomicBool,
+    /// Whether the PC still reads the device it took in, before programs can use it.
+    pub starting: AtomicBool,
+    /// What happens once while the PC is asked whether it is locked.
+    pub(crate) while_asked: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Whether the driver runs since its first installation without a restart of the PC.
+    pub restart_may_help: AtomicBool,
+    /// Whether Rubylight could install the driver on this PC.
+    pub installable: AtomicBool,
+    /// How an installation ends. It waits for the answer; without one here nothing may be
+    /// installed.
+    pub installs: Mutex<Option<mpsc::Receiver<Installation>>>,
     script: Script,
     /// How often the install check ran.
     pub(crate) checks: AtomicUsize,
@@ -70,7 +130,13 @@ impl FakeVhci {
     ) -> (Arc<Self>, mpsc::Receiver<std::net::TcpStream>) {
         let (sender, receiver) = mpsc::channel();
         let vhci = Arc::new(Self {
-            ready,
+            found: Mutex::new(if ready { working_driver() } else { no_driver() }),
+            locked: AtomicBool::new(false),
+            starting: AtomicBool::new(false),
+            while_asked: Mutex::default(),
+            restart_may_help: AtomicBool::new(false),
+            installable: AtomicBool::new(true),
+            installs: Mutex::default(),
             failed_detaches: AtomicUsize::new(script.failed_detaches),
             script,
             checks: AtomicUsize::default(),
@@ -106,9 +172,34 @@ impl FakeVhci {
     }
 }
 impl Vhci for FakeVhci {
-    fn ready(&self) -> bool {
+    fn installable(&self) -> bool {
+        self.installable.load(Ordering::Relaxed)
+    }
+    fn install(&self, _: &crate::state::Shared) -> Result<()> {
+        let installs = self.installs.lock().unwrap().take();
+        let (found, installer) = installs
+            .context("nothing may be installed here")?
+            .recv_timeout(Duration::from_secs(5))?;
+        *self.found.lock().unwrap() = found.clone();
+        installer?;
+        crate::usb_doctor::verdict(&diagnose(&found))
+    }
+    fn locked(&self) -> bool {
+        let meanwhile = self.while_asked.lock().unwrap().take();
+        if let Some(meanwhile) = meanwhile {
+            meanwhile();
+        }
+        self.locked.load(Ordering::Relaxed)
+    }
+    fn started(&self, _: u16, _: u16) -> bool {
+        !self.starting.load(Ordering::Relaxed)
+    }
+    fn driver(&self) -> Driver {
         self.checks.fetch_add(1, Ordering::Relaxed);
-        self.ready
+        diagnose(&self.found.lock().unwrap()).driver()
+    }
+    fn restart_may_help(&self) -> bool {
+        self.restart_may_help.load(Ordering::Relaxed)
     }
     fn is_driver(&self, peer: SocketAddr, relay: SocketAddr) -> Result<bool> {
         assert!(relay.ip().is_loopback());

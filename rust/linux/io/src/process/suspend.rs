@@ -1,6 +1,7 @@
 //! Quick Suspend: stopping and continuing a game's processes by identity.
 use super::inspect::{pidfd, signal};
 use butterpollo_session::quick_suspend::{self, Resumed};
+use std::path::Path;
 
 /// Memory available without swapping, also bounded by a cgroup v2 limit
 /// where the service runs under one. A missing measurement is never a yes.
@@ -16,22 +17,48 @@ pub fn available_memory() -> Option<u64> {
     let mut available = kib.checked_mul(1024)?;
     let cgroup = std::fs::read_to_string("/proc/self/cgroup").ok()?;
     if let Some(name) = cgroup.lines().find_map(|line| line.strip_prefix("0::/")) {
-        let root = std::path::Path::new("/sys/fs/cgroup");
-        let path = root.join(name);
-        for dir in path.ancestors().take_while(|dir| *dir != root) {
-            let max = std::fs::read_to_string(dir.join("memory.max")).ok()?;
-            if max.trim() != "max" {
-                let limit: u64 = max.trim().parse().ok()?;
-                let current: u64 = std::fs::read_to_string(dir.join("memory.current"))
-                    .ok()?
-                    .trim()
-                    .parse()
-                    .ok()?;
-                available = available.min(limit.saturating_sub(current));
-            }
+        available = within_limits(Path::new("/sys/fs/cgroup"), name, available)?;
+    }
+    Some(available)
+}
+
+/// `available`, or less where the control group `name` or one above it has a limit. A group whose
+/// parent hands out no memory control has no `memory.max`, and so no limit of its own.
+fn within_limits(root: &Path, name: &str, mut available: u64) -> Option<u64> {
+    let path = root.join(name);
+    for dir in path.ancestors().take_while(|dir| *dir != root) {
+        let max = match std::fs::read_to_string(dir.join("memory.max")) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound && dir.is_dir() => continue,
+            max => max.ok()?,
+        };
+        if max.trim() != "max" {
+            let limit: u64 = max.trim().parse().ok()?;
+            let current: u64 = std::fs::read_to_string(dir.join("memory.current"))
+                .ok()?
+                .trim()
+                .parse()
+                .ok()?;
+            available = available.min(limit.saturating_sub(current));
         }
     }
     Some(available)
+}
+
+#[test]
+fn a_control_group_without_a_memory_limit_leaves_the_memory_of_the_pc() {
+    let root = tempfile::tempdir().unwrap();
+    let within = |name| within_limits(root.path(), name, 1_000);
+    let host = root.path().join("user/host");
+    std::fs::create_dir_all(&host).unwrap();
+    assert_eq!(within("user/host"), Some(1_000));
+    std::fs::write(host.join("memory.max"), "max\n").unwrap();
+    assert_eq!(within("user/host"), Some(1_000));
+    // A limit further up still counts, and one that can't be measured is never a yes.
+    std::fs::write(root.path().join("user/memory.max"), "700\n").unwrap();
+    assert_eq!(within("user/host"), None);
+    std::fs::write(root.path().join("user/memory.current"), "300\n").unwrap();
+    assert_eq!(within("user/host"), Some(400));
+    assert_eq!(within("gone"), None);
 }
 
 /// Why a process could not be suspended.

@@ -326,7 +326,7 @@ pub(super) fn handle(h: &Shared, method: &str, path: &str, data: &Value) -> anyh
 
 static COVER_CLIENT: std::sync::LazyLock<Result<reqwest::Client, String>> =
     std::sync::LazyLock::new(|| {
-        reqwest::Client::builder()
+        butterpollo_stream::outbound::builder()
             .https_only(true)
             .timeout(std::time::Duration::from_secs(20))
             .redirect(reqwest::redirect::Policy::none())
@@ -514,7 +514,7 @@ pub(super) async fn playnite(h: &Shared, method: &Method, action: &str, data: &V
             .await
         }
         ("POST", "uninstall") => {
-            tokio::task::spawn_blocking(|| butterpollo_stream::playnite::uninstall_plugin().map(|()| json!({"status":true}))).await
+            tokio::task::spawn_blocking(move || butterpollo_stream::playnite::uninstall_plugin(&h).map(|()| json!({"status":true}))).await
         }
         ("POST", "force_sync") => {
             tokio::task::spawn_blocking(move || {
@@ -535,7 +535,7 @@ pub(super) async fn playnite(h: &Shared, method: &Method, action: &str, data: &V
             .await
         }
         ("POST", "launch") => {
-            tokio::task::spawn_blocking(|| butterpollo_stream::playnite::restart().map(|()| json!({"status":true}))).await
+            tokio::task::spawn_blocking(move || butterpollo_stream::playnite::restart(&h).map(|()| json!({"status":true}))).await
         }
         _ => return error(StatusCode::BAD_REQUEST, "unknown API endpoint"),
     };

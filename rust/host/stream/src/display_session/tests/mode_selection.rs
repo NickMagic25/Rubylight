@@ -148,6 +148,78 @@ fn virtual_display_mode_keeps_device_app_host_precedence_and_legacy_global_inher
 }
 
 #[test]
+fn a_games_virtual_display_choice_wins_over_the_devices_own() {
+    use serde_json::json;
+    let f = crate::state::test_support::Fixture::new();
+    let mut client = f.client(u32::MAX);
+    let mode = |client: &butterpollo_session::state::Client, extra: serde_json::Value| {
+        let extra: std::collections::BTreeMap<String, serde_json::Value> =
+            serde_json::from_value(extra).unwrap();
+        f.host.apps.write().unwrap()[0].extra = extra;
+        let launch = f.launch(client.clone(), Role::Stream);
+        let config = crate::stream::effective_config(&f.host, &launch).unwrap();
+        let app = crate::stream::launch_app(&f.host, &launch);
+        virtual_display_mode(&config, client, app.as_ref(), true).to_owned()
+    };
+    // The game's block for the device, over the device's own mode and the game's.
+    client
+        .extra
+        .insert("virtual_display_mode".into(), "per_client".into());
+    let block = |config: serde_json::Value| json!({"parity-device": {"config-overrides": config}});
+    let off = json!({"virtual_display_mode": "disabled"});
+    assert_eq!(
+        mode(&client, json!({"device-overrides": block(off.clone())})),
+        "disabled"
+    );
+    assert_eq!(
+        mode(
+            &client,
+            json!({"virtual-display-mode": "shared", "device-overrides": block(off.clone())})
+        ),
+        "disabled"
+    );
+    // The game's override, which the console shows above the device's setting.
+    assert_eq!(mode(&client, json!({"config-overrides": off})), "disabled");
+    // A value the host cannot use, or none, leaves the device's choice.
+    for own in ["", "sometimes"] {
+        assert_eq!(
+            mode(
+                &client,
+                json!({"config-overrides": {"virtual_display_mode": own}})
+            ),
+            "per_client",
+            "{own}"
+        );
+    }
+
+    // The earlier force switch gave a game a virtual display on a device set to Off, and still does.
+    client
+        .extra
+        .insert("virtual_display_mode".into(), "disabled".into());
+    let force = json!({"dd_activate_virtual_display": true});
+    assert_eq!(
+        mode(&client, json!({"config-overrides": force})),
+        "per_client"
+    );
+    assert_eq!(
+        mode(&client, json!({"device-overrides": block(force.clone())})),
+        "per_client"
+    );
+    client
+        .extra
+        .insert("virtual_display_mode".into(), "shared".into());
+    assert_eq!(mode(&client, json!({"config-overrides": force})), "shared");
+    client.extra.remove("virtual_display_mode");
+    assert_eq!(
+        mode(
+            &client,
+            json!({"virtual-display-mode": "disabled", "device-overrides": block(force)})
+        ),
+        "per_client"
+    );
+}
+
+#[test]
 fn background_display_ignores_shared_and_app_identity_overrides() {
     let fixture = crate::state::test_support::Fixture::new();
     let mut config =
@@ -223,6 +295,7 @@ fn a_faster_stream_request_keeps_only_a_display_that_can_follow_it() {
             false,
         ),
         client_display: None,
+        launch_options: Default::default(),
         virtual_layout: None,
         layout_owner: None,
         inherited_layout: None,
@@ -232,6 +305,7 @@ fn a_faster_stream_request_keeps_only_a_display_that_can_follow_it() {
         screens: None,
         identity: None,
         joined: false,
+        launch_monitor: Default::default(),
         layout_snapshot: None,
         size_snapshot: None,
         scale_snapshot: None,
@@ -480,6 +554,7 @@ fn reconnect_preserves_retained_fractional_limiter_rate_and_detects_framegen_mis
             true,
         ),
         client_display: None,
+        launch_options: Default::default(),
         virtual_layout: None,
         layout_owner: None,
         inherited_layout: None,
@@ -489,6 +564,7 @@ fn reconnect_preserves_retained_fractional_limiter_rate_and_detects_framegen_mis
         screens: None,
         identity: None,
         joined: false,
+        launch_monitor: Default::default(),
         layout_snapshot: None,
         size_snapshot: None,
         scale_snapshot: None,
@@ -535,4 +611,121 @@ fn reconnect_preserves_retained_fractional_limiter_rate_and_detects_framegen_mis
     assert_eq!(display.framegen.lock().unwrap().rate, Rate(120_000));
     assert!(!display.matches(&launched, &config));
     drop(preparation);
+}
+
+/// What the notice about a game's slow display mode compares with: the rate Windows showed when
+/// the host set it, of the stream's own virtual display only.
+#[test]
+fn a_stream_knows_the_refresh_the_host_gave_its_own_virtual_display() {
+    use super::super::test_support::{retained_on, stream_on_monitor};
+    let f = crate::state::test_support::Fixture::new();
+    let config = f.host.config.read().unwrap().clone();
+    let given = |display: &Ready, hz: u32| {
+        display.note_hdr_switch(None, false, Ok((2560, 1440, hz * 1000, false)));
+        display.given_refresh()
+    };
+    let own = retained_on(&f.host, &config, "own", false);
+    assert_eq!(own.given_refresh(), None, "nobody could read it yet");
+    // Asked for 120 Hz, Windows kept it at 60.
+    assert_eq!(given(&own, 60), Some(Rate(60_000)));
+    assert_eq!(given(&own, 120), Some(Rate(120_000)));
+    let joined = retained_on(&f.host, &config, "another's", true);
+    assert_eq!(given(&joined, 60), None);
+    let monitor = stream_on_monitor(&f.host, &config, "monitor", false);
+    assert_eq!(given(&monitor.display, 60), None);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn preparation_waits_for_a_named_physical_connector_with_default_settings() {
+    use crate::display_session::command_output_with;
+    let f = crate::state::test_support::Fixture::new();
+    let mut launch = f.launch(f.client(u32::MAX), Role::Stream);
+    let app = f.host.apps.read().unwrap()[0].clone();
+    launch.app_id = app.id();
+    let set = |key: &str, value: &str| {
+        f.host
+            .config
+            .write()
+            .unwrap()
+            .values
+            .insert(key.into(), value.into());
+    };
+    let output = |available: Option<bool>, off: Option<bool>| {
+        command_output_with(
+            &f.host,
+            &mut launch.clone(),
+            &app,
+            false,
+            || available.expect("no probe expected"),
+            |_| off.expect("no display check expected"),
+        )
+        .unwrap()
+    };
+    set("output_name", "HDMI-A-1");
+    let mut clean = launch.clone();
+    let start = std::time::Instant::now();
+    for _ in 0..10_000 {
+        assert_eq!(
+            command_output_with(
+                &f.host,
+                &mut clean,
+                &app,
+                false,
+                || unreachable!(),
+                |_| unreachable!()
+            )
+            .unwrap(),
+            None
+        );
+    }
+    eprintln!(
+        "no prep commands: {:?} per decision",
+        start.elapsed() / 10_000
+    );
+    set("global_prep_cmd", r#"[{"do":"notify-send Ready"}]"#);
+    assert_eq!(output(Some(true), Some(false)), None);
+    assert_eq!(
+        output(Some(false), Some(false)).as_deref(),
+        Some("HDMI-A-1")
+    );
+    set(
+        "global_prep_cmd",
+        r#"[{"do":"kscreen-doctor output.HDMI-A-1.enable"}]"#,
+    );
+    set("output_name", "");
+    assert_eq!(output(Some(false), None).as_deref(), Some(""));
+    assert_eq!(output(Some(true), None), None);
+    set("output_name", "HDMI-A-1");
+    let plan = |launch: &mut Launch, resume| {
+        command_output_with(
+            &f.host,
+            launch,
+            &app,
+            resume,
+            || unreachable!(),
+            |_| {
+                assert!(!resume);
+                true
+            },
+        )
+        .unwrap()
+    };
+    let mut first = launch.clone();
+    let connector = plan(&mut first, false);
+    assert_eq!(connector.as_deref(), Some("HDMI-A-1"));
+    assert_eq!(client_display(&first), Some(HostDisplay::Physical));
+    let mut running =
+        crate::process::RunningApp::with_environment(&app, Default::default()).unwrap();
+    running.command_monitor = connector;
+    *f.host.current_app.lock().unwrap() = Some(running);
+    let mut again = launch.clone();
+    assert_eq!(plan(&mut again, true), None);
+    assert_eq!(client_display(&again), Some(HostDisplay::Physical));
+    drop(f.host.current_app.lock().unwrap().take());
+    set("virtual_display_mode", "per_client");
+    assert_eq!(output(Some(true), None), None);
+    assert_eq!(output(Some(false), None).as_deref(), Some("HDMI-A-1"));
+    set("output_name", "virtual");
+    assert_eq!(output(None, None), None);
 }

@@ -11,13 +11,19 @@ use super::en;
 const HIDDEN: &[&str] = &[
     // Video
     "native_decoding",
+    "hdr_screen_switch",
     "hdr_desktop_brightness",
     // Display & image
     "window_mode",
+    // iOS puts the app to sleep with the screen, which ends the stream.
+    "screen_timeout_minutes",
     // Controller: USB forwarding, wired DualSense HID audio, and background window input are desktop-only.
     "background_controllers",
+    "local_steam_buttons",
+    "steam_game_layout",
+    "steam_controller_direct",
     "controller_audio",
-    "usb_forwarding",
+    "usb_ask",
     "usb_auto_forwarding",
     // Mouse & keyboard: desktop window confinement, side mouse buttons, desktop hotkeys.
     "right_drag_camera",
@@ -29,6 +35,7 @@ const HIDDEN: &[&str] = &[
     "audio_output_device",
     "mic_input_device",
     "mute_on_focus_loss",
+    "sound_period",
     // Streaming: desktop second-screen child process and Wake Relay background daemon.
     "dual_screen",
     "second_screen_width",
@@ -49,7 +56,7 @@ const HIDDEN: &[&str] = &[
     "renderer",
     "display_output",
     "amd_low_latency_decode",
-    "steamos_dock_vrr_recovery",
+    "amd_stable_clocks",
     // An agent's program would run on this device beside Nightjar, where no app can reach another's.
     "mcp_troubleshooting_enabled",
     "mcp_computer_use_enabled",
@@ -66,11 +73,13 @@ const HIDDEN: &[&str] = &[
 pub(super) const IOS_ONLY_KEYS: &[&str] = &[
     "mobile_bitrate_kbps",
     "hdr_max_brightness",
+    "hdr_white_nits",
     "stream_orientation",
     "safe_area_fit",
     "flip_screen",
     "external_display",
     "show_onscreen_controls",
+    "osc_below",
     "osc_auto_hide",
     "osc_only_l3_r3",
     "osc_opacity",
@@ -118,6 +127,7 @@ pub(super) fn finger_tap_name(action: FingerTapAction) -> &'static str {
         FingerTapAction::Keyboard => en("Keyboard"),
         FingerTapAction::PcKeyboard => en("PC keyboard"),
         FingerTapAction::OnScreenControls => en("On-screen controls"),
+        FingerTapAction::FloatingButton => en("On-screen menu button"),
         FingerTapAction::RightClick => en("Right-click"),
         FingerTapAction::Escape => en("Escape"),
     }
@@ -164,12 +174,14 @@ mod tests {
     #[test]
     fn ios_hides_desktop_only_and_marks_mobile_rows() {
         assert!(hides("window_mode"));
-        assert!(hides("usb_forwarding"));
+        assert!(hides("usb_ask") && hides("usb_auto_forwarding"));
         assert!(hides("minimize_to_tray"));
         assert!(hides("native_decoding"));
         assert!(!hides("hdr"));
         // A sideloaded copy asks for new versions itself.
-        assert!(!hides("check_updates") && !hides("check_updates_now"));
+        for shown in ["check_updates", "beta_releases", "check_updates_now"] {
+            assert!(!hides(shown), "{shown}");
+        }
         assert!(!hides("touch_mode"));
         assert!(is_ios_only("touch_mode"));
         assert!(is_ios_only("games_outside"));

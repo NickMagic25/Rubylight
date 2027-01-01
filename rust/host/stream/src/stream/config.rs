@@ -377,6 +377,40 @@ pub(crate) fn console_sdl_gamepad(
     Ok(butterpollo_input_policy::input_policy::sdl_gamepad_compatibility(&config, 0))
 }
 
+/// The sender and frame scheduler start once. Keep their choices and the
+/// negotiated feedback mode in sync on live reload, resize and roam.
+pub(super) fn video_config(s: &Session, mut c: Config) -> Config {
+    let keys = ["packet_pacing", "bitrate_adaptation", "frame_pacing"];
+    let startup = s
+        .startup_pacing
+        .get_or_init(|| keys.map(|key| c.values.get(key).cloned()));
+    for (key, value) in keys.into_iter().zip(startup) {
+        if let Some(value) = value {
+            c.values.insert(key.into(), value.clone());
+        } else {
+            c.values.remove(key);
+        }
+    }
+    c
+}
+
+/// Called on the video loop's existing 250 ms settings check. A new cap
+/// changes both controllers' bounds without relinquishing a client takeover.
+pub(super) fn reload_video_config(
+    h: &Shared,
+    s: &Session,
+    stream: &butterpollo_media_policy::rtsp::Negotiated,
+    current: &mut Config,
+) -> Result<Config> {
+    let next = video_config(s, effective_config(h, &s.launch)?);
+    let maximum = max_bitrate_kbps(&s.config, &next);
+    if maximum != max_bitrate_kbps(&s.config, current) && !s.move_bitrate_ceiling(stream, maximum) {
+        s.rebuild_link_rate(stream, next.link_rate_adaptation(), maximum);
+        rebuild_congestion(s, stream, &next);
+    }
+    Ok(std::mem::replace(current, next))
+}
+
 /// The stream's settings: host, then device, then app, then the app's block for the device.
 pub fn effective_config(h: &Shared, launch: &Launch) -> Result<Config> {
     let mut config = h.config.read().unwrap().clone();
@@ -406,6 +440,7 @@ pub fn effective_config(h: &Shared, launch: &Launch) -> Result<Config> {
             ("couch-menu-keyboard-chord", "couch_menu_keyboard_chord"),
             ("steam-big-picture", "steam_big_picture"),
             ("privacy-curtain-mode", "privacy_curtain_mode"),
+            ("privacy-curtain-required", "privacy_curtain_required"),
             ("privacy-curtain-image", "privacy_curtain_image"),
             // Saved by Vibepollo and earlier Rubylight apps for RTX HDR;
             // the peak is still what a virtual display reports.
@@ -614,6 +649,10 @@ const APP_WINDOW_METHOD: &str = "capture_app_window_method";
 /// only method that captures one window; one set to another method uses WGC
 /// and says so (Automatic already is WGC for this).
 fn app_window_capture(config: &mut Config, warnings: &butterpollo_session::session::Warnings) {
+    if cfg!(target_os = "macos") {
+        warnings.clear(APP_WINDOW_METHOD);
+        return;
+    }
     if butterpollo_media_policy::app_window::settings(config).is_none() {
         warnings.clear(APP_WINDOW_METHOD);
         return;
@@ -799,6 +838,17 @@ pub(super) fn audio_capture_mode_setting(config: &Config) -> &str {
     config.get("audio_capture_mode", "system")
 }
 
+/// Whether the stream sets where the PC itself plays its sound: always for system audio. On a Mac
+/// "Game only" does too, whose game keeps the Mac's own output and is to be as quiet there; not
+/// for a background stream, beside which somebody uses the Mac.
+pub(crate) fn routes_pc_sound(config: &Config, launch: &Launch) -> bool {
+    match audio_capture_mode_setting(config) {
+        "system" => true,
+        "game" => cfg!(target_os = "macos") && launch.background != Some(true),
+        _ => false,
+    }
+}
+
 /// Whether the stream carries sound at all (`stream_audio`).
 pub(super) fn audio_stream_enabled(config: &Config) -> bool {
     config.boolean("stream_audio", true)
@@ -848,12 +898,23 @@ pub(super) fn encoder_focus_verify(config: &Config) -> bool {
     config.boolean("encoder_focus_verify", false)
 }
 
-/// The user's `max_bitrate` clamped to the codec's protocol ceiling.
-pub(super) fn max_bitrate_kbps(codec: u8, config: &Config) -> u32 {
-    config.integer("max_bitrate", 0).clamp(
+/// The most the encoder may get under the user's `max_bitrate`, clamped to the codec's
+/// protocol ceiling; 0 for no limit. In the unit of a launch with that limit: where the
+/// device sent the bitrate its user set, parity, audio and overhead come off it too.
+pub(super) fn max_bitrate_kbps(
+    launched: &butterpollo_media_policy::rtsp::Negotiated,
+    config: &Config,
+) -> u32 {
+    let maximum = config.integer("max_bitrate", 0).clamp(
         0,
-        i64::from(butterpollo_media_policy::rtsp::max_bitrate_kbps_for(codec)),
-    ) as u32
+        i64::from(butterpollo_media_policy::rtsp::max_bitrate_kbps_for(
+            launched.codec,
+        )),
+    ) as u32;
+    if maximum == 0 {
+        return 0;
+    }
+    butterpollo_media_policy::stream_policy::runtime_encoder_kbps(launched, maximum, config)
 }
 
 pub(super) fn adapter_name(config: &Config) -> &str {
@@ -1035,7 +1096,11 @@ mod tests {
             .insert("native-pen-touch".into(), serde_json::json!(true));
         let config = effective_config(&f.host, &f.launch(client, Role::Stream)).unwrap();
         assert!(config.boolean("native_pen_touch", false));
-        assert!(crate::extensions::offered(&f.host, &config).pen_barrel_roll);
+        // Overrides still resolve on macOS, but there is no pen injector to offer.
+        assert_eq!(
+            crate::extensions::offered(&f.host, &config).pen_barrel_roll,
+            !cfg!(target_os = "macos")
+        );
         let policy = butterpollo_input_policy::input_policy::Policy::resolve(&config).unwrap();
         assert!(policy.native_pen_touch);
     }
@@ -1120,9 +1185,16 @@ mod tests {
         assert!(app_cfg.boolean("play_audio_on_pc", false));
         assert!(plays_host_audio(&app_cfg, &launch));
 
+        // "Game only" keeps a Mac's speakers as quiet as system audio does, except beside
+        // somebody who uses it.
+        let game = Config::parse("audio_capture_mode=game").unwrap();
+        assert!(routes_pc_sound(&base, &launch));
+        assert_eq!(routes_pc_sound(&game, &launch), cfg!(target_os = "macos"));
+
         // Background streams keep sound off the PC even when play_audio_on_pc is enabled.
         launch.background = Some(true);
         assert!(!plays_host_audio(&app_cfg, &launch));
+        assert!(!routes_pc_sound(&game, &launch) && routes_pc_sound(&base, &launch));
 
         // Client-requested host_audio still works when play_audio_on_pc is false.
         launch.background = None;

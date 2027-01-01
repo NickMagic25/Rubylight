@@ -1,4 +1,5 @@
 // Pure helpers, storage, scroll-spy and dialog guards for the Settings page.
+import { macHost } from '../../lib/platform';
 import type { Config, ConfigValue, Metadata } from '../../lib/api';
 import { confirm } from '../../lib/feedback.svelte';
 import { guardNavigation } from '../../lib/router.svelte';
@@ -15,6 +16,7 @@ import {
   type TabId,
 } from '../../lib/settings-schema';
 import type { Setting } from '../../lib/settings-types';
+import { virtualTuning } from './routing';
 import { matchesWords, settingRank } from './search';
 import { askedFor, automaticNumbers, customized, effective, has, isSet, normalise, NOT_SETTINGS, toText, type Edits } from './values';
 
@@ -46,6 +48,40 @@ export function isSettingVisible(setting: Setting, values: Record<string, Config
   } catch {
     return true;
   }
+}
+
+// If a prerequisite is itself inactive, explain how to enable it first.
+const prerequisite: Readonly<Record<string, string>> = {
+  key_repeat_frequency: 'key_repeat_delay',
+  auto_dualsense_features: 'gamepad',
+  steam_stick_touch_threshold: 'gamepad',
+  audio_haptics_strength: 'audio_haptics',
+  couch_menu_controller_chord: 'couch_menu_open_with',
+  couch_menu_hold_ms: 'couch_menu_open_with',
+  couch_menu_keyboard_chord: 'couch_menu_open_with',
+  couch_menu_corner_hold_ms: 'couch_menu_open_with',
+  rtx_video_scale: 'rtx_video_intensity',
+  rtx_video_intensity: 'rtx_video',
+  rtx_hdr_sdr_brightness: 'rtx_hdr',
+  rtx_hdr_contrast: 'rtx_hdr',
+  rtx_hdr_saturation: 'rtx_hdr',
+  rtx_hdr_middle_gray: 'rtx_hdr',
+};
+
+/** Only a hardware block should remove the editor entirely. */
+export function inactiveSetting(setting: Setting, defaults: ReadonlyMap<string, Setting>, values: Config): Setting {
+  if ((virtualTuning.has(setting.key) || setting.key === 'virtual_display_layout') && isSettingVisible(setting, values)) {
+    return { ...setting, inactiveHint: 'Choose a virtual display.', hostGated: undefined };
+  }
+  let cause = setting;
+  while (prerequisite[cause.key]) {
+    const parent = defaults.get(prerequisite[cause.key]!);
+    if (!parent || isSettingVisible(parent, values)) {
+      return { ...setting, inactiveHint: cause.inactiveHint, hostGated: undefined, hostReason: undefined };
+    }
+    cause = parent;
+  }
+  return cause === setting ? setting : { ...setting, inactiveHint: cause.inactiveHint };
 }
 
 /** Empty although the current choices make the host need a value. */
@@ -90,7 +126,7 @@ export function buildTabSections(
     ...(tabId === 'advanced' ? [names.security] : []),
     ...tabGroups.map((group) => group.name || tabLabel),
     ...(hasDebug ? [names.debug] : []),
-    ...(tabId === 'picture' ? [names.integrations] : []),
+    ...(tabId === 'picture' && !macHost ? [names.integrations] : []),
     ...(tabId === 'advanced' ? [names.customKeys] : []),
   ];
 }
@@ -134,6 +170,7 @@ export interface RowModel {
         setting: Setting;
         value: ConfigValue;
         missing: boolean;
+        retained: boolean;
         invalidText: string | undefined;
         onchange: (value: ConfigValue) => void;
         oninvalid: (text: string | null) => void;
@@ -177,6 +214,7 @@ export function buildRowModel(
           setting: fixedSetting,
           value: normalise(fixedSetting, effective(fixedSetting, edits, config)),
           missing: isSettingMissing(fixedSetting, values),
+          retained: customized(fixedSetting, edits, config) || has(changes, fixedSetting.key) || has(invalid, fixedSetting.key),
           invalidText: invalid[fixedSetting.key],
           onchange: (value) => actions.edit(fixedSetting.key, value),
           oninvalid: (text) => actions.setInvalid(fixedSetting.key, text),

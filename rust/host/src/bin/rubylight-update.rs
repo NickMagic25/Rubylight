@@ -8,5 +8,10 @@ fn main() {
         std::process::exit(1);
     }
 }
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn main() {}
+
+#[cfg(target_os = "macos")]
+fn main() -> anyhow::Result<()> {
+    anyhow::bail!("Use the Updates page in Rubylight.app on macOS");
+}

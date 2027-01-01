@@ -62,18 +62,8 @@ fn library_of(h: &Shared, client: &Client) -> native_api::library::Library {
     }
     let visible = invites::visible_apps(h, client);
     let join_only = invited_guest(client).is_some();
-    let device = butterpollo_stream::stream::device_config(h, client).ok();
-    let mut keep =
-        butterpollo_stream::nvhttp::game_list_filter(current, device.as_ref().unwrap_or(&config));
-    // Apply the Moonlight title policy and omit controls that library_with_artwork
-    // would skip before charging a visible game to the device's limits.
-    apps.retain(|app| {
-        let id = app.id();
-        visible(id)
-            && (join_only || !remote::reserved_title(&app.name))
-            && remote::identify(id, &native::install_id(app)).is_none()
-            && keep(app)
-    });
+    // As in the Moonlight list, a title of a session control is no game.
+    apps.retain(|app| visible(app.id()) && (join_only || !remote::reserved_title(&app.name)));
     // The same directory `/appasset` serves covers and hero art from.
     let assets = h.assets.parent().unwrap_or(&h.assets);
     let mut library = native::library_with_artwork(
@@ -134,8 +124,9 @@ pub(super) async fn continue_here(
     caller(&h, &c)?;
     expect_empty_body(request).await?;
     tokio::task::spawn_blocking(move || {
-        // The permission checks use the device as the console has it now.
-        let client = caller(&h, &c)?;
+        // Continue here explicitly changes roles, subject to the pairing's
+        // permissions and the game's own handover checks.
+        let client = super::paired_caller(&h, &c)?;
         require(&client, VIEW, "View streams")?;
         require(&client, LAUNCH, "Launch apps")?;
         h.continue_here(&client)?;
@@ -341,7 +332,9 @@ pub(super) async fn usb_tunnel(
         match upgrade.await {
             Ok(tunnel) => {
                 h.usb
-                    .serve(opened, hyper_util::rt::TokioIo::new(tunnel))
+                    .serve(opened, hyper_util::rt::TokioIo::new(tunnel), |device| {
+                        butterpollo_stream::usb_notice::attached(&h, &client, device);
+                    })
                     .await
             }
             Err(error) => h.usb.abandon(opened, error),
@@ -372,61 +365,7 @@ mod library_tests {
     use butterpollo_stream::{process::RunningApp, state::test_support::Fixture};
 
     #[test]
-    fn native_list_applies_device_and_source_limits_before_computing_its_revision() {
-        let f = Fixture::new();
-        library::seed(&f.host, native::Scan::default());
-        let mut client = f.client(u32::MAX);
-        let apps: Vec<App> = serde_json::from_value(serde_json::json!([
-            {"name":"First","synced-by":"steam"},
-            {"name":"Second","synced-by":"steam"},
-            {"name":"Third","synced-by":"playnite"},
-            {"name":"Fourth","synced-by":"playnite"},
-            {"name":"Manual"}
-        ]))
-        .unwrap();
-        let running = RunningApp::with_environment(&apps[1], Default::default()).unwrap();
-        *f.host.apps.write().unwrap() = apps;
-        let titles = |list: &native_api::library::Library| {
-            list.games
-                .iter()
-                .map(|g| g.title.clone())
-                .collect::<Vec<_>>()
-        };
-        let full = library_of(&f.host, &client);
-        assert_eq!(
-            titles(&full),
-            ["First", "Second", "Third", "Fourth", "Manual"]
-        );
-        {
-            let mut config = f.host.config.write().unwrap();
-            config
-                .values
-                .insert("library_limit_total".into(), "2".into());
-            config
-                .values
-                .insert("library_limit_steam".into(), "1".into());
-        }
-        let capped = library_of(&f.host, &client);
-        assert_eq!(titles(&capped), ["First", "Third", "Manual"]);
-        assert_ne!(capped.revision, full.revision);
-        client.extra.insert(
-            "config_overrides".into(),
-            serde_json::json!({"library_limit_total": 0}),
-        );
-        let unlimited = library_of(&f.host, &client);
-        assert_eq!(titles(&unlimited), ["First", "Third", "Fourth", "Manual"]);
-        assert_ne!(unlimited.revision, capped.revision);
-        client.extra.remove("config_overrides");
-        assert_eq!(library_of(&f.host, &client).revision, capped.revision);
-        *f.host.current_app.lock().unwrap() = Some(running);
-        let playing = library_of(&f.host, &client);
-        assert_eq!(titles(&playing), ["First", "Second", "Third", "Manual"]);
-        assert!(playing.games[1].running);
-        assert_eq!(f.host.apps.read().unwrap().len(), 5);
-    }
-
-    #[test]
-    fn reserved_titles_and_control_ids_do_not_consume_the_library_limit() {
+    fn reserved_titles_and_control_ids_are_no_games() {
         use butterpollo_session::invites::{InvitedGuest, MARKER, Permission};
         let f = Fixture::new();
         library::seed(&f.host, native::Scan::default());
@@ -442,15 +381,14 @@ mod library_tests {
         let running = RunningApp::with_environment(&apps[0], Default::default()).unwrap();
         let reserved = apps[0].name.clone();
         *f.host.apps.write().unwrap() = apps;
-        f.host
-            .config
-            .write()
-            .unwrap()
-            .values
-            .insert("library_limit_total".into(), "1".into());
+        // A limit an earlier version saved for the device hides nothing.
+        client.extra.insert(
+            "config_overrides".into(),
+            serde_json::json!({"library_limit_total": 1}),
+        );
         let list = library_of(&f.host, &client);
-        assert_eq!(list.games.len(), 1);
-        assert_eq!(list.games[0].title, "Second");
+        let titles: Vec<_> = list.games.iter().map(|game| game.title.as_str()).collect();
+        assert_eq!(titles, ["Second", "Third"]);
 
         // An invited device only gets the actual running game, under its usual name.
         client.extra.insert(

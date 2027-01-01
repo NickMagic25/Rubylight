@@ -1,3 +1,4 @@
+/** Offline stream sample with the same Control Center as a connected game. */
 package com.limelight.demo;
 
 import android.app.Activity;
@@ -48,6 +49,9 @@ public class DemoGameActivity extends Activity implements SurfaceHolder.Callback
     protected static volatile boolean forceH264;
     private final Handler handler = new Handler(Looper.getMainLooper());
     private StreamView stream;
+    private android.content.Context preparedControls;
+
+    @Override public android.content.Context preparedControls() { return preparedControls; }
     private TextView overlay, label;
     private com.limelight.binding.input.pad.ModernController controls;
     private com.limelight.ui.GameTouchControls gameControls;
@@ -83,6 +87,7 @@ public class DemoGameActivity extends Activity implements SurfaceHolder.Callback
 
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
+        preparedControls = com.limelight.ui.PluginSession.prepareControls(this);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN | WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         getWindow().getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_FULLSCREEN |
                 View.SYSTEM_UI_FLAG_HIDE_NAVIGATION | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY);
@@ -122,7 +127,7 @@ public class DemoGameActivity extends Activity implements SurfaceHolder.Callback
                     WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;
         }
         AdaptiveLayout.attach(this, findViewById(android.R.id.content));
-        stream.initializeSurface(false);
+        stream.initializeSurface();
         stream.getHolder().addCallback(this);
         overlay = findViewById(R.id.performanceOverlay);
         com.limelight.ui.StreamGlass.dressHud(findViewById(R.id.performanceOverlayScroll), findViewById(R.id.streamMenuHint),
@@ -313,6 +318,10 @@ public class DemoGameActivity extends Activity implements SurfaceHolder.Callback
         options.videoFormat = MoonBridge.VIDEO_FORMAT_H265_MAIN10;
         options.bitrateKbps = demoBitrate;
         options.bitrateChange = kbps -> demoBitrate = kbps;
+        // Without Auto here, Undo brings back only a rate.
+        options.bitrateRestore = (setBy, kbps) -> {
+            if (kbps > 0) demoBitrate = kbps;
+        };
         options.overlayMode = mode;
         options.overlayPosition = corner.key;
         options.onscreenControls = showControls;
@@ -385,7 +394,8 @@ public class DemoGameActivity extends Activity implements SurfaceHolder.Callback
             default:
                 break;
         }
-        if (menu != null) menu.sheet().dismiss();
+        Runnable refresh = menu != null && item.editsSetting() ? menu.returnToSetting() : null;
+        if (menu != null && refresh == null) menu.sheet().dismiss();
         switch (item) {
             case OVERLAY_OFF: overlayScroll.setVisibility(View.GONE); break;
             case OVERLAY_TOP_LEFT: setCorner(com.limelight.ui.OverlayPlacement.Corner.TOP_LEFT); break;
@@ -419,6 +429,7 @@ public class DemoGameActivity extends Activity implements SurfaceHolder.Callback
                 android.widget.Toast.makeText(this, R.string.demo_needs_host, android.widget.Toast.LENGTH_SHORT).show();
                 break;
         }
+        if (refresh != null) refresh.run();
     }
 
     @Override public void onBackPressed() {

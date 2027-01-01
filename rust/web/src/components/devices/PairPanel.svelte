@@ -4,16 +4,19 @@
   // Submitting a PIN does not confirm pairing. Only the paired list does.
   import { onMount, tick, untrack, type Snippet } from 'svelte';
   import Button from '../Button.svelte';
+  import HostAddress from '../HostAddress.svelte';
   import CopyButton from '../CopyButton.svelte';
   import Icon from '../Icon.svelte';
   import Panel from '../Panel.svelte';
   import AccessChoice from './AccessChoice.svelte';
+  import AppCode from './AppCode.svelte';
   import OtpPairing from './OtpPairing.svelte';
   import type { Decision } from './PairingActions.svelte';
   import PairingCinema from './PairingCinema.svelte';
   import PendingRequest from './PendingRequest.svelte';
   import QrPairing from './QrPairing.svelte';
   import { ACCESS_CHOICES, accessLabel, type Access } from './access';
+  import { APP_PAGE } from './app-qr';
   import { knownDevices, newlyPaired } from './paired';
   import { hasPairingAddress, pairLinkTarget, type PairTarget } from './pairLink';
   import { api, PERM, type Client, type PendingPairing } from '../../lib/api';
@@ -66,8 +69,11 @@
   let welcome = $state<Client | null>(null);
   const asking = $derived(!pairingOff && session.pending.length > 0);
   const preset = $derived(ACCESS_CHOICES.find((choice) => choice.id === access));
-  let method = $state<'pin' | 'qr' | null>(null);
-  const selected = $derived(!hasAddress || asking ? 'pin' : method ?? (qrOff ? 'pin' : 'qr'));
+  type Method = 'pin' | 'qr' | 'app';
+  let method = $state<Method | null>(null);
+  const selected = $derived<Method>(!hasAddress || asking ? 'pin' : method ?? (qrOff ? 'pin' : 'qr'));
+  /** The two steps: get the app, then pair. A device that asks or has paired has the app. */
+  const guided = $derived(!welcome && !asking && !pairingOff);
   let receipt = $state<{ device: string; outcome: Decision | 'ended' } | null>(null);
   const result = $derived(!asking && !pairingOff && !welcome ? receipt : null);
   const sent = $derived(result?.outcome === 'sent');
@@ -80,6 +86,7 @@
   let previousRequest: PendingPairing | undefined;
   let pinHeading = $state<HTMLHeadingElement>();
   let qrHeading = $state<HTMLHeadingElement>();
+  let appHeading = $state<HTMLHeadingElement>();
   let welcomeHeading = $state<HTMLHeadingElement>();
 
   // A new request brings the PIN method forward on any screen. Keep ordinary
@@ -197,6 +204,12 @@
     void tick().then(() => (selected === 'qr' ? qrHeading : pinHeading)?.focus());
   }
 
+  /** Brings another way forward, and the keyboard to its heading. */
+  function show(next: Method) {
+    method = next;
+    void tick().then(() => ({ pin: pinHeading, qr: qrHeading, app: appHeading })[next]?.focus());
+  }
+
   // The toast can open before the request arrives. Hand focus from the
   // waiting heading to that first PIN only if the user hasn't moved away.
   let followed: { search: string; target: PairTarget } | null = null;
@@ -282,7 +295,12 @@
         <span class="who"><bdi>{session.metadata.host_name}</bdi><span class="num">{session.metadata.pc_address}</span></span>
         <span class="copy"><CopyButton value={session.metadata.pc_address} label="Copy address" what="the address" /></span>
       </div>
-      {#if others.length}<details class="addresses"><summary>Other addresses</summary><p class="num">{others.join(', ')}</p></details>{/if}
+      {#if others.length}
+        <details class="addresses">
+          <summary>Other addresses</summary>
+          {#each others as address (address)}<div><HostAddress {address} /></div>{/each}
+        </details>
+      {/if}
     {:else}
       <p class="muted">Loading this PC's address…</p>
     {/if}
@@ -319,11 +337,19 @@
 {#snippet body()}
   <!-- Words at the start, the code in the place a cover has on the other stages. -->
   <div class="ways">
-    <div class="words">
+    <div class="words" class:guided>
       {@render intro?.()}
+      {#if guided}
+        <span class="number num" aria-hidden="true">1</span>
+        <div class="get">
+          <p>Get Nightjar on the device you want to play on: <a href="https://{APP_PAGE}" target="_blank" rel="noreferrer">{APP_PAGE}</a></p>
+          {#if hasAddress && selected !== 'app'}<Button size="sm" onclick={() => show('app')}>Show its QR code</Button>{/if}
+        </div>
+        <span class="number num" aria-hidden="true">2</span>
+      {/if}
       <PairingCinema
         showLead={!bare || !welcome}
-        facts={{ welcome: welcome?.name, pending: session.pending.map((request) => request.name), sent, off: pairingOff, qr: qr && selected === 'qr' }}
+        facts={{ welcome: welcome?.name, pending: session.pending.map((request) => request.name), sent, off: pairingOff, qr: qr && selected !== 'pin' }}
       >
         {#if clientsError}
           <div class="notice warn" role="status">
@@ -346,17 +372,30 @@
               <AccessChoice legend="This device can" recommend value={access} onchange={(next) => { if (next !== 'custom') access = next; }} />
             </details>
           {/if}
-          {#if selected === 'pin'}{@render pinWay()}{/if}
+          {#if selected === 'pin'}{@render pinWay()}{:else}
+            <p class="muted">TV, computer or Moonlight? Choose this PC there and type its PIN here.</p>
+          {/if}
           {#if hasAddress && !asking}
             <div>
-              <Button size="sm" onclick={() => {
-                method = selected === 'qr' ? 'pin' : 'qr';
-                void tick().then(() => (selected === 'qr' ? qrHeading : pinHeading)?.focus());
-              }}>{selected === 'qr' ? 'Use PIN' : 'Scan QR code'}</Button>
+              <Button size="sm" onclick={() => show(selected === 'qr' ? 'pin' : 'qr')}>{selected === 'qr' ? 'Use PIN' : 'Scan QR code'}</Button>
             </div>
           {/if}
         {/if}
       </PairingCinema>
+      {#if !pairingOff && (!welcome || asking) && (firstDevice || !asking)}
+        <div class="more">
+          {#if firstDevice}
+            <p class="muted">The first device can play, share the clipboard, run PC commands and approve new devices. Change that any time in Devices.</p>
+          {/if}
+          {#if !welcome && !asking}
+            <details class="alternatives">
+              <summary>Other ways to pair</summary>
+              <p>Want to enter a code on your device instead? Create a one-time PIN for Nightjar or Artemis.</p>
+              <OtpPairing access={granted} first={firstDevice} />
+            </details>
+          {/if}
+        </div>
+      {/if}
     </div>
     {#if !welcome && !pairingOff && selected === 'qr'}
       <section class="way qr-way" id="qr-method" aria-labelledby="pair-qr">
@@ -364,23 +403,15 @@
         <QrPairing access={granted} first={firstDevice} lock={qrOff ? unlock : undefined} lockNote="Pairing with a QR code is off." />
       </section>
     {/if}
+    {#if !welcome && !pairingOff && selected === 'app'}
+      <section class="way qr-way" aria-labelledby="pair-app">
+        <h3 id="pair-app" bind:this={appHeading} tabindex="-1">Scan with the device’s camera</h3>
+        <AppCode />
+      </section>
+    {/if}
   </div>
 
   {#if bare}<p class="visually-hidden" role="status">{welcome ? `${welcome.name} is paired.` : ''}</p>{/if}
-  {#if !pairingOff && (!welcome || asking)}
-    <div class="more">
-      {#if firstDevice}
-        <p class="muted">The first device gets Everything. Work needs separate permission.</p>
-      {/if}
-      {#if !welcome && !asking}
-        <details class="alternatives">
-          <summary>Other ways to pair</summary>
-          <p>Want to enter a code on your device instead? Create a one-time PIN for Nightjar or Artemis.</p>
-          <OtpPairing access={granted} first={firstDevice} />
-        </details>
-      {/if}
-    </div>
-  {/if}
 {/snippet}
 
 <div class="pairing" class:bare>
@@ -401,8 +432,25 @@
     gap: var(--space-5) var(--space-7);
   }
   .ways:not(:has(> .qr-way)) { grid-template-columns: minmax(0, 1fr); }
-  .words { display: grid; align-content: start; gap: var(--space-4); min-width: 0; }
+  .words { display: grid; align-content: center; gap: var(--space-4); min-width: 0; }
   .words :global(.cinema) { gap: var(--space-5); }
+  /* Two numbered steps: the numbers stand in a column of their own, the rest keeps the whole width. */
+  .guided { grid-template-columns: auto minmax(0, 1fr); align-content: start; column-gap: var(--space-4); }
+  .guided > :global(*) { grid-column: 1 / -1; }
+  .guided > .number { grid-column: 1; }
+  .guided > .number + :global(*) { grid-column: 2; gap: var(--space-3); }
+  .number {
+    display: grid;
+    place-items: center;
+    width: 26px;
+    height: 26px;
+    border: 1px solid var(--line-strong);
+    border-radius: 50%;
+    color: var(--ink-2);
+    font-size: var(--text-sm);
+  }
+  .get { display: grid; justify-items: start; }
+  .get p { max-width: 60ch; color: var(--ink-2); font-size: var(--text-md); text-wrap: pretty; overflow-wrap: anywhere; }
   .way {
     animation: console-fade var(--duration-base) var(--ease-enter);
     display: grid;

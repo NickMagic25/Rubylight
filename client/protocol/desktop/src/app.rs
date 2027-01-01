@@ -6,6 +6,7 @@
 
 use super::*;
 
+pub(crate) mod auto_rate;
 pub(crate) mod backup;
 mod command;
 mod control;
@@ -19,6 +20,7 @@ mod renderer;
 mod session;
 mod split;
 mod tips;
+pub(crate) mod usb_plugged;
 mod win_renderer;
 
 pub(crate) use launch::*;
@@ -88,6 +90,24 @@ impl App {
         dirty || synced != Some(key) || busy
     }
 
+    /// The update check follows the Beta releases switch. Turned on, it looks at once, unless the
+    /// player keeps automatic checks off.
+    pub(crate) fn sync_beta_releases(&mut self) {
+        if self.streaming.is_none()
+            && self.updates.set_beta(self.launcher.settings.beta_releases)
+            && self.launcher.settings.check_updates
+        {
+            self.check_updates_now();
+        }
+    }
+
+    pub(crate) fn check_updates_now(&mut self) {
+        if self.updates.check_now() {
+            self.launcher.update_status = self.updates.ui_status();
+            self.launcher.toast(tr("Checking for updates…"));
+        }
+    }
+
     pub(crate) fn sync_wake_relay(&mut self) {
         // A language whose letters no system font draws queued its notice at startup
         // (`font_loader::note_missing_font`); show it once, beside its log line, like the
@@ -141,7 +161,6 @@ impl App {
             s.mcp_require_session_approval,
             s.mcp_human_takeover_cooldown_ms,
             s.mcp_max_actions_per_sec,
-            s.mcp_spectator_virtual_display,
             s.mcp_troubleshooting_enabled,
         );
         if sig == self.mcp_settings_sig {
@@ -298,6 +317,7 @@ impl App {
             }
             SDL_RaiseWindow(self.window);
         }
+        self.launcher.plugin_background(false);
         self.window_changed = true;
     }
 
@@ -324,11 +344,17 @@ impl App {
     }
 
     pub(crate) fn shutdown(&mut self) {
+        // The second Nightjar gives Steam its choice of controller layouts back.
+        self.steam_layout = Default::default();
+        self.launcher.finish_plugins();
         // Remove the tray icon, stop any active controller test rumble, and release the UI
         // feedback audio stream immediately before shutdown/SDL_Quit so no orphan icon, stuck
         // rumble motor, or dangling SDL audio stream stays behind.
         self.finish_client_commands();
         self.pads.stop_rumble();
+        if let Some(split) = &self.split {
+            split.stop_rumble();
+        }
         self.work.shutdown();
         self.tray.destroy();
         self.ui_feedback.suspend_for_stream();
@@ -479,6 +505,17 @@ impl App {
         }
     }
 
+    pub(crate) fn set_device_hidden(&mut self, key: String, hidden: bool) {
+        let keys = self.launcher.device_visibility(key, hidden);
+        match self.store.save_hidden_devices(&keys) {
+            Ok(()) => self.launcher.saved_device_visibility(keys),
+            Err(e) => {
+                eprintln!("nightjar: could not save hidden devices: {e}");
+                self.save_failed();
+            }
+        }
+    }
+
     /// Says once a run that a save failed, with the folder Nightjar could not write to: without
     /// it a read-only config folder drops every change at the next start without a word. The
     /// change itself stays for this run. The log keeps every failure.
@@ -557,6 +594,18 @@ impl App {
     /// Shows a link the system opened with Nightjar, once nothing else is in the way: a stream
     /// (this runs only between them), a stream being started, an open dialog or the PIN screen.
     fn open_waiting_link(&mut self) {
+        // A Mac can also receive a shortcut through the command line or another instance,
+        // bypassing the SDL drop handler. A countdown must not keep its own shortcut waiting.
+        #[cfg(target_os = "macos")]
+        if self.apple_page_link_blocked() {
+            self.links.discard_if(crate::apple_page_link::is_page_link);
+        } else if self.open_play.run.is_some()
+            && self
+                .links
+                .waits_with(|url| crate::apple_page_link::Destination::parse(url).is_some())
+        {
+            self.open_play.cancel_unarmed(&mut self.launcher.dialog);
+        }
         let Some(link) = crate::play_link::take_waiting_link(
             &self.links,
             !self.launch_pending() && self.launcher.can_open_link(),
@@ -564,15 +613,8 @@ impl App {
         ) else {
             return;
         };
-        // SAFETY: window calls on the main thread with a live window.
-        unsafe {
-            SDL_ShowWindow(self.window);
-            if SDL_GetWindowFlags(self.window) & SDL_WINDOW_MINIMIZED != 0 {
-                SDL_RestoreWindow(self.window);
-            }
-            SDL_RaiseWindow(self.window);
-        }
-        #[cfg(any(target_os = "ios", target_os = "tvos"))]
+        self.show_from_tray();
+        #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
         if let Some(destination) = crate::apple_page_link::Destination::parse(&link) {
             self.open_apple_page(destination);
             return;
@@ -678,8 +720,15 @@ impl App {
             return false;
         };
         let id = self.hosts.canonical_id(id);
+        let renewed = self.hosts.renewed(id)
+            && self
+                .pair_again
+                .is_some_and(|(_, new)| self.hosts.canonical_id(new) == id);
         let step = added_step(
-            self.hosts.get(id).map(|pc| (pc.reach, pc.paired())),
+            self.hosts
+                .get(id)
+                .map(|pc| (pc.reach, pc.paired() && !renewed)),
+            renewed,
             self.hosts.identity().is_none()
                 || self.hosts.polling_seq(id).is_some()
                 || self.hosts.beside_waiting(id),
@@ -758,11 +807,13 @@ pub(crate) enum AddedStep {
     Done,
 }
 
-/// `pc`: how the PC was reached and whether it is paired, none once it left the list. `busy`: it
+/// `pc`: how the PC was reached and whether it is paired, none once it left the list. `renewed`:
+/// it answered "Pair again" with a new certificate, so its card reads as away. `busy`: it
 /// is still being asked, or this device has no key to pair with yet. `free`: nothing else is open
 /// or starting; otherwise the player went on to something and pairs from the PC's card.
 pub(crate) fn added_step(
     pc: Option<(hosts::Reach, bool)>,
+    renewed: bool,
     busy: bool,
     free: bool,
     late: bool,
@@ -774,6 +825,7 @@ pub(crate) fn added_step(
         None | Some((hosts::Reach::Online, true)) => AddedStep::Done,
         Some(_) if !free => AddedStep::Done,
         Some((hosts::Reach::Online, _)) if !busy => AddedStep::Pair,
+        Some(_) if renewed && !busy => AddedStep::Pair,
         // Apple's systems refuse the first try while they still ask about the local network.
         Some((hosts::Reach::Offline, _)) if !busy && !cfg!(target_vendor = "apple") => {
             AddedStep::NoAnswer
@@ -1156,8 +1208,9 @@ impl PadPoll {
     }
 }
 
-/// How `stream_frame` waits out a short duration: `SDL_WaitEventTimeout` above 1.5 ms,
-/// and `SDL_DelayNS` (kernel high-resolution timer, no CPU busy-spin) for sub-1.5 ms tails.
+/// How `stream_frame` waits out a short duration: `SDL_WaitEventTimeout` above 1.5 ms, and the
+/// kernel's high-resolution timer (no CPU busy-spin) for sub-1.5 ms tails, which read keys, clicks
+/// and the pointer too (`Streaming::delay_lending`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum StreamSleep {
     /// Wait for SDL events up to this many milliseconds.
@@ -1292,13 +1345,27 @@ impl App {
     /// What every event from SDL's queue passes first, in the launcher and in a stream.
     fn note_polled(&mut self, event: &SDL_Event) {
         // SAFETY: reading the event type.
-        if unsafe { event.r#type } == self.wake_event {
+        let kind = SDL_EventType(unsafe { event.r#type });
+        if matches!(
+            kind,
+            SDL_EVENT_RENDER_DEVICE_LOST | SDL_EVENT_RENDER_DEVICE_RESET
+        ) {
+            self.library_probe.renderer_lost();
+        }
+        if launcher::invalidates_decoder_checks(kind) {
+            self.forget_decoder_checks();
+        }
+        if kind.0 == self.wake_event {
             self.wake_relay_dirty = true;
         }
         self.pads.note_joystick(event);
     }
 
     fn poll_stream_event(&mut self, event: &SDL_Event) -> bool {
+        #[cfg(target_os = "macos")]
+        if split::suppresses_puck_event(self.split.as_ref(), &self.pads, event) {
+            return false;
+        }
         let kind = SDL_EventType(unsafe { event.r#type });
         self.note_polled(event);
         let pad_allowed = self.stream_controllers_allowed();
@@ -1324,6 +1391,10 @@ impl App {
     }
 
     fn poll_launcher_event(&mut self, event: &SDL_Event) -> bool {
+        #[cfg(target_os = "macos")]
+        if split::suppresses_puck_event(self.split.as_ref(), &self.pads, event) {
+            return false;
+        }
         self.note_polled(event);
         let controller_test = self.launcher.controllers_captured();
         let woke = launcher_event_wakes_frame(event, controller_test, self.stick_nav.any_held());
@@ -1356,10 +1427,11 @@ impl App {
                 unsafe { SDL_UpdateJoysticks() };
                 self.pad_poll.polled(now);
             }
-            let queued = std::mem::take(&mut self.pending_ios_events);
-            for event in queued {
+            let mut queued = std::mem::take(&mut self.pending_ios_events);
+            for event in queued.drain(..) {
                 let _ = self.poll_launcher_event(event.event());
             }
+            self.pending_ios_events = queued;
             // SAFETY: non-blocking event drain inside UIKit's SDL_AppIterate callback.
             let mut event: SDL_Event = unsafe { std::mem::zeroed() };
             while unsafe { SDL_PollEvent(&mut event) } {
@@ -1477,8 +1549,37 @@ impl App {
         true
     }
 
-    /// Waits for stream events or the next present time, using `SDL_DelayNS` for sub-1.5 ms tails
-    /// (and `SDL_DelayPrecise` only for Beam Race) with adaptive joystick polling.
+    #[cfg(not(any(target_os = "ios", target_os = "tvos")))]
+    fn next_stream_event(&mut self, event: &mut SDL_Event, ms: i32) -> bool {
+        #[cfg(target_os = "windows")]
+        if let Some((stream, _)) = self.streaming.as_mut() {
+            // The same ownership rules as the ordinary present. Only a modal
+            // entry actually moves the controllers out of the application.
+            let pads = (!self.overlay.pc_keyboard.visible
+                && self.overlay.radial_wheel.phase() == nightjar_policy::radial_wheel::Phase::Idle
+                && self.pads.connected_count() != 0
+                && stream.split_view().is_none())
+            .then_some(&mut self.pads);
+            return stream.next_window_event(
+                self.window,
+                self.renderer,
+                event,
+                ms,
+                pads,
+                |s, renderer| {
+                    if self.gui.overlay_shown().is_some() {
+                        self.gui.set_window_state(s.ui_state(renderer));
+                        self.gui.overlay_repaint(renderer);
+                    }
+                },
+            );
+        }
+        // SAFETY: a live event on the window thread. A zero timeout is SDL_PollEvent.
+        unsafe { SDL_WaitEventTimeout(event, ms) }
+    }
+
+    /// Waits for stream events or the next present time, using `Streaming::delay_lending` for
+    /// sub-1.5 ms tails (and `SDL_DelayPrecise` only for Beam Race) with adaptive joystick polling.
     pub(super) fn wait_stream_events(
         &mut self,
         wait: stream::Wait,
@@ -1504,10 +1605,11 @@ impl App {
                 unsafe { SDL_UpdateJoysticks() };
                 self.pad_poll.polled(now);
             }
-            let queued = std::mem::take(&mut self.pending_ios_events);
-            for event in queued {
+            let mut queued = std::mem::take(&mut self.pending_ios_events);
+            for event in queued.drain(..) {
                 let _ = self.poll_stream_event(event.event());
             }
+            self.pending_ios_events = queued;
             // SAFETY: non-blocking event drain inside UIKit's SDL_AppIterate callback.
             let mut event: SDL_Event = unsafe { std::mem::zeroed() };
             while unsafe { SDL_PollEvent(&mut event) } {
@@ -1521,7 +1623,7 @@ impl App {
             let mut event: SDL_Event = std::mem::zeroed();
             self.poll_due_stream_pads(now, self.stream_pads_open(), pad_active);
             let mut woke = false;
-            while SDL_PollEvent(&mut event) {
+            while self.next_stream_event(&mut event, 0) {
                 woke |= self.poll_stream_event(&event);
             }
             if woke {
@@ -1548,7 +1650,7 @@ impl App {
                         }
                         let pads_open = self.stream_pads_open();
                         if self.poll_due_stream_pads(now, pads_open, pad_active) {
-                            while SDL_PollEvent(&mut event) {
+                            while self.next_stream_event(&mut event, 0) {
                                 woke |= self.poll_stream_event(&event);
                             }
                             if woke {
@@ -1560,11 +1662,20 @@ impl App {
                             self.pad_poll
                                 .next_in(now, pads_open, true, pad_active, true)
                         });
+                        #[cfg(target_os = "linux")]
+                        if let Some((streaming, _)) = &self.streaming
+                            && streaming.wait_for_presentation(
+                                pad_wait.map_or(remaining, |pad| pad.min(remaining)),
+                            )
+                        {
+                            // Pump SDL below, then let present() take the private answers.
+                            break;
+                        }
                         match stream_sleep(remaining, pad_wait) {
                             StreamSleep::EventTimeoutMs(ms) => {
-                                if SDL_WaitEventTimeout(&mut event, ms) {
+                                if self.next_stream_event(&mut event, ms) {
                                     woke |= self.poll_stream_event(&event);
-                                    while SDL_PollEvent(&mut event) {
+                                    while self.next_stream_event(&mut event, 0) {
                                         woke |= self.poll_stream_event(&event);
                                     }
                                     if woke {
@@ -1573,7 +1684,12 @@ impl App {
                                 }
                             }
                             StreamSleep::DelayNs(ns) => {
-                                SDL_DelayNS(ns);
+                                match self.streaming.as_ref() {
+                                    Some((streaming, _)) => {
+                                        streaming.delay_lending(self.window, ns);
+                                    }
+                                    None => SDL_DelayNS(ns),
+                                }
                                 if Instant::now() >= deadline {
                                     break;
                                 }
@@ -1583,7 +1699,7 @@ impl App {
                 }
             }
             self.poll_due_stream_pads(Instant::now(), self.stream_pads_open(), pad_active);
-            while SDL_PollEvent(&mut event) {
+            while self.next_stream_event(&mut event, 0) {
                 let _ = self.poll_stream_event(&event);
             }
         }

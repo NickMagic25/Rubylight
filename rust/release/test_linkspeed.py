@@ -144,7 +144,7 @@ class LinkSpeedHarness(unittest.TestCase):
             spec = ls.arms()['r50-hevc-hi']
             (out / 'spec.json').write_text(json.dumps(dict(spec, steps_issued=[])))
             (out / 'runner.log').write_text('Traceback (most recent call last):\n  ...\n'
-                                            "requests.exceptions.ConnectTimeout: HTTPSConnectionPool(host='192.168.4.69', port=48318)\n")
+                                            "requests.exceptions.ConnectTimeout: HTTPSConnectionPool(host='192.168.6.69', port=48318)\n")
             result = ls.analyse(out)
             self.assertTrue(result['error'].startswith('no frames.csv (client: requests.exceptions.ConnectTimeout'), result['error'])
             self.assertEqual(json.loads((out / 'result.json').read_text())['error'], result['error'])

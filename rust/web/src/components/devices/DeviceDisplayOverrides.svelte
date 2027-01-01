@@ -1,6 +1,6 @@
 <script lang="ts">
   import { showField } from '../../lib/stream-units';
-  import { linuxHost } from '../../lib/platform';
+  import { linuxHost, macHost } from '../../lib/platform';
   import Field from '../Field.svelte';
   import Toggle from '../Toggle.svelte';
   import DisplayTopologyCanvas from './DisplayTopologyCanvas.svelte';
@@ -67,6 +67,29 @@
 </script>
 
 <p class="note">“Use default” follows the value in Settings.</p>
+{#snippet scaling()}
+  <Field
+    label="Virtual display scaling"
+    id="{uid}-scale"
+    hint={macHost ? 'Choose 200% for sharp, larger text on a MacBook, tablet or phone. A display scaling chosen in Nightjar takes priority.' : linuxHost ? 'Text and app scaling on the virtual display.' : "Windows text and app scaling for this device's display; an unsupported percentage prevents streams from starting. Scales physical monitors temporarily; a scale requested by Nightjar takes precedence on virtual displays."}
+    error={unknownDisplay('dd_virtual_display_scale') ? `${draft.display.dd_virtual_display_scale} is not a scale the host takes. Choose one.` : undefined}
+  >
+    <select id="{uid}-scale" class="select" bind:value={draft.display.dd_virtual_display_scale}>
+      <option value="">Use default</option>
+      {#if unknownDisplay('dd_virtual_display_scale')}
+        <option value={draft.display.dd_virtual_display_scale}>{draft.display.dd_virtual_display_scale} (not a scale)</option>
+      {/if}
+      {#each DISPLAY_OVERRIDE_OPTIONS.dd_virtual_display_scale as option (option.value)}
+        <option value={option.value}>{option.label}</option>
+      {/each}
+    </select>
+  </Field>
+{/snippet}
+{#if macHost}
+<div class="form-grid">
+  {@render scaling()}
+</div>
+{:else}
 {#if displays?.length}
   <DisplayTopologyCanvas
     {displays}
@@ -174,22 +197,7 @@
       </select>
     </Field>
   {/if}
-  <Field
-    label="Virtual display scaling"
-    id="{uid}-scale"
-    hint={linuxHost ? 'Text and app scaling on the virtual display.' : "Windows text and app scaling for this device's display; an unsupported percentage prevents streams from starting. Scales physical monitors temporarily; a scale requested by Nightjar takes precedence on virtual displays."}
-    error={unknownDisplay('dd_virtual_display_scale') ? `${draft.display.dd_virtual_display_scale} is not a scale the host takes. Choose one.` : undefined}
-  >
-    <select id="{uid}-scale" class="select" bind:value={draft.display.dd_virtual_display_scale}>
-      <option value="">Use default</option>
-      {#if unknownDisplay('dd_virtual_display_scale')}
-        <option value={draft.display.dd_virtual_display_scale}>{draft.display.dd_virtual_display_scale} (not a scale)</option>
-      {/if}
-      {#each DISPLAY_OVERRIDE_OPTIONS.dd_virtual_display_scale as option (option.value)}
-        <option value={option.value}>{option.label}</option>
-      {/each}
-    </select>
-  </Field>
+  {@render scaling()}
 </div>
 <Toggle
   label="Always use a virtual display"
@@ -201,6 +209,7 @@
   hint={linuxHost ? 'Remember changes to this device’s virtual display for future streams.' : `Saves resolution and scaling changes you make in Windows on this device's virtual display for future streams. Custom display modes and scaling on the PC take priority.${draft.remember_display_mode && draft.remembered_resolution ? ` Kept now: ${showField('display_mode', draft.remembered_resolution)}${draft.remembered_scale ? ` at ${draft.remembered_scale}%` : ''}.` : draft.remember_display_mode && draft.remembered_scale ? ` Kept now: ${draft.remembered_scale}% scale.` : ''}`}
   bind:checked={draft.remember_display_mode}
 />
+{/if}
 
 <style>
   /* A typed mode (2560x1600x120) is monospace; the placeholder is a sentence. */

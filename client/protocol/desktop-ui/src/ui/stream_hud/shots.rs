@@ -88,7 +88,7 @@ const CASES: [(&str, Look, Color32); 4] = [
 #[test]
 #[ignore = "writes PNGs; set NIGHTJAR_SHOTS"]
 fn hud_overlay_screenshots() {
-    let line = "120 fps · 4 ms · HEVC";
+    let line = "DEMO · 120 fps · 4 ms · HEVC";
     let lines: Vec<(String, String)> = [
         ("fps", "119.9 shown · 120.0 received"),
         ("Video", "58.2 Mbps · 71.0 on the wire"),
@@ -135,7 +135,7 @@ fn hud_overlay_screenshots() {
             video,
             |ctx| {
                 let what = Stats::Lines {
-                    title: "2560 × 1440 120 fps, HEVC · 10-bit",
+                    title: "DEMO · 2560 × 1440 120 fps, HEVC · 10-bit",
                     lines: &lines,
                 };
                 let look = StatsLook::default();
@@ -151,13 +151,43 @@ fn hud_overlay_screenshots() {
                 let what = Stats::Micro {
                     mark: "●",
                     health,
-                    text: "120 · 4ms · 0%",
+                    text: "DEMO · 120 · 4ms · 0%",
                     notice: Some("The PC lowered the bitrate"),
                 };
                 let look = StatsLook::default();
                 stats(ctx, Align2::LEFT_TOP, vec2(12.0, 12.0), what, look);
             },
         );
+    }
+}
+
+/// The round button at rest and under the pointer, or with the menu open, over pictures it has to stay
+/// readable on.
+#[test]
+#[ignore = "writes PNGs; set NIGHTJAR_SHOTS"]
+fn round_button_screenshots() {
+    let videos = [
+        ("white", Color32::WHITE),
+        ("sky", Color32::from_rgb(120, 170, 220)),
+        ("grass", Color32::from_rgb(90, 120, 60)),
+        ("dark", Color32::from_rgb(30, 30, 34)),
+        ("black", Color32::BLACK),
+        ("red", Color32::from_rgb(190, 30, 40)),
+    ];
+    for (tag, look) in [("night", Look::Night), ("contrast", Look::HighContrast)] {
+        for (name, video) in videos {
+            shoot(&format!("orb-{tag}-{name}"), vec2(300.0, 120.0), look, video, |ctx| {
+                egui::Area::new(egui::Id::unique("orbs"))
+                    .fixed_pos(egui::Pos2::ZERO)
+                    .fade_in(false)
+                    .show(ctx, |ui| {
+                        for (x, size, lit) in [(20.0, 40.0, false), (80.0, 40.0, true), (150.0, 80.0, false)] {
+                            let place = Rect::from_min_size(egui::pos2(x, 20.0), vec2(size, size));
+                            paint_orb(ui.painter(), place, lit);
+                        }
+                    });
+            });
+        }
     }
 }
 
@@ -174,7 +204,7 @@ fn size_overlay_screenshots() {
     };
     let statistics = lines(&STATISTICS);
     let debug = lines(&DEBUG);
-    let stream = "3840 × 2160 120 fps, AV1";
+    let stream = "DEMO · 3840 × 2160 120 fps, AV1";
     let heading = format!("{stream} · 10-bit");
     for (screen, points, height, scale) in [
         ("4k-200", 2.0, 1080.0, 0),
@@ -191,7 +221,7 @@ fn size_overlay_screenshots() {
                 Stats::Compact {
                     mark: "●",
                     health: [0x69, 0xdb, 0x7c],
-                    text: "119.9 fps · 1 ms RTT · 0.0% loss",
+                    text: "DEMO · 119.9 fps · 1 ms RTT · 0.0% loss",
                     notice: None,
                 },
             ),
@@ -200,7 +230,7 @@ fn size_overlay_screenshots() {
                 Stats::Micro {
                     mark: "●",
                     health: [0x69, 0xdb, 0x7c],
-                    text: "120 · 1ms · 0%",
+                    text: "DEMO · 120 · 1ms · 0%",
                     notice: None,
                 },
             ),
@@ -459,6 +489,7 @@ fn editor_overlay_screenshots() {
             video,
             |ctx| {
                 let bounds = PadBounds {
+                    below_mm: 0.,
                     x: 0.0,
                     y: 0.0,
                     w: 951.0,

@@ -1,6 +1,6 @@
 <script lang="ts">
   import FailureText from '../components/FailureText.svelte';
-  import { linuxHost } from '../lib/platform';
+  import { linuxHost, macHost, posixHost } from '../lib/platform';
   import { onMount, untrack } from 'svelte';
   import Button from '../components/Button.svelte';
   import Icon from '../components/Icon.svelte';
@@ -11,11 +11,12 @@
   import InviteCard from '../components/overview/InviteCard.svelte';
   import { coverPath, coverStyle } from '../components/library/app';
   import { launcherOf, LAUNCHER_NAMES } from '../components/library/selection.svelte';
-  import { homeLead, problems } from '../lib/host-readiness';
+  import { homeLead, notes, problems } from '../lib/host-readiness';
   import { errorMessage as reason } from '../lib/errors';
   import { dismissWarning, fixes } from '../lib/host-fixes.svelte';
-  import CopyButton from '../components/CopyButton.svelte';
+  import HostAddress from '../components/HostAddress.svelte';
   import Panel from '../components/Panel.svelte';
+  import StatusPill from '../components/StatusPill.svelte';
   import ConnectHelp from '../components/overview/ConnectHelp.svelte';
   import PairingBanner from '../components/PairingBanner.svelte';
   import PairPanel from '../components/devices/PairPanel.svelte';
@@ -195,8 +196,10 @@
   const limited = $derived(lead === 'problem' && metadata?.encoder_status.state === 'ready' &&
     found.every((item) => item.id === 'wake' || item.id === 'audio'));
   const heroProblem = $derived(!firstRun && !nextStep && !checking && !limited && (lead === 'blocked' || lead === 'problem') ? top : undefined);
-  /** The checks list itself: for the problems the hero doesn't name, or on request. */
-  const showChecks = $derived(detailsOpen || found.length > (heroProblem ? 1 : 0));
+  // Good to know, but not before a device is paired: until then Home has one thing to say.
+  const noted = $derived(metadata && (paired || detailsOpen) ? notes(metadata, fixes.dismissed) : []);
+  /** The checks list itself: for the problems the hero doesn't name, for what is good to know, or on request. */
+  const showChecks = $derived(detailsOpen || found.length > (heroProblem ? 1 : 0) || noted.length > 0);
   // A stream of the desktop shows no last-played game as if it were playing.
   const game = $derived.by(() => {
     const current = paired ? heroGame(apps, status) : null;
@@ -274,15 +277,10 @@
       ? workOverview.agent
       : null,
   );
+  // Home shows Work once this PC has it set up. Before that its page is in the menu: whoever came for games
+  // took the card for a step to do.
   const workCard = $derived.by(() => {
-    if (!workOverview) {
-      return {
-        href: '/workstations',
-        mode: 'Check availability',
-        detail: linuxHost ? 'Review device access for a private desktop.' : 'Review device access for a separate Windows desktop.',
-        tone: 'accent' as 'accent' | 'ok' | 'warn' | 'danger',
-      };
-    }
+    if (!workOverview || macHost) return null;
     const href = workOverview.next_action?.href ?? '/workstations';
     if (workOverview.emergency) {
       return {
@@ -544,7 +542,7 @@
     // Only poll /api/metadata while encoder probing is pending; once finished, stop polling
     // so Home does not trigger periodic DXGI/WASAPI/VDD enumeration during gaming.
     if (metadataNeedsPoll() || !(session.live?.streams ?? 0)) startMetadataPoll();
-    const stopCoop = linuxHost ? undefined : poll(refreshCoop, 3000);
+    const stopCoop = posixHost ? undefined : poll(refreshCoop, 3000);
     const stopGuests = poll(refreshDeviceGuests, 2000);
     const onVisibility = () => {
       if (document.visibilityState === 'visible' && !live && !stopMetadata) {
@@ -558,7 +556,7 @@
       stopSessions();
       stopMetadataPoll();
       stopCoop?.();
-      stopGuests();
+      stopGuests?.();
     };
   });
 </script>
@@ -595,11 +593,11 @@
         <Panel title="This PC">
           <dl class="facts">
             <dt class="host-address">Address</dt>
-            <dd class="address host-address">
-              <span class="num">{metadata.pc_address}</span>
-              <CopyButton value={metadata.pc_address} label="Copy address" what="the address" />
-            </dd>
-            {#each addresses as address}<dt class="host-address">Other address</dt><dd class="num host-address">{address}</dd>{/each}
+            <dd class="host-address"><HostAddress address={metadata.pc_address} /></dd>
+            {#each addresses as address (address)}
+              <dt class="host-address">Other address</dt>
+              <dd class="host-address"><HostAddress {address} /></dd>
+            {/each}
             <dt class="host-version">Version</dt><dd class="host-version">{metadata.version}</dd>
           </dl>
         </Panel>
@@ -666,7 +664,7 @@
 {#snippet checks()}
   <div id="checks" class="anchor">
     <HostReadiness {metadata} power={wakePower} error={metadataError} checking={rechecking} onrecheck={recheck}
-      compact={!detailsOpen}
+      compact={!detailsOpen} {noted}
       onfixed={fixed} skip={detailsOpen ? undefined : heroProblem?.id} />
   </div>
 {/snippet}
@@ -676,7 +674,7 @@
 {/if}
 {#if quick && isSuspended(quick)}<SuspendedGameBanner {quick} onchange={refreshSessions} />{/if}
 {#if sessions && !sessionsError && !streams.length && !firstRun}
-  <RecentClips justFinished={playedHere} />
+  <RecentClips {apps} justFinished={playedHere} />
   <StreamTipCard />
 {/if}
 {#if staleParts.length}
@@ -715,15 +713,15 @@
 {/if}
 
 <!-- Opening Workstations checks the host. Home reads only additive summary fields from metadata/status. -->
-{#snippet workstations()}
+{#snippet workstations(card: NonNullable<typeof workCard>)}
   <nav class="work" aria-label="Work" bind:this={workElement} onpointerleave={placeWork} onfocusout={() => setTimeout(placeWork)}>
-    <a class="work-link" href={workCard.href} use:link>
+    <a class="work-link" href={card.href} use:link>
       <span class="work-icon"><Icon name="monitor" size={22} /></span>
       <span class="work-copy">
         <strong>Work</strong>
-        <span>{workCard.detail}</span>
+        <span>{card.detail}</span>
       </span>
-      <span class="mode {workCard.tone}">{workCard.mode}</span>
+      <span class="mode {card.tone}">{card.mode}</span>
       <Icon name="chevron" size={17} />
     </a>
     {#if workUrl || workAgent}
@@ -743,12 +741,12 @@
   </nav>
 {/snippet}
 
-{#if workFirst}{@render workstations()}{/if}
+{#if workFirst && workCard}{@render workstations(workCard)}{/if}
 
 <section class="games" aria-label="Games">
   <div class="games-heading">
     <h2>Games</h2>
-    <a href="/library" use:link>Open library <Icon name="chevron" size={15} /></a>
+    <a class="section-link" href="/library" use:link>Open library <Icon name="chevron" size={15} /></a>
   </div>
   {#if appsError}
     <div class="notice danger games-error" role="alert"><FailureText title="Could not load games." detail={appsError} /><Button size="sm" onclick={loadGames}>Retry</Button></div>
@@ -760,11 +758,14 @@
     <div class="shelf">
       {#each shelf as app (app.uuid ?? app.name)}
         {@const source = launcherOf(app)}
-        <a class="game" href={app.uuid ? `/library/${encodeURIComponent(app.uuid)}` : '/library'} use:link>
+        {@const plays = game?.app === app && game.state === 'running'}
+        <a class="game" class:plays href={app.uuid ? `/library/${encodeURIComponent(app.uuid)}` : '/library'} use:link>
           <span class="thumbnail"><AppCover name={app.name} uuid={app.uuid} path={coverPath(app)} style={coverStyle(app)} /></span>
           <strong>{app.name}</strong>
           {#if app['not-installed']}
             <small>Not installed</small>
+          {:else if plays}
+            <StatusPill status="streaming" label={gameLabel} wrap />
           {:else if game?.app === app}
             <small>{gameLabel}</small>
           {:else if source}
@@ -778,11 +779,12 @@
 {#if invites && paired}
   <InviteCard {invites} onchange={syncInvites} />
 {/if}
-{#if !workFirst}{@render workstations()}{/if}
+{#if !workFirst && workCard}{@render workstations(workCard)}{/if}
 
 <style>
   .anchor {
     display: grid;
+    gap: inherit;
     scroll-margin-top: var(--space-4);
   }
   .summary {
@@ -850,8 +852,7 @@
   .dot.ok { background: var(--ok); }
   .dot.warn { background: var(--warn); }
   .details { animation: console-enter var(--duration-base) var(--ease-enter); display: grid; gap: var(--space-5); }
-  /* The copy button is a full target without pushing its row apart. */
-  .address { display: flex; align-items: center; gap: var(--space-2); margin-block: calc((1lh - var(--control-height)) / 2); }
+  .facts { align-items: center; }
   .context { color: var(--ink-2); font-weight: var(--weight-medium); }
   .lead { display: grid; gap: var(--space-3); }
   .lead h2 {
@@ -902,16 +903,6 @@
     justify-content: space-between;
     gap: 0 var(--space-5);
   }
-  .games-heading a {
-    display: inline-flex;
-    align-items: center;
-    gap: var(--space-1);
-    min-height: var(--control-height);
-    color: var(--ink-2);
-    font-weight: var(--weight-medium);
-    text-decoration: none;
-  }
-  .games-heading a:hover { color: var(--ink); }
   .shelf {
     display: grid;
     grid-template-columns: repeat(6, minmax(0, 1fr));
@@ -919,7 +910,10 @@
   }
   .game {
     display: grid;
-    align-content: start;
+    /* The cover is as wide as its column, whatever stands under it. */
+    grid-template-columns: minmax(0, 1fr);
+    /* A note stays under its own name when a neighbour's wraps. */
+    grid-template-rows: auto auto 1fr;
     gap: 2px;
     min-width: 0;
     border-radius: var(--radius);
@@ -928,15 +922,16 @@
   .thumbnail {
     margin-block-end: var(--space-2);
     border-radius: var(--radius);
-    transition: transform var(--duration-base) var(--ease-standard);
+    transition: translate var(--duration-settle) var(--ease-settle), box-shadow var(--duration-base) var(--ease-standard);
   }
-  .game:hover .thumbnail { transform: translateY(-3px); }
+  @media (prefers-reduced-motion: no-preference) {
+    .game:hover .thumbnail { translate: 0 -3px; }
+  }
+  .game:hover .thumbnail { box-shadow: var(--shadow-raised); }
+  .game.plays .thumbnail { box-shadow: var(--ring-live); }
   .game strong {
-    display: -webkit-box;
-    overflow: hidden;
-    -webkit-box-orient: vertical;
-    -webkit-line-clamp: 2;
-    line-clamp: 2;
+    overflow-wrap: anywhere;
+    hyphens: auto;
     font-weight: var(--weight-semibold);
     line-height: var(--leading-snug);
   }
@@ -1011,6 +1006,10 @@
     .shelf { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--space-4) var(--space-3); }
     .state { column-gap: var(--space-4); }
   }
+  /* The smallest phones: two covers, so a long word under one stays whole. */
+  @media (max-width: 340px) {
+    .shelf { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
   @media (max-width: 520px) {
     /* A name on two lines still stands clear of the button under it. */
     .machine { padding-block: var(--space-1-5); font-size: var(--text-xl); }
@@ -1018,6 +1017,7 @@
     .state > * { gap: var(--space-1-5); }
     .lead p { font-size: var(--text); }
     .work-link { grid-template-columns: auto minmax(0, 1fr) auto; gap: var(--space-3); }
+    .work-icon { align-self: start; }
     .work-link .mode { grid-column: 2; grid-row: 2; }
     .work-link > :global(svg) { grid-column: 3; grid-row: 1 / span 2; }
   }

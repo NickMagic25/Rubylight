@@ -233,7 +233,7 @@ fn the_summary_names_system_changes_and_the_privacy_statement() {
     assert!(text.ends_with(&tail), "{text}");
     assert!(text.contains("service") && text.contains("firewall rule"));
     assert!(text.contains("certificates") && text.contains("removes them"));
-    assert!(text.contains("updates") && text.contains("privacy.html"));
+    assert!(text.contains("privacy.html") && !text.contains("GitHub"));
 }
 #[test]
 fn a_picked_folder_is_used_only_when_empty_or_already_rubylight() {

@@ -2,16 +2,20 @@
 //! through an AudioQueue, which keeps 25 ms of filled buffers ahead of the device. Here the
 //! device's own callback takes its period straight from the playout's queue, and nothing waits
 //! but what the network needs. Other rates and a chosen output stay on SDL, and so does everything
-//! when this output does not open, stops asking, or a microphone opens (`direct_output`
+//! when this output does not open or stops asking (`direct_output`
 //! in `pipeline/audio.rs`).
 //!
-//! Spatial sound's 7.1 plays here too, through the system's own spatial mixer in front of the
-//! output ([`Output::open_placed`]): it renders for headphones, or folds the channels down for the
-//! speakers the output turned into. Any other surround is SDL's.
+//! Spatial sound's 7.1 and 7.1.4 play here too, through the system's own spatial mixer in front of
+//! the output ([`Output::open_placed`]): it renders for headphones, or folds the channels down for
+//! the speakers the output turned into. Any other surround is SDL's. The height channels follow
+//! Moonlight V+ PC's `app/streaming/audio/renderers/coreaudiospatial.cpp`
+//! (<https://github.com/qiin2333/moonlight-qt>, pull request 351, commit 5e602f6e) by sirius128,
+//! qiin2333 and contributors, GPL-3.0, since 2026-12-31.
 //!
 //! On macOS the unit follows the default output by itself. On iOS and tvOS the audio session owns
 //! the route, and the caller opens a new output when it changes.
 
+use std::cell::RefCell;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -24,10 +28,13 @@ use super::pull_queue::{Queue, fill};
 
 pub const CHANNELS: usize = 2;
 /// 7.1 in the stream's order, FL FR FC LFE BL BR SL SR.
-pub const PLACED_CHANNELS: usize = 8;
+const SURROUND_71: usize = 8;
+/// 7.1.4: the same and TFL TFR TBL TBR above.
+const SURROUND_714: usize = 12;
 /// The stream's channel behind each of the mixer's, which has the sides before the back
-/// (`kAudioChannelLayoutTag_MPEG_7_1_C`: L R C LFE Ls Rs Rls Rrs).
-const PLACED_ORDER: [usize; PLACED_CHANNELS] = [0, 1, 2, 3, 6, 7, 4, 5];
+/// (`kAudioChannelLayoutTag_Atmos_7_1_4`: L R C LFE Ls Rs Rls Rrs Vhl Vhr Ltr Rtr; the first
+/// eight are `kAudioChannelLayoutTag_MPEG_7_1_C`'s).
+const PLACED_ORDER: [usize; SURROUND_714] = [0, 1, 2, 3, 6, 7, 4, 5, 8, 9, 10, 11];
 pub const RATE: u32 = 48_000;
 /// What the device should take at once: 5 ms, the period the audio session asks for on iOS.
 const PERIOD_FRAMES: u32 = 240;
@@ -57,9 +64,10 @@ const FLOAT_PACKED: u32 = 1 | 8;
 
 /// `kAudioFormatFlagIsNonInterleaved`: one buffer per channel.
 const FLOAT_APART: u32 = FLOAT_PACKED | 32;
-/// `kAudioChannelLayoutTag_Stereo` and `kAudioChannelLayoutTag_MPEG_7_1_C`.
+/// `kAudioChannelLayoutTag_Stereo`, `_MPEG_7_1_C` and `_Atmos_7_1_4`.
 const LAYOUT_STEREO: u32 = (101 << 16) | 2;
 const LAYOUT_7_1: u32 = (128 << 16) | 8;
+const LAYOUT_7_1_4: u32 = (192 << 16) | 12;
 
 const PROPERTY_MAKE_CONNECTION: u32 = 1;
 const PROPERTY_STREAM_FORMAT: u32 = 8;
@@ -181,8 +189,77 @@ unsafe extern "C" {
     fn AudioOutputUnitStop(unit: AudioUnit) -> OSStatus;
 }
 
+unsafe extern "C" {
+    fn nj_audio_unit_copy_workgroup(audio_unit: *mut c_void) -> *mut c_void;
+    fn nj_audio_workgroup_release(wg: *mut c_void);
+    fn nj_audio_workgroup_join(wg: *mut c_void) -> *mut c_void;
+    fn nj_audio_workgroup_leave(join: *mut c_void);
+}
+
+/// Owned `+1` retained CoreAudio `os_workgroup_t` queried from an initialized output `AudioUnit`.
+struct Workgroup(*mut c_void);
+
+// SAFETY: `os_workgroup_t` is thread-safe to retain, pass across threads, join from any thread,
+// and release from any thread.
+unsafe impl Send for Workgroup {}
+// SAFETY: as above.
+unsafe impl Sync for Workgroup {}
+
+impl Workgroup {
+    fn from_unit(unit: &Unit) -> Option<Self> {
+        // SAFETY: `unit.0` is an initialized output AudioUnit; bridge returns a +1 retained
+        // `os_workgroup_t` or null.
+        let raw = unsafe { nj_audio_unit_copy_workgroup(unit.0) };
+        (!raw.is_null()).then_some(Self(raw))
+    }
+
+    fn as_ptr(&self) -> *mut c_void {
+        self.0
+    }
+}
+
+impl Drop for Workgroup {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: releases the +1 reference returned by `nj_audio_unit_copy_workgroup`.
+            unsafe { nj_audio_workgroup_release(self.0) };
+            self.0 = std::ptr::null_mut();
+        }
+    }
+}
+
+/// Thread-local active membership in a CoreAudio `os_workgroup_t`. Leaving always runs on the
+/// exact thread that joined (on output switch, fallback to SDL, or thread exit).
+struct JoinedWorkgroup {
+    group_ptr: usize,
+    join_token: *mut c_void,
+}
+
+impl Drop for JoinedWorkgroup {
+    fn drop(&mut self) {
+        if !self.join_token.is_null() {
+            // SAFETY: `JoinedWorkgroup` lives in `thread_local!`, so `Drop` always executes on
+            // the exact thread that called `nj_audio_workgroup_join`.
+            unsafe { nj_audio_workgroup_leave(self.join_token) };
+            self.join_token = std::ptr::null_mut();
+        }
+    }
+}
+
+thread_local! {
+    static AUDIO_WORKGROUP_JOINED: RefCell<Option<JoinedWorkgroup>> = const { RefCell::new(None) };
+}
+
+/// Leaves any CoreAudio real-time workgroup the calling thread previously joined.
+pub fn leave_current_thread_workgroup() {
+    let _ = AUDIO_WORKGROUP_JOINED.try_with(|slot| {
+        slot.borrow_mut().take();
+    });
+}
+
 /// What the render callback reaches.
 struct Render {
+    channels: usize,
     queue: Mutex<Queue>,
     /// Samples per channel the device took last; 0 before the first time.
     period: AtomicUsize,
@@ -195,6 +272,7 @@ struct Render {
 impl Render {
     fn new(channels: usize) -> Self {
         Self {
+            channels,
             queue: Mutex::new(Queue::new(channels)),
             period: AtomicUsize::new(0),
             asked_us: AtomicU64::new(now_us()),
@@ -229,6 +307,20 @@ pub(super) enum Route {
     Either,
     BuiltInSpeakers,
     OtherSpeakers,
+    #[cfg(any(target_os = "ios", test))]
+    HandsFree,
+}
+
+/// The kind of output the sound comes out of now, as a name for `SoundMemory`.
+pub(super) fn output_kind() -> &'static str {
+    match Route::now() {
+        Route::Headphones => "headphones",
+        Route::Either => "bluetooth or usb",
+        Route::BuiltInSpeakers => "built-in speakers",
+        Route::OtherSpeakers => "other speakers",
+        #[cfg(any(target_os = "ios", test))]
+        Route::HandsFree => "bluetooth hands-free",
+    }
 }
 
 impl Route {
@@ -237,6 +329,8 @@ impl Route {
             Self::Headphones => Kind::Headphones,
             Self::Either => Kind::Unknown,
             Self::BuiltInSpeakers | Self::OtherSpeakers => Kind::Speakers,
+            #[cfg(any(target_os = "ios", test))]
+            Self::HandsFree => Kind::Speakers,
         }
     }
 
@@ -250,16 +344,25 @@ impl Route {
             Self::Headphones | Self::Either => 1,
             Self::BuiltInSpeakers => 2,
             Self::OtherSpeakers => 3,
+            #[cfg(any(target_os = "ios", test))]
+            Self::HandsFree => 3,
         }
     }
 
     /// The first output of the audio session's route.
     #[cfg(not(target_os = "macos"))]
     fn now() -> Self {
-        match crate::ios_bridge::audio_route() {
+        Self::mobile(crate::ios_bridge::audio_route())
+    }
+
+    #[cfg(any(not(target_os = "macos"), test))]
+    fn mobile(route: i32) -> Self {
+        match route {
             1 => Self::Headphones,
             2 => Self::BuiltInSpeakers,
             3 => Self::OtherSpeakers,
+            #[cfg(any(target_os = "ios", test))]
+            4 => Self::HandsFree,
             _ => Self::Either,
         }
     }
@@ -345,22 +448,30 @@ pub fn switched_off() -> bool {
     std::env::var("NIGHTJAR_AUDIO_UNIT").is_ok_and(|v| v.trim() == "0")
 }
 
-/// What this device says about its output, for Spatial sound. SDL plays a picked output, and on
-/// iOS a stream with a microphone, and SDL places nothing.
-pub fn probe(wanted: &str, microphone: bool) -> Answer {
+/// What this device says about its output, for Spatial sound. SDL plays a picked output.
+pub fn probe(wanted: &str) -> Answer {
     if !wanted.trim().is_empty() {
         return Answer::default();
     }
     let route = Route::now();
-    let sdl = switched_off() || (microphone && !cfg!(target_os = "macos"));
+    let renders = !switched_off()
+        && route.for_headphones()
+        && Unit::find(TYPE_MIXER, SUBTYPE_SPATIAL_MIXER).is_ok();
     Answer {
         output: route.kind(),
-        renders: !sdl
-            && route.for_headphones()
-            && Unit::find(TYPE_MIXER, SUBTYPE_SPATIAL_MIXER).is_ok(),
-        height: false,
+        renders,
+        // All the way: a mixer may take the layout and still not start with it.
+        height: renders
+            && Unit::spatial_mixer(route, SURROUND_714)
+                .and_then(|mixer| mixer.initialize())
+                .is_ok(),
         head_tracking: false,
     }
+}
+
+/// Whether the spatial mixer takes a stream of so many channels.
+pub fn places(channels: usize) -> bool {
+    matches!(channels, SURROUND_71 | SURROUND_714)
 }
 
 /// How the spatial mixer renders.
@@ -449,6 +560,56 @@ impl Unit {
         )
     }
 
+    /// The system's spatial mixer, set to render `channels` for `route` as stereo.
+    fn spatial_mixer(route: Route, channels: usize) -> Result<Self, String> {
+        let layout = match channels {
+            SURROUND_71 => LAYOUT_7_1,
+            SURROUND_714 => LAYOUT_7_1_4,
+            _ => return Err(format!("no layout for the mixer's {channels} channels")),
+        };
+        let mixer = Self::new(TYPE_MIXER, SUBTYPE_SPATIAL_MIXER)
+            .map_err(|error| format!("the spatial mixer: {error}"))?;
+        mixer.set(
+            "the mixer's output format",
+            PROPERTY_STREAM_FORMAT,
+            SCOPE_OUTPUT,
+            &format(CHANNELS, true),
+        )?;
+        mixer.set_layout("the mixer's output layout", SCOPE_OUTPUT, LAYOUT_STEREO)?;
+        mixer.set(
+            "the mixer's surround format",
+            PROPERTY_STREAM_FORMAT,
+            SCOPE_INPUT,
+            &format(channels, true),
+        )?;
+        mixer.set_layout("the mixer's surround layout", SCOPE_INPUT, layout)?;
+        mixer.set(
+            "the mixer's kind of output",
+            PROPERTY_OUTPUT_TYPE,
+            SCOPE_GLOBAL,
+            &route.mixer_output(),
+        )?;
+        mixer.set(
+            "the mixer's algorithm",
+            PROPERTY_SPATIALIZATION,
+            SCOPE_INPUT,
+            &USE_OUTPUT_TYPE,
+        )?;
+        mixer.set(
+            "the mixer's source mode",
+            PROPERTY_SOURCE_MODE,
+            SCOPE_INPUT,
+            &AMBIENCE_BED,
+        )?;
+        mixer.set(
+            "the mixer's most frames at once",
+            PROPERTY_MAXIMUM_FRAMES_PER_SLICE,
+            SCOPE_GLOBAL,
+            &MOST_FRAMES,
+        )?;
+        Ok(mixer)
+    }
+
     fn initialize(&self) -> Result<(), String> {
         // SAFETY: a live unit, configured by the caller.
         check("AudioUnitInitialize", unsafe {
@@ -508,6 +669,7 @@ pub struct Output {
     render: Arc<Render>,
     started: bool,
     placed: Option<Placed>,
+    workgroup: Option<Workgroup>,
 }
 
 // SAFETY: an AudioUnit may be used from any thread; `Output` never uses it from two at once.
@@ -528,52 +690,12 @@ impl Output {
         Self::start(unit, None, shared, None)
     }
 
-    /// Opens the default output for 7.1, which the system's spatial mixer renders for what the
-    /// output is now. The caller opens another one when that changes.
-    pub fn open_placed() -> Result<Self, String> {
+    /// Opens the default output for 7.1 or 7.1.4 ([`places`]), which the system's spatial mixer
+    /// renders for what the output is now. The caller opens another one when that changes.
+    pub fn open_placed(channels: usize) -> Result<Self, String> {
         let route = Route::now();
-        let mixer = Unit::new(TYPE_MIXER, SUBTYPE_SPATIAL_MIXER)
-            .map_err(|error| format!("the spatial mixer: {error}"))?;
-        let shared = Arc::new(Render::new(PLACED_CHANNELS));
-        let stereo = format(CHANNELS, true);
-        mixer.set(
-            "the mixer's output format",
-            PROPERTY_STREAM_FORMAT,
-            SCOPE_OUTPUT,
-            &stereo,
-        )?;
-        mixer.set_layout("the mixer's output layout", SCOPE_OUTPUT, LAYOUT_STEREO)?;
-        mixer.set(
-            "the mixer's 7.1 format",
-            PROPERTY_STREAM_FORMAT,
-            SCOPE_INPUT,
-            &format(PLACED_CHANNELS, true),
-        )?;
-        mixer.set_layout("the mixer's 7.1 layout", SCOPE_INPUT, LAYOUT_7_1)?;
-        mixer.set(
-            "the mixer's kind of output",
-            PROPERTY_OUTPUT_TYPE,
-            SCOPE_GLOBAL,
-            &route.mixer_output(),
-        )?;
-        mixer.set(
-            "the mixer's algorithm",
-            PROPERTY_SPATIALIZATION,
-            SCOPE_INPUT,
-            &USE_OUTPUT_TYPE,
-        )?;
-        mixer.set(
-            "the mixer's source mode",
-            PROPERTY_SOURCE_MODE,
-            SCOPE_INPUT,
-            &AMBIENCE_BED,
-        )?;
-        mixer.set(
-            "the mixer's most frames at once",
-            PROPERTY_MAXIMUM_FRAMES_PER_SLICE,
-            SCOPE_GLOBAL,
-            &MOST_FRAMES,
-        )?;
+        let mixer = Unit::spatial_mixer(route, channels)?;
+        let shared = Arc::new(Render::new(channels));
         Self::feed(&mixer, render_apart, &shared)?;
         mixer.initialize()?;
         let placed = Placed {
@@ -585,7 +707,7 @@ impl Output {
             "the stream format",
             PROPERTY_STREAM_FORMAT,
             SCOPE_INPUT,
-            &stereo,
+            &format(CHANNELS, true),
         )?;
         unit.set(
             "the way from the mixer to the output",
@@ -626,6 +748,7 @@ impl Output {
             render,
             started: false,
             placed,
+            workgroup: None,
         };
         output.unit.set(
             "the most frames at once",
@@ -644,12 +767,40 @@ impl Output {
             eprintln!("nightjar: audio: {error}; keeping the output's own");
         }
         output.unit.initialize()?;
+        output.workgroup = Workgroup::from_unit(&output.unit);
         output.started = true;
         // SAFETY: initialized above.
         check("AudioOutputUnitStart", unsafe {
             AudioOutputUnitStart(output.unit.0)
         })?;
         Ok(output)
+    }
+
+    /// Joins the calling thread (the audio decode/feeder thread) to this output unit's real-time
+    /// CoreAudio `os_workgroup_t` so XNU co-schedules it with the HAL I/O deadline and avoids
+    /// priority inversion across the shared queue mutex. Cheap pointer-compare fast path once joined.
+    pub fn join_current_thread(&self) {
+        let Some(wg) = self.workgroup.as_ref() else {
+            leave_current_thread_workgroup();
+            return;
+        };
+        let target = wg.as_ptr() as usize;
+        let _ = AUDIO_WORKGROUP_JOINED.try_with(|slot| {
+            let mut slot = slot.borrow_mut();
+            if slot.as_ref().is_some_and(|j| j.group_ptr == target) {
+                return;
+            }
+            // Leave any prior workgroup on this thread before joining the new one.
+            slot.take();
+            // SAFETY: `wg.as_ptr()` is a live retained `os_workgroup_t`.
+            let join_token = unsafe { nj_audio_workgroup_join(wg.as_ptr()) };
+            if !join_token.is_null() {
+                *slot = Some(JoinedWorkgroup {
+                    group_ptr: target,
+                    join_token,
+                });
+            }
+        });
     }
 
     /// How the spatial mixer renders; None for stereo.
@@ -742,8 +893,9 @@ unsafe extern "C" fn render_apart(
         )
     };
     let mut mixed = lock(&render.mixed);
-    let samples = (frames as usize * PLACED_CHANNELS).min(mixed.len());
+    let samples = (frames as usize * render.channels).min(mixed.len());
     render.take(&mut mixed[..samples]);
+    let mixed = &mixed[..samples];
     for (channel, buffer) in buffers.iter().enumerate() {
         if buffer.data.is_null() {
             continue;
@@ -755,12 +907,13 @@ unsafe extern "C" fn render_apart(
                 buffer.data_byte_size as usize / size_of::<f32>(),
             )
         };
-        let from = PLACED_ORDER.get(channel).copied();
-        for (frame, sample) in out.iter_mut().enumerate() {
-            *sample = from
-                .and_then(|from| mixed[..samples].get(frame * PLACED_CHANNELS + from))
-                .copied()
-                .unwrap_or(0.0);
+        out.fill(0.0);
+        if channel < render.channels {
+            let from = PLACED_ORDER[channel];
+            let frames = mixed.chunks_exact(render.channels);
+            for (sample, frame) in out.iter_mut().zip(frames) {
+                *sample = frame[from];
+            }
         }
     }
     0
@@ -814,26 +967,26 @@ mod tests {
     /// The mixer's callback without a device: every channel in its own buffer, sides before back.
     #[test]
     fn the_mixer_gets_each_channel_apart_in_its_own_order() {
-        let shared = Render::new(PLACED_CHANNELS);
-        // Two frames; a sample is its frame times ten plus its channel in the stream.
+        let shared = Render::new(SURROUND_714);
+        // Two frames; a sample is its frame times twenty plus its channel in the stream.
         lock(&shared.queue)
             .pcm
-            .extend((0..2).flat_map(|frame| (0..8).map(move |c| (frame * 10 + c) as f32)));
-        let mut out = [[9.0f32; 3]; PLACED_CHANNELS];
+            .extend((0..2).flat_map(|frame| (0..12).map(move |c| (frame * 20 + c) as f32)));
+        let mut out = [[9.0f32; 3]; SURROUND_714];
         #[repr(C)]
         struct List {
             number: u32,
-            buffers: [AudioBuffer; PLACED_CHANNELS],
+            buffers: [AudioBuffer; SURROUND_714],
         }
         let mut list = List {
-            number: PLACED_CHANNELS as u32,
+            number: SURROUND_714 as u32,
             buffers: std::array::from_fn(|channel| AudioBuffer {
                 number_channels: 1,
                 data_byte_size: 12,
                 data: out[channel].as_mut_ptr().cast(),
             }),
         };
-        // SAFETY: `shared` and `list` outlive the call; `List` is `AudioBufferList` with 8 buffers.
+        // SAFETY: `shared` and `list` outlive the call; `List` is `AudioBufferList` with 12 buffers.
         let status = unsafe {
             render_apart(
                 (&raw const shared).cast_mut().cast(),
@@ -845,10 +998,20 @@ mod tests {
             )
         };
         assert_eq!(status, 0);
-        assert_eq!(out[0], [0.0, 10.0, 0.0], "front left, then silence");
-        assert_eq!(out[4], [6.0, 16.0, 0.0], "side left");
-        assert_eq!(out[6], [4.0, 14.0, 0.0], "back left");
+        assert_eq!(out[0], [0.0, 20.0, 0.0], "front left, then silence");
+        assert_eq!(out[4], [6.0, 26.0, 0.0], "side left");
+        assert_eq!(out[6], [4.0, 24.0, 0.0], "back left");
+        assert_eq!(out[11], [11.0, 31.0, 0.0], "top back right");
         assert_eq!(shared.period.load(Ordering::Relaxed), 3);
+    }
+
+    #[test]
+    fn hands_free_folds_surround_until_stereo_returns() {
+        for (port, headphones) in [(0, true), (4, false), (0, true), (1, true), (2, false)] {
+            let route = Route::mobile(port);
+            assert_eq!(route.for_headphones(), headphones);
+            assert_eq!(route.mixer_output() == 1, headphones);
+        }
     }
 
     #[test]
@@ -869,24 +1032,96 @@ mod tests {
         ] {
             assert_eq!(route.for_headphones(), route.mixer_output() == 1);
         }
-        assert_eq!(probe("A picked output", false), Answer::default());
+        assert_eq!(probe("A picked output"), Answer::default());
     }
 
-    /// The spatial mixer takes 7.1 on this machine's default output where there is one.
+    /// The spatial mixer takes 7.1 and 7.1.4 on this machine's default output where there is one.
     #[test]
     fn the_spatial_mixer_opens_and_closes() {
-        match Output::open_placed() {
-            Ok(output) => eprintln!("spatial mixer: {}", output.placed().unwrap()),
-            // Without an output the mixer itself still has to take the format.
-            Err(error) => assert!(!error.contains("mixer"), "{error}"),
+        for channels in [SURROUND_71, SURROUND_714] {
+            assert!(places(channels));
+            match Output::open_placed(channels) {
+                Ok(output) => eprintln!("spatial mixer: {}", output.placed().unwrap()),
+                // Without an output the mixer itself still has to take the format.
+                Err(error) => assert!(!error.contains("mixer"), "{error}"),
+            }
         }
+        assert!(!places(6) && Output::open_placed(6).is_err());
+    }
+
+    /// Height is asked for where the mixer places it, which it does for headphones: a sound above
+    /// is another one than the same sound in front.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_spatial_mixer_places_the_height_channels() {
+        #[link(name = "AudioToolbox", kind = "framework")]
+        unsafe extern "C" {
+            fn AudioUnitRender(
+                unit: AudioUnit,
+                flags: *mut u32,
+                time_stamp: *const c_void,
+                bus: u32,
+                frames: u32,
+                data: *mut AudioBufferList,
+            ) -> OSStatus;
+        }
+        #[repr(C)]
+        struct List {
+            number: u32,
+            buffers: [AudioBuffer; CHANNELS],
+        }
+        const FRAMES: usize = 1024;
+        let heard = |channel: usize| {
+            let mixer = Unit::spatial_mixer(Route::Headphones, SURROUND_714).unwrap();
+            let shared = Arc::new(Render::new(SURROUND_714));
+            let mut pcm = [0.0; FRAMES * SURROUND_714];
+            pcm[channel] = 1.0;
+            lock(&shared.queue).pcm.extend(pcm);
+            Output::feed(&mixer, render_apart, &shared).unwrap();
+            mixer.initialize().unwrap();
+            assert!(mixer.latency_ms() < 1.0, "{} ms", mixer.latency_ms());
+            let mut out = [[0.0f32; FRAMES]; CHANNELS];
+            let mut list = List {
+                number: CHANNELS as u32,
+                buffers: std::array::from_fn(|ear| AudioBuffer {
+                    number_channels: 1,
+                    data_byte_size: size_of_val(&out[ear]) as u32,
+                    data: out[ear].as_mut_ptr().cast(),
+                }),
+            };
+            // `AudioTimeStamp` with the sample time 0, the one part that is valid.
+            let mut time = [0u64; 8];
+            time[7] = 1;
+            let mut flags = 0;
+            // SAFETY: `List` is `AudioBufferList` with 2 buffers; all pointers outlive the call.
+            let status = unsafe {
+                let (time, list) = ((&raw const time).cast(), (&raw mut list).cast());
+                AudioUnitRender(mixer.0, &mut flags, time, 0, FRAMES as u32, list)
+            };
+            assert_eq!(status, 0);
+            out
+        };
+        let loud = |out: &[[f32; FRAMES]; CHANNELS]| {
+            out.each_ref().map(|ear| ear.iter().map(|s| s * s).sum::<f32>())
+        };
+        let (front, above) = (heard(0), heard(8));
+        let [left, right] = loud(&above);
+        assert!(left > right * 4.0, "top front left: {left} {right}");
+        let apart: f32 = front[0].iter().zip(&above[0]).map(|(a, b)| (a - b).powi(2)).sum();
+        assert!(apart > left / 20.0, "above sounds like in front: {apart} of {left}");
     }
 
     /// Opens the machine's default output where there is one; CI machines may have none.
     #[test]
     fn a_default_output_opens_and_closes() {
         match Output::open() {
-            Ok(output) => assert!(output.period_frames() > 0),
+            Ok(output) => {
+                assert!(output.period_frames() > 0);
+                // Joining twice is an idempotent fast path; leaving releases cleanly on this thread.
+                output.join_current_thread();
+                output.join_current_thread();
+                leave_current_thread_workgroup();
+            }
             Err(error) => eprintln!("no default output here: {error}"),
         }
     }

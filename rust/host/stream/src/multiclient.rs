@@ -119,6 +119,9 @@ impl SweepWake {
 #[derive(Default)]
 pub struct DeviceGuests {
     state: Mutex<Guests>,
+    /// Published by the existing guest sweep. The control loop never locks guest state.
+    version: AtomicU64,
+    changes: AtomicU64,
     /// Told when a join request is answered.
     answered: Condvar,
     kbm: Mutex<Kbm>,
@@ -324,6 +327,7 @@ pub(crate) fn sweep(h: &Shared) {
                 .filter(|(_, key)| !pad_owner.is_some_and(|owner| pads_of(key, owner)))
                 .collect()
         };
+        guests.version.store(state.version(), Ordering::Release);
         let streaming = state.streaming();
         if streaming {
             guests.streaming.store(true, Ordering::Release);
@@ -484,6 +488,19 @@ impl Expired {
 }
 
 impl DeviceGuests {
+    /// Session guest changes, plus invitations and changes of pointer owner which
+    /// are kept outside the guest list.
+    pub(crate) fn revision(&self) -> (u64, u64) {
+        (
+            self.version.load(Ordering::Acquire),
+            self.changes.load(Ordering::Acquire),
+        )
+    }
+
+    pub(crate) fn changed(&self) {
+        self.changes.fetch_add(1, Ordering::Release);
+    }
+
     /// Wakes the background `guests` sweeper thread when parked idle.
     pub fn wake_sweeper(&self) {
         self.sweep_wake.notify();
@@ -531,8 +548,13 @@ impl DeviceGuests {
         } else {
             JoinPolicy::from_config(&config)
         };
-        if invited.is_some() && (!join.plain || !join.joins_game) {
-            return Err(Refusal::InvitedJoinsOnly);
+        if !join.plain || !join.joins_game {
+            if invited.is_some() {
+                return Err(Refusal::InvitedJoinsOnly);
+            }
+            if self.guest_id(h, &join.client.uuid).is_some() {
+                return Err(Refusal::LeaveFirst);
+            }
         }
         // Its time ended: the sweep unpairs it soon, and until then it joins nothing.
         if invited.is_some_and(|guest| guest.ended(unix_now())) {
@@ -576,6 +598,9 @@ impl DeviceGuests {
             // Under the same lock: whoever sees the request can also end the wait for it.
             if let Some(Admission::Waiting { id }) = admission {
                 locked(&self.waiters).insert(id, ticket);
+                // Prompt the owner even when the sweep is stuck releasing a controller
+                // or its worker failed to start. The request is already in the list.
+                self.changed();
             }
             (admission, ended, expired)
         };
@@ -773,7 +798,7 @@ impl DeviceGuests {
     /// Whether `client` joining the running game right now must go through [`Self::gate`] rather
     /// than proceeding as an un-gated non-guest (used to close the TOCTOU window between `gate`
     /// and acquiring `launch_transition`, e.g. if another device pressed Continue here meanwhile).
-    pub(crate) fn requires_guest_gate(&self, h: &Shared, client: &Client) -> bool {
+    pub fn requires_guest_gate(&self, h: &Shared, client: &Client) -> bool {
         let invited = crate::invites::invited(client);
         let join_policy = if invited.is_some() {
             JoinPolicy::Ask
@@ -788,6 +813,92 @@ impl DeviceGuests {
             return false;
         }
         owner != device && !h.claimed_by(device)
+    }
+
+    /// A client may send Quit after it has already disconnected. Its guest
+    /// place belongs only to that particular run of the game.
+    pub(crate) fn quit_restricted_in(&self, generation: &str, device: &str) -> bool {
+        locked(&self.state).quit_restricted_in(generation, device_uuid(device))
+    }
+
+    /// Whether `device` still has its guest place in that run of the game, while it streams and
+    /// after it left. None if it never was a guest there.
+    pub(crate) fn place_in(&self, generation: &str, device: &str) -> Option<bool> {
+        let (state, device) = (locked(&self.state), device_uuid(device));
+        state
+            .quit_restricted_in(generation, device)
+            .then(|| state.has_place_in(generation, device, unix_now()))
+    }
+
+    /// A Remote Monitor or Remote Input opened before joining has no guest
+    /// mark. While this pairing plays as a guest, only its guest streams can
+    /// send input or use the clipboard. No lookup on an ordinary game stream.
+    pub(crate) fn other_role_of_guest(&self, s: &Session) -> bool {
+        s.launch.role != butterpollo_session::session::Role::Stream
+            && self.streaming.load(Ordering::Acquire)
+            && locked(&self.state)
+                .guests()
+                .iter()
+                .any(|g| g.device == device_uuid(&s.launch.client.uuid) && !g.launches.is_empty())
+    }
+
+    /// HTTPS requests identify a pairing, not a stream. Either screen of a
+    /// device playing as a guest is bound by the same guest grant.
+    pub fn guest_id(&self, h: &Host, device: &str) -> Option<u32> {
+        let sessions = locked(&h.sessions);
+        sessions
+            .active
+            .values()
+            .filter(|s| !s.stopping())
+            .map(|s| &s.launch)
+            .chain(sessions.pending.values())
+            .filter(|l| device_uuid(&l.client.uuid) == device_uuid(device))
+            .find_map(Launch::guest)
+    }
+
+    /// A menu or control request can come from an older monitor or input
+    /// session. Also keep a guest stream restricted through teardown.
+    pub(crate) fn session_guest(&self, h: &Host, s: &Session) -> Option<u32> {
+        s.launch
+            .guest()
+            .or_else(|| self.guest_id(h, &s.launch.client.uuid))
+    }
+
+    /// The caller of a menu or API action. Only narrow this request's copy.
+    /// Clipboard transfers and live input check the grant on their own stream.
+    pub fn restrict_guest(&self, client: &mut Client, id: u32) {
+        let permission = locked(&self.state)
+            .get(id)
+            .filter(|g| g.device == device_uuid(&client.uuid) && !g.expired(unix_now()))
+            .map_or(Permission::View, |g| g.permission);
+        if client.allows(butterpollo_session::native::LAUNCH) {
+            // Launch also grants viewing and leaving a stream.
+            client.perm |= butterpollo_session::native::VIEW;
+        }
+        let mut allowed = butterpollo_session::invites::device_permission(permission);
+        if permission.keyboard_mouse() {
+            allowed |= (1 << 16) | (1 << 17); // Clipboard write and read.
+        }
+        client.perm &= allowed;
+        // A request-local marker for the refusal text. Never stored in the pairing.
+        client
+            .extra
+            .insert(crate::session_actions::GUEST_SESSION.into(), true.into());
+        for key in [
+            "host_control",
+            butterpollo_session::state::PAIRING_APPROVE_KEY,
+            "allow_sleep",
+            "allow_restart_shutdown",
+            "shared_folders",
+        ] {
+            client.extra.remove(key);
+        }
+        // Written out: a guest never follows Keyboard and Mouse as the owner's devices do.
+        let usb = permission.keyboard_mouse() && client.usb_answer() == Some(true);
+        client.extra.insert(
+            butterpollo_session::state::USB_ANSWER_KEY.into(),
+            usb.into(),
+        );
     }
 
     /// Whether `launch` may have controllers on the PC: any stream but a view-only guest's,
@@ -832,6 +943,9 @@ impl DeviceGuests {
                 if !self.streaming.load(Ordering::Acquire) {
                     return true;
                 }
+                if self.other_role_of_guest(s) {
+                    return false;
+                }
                 Source::Owner
             }
         };
@@ -850,17 +964,30 @@ impl DeviceGuests {
         }
     }
 
-    /// Whether session `s` may use what reaches past the game: the clipboard and USB forwarding.
-    /// A guest needs its keyboard-and-mouse permission for them; every other stream may as its
-    /// device may.
+    /// Whether the client of `s` may attach USB devices: a guest needs the owner's yes for its
+    /// device and keyboard and mouse for the guest; every other stream may as its device may.
+    pub fn usb_allowed(&self, s: &Session) -> bool {
+        let client = &s.launch.client;
+        self.full_access(s)
+            && match s.launch.guest() {
+                Some(_) => client.enabled && client.usb_answer() == Some(true),
+                None => client.allows_usb(),
+            }
+    }
+
+    /// Whether session `s` may use what reaches past the game, such as the clipboard. A guest
+    /// needs its keyboard-and-mouse permission for it; every other stream may as its device may.
     pub fn full_access(&self, s: &Session) -> bool {
-        s.launch.guest().is_none_or(|id| {
-            let now = unix_now();
-            locked(&self.state)
-                .get(id)
-                .filter(|g| !g.expired(now))
-                .is_some_and(|g| g.permission.keyboard_mouse())
-        })
+        s.launch.guest().map_or_else(
+            || !self.other_role_of_guest(s),
+            |id| {
+                let now = unix_now();
+                locked(&self.state)
+                    .get(id)
+                    .filter(|g| !g.expired(now))
+                    .is_some_and(|g| g.permission.keyboard_mouse())
+            },
+        )
     }
 
     fn release_later(&self, source: Source, kind: ReleaseKind) {
@@ -893,6 +1020,7 @@ impl DeviceGuests {
                 self.releasing.store(true, Ordering::Release);
             }
         }
+        self.changed();
         self.notify_wake();
     }
 

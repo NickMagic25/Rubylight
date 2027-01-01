@@ -93,6 +93,7 @@ impl SendLedger {
     /// set in `sent_mask` (up to 64 packets), handed to the socket at `at`, each with `overhead`
     /// bytes of IP and UDP framing on top. Preserves exact packet indices when interior datagrams
     /// were dropped (e.g. `WSAEMSGSIZE` or lossy test injection). Call from one thread at a time.
+    #[cfg(test)]
     pub fn record_slab_mask(
         &self,
         slab: &[u8],
@@ -127,6 +128,58 @@ impl SendLedger {
                 continue;
             };
             slots[usize::from(id)].store(u64::from(stamp) << 32 | bytes, Ordering::Relaxed);
+        }
+    }
+
+    /// Records the sent packets of a contiguous packetizer slab (`count` equal-sized `stride`
+    /// datagrams whose index bit is set in `sent_mask`, up to 64 packets), handed to the socket at
+    /// `at`, each with `overhead` bytes of IP and UDP framing on top. RTP sequences and encryption
+    /// counters both advance once per datagram across the slab. Call from one thread at a time.
+    pub fn record_sequential_slab(
+        &self,
+        slab: &[u8],
+        stride: usize,
+        count: usize,
+        mut sent_mask: u64,
+        overhead: usize,
+        at: Instant,
+    ) {
+        if sent_mask == 0 || !self.live.load(Ordering::Acquire) {
+            return;
+        }
+        let Some(slots) = self.slots.get() else {
+            return;
+        };
+        let encrypted = self.encrypted.load(Ordering::Relaxed);
+        let Some(base) = slab.get(..stride).and_then(|packet| {
+            rubylight_protocol::transport_feedback::packet_id(packet, encrypted)
+        }) else {
+            return;
+        };
+        let stamp = (self.micros(at) as u32).wrapping_add(1).max(1);
+        let word = u64::from(stamp) << 32 | (stride + overhead).min(u32::MAX as usize) as u64;
+        let count = count.min(slab.len() / stride);
+        #[cfg(debug_assertions)]
+        if count > 1 {
+            let last_offset = (count - 1) * stride;
+            let last_id = slab
+                .get(last_offset..last_offset + stride)
+                .and_then(|packet| {
+                    rubylight_protocol::transport_feedback::packet_id(packet, encrypted)
+                });
+            debug_assert_eq!(
+                last_id,
+                Some(base.wrapping_add((count - 1) as u16)),
+                "record_sequential_slab requires contiguous packet IDs"
+            );
+        }
+        while sent_mask != 0 {
+            let index = sent_mask.trailing_zeros() as usize;
+            if index >= count {
+                break;
+            }
+            slots[usize::from(base.wrapping_add(index as u16))].store(word, Ordering::Relaxed);
+            sent_mask &= sent_mask - 1;
         }
     }
 
@@ -341,6 +394,21 @@ impl Control {
         }
     }
 
+    /// The user's `max_bitrate` moved and stays above the bitrate in use. The next
+    /// [`Self::tick`] gives the rate control its bounds; what it learned stays. `full` is the
+    /// bitrate to return to.
+    pub fn move_ceiling(&mut self, stream: &crate::rtsp::Negotiated, maximum_kbps: u32, full: u32) {
+        if self.cc.is_none() {
+            return;
+        }
+        let bounds =
+            crate::adaptive_bitrate::BitrateBounds::for_stream(stream, maximum_kbps, false);
+        self.ceiling_kbps = bounds.ceiling_kbps.max(1);
+        self.own_floor_kbps = bounds.floor_kbps.max(1).min(self.ceiling_kbps);
+        self.floor_kbps = self.own_floor_kbps;
+        self.restore = self.restore.map(|_| full);
+    }
+
     /// The client set the bitrate itself: it owns it from now on.
     pub fn takeover(&mut self) {
         self.taken = true;
@@ -399,6 +467,21 @@ impl Control {
             && !self.last_seq.is_some_and(|prev| {
                 report.seq == prev || report.seq.wrapping_sub(prev) >= 0x8000_0000
             })
+    }
+
+    /// A report of the simulator (`abr_sim`), which knows the packets without a ledger.
+    #[cfg(test)]
+    pub(crate) fn on_packets(&mut self, now_us: u64, packets: &[PacketResult]) {
+        let feedback = Feedback {
+            packets,
+            stride: 1,
+            late: 0,
+            skipped: 0,
+        };
+        if let Some(cc) = self.cc.as_mut() {
+            cc.on_feedback(now_us, feedback, 16 + packets.len() * 2);
+            self.feedback_seen = true;
+        }
     }
 
     /// [`Self::on_report`] for an already-decoded report; `payload_len` is the

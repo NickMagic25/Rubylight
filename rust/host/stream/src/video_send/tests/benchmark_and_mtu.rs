@@ -251,7 +251,7 @@ fn sender_handoff_benchmark() -> Result<()> {
 #[test]
 fn a_tunnelled_peers_packet_size_is_capped_to_fit_the_outer_wire() {
     use super::super::tunnel_capped_packet_size;
-    // In the tunnel ranges (127.77/127.78): an encrypted stock 1392 reaches
+    // In the punched paths' range (127.77): an encrypted stock 1392 reaches
     // 1392 + 16 + 32 + 40 (sealing) + 28 (outer) = 1508 > 1500 uncapped.
     let tunnel: std::net::IpAddr = "127.77.1.2".parse().unwrap();
     assert_eq!(tunnel_capped_packet_size(1392, true, tunnel), 1280);
@@ -260,7 +260,7 @@ fn a_tunnelled_peers_packet_size_is_capped_to_fit_the_outer_wire() {
     // Nightjar Auto (1024) already fits and is unchanged, capped or not.
     assert_eq!(tunnel_capped_packet_size(1024, true, tunnel), 1024);
     // A LAN peer keeps its negotiated size.
-    let lan: std::net::IpAddr = "192.168.4.20".parse().unwrap();
+    let lan: std::net::IpAddr = "192.168.6.20".parse().unwrap();
     assert_eq!(tunnel_capped_packet_size(1392, true, lan), 1392);
     assert_eq!(tunnel_capped_packet_size(8192, true, lan), 8192);
     // The capped encrypted datagram plus sealing and outer headers fits 1400.
@@ -268,7 +268,7 @@ fn a_tunnelled_peers_packet_size_is_capped_to_fit_the_outer_wire() {
     // Shared-address (bind_address) mode: the tunnel source registers the
     // service IP with an ephemeral port, so a port-0 lookup missed it. Any
     // registered entry with this IP caps the size.
-    let shared: std::net::IpAddr = "192.168.4.20".parse().unwrap();
+    let shared: std::net::IpAddr = "192.168.6.20".parse().unwrap();
     let mark =
         rubylight_traverse::peers::register(std::net::SocketAddr::new(shared, 50011), "phone");
     assert_eq!(tunnel_capped_packet_size(1392, true, shared), 1280);
@@ -281,9 +281,9 @@ fn a_tunnelled_peers_packet_size_is_capped_to_fit_the_outer_wire() {
     assert_eq!(tunnel_capped_packet_size(1392, true, tunnel6), 1264);
     assert!(tunnel_capped_packet_size(1392, true, tunnel6) + 16 + 32 + 40 + 48 <= 1400);
     drop(mark);
-    // An IPv4 loopback tunnel (`127.77.x.y` / `127.78.x.y`) carrying an IPv6
+    // An IPv4 loopback tunnel (`127.77.x.y`) carrying an IPv6
     // outer punched path still reserves IPv6's 48-byte outer header.
-    let client_loopback: std::net::IpAddr = "127.78.1.2".parse().unwrap();
+    let client_loopback: std::net::IpAddr = "127.77.1.2".parse().unwrap();
     assert_eq!(
         tunnel_capped_packet_size_with_outer(1392, true, client_loopback, true),
         1264
@@ -296,6 +296,30 @@ fn a_tunnelled_peers_packet_size_is_capped_to_fit_the_outer_wire() {
         tunnel_capped_packet_size_with_outer(1392, true, client_loopback, true) + 16 + 32 + 40 + 48
             <= 1400
     );
+}
+
+/// A device on the PC's built-in Tailscale: a packet and its IPv6 and UDP headers fit the 1280
+/// bytes of a tailnet. On a host that listens on one address its launch has the same address, and
+/// a tunnel's peer there keeps its own size, whether or not such a device streams.
+#[test]
+fn a_tailnet_devices_packets_fit_its_smaller_mtu() {
+    use super::super::tunnel_capped_packet_size;
+    use rubylight_traverse::host::media_source;
+    let fits = |peer: std::net::IpAddr| {
+        for (encrypted, envelope) in [(true, 32), (false, 0)] {
+            let size = tunnel_capped_packet_size(1392, encrypted, peer);
+            assert!(size >= 1136 && size + 16 + envelope + 48 <= 1280, "{size}");
+        }
+        assert_eq!(tunnel_capped_packet_size(1024, true, peer), 1024);
+    };
+    fits("127.78.1.2".parse().unwrap());
+    let bind = std::net::Ipv4Addr::new(192, 0, 2, 77);
+    let tunnel = rubylight_traverse::peers::register((bind, 50011).into(), "phone");
+    let before = tunnel_capped_packet_size(1392, true, bind.into());
+    media_source(bind.into(), 0x7f4e_0102, 50012);
+    assert_eq!(tunnel_capped_packet_size(1392, true, bind.into()), before);
+    media_source(bind.into(), 0, 50012);
+    drop(tunnel);
 }
 
 #[test]

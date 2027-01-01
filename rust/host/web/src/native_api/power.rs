@@ -4,7 +4,7 @@
 //! need the device's own Restart and shut down PC grant; installing needs
 //! Host control and no other device streaming. Every refusal is logged.
 use super::{
-    Failure, Reply, caller, expect_empty_body, json, permission_required, read_body,
+    Failure, Reply, caller, expect_empty_body, json, permission_required_for, read_body,
     require_host_control,
 };
 use axum::{
@@ -47,6 +47,17 @@ fn authority(client: &Client) -> Authority {
     }
 }
 
+/// Why `action` can't be done on this system at all, whatever the device may do. Asked before a
+/// request is accepted: an accepted one tells the device that the PC goes down.
+fn unsupported(action: Action) -> Option<&'static str> {
+    #[cfg(target_os = "macos")]
+    if matches!(action, Action::Restart | Action::Shutdown) {
+        return butterpollo_win_io::power::power_off_unavailable(matches!(action, Action::Restart));
+    }
+    let _ = action;
+    None
+}
+
 /// `GET /power`.
 pub async fn read(State(h): State<Shared>, Extension(c): Extension<Connection>) -> Reply {
     let client = caller(&h, &c)?;
@@ -71,8 +82,16 @@ fn offer(h: &Shared, client: &Client, local: IpAddr) -> Power {
     };
     let refusal = h.power.last_refusal(&client.uuid, Instant::now());
     Power {
-        restart: to_avail(&offer.restart_shutdown_reason),
-        shutdown: to_avail(&offer.restart_shutdown_reason),
+        restart: to_avail(
+            &unsupported(Action::Restart)
+                .map(str::to_owned)
+                .or_else(|| offer.restart_shutdown_reason.clone()),
+        ),
+        shutdown: to_avail(
+            &unsupported(Action::Shutdown)
+                .map(str::to_owned)
+                .or_else(|| offer.restart_shutdown_reason.clone()),
+        ),
         hibernate: to_avail(&offer.hibernate_reason),
         token: offer.token.clone(),
         token_lifetime_s: power_action::TOKEN_LIFETIME.as_secs() as u32,
@@ -182,6 +201,11 @@ fn power_blocking(
             return;
         }
     };
+    if let Some(reason) = unsupported(action) {
+        let failure = Failure::new(ErrorCode::TemporarilyUnavailable, format!("{reason}."));
+        let _ = respond.send(Err(refused(what, connection, Some(&client), failure)));
+        return;
+    }
     let hibernate_unavailable = (action == Action::Hibernate)
         .then(|| h.power.hibernate_unavailable())
         .flatten();
@@ -197,7 +221,7 @@ fn power_blocking(
         Ok(gate) => gate,
         Err(refusal) => {
             let failure = match refusal {
-                Refused::NotAllowed => permission_required(action.permission_label()),
+                Refused::NotAllowed => permission_required_for(&client, action.permission_label()),
                 Refused::Unavailable(reason) => {
                     Failure::new(ErrorCode::TemporarilyUnavailable, format!("{reason}."))
                 }

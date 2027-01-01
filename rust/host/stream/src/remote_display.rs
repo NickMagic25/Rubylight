@@ -13,6 +13,7 @@ use butterpollo_win_display::{
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
 pub fn layout(h: &Shared) -> Result<Layout> {
@@ -132,6 +133,26 @@ impl Creating {
                 *cancelled = true;
             }
         }
+    }
+}
+/// How many ends of remote monitors are at work: their displays leave and the others move back
+/// once they are off the host's list. The host does not rest meanwhile.
+#[derive(Default)]
+pub struct Ending(AtomicUsize);
+impl Ending {
+    pub(crate) fn any(&self) -> bool {
+        self.0.load(Ordering::Acquire) != 0
+    }
+    pub(crate) fn during(&self, end: impl FnOnce()) {
+        struct Ended<'a>(&'a AtomicUsize);
+        impl Drop for Ended<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+        self.0.fetch_add(1, Ordering::AcqRel);
+        let _ended = Ended(&self.0);
+        end();
     }
 }
 /// A remote monitor's place, held while it is made.
@@ -297,9 +318,15 @@ pub fn activate(
         render_resolver: Some(crate::win_bridge::render_resolver(&device_config, None)),
         joins: false,
         mode_list_mhz: config.fps_millihz(),
+        #[cfg(target_os = "macos")]
+        dense: false,
+        #[cfg(target_os = "macos")]
+        relaunch_client: None,
         skip_hotplug_settle: false,
         #[cfg(windows)]
         swap_chain: crate::win_bridge::swap_chain_options(&device_config),
+        #[cfg(windows)]
+        own_sizes: crate::win_bridge::own_sizes(&device_config),
         screens: None,
     };
     // Read while the display is not there yet: Windows can recall a saved layout
@@ -535,18 +562,24 @@ pub(crate) fn has_newer_stream(h: &Shared, ended: &Session) -> bool {
 }
 
 pub fn disconnect(h: &Shared, client: Option<&str>) {
-    disconnect_with(h, client, |empty| {
-        if empty {
-            display::restore_positions()
-        } else {
-            layout(h).and_then(|saved| {
-                if saved.placements.is_empty() {
-                    Ok(())
+    // While the lock screen or a UAC prompt shows, Windows refuses the displays to any other
+    // desktop: they would stay where the remote monitor moved them.
+    h.monitors_ending.during(|| {
+        butterpollo_win_io::input::on_input_desktop(|| {
+            disconnect_with(h, client, |empty| {
+                if empty {
+                    display::restore_positions()
                 } else {
-                    display::apply_layout(&saved.compose(&nodes(h)?)?)
+                    layout(h).and_then(|saved| {
+                        if saved.placements.is_empty() {
+                            Ok(())
+                        } else {
+                            display::apply_layout(&saved.compose(&nodes(h)?)?)
+                        }
+                    })
                 }
-            })
-        }
+            });
+        });
     });
 }
 

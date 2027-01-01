@@ -15,9 +15,9 @@ use super::input_repeat::{PeerRepeat, send_confirmations, take_datagram, take_me
 use super::peer::{ControlPeer, ReceiveScratch};
 use super::qos::{handle_qos_packet, send_clock_syncs, tick_and_send_qos};
 use super::socket::{
-    CONTROL_EVENT_LIMIT, ControlLoopConfig, ControlSocket, DirectInput, NOTICE_ACK_WAIT,
-    UnattendedSweep, control_wait_timeout, end_unattended_sessions, expire_controllers,
-    follow_roam, tell_client_stopping,
+    CONTROL_EVENT_LIMIT, ControlLoopConfig, ControlSocket, NOTICE_ACK_WAIT, UnattendedSweep,
+    control_wait_timeout, end_unattended_sessions, expire_controllers, follow_roam,
+    tell_client_stopping,
 };
 use butterpollo_input_policy::pad_taps::PadTaps;
 use butterpollo_win_io::os::io::{AsRawSocket, RawSocket};
@@ -105,8 +105,6 @@ impl Media {
             .roaming
             .set_enabled(loop_config.client_roaming);
         let mut injected_peers: Vec<PeerID> = Vec::new();
-        let mut direct_inputs: Vec<DirectInput> = Vec::new();
-        let mut enet_packet: Vec<u8> = Vec::new();
         let mut wake_ready = true;
         while !h.stop.load(Ordering::Acquire) {
             let pass_started = Instant::now();
@@ -180,22 +178,13 @@ impl Media {
                         }
                         let sock = host.socket_mut();
                         sock.direct_input.remove(peer_id);
-                        sock.direct_inputs.retain(|input| input.peer != peer_id);
+                        sock.direct_inputs.remove(peer_id);
                     }
                     Event::Receive { peer, packet, .. } => {
-                        // Copy the ENet payload out so we can drop the mutable borrow on `host`
-                        // and drain any earlier direct-UDP datagrams intercepted during
-                        // `host.service()` before dispatching this ENet packet.
+                        // The packet owns its bytes. End the peer borrow and dispatch
+                        // earlier direct datagrams before reading this ENet payload.
                         let peer_id = peer.id();
-                        enet_packet.clear();
-                        enet_packet.extend_from_slice(packet.data());
-                        drain_direct_inputs(
-                            &h,
-                            &mut host,
-                            &mut peers,
-                            &mut direct_inputs,
-                            &mut scratch.2,
-                        );
+                        drain_direct_inputs(&h, &mut host, &mut peers, &mut scratch.2);
                         handle_receive(
                             &h,
                             &control_wake,
@@ -204,7 +193,7 @@ impl Media {
                             &mut peers,
                             &mut host,
                             peer_id,
-                            &enet_packet,
+                            packet.data(),
                             &mut scratch,
                         );
                     }
@@ -212,13 +201,7 @@ impl Media {
             }
             // Drain any remaining direct-UDP continuous input payloads intercepted after the
             // last ENet event (or when no ENet event arrived in this pass).
-            drain_direct_inputs(
-                &h,
-                &mut host,
-                &mut peers,
-                &mut direct_inputs,
-                &mut scratch.2,
-            );
+            drain_direct_inputs(&h, &mut host, &mut peers, &mut scratch.2);
             let now = Instant::now();
             for p in peers.values_mut() {
                 p.pass_due_taps(now);
@@ -285,7 +268,7 @@ impl Media {
                 }
                 let sock = host.socket_mut();
                 sock.direct_input.remove(peer);
-                sock.direct_inputs.retain(|input| input.peer != peer);
+                sock.direct_inputs.remove(peer);
             }
             // Haptics from game audio, for the waveform controllers the game
             // leaves without haptics or rumble: after the input was applied
@@ -503,7 +486,7 @@ fn handle_connect(
     // queued plaintext even if the new connection will be refused.
     let sock = host.socket_mut();
     sock.direct_input.remove(peer_id);
-    sock.direct_inputs.retain(|input| input.peer != peer_id);
+    sock.direct_inputs.remove(peer_id);
     let socket = sock.socket.clone();
     let peer = host.peer_mut(peer_id);
     let Some(address) = peer.address() else {
@@ -511,7 +494,7 @@ fn handle_connect(
         return false;
     };
     let sessions = h.sessions.lock().unwrap();
-    let ip = address.ip().to_canonical();
+    let ip = crate::network::media_client(address);
     // A session's client may have roamed since its launch.
     let candidates: Vec<_> = sessions
         .active
@@ -561,6 +544,7 @@ fn handle_connect(
         // metadata) goes out with the client's first datagram rather than
         // up to an outage later (client/protocol/vendor/rusty_enet).
         peer.set_resend_after_silence(true);
+        peer.set_bulk_channel(rubylight_protocol::control::BULK_CHANNEL);
         // 8 Hz ENet pings (125 ms instead of ENet's 500 ms default) cut the
         // alpha=1/8 smoothed-RTT reaction lag from ~4 s to ~1 s so stock
         // Moonlight clients without Nightjar's periodic timing probes still
@@ -793,6 +777,16 @@ fn poll_peer(
         }
         return true;
     };
+    // The devices its client brought before the launch are this stream's now. Every peer comes by
+    // here, whether its session was up when it connected or came after that.
+    if !std::mem::replace(&mut p.usb_joined, true) && h.device_guests.usb_allowed(&s) {
+        let start = s
+            .launch
+            .options
+            .get(rubylight_native_api::usb::START_OPTION);
+        h.usb
+            .join(&s.launch.client.uuid, &p.id, start.map(String::as_str));
+    }
     if p.session.is_none() {
         p.session = Some(s.clone());
         register_direct_input(host, direct_input_replays, peer_id, p);
@@ -851,24 +845,14 @@ fn poll_peer(
             .insert(&p.id, &s.launch.key, address);
         p.roaming = true;
     }
-    if !p.input_released && p.seen.elapsed() >= Duration::from_secs(1) {
-        #[cfg(any(test, feature = "test-support"))]
-        if let Some(fixture) = h.reconnect_fixture() {
-            fixture.input_releases.fetch_add(1, Ordering::Release);
-        }
-        if let Some(injector) = &mut p.injector {
-            injector.release_all();
-        }
-        if let Some(player) = &p.coop {
-            player.release_all();
-        }
-        p.let_go();
-        p.monitor_switch.reset();
-        p.input_released = true;
+    if !p.guest_blocked && !p.input_released && p.seen.elapsed() >= Duration::from_secs(1) {
+        super::input::release_input(h, p, false);
     }
     tick_and_send_qos(host, peer_id, p, &s, poll_feedback);
     send_extension_updates(h, control_wake, host, peer_id, p, &s);
     super::quick_suspend::send(h, control_wake, host, peer_id, p, &s);
+    super::guests::send(h, host, peer_id, p, &s);
+    super::running_game::send(h, host, peer_id, p, &s);
     super::launch_curtain::send(h, host, peer_id, p, &s);
     send_clipboard_and_focus_updates(h, host, peer_id, p, &s);
     send_cursor_updates(control_wake, host, peer_id, p, &s);
@@ -896,7 +880,7 @@ fn poll_peer(
         && !p.was_suspended
         && let Some(i) = &mut p.injector
     {
-        i.release_all();
+        i.revoke_all();
         p.let_go();
         p.monitor_switch.reset();
     }
@@ -1035,15 +1019,9 @@ fn drain_direct_inputs(
     h: &Shared,
     host: &mut Host<ControlSocket>,
     peers: &mut HashMap<PeerID, ControlPeer>,
-    direct_inputs: &mut Vec<DirectInput>,
     legacy_buf: &mut Vec<u8>,
 ) {
-    if host.socket().direct_inputs.is_empty() {
-        return;
-    }
-    direct_inputs.clear();
-    std::mem::swap(&mut host.socket_mut().direct_inputs, direct_inputs);
-    for input in direct_inputs.iter() {
+    for input in host.socket().direct_inputs.pending() {
         if let Some(p) = peers.get_mut(&input.peer)
             && let Some(s) = p.session.clone()
             && !s.stopping()
@@ -1059,6 +1037,7 @@ fn drain_direct_inputs(
             }
         }
     }
+    host.socket_mut().direct_inputs.clear();
 }
 
 /// Whether the control event loop may park on an infinite wait (`timeout = -1`).
@@ -1137,6 +1116,15 @@ struct Connected {
 
 #[cfg(test)]
 fn connected(h: &Shared, session: &Session) -> Connected {
+    let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let (device, accepted) = knock(h, client, session.launch.connect_data);
+    assert!(accepted);
+    device
+}
+
+/// A connection from `client` with this connect data, and whether the host took it.
+#[cfg(test)]
+fn knock(h: &Shared, client: UdpSocket, data: u32) -> (Connected, bool) {
     let socket = Arc::new(ReplySocket::bind("127.0.0.1:0").unwrap());
     let settings = || HostSettings {
         peer_limit: 1,
@@ -1144,19 +1132,19 @@ fn connected(h: &Shared, session: &Session) -> Connected {
         ..Default::default()
     };
     let mut host = Host::new(ControlSocket::new(socket.clone()), settings()).unwrap();
-    let mut client = Host::new(UdpSocket::bind("127.0.0.1:0").unwrap(), settings()).unwrap();
+    let mut client = Host::new(client, settings()).unwrap();
     client
-        .connect(socket.local_addr().unwrap(), 1, session.launch.connect_data)
+        .connect(socket.local_addr().unwrap(), 1, data)
         .unwrap();
     let mut peers = HashMap::new();
     let deadline = Instant::now() + Duration::from_secs(5);
-    let peer = loop {
+    let (peer, accepted) = loop {
         assert!(Instant::now() < deadline, "ENet connect timed out");
         client.service().unwrap();
         client.flush();
         if let Some(Event::Connect { peer, data }) = host.service().unwrap() {
             let id = peer.id();
-            assert!(handle_connect(
+            let accepted = handle_connect(
                 h,
                 &mut host,
                 Duration::from_secs(10),
@@ -1165,17 +1153,96 @@ fn connected(h: &Shared, session: &Session) -> Connected {
                 &mut peers,
                 id,
                 data,
-            ));
-            break id;
+            );
+            break (id, accepted);
         }
         thread::yield_now();
     };
-    Connected {
+    let device = Connected {
         socket,
         host,
         client,
         peers,
         peer,
+    };
+    (device, accepted)
+}
+
+#[cfg(test)]
+mod tailnet_tests {
+    use super::*;
+    use rubylight_traverse::host::media_source;
+    use std::net::Ipv4Addr;
+
+    /// On a host that listens on one address, the devices of the built-in Tailscale all send from
+    /// it. A client without connect data is known by its address alone.
+    #[test]
+    fn a_tailnet_devices_control_connection_is_its_own() {
+        let f = crate::state::test_support::Fixture::new();
+        let mut launch = f.launch(f.client(u32::MAX), Role::Stream);
+        launch.peer = Ipv4Addr::new(127, 78, 4, 5).into();
+        let session = Session::new(launch, Default::default());
+        f.host
+            .sessions
+            .lock()
+            .unwrap()
+            .active
+            .insert(session.launch.id.clone(), session.clone());
+        let bind = Ipv4Addr::LOCALHOST;
+        let from = |alias: u32| {
+            let socket = UdpSocket::bind((bind, 0)).unwrap();
+            let port = socket.local_addr().unwrap().port();
+            if alias != 0 {
+                media_source(bind.into(), alias, port);
+            }
+            let (_device, accepted) = knock(&f.host, socket, 0);
+            media_source(bind.into(), 0, port);
+            accepted
+        };
+        assert!(!from(0x7f4e_0406));
+        assert!(!from(0));
+        assert!(from(0x7f4e_0405));
+    }
+
+    /// Its app opened a new socket: the stream follows it, and stays that device's.
+    #[test]
+    fn a_tailnet_device_that_roams_keeps_its_own_address() {
+        let f = crate::state::test_support::Fixture::new();
+        let mut launch = f.launch(f.client(u32::MAX), Role::Stream);
+        launch.peer = Ipv4Addr::new(127, 78, 4, 5).into();
+        let session = Session::new(launch, Default::default());
+        f.host
+            .sessions
+            .lock()
+            .unwrap()
+            .active
+            .insert(session.launch.id.clone(), session.clone());
+        let (mut device, _) = knock(
+            &f.host,
+            UdpSocket::bind("127.0.0.1:0").unwrap(),
+            session.launch.connect_data,
+        );
+        let moved = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let new = moved.local_addr().unwrap();
+        media_source(Ipv4Addr::LOCALHOST.into(), 0x7f4e_0405, new.port());
+        follow_roam(
+            &f.host,
+            &Media::loopback().unwrap(),
+            &mut device.host,
+            &device.peers,
+            &device.socket,
+            roaming::Commit {
+                id: session.launch.id.clone(),
+                peer: new,
+                old: new,
+                new,
+                media_rebound: true,
+                migrated: [0; _],
+            },
+        );
+        media_source(Ipv4Addr::LOCALHOST.into(), 0, new.port());
+        assert_eq!(session.roams(), 1);
+        assert_eq!(session.client_ip(), session.launch.peer);
     }
 }
 
@@ -1349,18 +1416,12 @@ mod direct_input_tests {
         )
         .unwrap();
         client.socket().send_to(&wire[..len], address).unwrap();
-        while host.socket().direct_inputs.is_empty() {
+        while host.socket().direct_inputs.pending().is_empty() {
             assert!(Instant::now() < deadline, "first direct move was dropped");
             host.service().unwrap();
             thread::yield_now();
         }
-        drain_direct_inputs(
-            &fixture.host,
-            &mut host,
-            &mut peers,
-            &mut Vec::new(),
-            &mut Vec::new(),
-        );
+        drain_direct_inputs(&fixture.host, &mut host, &mut peers, &mut Vec::new());
         assert_eq!(
             peers[&peer_id].inputs,
             [input::Input::Relative { x: 14, y: -9 }]
@@ -1530,6 +1591,95 @@ mod direct_input_tests {
         }
     }
 
+    /// The first controller's stick moves while a second one joins: a packet from before, late
+    /// or repeated after a loss, leaves the second one plugged in, on the numbered way and the
+    /// plain one. Its own last packet unplugs it, also when only a repeat brings that.
+    #[test]
+    fn an_older_packet_of_one_controller_never_unplugs_another() {
+        use rubylight_protocol::input_repeat::{LAUNCH_PARAMETER, Sender};
+        const PADS: u8 = 0x10;
+        let fixture = crate::state::test_support::Fixture::new();
+        let state = |id: u8, active: u8, x: i8| {
+            let mut packet = pad(0, x);
+            (packet[10], packet[12]) = (id, active);
+            packet
+        };
+        let mut arrival = [0; 16];
+        arrival[..8].copy_from_slice(&[0, 0, 0, 12, 4, 0, 0, 0x55]);
+        (arrival[8], arrival[9]) = (1, 2);
+        // Whom each controller packet leaves plugged in, as the virtual pads read it.
+        let masks = |p: &mut ControlPeer| -> Vec<u16> {
+            std::mem::take(&mut p.inputs)
+                .iter()
+                .filter_map(|event| match event {
+                    input::Input::Controller { active, .. } => Some(*active),
+                    _ => None,
+                })
+                .collect()
+        };
+        for numbered in [true, false] {
+            let mut launch = fixture.launch(fixture.client(u32::MAX), Role::Stream);
+            if numbered {
+                launch.options.insert(LAUNCH_PARAMETER.into(), "1".into());
+            }
+            let session = Session::new(launch, Default::default());
+            let mut p = ControlPeer::new(
+                &fixture.host,
+                &session.launch,
+                PeerID(0),
+                Some(session.clone()),
+                &ControlSeqMemory::default(),
+            );
+            if !numbered {
+                for packet in [
+                    &state(0, 0b01, 9)[..],
+                    &arrival,
+                    &state(1, 0b11, 0),
+                    &state(0, 0b01, 9),
+                    &state(1, 0b01, 0),
+                ] {
+                    let _ = handle_input_packet(
+                        &fixture.host,
+                        0x30,
+                        &mut p,
+                        &session,
+                        packet,
+                        true,
+                        &mut Vec::new(),
+                    );
+                }
+                assert_eq!(masks(&mut p), [0b01, 0b11, 0b11, 0b01]);
+                continue;
+            }
+            p.repeat = PeerRepeat::offered(&session);
+            let mut sender = Sender::default();
+            let mut seq = 0;
+            let mut write = |sender: &mut Sender| {
+                let mut body = Vec::new();
+                seq += 1;
+                assert!(sender.write(seq, &mut body));
+                (seq, body)
+            };
+            assert!(sender.state(PADS, &state(0, 0b01, 9), true));
+            let late = write(&mut sender);
+            let mut messages = Vec::new();
+            for packet in [&arrival[..], &state(1, 0b11, 0)] {
+                messages.push(Vec::new());
+                assert!(sender.transition(PADS + 1, packet, messages.last_mut().unwrap()));
+            }
+            for message in &messages {
+                take_message(&fixture.host, 0x30, &mut p, &session, message);
+            }
+            take_datagram(&fixture.host, 0x30, &mut p, &session, late.0, &late.1);
+            assert_eq!(masks(&mut p), [0b11, 0b11]);
+            // Its last packet's message is lost: the next datagram has it.
+            assert!(sender.transition(PADS + 1, &state(1, 0b01, 0), &mut Vec::new()));
+            let (seq, body) = write(&mut sender);
+            take_datagram(&fixture.host, 0x30, &mut p, &session, seq, &body);
+            assert_eq!(masks(&mut p).first(), Some(&0b01));
+        }
+    }
+
     #[test]
     fn direct_input_replay_guard_persists_across_enet_reconnect_for_same_launch() {
         let fixture = crate::state::test_support::Fixture::new();
@@ -1606,18 +1756,12 @@ mod direct_input_tests {
         let (pkt2, len2) = make_move(2, 6, 0);
         client1.socket().send_to(&pkt1[..len1], address).unwrap();
         client1.socket().send_to(&pkt2[..len2], address).unwrap();
-        while host.socket().direct_inputs.len() < 2 {
+        while host.socket().direct_inputs.pending().len() < 2 {
             assert!(Instant::now() < deadline, "initial direct moves dropped");
             host.service().unwrap();
             thread::yield_now();
         }
-        drain_direct_inputs(
-            &fixture.host,
-            &mut host,
-            &mut peers,
-            &mut Vec::new(),
-            &mut Vec::new(),
-        );
+        drain_direct_inputs(&fixture.host, &mut host, &mut peers, &mut Vec::new());
         assert_eq!(
             peers[&peer1].inputs,
             [input::Input::Relative { x: 11, y: 0 }],
@@ -1628,9 +1772,7 @@ mod direct_input_tests {
         host.peer_mut(peer1).disconnect_now(0);
         peers.remove(&peer1);
         host.socket_mut().direct_input.remove(peer1);
-        host.socket_mut()
-            .direct_inputs
-            .retain(|input| input.peer != peer1);
+        host.socket_mut().direct_inputs.remove(peer1);
         drop(client1);
 
         // Reconnect ENet control under the same live launch (same rikey).
@@ -1641,18 +1783,12 @@ mod direct_input_tests {
         client2.socket().send_to(&pkt1[..len1], address).unwrap();
         client2.socket().send_to(&pkt2[..len2], address).unwrap();
         client2.socket().send_to(&pkt3[..len3], address).unwrap();
-        while host.socket().direct_inputs.is_empty() {
+        while host.socket().direct_inputs.pending().is_empty() {
             assert!(Instant::now() < deadline, "fresh direct move dropped");
             host.service().unwrap();
             thread::yield_now();
         }
-        drain_direct_inputs(
-            &fixture.host,
-            &mut host,
-            &mut peers,
-            &mut Vec::new(),
-            &mut Vec::new(),
-        );
+        drain_direct_inputs(&fixture.host, &mut host, &mut peers, &mut Vec::new());
         // Only seq 3 must have been accepted; replayed seq 1 & seq 2 were rejected.
         assert_eq!(
             peers[&peer2].inputs,

@@ -5,6 +5,7 @@ import signed_files as sf
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 BUILD, SIGNED, TEST = 100, 200, 300
 COMMIT, VERSION = 'c' * 40, '9.9.9'
+BETA, BETA_VERSION = 400, '9.9.10-beta.1'
 
 
 def made(run, event='workflow_dispatch', **other):
@@ -55,14 +56,25 @@ class GitHub:
         self.jobs[run] = dict.fromkeys(sf.BUILT, 'success')
         self.add(sf.PACKAGE, run)
 
+    def beta(self, **other):
+        """The daily beta's run, which built its packages and waits for the signing."""
+        self.others['run'] = [made(BETA, 'schedule', path='.github/workflows/beta.yml', conclusion=None) | other]
+        self.jobs[BETA] = {'plan': 'success', 'sign': None, **dict.fromkeys(sf.BETA_BUILT, 'success')}
+        self.add(sf.PACKAGE, BETA)
+
     def api(self, path, pick, repository=None):
+        if path == f'actions/runs/{BETA}':
+            return self.others['run']
         if found := re.fullmatch(r'actions/runs/(\d+)/(jobs|artifacts)', path):
             if found[2] == 'artifacts':
                 return self.artifacts.get(int(found[1]), [])
             return [{'name': name, 'conclusion': ended} for name, ended in self.jobs[int(found[1])].items()]
         workflow, query = re.fullmatch(r'actions/workflows/([^/]+)/runs(.*)', path).groups()
         if not query:
-            return self.others.get((repository, workflow), [])
+            answer = self.others.get((repository, workflow), [])
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
         # Whatever else GitHub may send with main's runs has to be sorted out here.
         return self.runs[workflow]
 
@@ -239,6 +251,19 @@ class BeforeSigning(Case):
         self.github.others = dict.fromkeys(sf.LOGINS, [ended])
         self.assertEqual(self.github.call('others'), (0, '', ''))
 
+    def test_only_a_nightjar_without_the_new_workflow_has_no_runs_of_it(self):
+        gone, later = RuntimeError('[...] ended with 1: gh: Not Found (HTTP 404)'), RuntimeError('[...] ended with 1: gh: HTTP 502')
+        build = ('RamazanKara/nightjar', 'release-build.yml')
+        self.github.others = {build: gone}
+        self.assertEqual(self.github.call('others'), (0, '', ''))
+        self.github.others = {build: gone, sf.LOGINS[-1]: [{'id': 77, 'status': 'queued'}]}
+        self.refused('never two logins at once: nightjar-mirror.yml run 77', 'others')
+        # No other answer that didn't come is a no.
+        for place, answer in ((build, later), *((place, answer) for place in sf.LOGINS if place != build for answer in (gone, later))):
+            with self.subTest(place=place, answer=str(answer)):
+                self.github.others = {place: answer}
+                self.assertRaises(RuntimeError, self.github.call, 'others')
+
 
 class Take(Case):
     def take(self, *more, commit=COMMIT):
@@ -334,6 +359,65 @@ class Take(Case):
         self.github.runs['signing-check.yml'].append(made(201))
         self.github.trace(TEST, self.github.keep(201, package(body=b'again')))
         self.refuses(f'Signing checks {SIGNED} and 201 both kept tested files')
+
+
+class Beta(Case):
+    """The daily beta: another build than main's own, and never taken for one."""
+
+    def setUp(self):
+        super().setUp()
+        self.github.beta()
+
+    def take(self, *which):
+        with tempfile.TemporaryDirectory() as folder:
+            out = pathlib.Path(folder) / 'signed'
+            code, said, err = self.github.call('take', *which, '--out', str(out))
+            return code, said + err, {path.name: path.read_bytes() for path in out.iterdir()} if out.exists() else {}
+
+    def test_its_run_names_the_build_to_sign_and_only_once(self):
+        ask = ('before-signing', '--keep', '--beta', str(BETA), '--commit', COMMIT)
+        self.assertEqual(self.github.call(*ask)[:2], (0, f'{BETA}\n'))
+        self.refused("needs the commit its tag points at", *ask[:-2])
+        self.refused("needs the commit its tag points at", 'before-signing', *ask[2:])
+        self.github.keep(SIGNED, package(BETA_VERSION), BETA)
+        self.refused(f'signed files of {COMMIT} are kept already', *ask)
+
+    def test_only_mains_own_daily_beta_with_all_its_packages_counts(self):
+        ask = ('before-signing', '--keep', '--beta', str(BETA), '--commit', COMMIT)
+        for change in ({'branch': 'wip/x'}, {'own': False}, {'event': 'push'}, {'event': 'pull_request'},
+                       {'path': '.github/workflows/rust-windows.yml'}):
+            with self.subTest(change):
+                self.github.beta(**change)
+                self.refused(f'run {BETA} is no daily beta of main', *ask)
+        self.github.beta()
+        for job in sorted(sf.BETA_BUILT):
+            for ended in ('failure', 'skipped', None):
+                with self.subTest(job=job, ended=ended):
+                    self.github.jobs[BETA][job] = ended
+                    self.refused('has no finished green build', *ask)
+            self.github.jobs[BETA][job] = 'success'
+        for files in self.github.artifacts[BETA]:
+            files['expired'] = True
+        self.refused('has no finished green build', *ask)
+
+    def test_its_files_need_their_own_signing_and_test(self):
+        which = ('--beta', str(BETA), '--version', BETA_VERSION)
+        code, said, taken = self.take(*which)
+        self.assertEqual((code, taken), (1, {}))
+        self.assertIn(f'Run it on main with keep and beta_run {BETA}', said)
+        sums = self.github.keep(SIGNED, package(BETA_VERSION), BETA)
+        code, said, taken = self.take(*which)
+        self.assertEqual((code, taken), (1, {}))
+        self.assertIn('no green Driver update test of exactly these files', said)
+        self.github.trace(TEST, sums)
+        code, said, taken = self.take(*which)
+        self.assertEqual((code, taken), (0, package(BETA_VERSION)), said)
+
+    def test_a_full_release_never_takes_a_betas_files(self):
+        self.github.trace(TEST, self.github.keep(SIGNED, package(BETA_VERSION), BETA))
+        self.assertEqual(self.github.call('build', '--commit', COMMIT)[1], f'{BUILD}\n')
+        code, said, taken = self.take('--commit', COMMIT, '--version', VERSION)
+        self.assertEqual((code, taken), (0, package()), said)
 
 
 class Sums(unittest.TestCase):

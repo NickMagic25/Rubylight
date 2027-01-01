@@ -153,7 +153,12 @@ static enum hrtimer_restart vblank_timer(struct hrtimer *timer)
 void rvd_vblank_init(struct rvd_slot *slot)
 {
 	spin_lock_init(&slot->vblank.lock);
+#ifdef RVD_HAVE_HRTIMER_SETUP
 	hrtimer_setup(&slot->vblank.timer, vblank_timer, CLOCK_MONOTONIC, HRTIMER_MODE_ABS);
+#else
+	hrtimer_init(&slot->vblank.timer, CLOCK_MONOTONIC, HRTIMER_MODE_ABS);
+	slot->vblank.timer.function = vblank_timer;
+#endif
 	slot->vblank.nominal = div_u64(NSEC_PER_SEC, 60) << 32;
 	slot->vblank.period = slot->vblank.nominal;
 	slot->vblank.vrr_ns = NSEC_PER_SEC / 20;

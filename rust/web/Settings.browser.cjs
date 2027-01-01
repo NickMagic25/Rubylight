@@ -41,6 +41,7 @@ async function fixture(t, initial = {}, metadata = {}) {
       mapping: { enabled: false, method: null, externalIpv4: null, mapped: [], failed: [], error: null, ipv6Method: null, ipv6Pinholes: 0, ipv6Error: null } });
     if (url.pathname === '/api/wake-relay') return reply({ enabled: false, relays: [] });
     if (url.pathname === '/api/clients/pending') return reply({ requests: [] });
+    if (url.pathname === '/api/nvidia-component' && metadata.nvidia_enhancements) return reply(metadata.nvidia_enhancements.component);
     if (url.pathname === '/api/metadata') return reply({
       version: 'test', host_name: 'Settings fixture', pc_address: '127.0.0.1',
       capture_status: { displays: [], error: null }, audio_sinks: [], gpus: [],
@@ -122,6 +123,7 @@ test('direct driver push can be selected, saved, reloaded and reset to Automatic
   assert.match(explanation, /Direct driver push on Rubylight virtual displays/);
   assert.match(explanation, /Windows Graphics Capture on physical displays, and falls back to Desktop Duplication/);
   await save(page);
+  await page.locator('.content:focus').waitFor();
   assert.deepEqual(writes, [{ capture: 'idd-push' }]);
   await page.reload();
   await showAdvanced(page);
@@ -334,7 +336,7 @@ test('bitrate fields use Mbps and keep integer kilobits on the wire', async t =>
   assert.equal(await pacing.inputValue(), '18.025');
 });
 
-test('automatic choices appear on request and stay visible while pending or saved', async t => {
+test('frame pacing offers Constant and keeps custom rates across saves', async t => {
   const { page, writes } = await fixture(t);
   const key = 'minimum_fps_target';
   const row = setting(page, key);
@@ -342,8 +344,12 @@ test('automatic choices appear on request and stay visible while pending or save
   await page.goto(base + '/settings/picture');
   await openGroup(page, 'Frame pacing');
   await setting(page, 'phase_lock').waitFor();
-  assert.equal(await row.count(), 0);
-  await search(page, key);
+  const mode = row.getByRole('combobox');
+  await mode.selectOption({ label: 'Constant' });
+  await save(page);
+  assert.deepEqual(writes.shift(), { minimum_fps_target: -1 });
+  await search(page, 'lock fps');
+  await mode.selectOption({ label: 'Custom' });
   await input.fill('16.5');
   await search(page, '');
   await input.waitFor();
@@ -355,10 +361,10 @@ test('automatic choices appear on request and stay visible while pending or save
   assert.equal(await input.inputValue(), '16.5');
   await row.getByRole('button', { name: /^Reset/ }).click();
   await save(page);
-  await row.waitFor({ state: 'detached' });
+  await input.waitFor({ state: 'detached' });
   assert.deepEqual(writes[1], { minimum_fps_target: null });
   await page.goto(base + '/settings/picture?setting=' + key);
-  await input.waitFor();
+  await mode.waitFor();
   await page.waitForFunction(() => document.activeElement.closest('[data-setting]')?.dataset.setting === 'minimum_fps_target');
   assert.equal(writes.length, 2);
 });
@@ -369,6 +375,7 @@ test('search finds menu choices and category context, and explains hidden depend
   await search(page, 'input DualShock 4');
   await setting(page, 'gamepad').waitFor();
   assert.match(await setting(page, 'gamepad').innerText(), /Enable Controller input/);
+  assert(await setting(page, 'gamepad').getByRole('combobox').isDisabled());
   assert.equal(await setting(page, 'gamepad').getByRole('combobox').locator('option', { hasText: /^DualShock 4$/ }).count(), 1);
   await search(page, 'adapter_name');
   assert.match(await setting(page, 'adapter_name').getByRole('combobox').innerText(), /Saved custom choice: Unavailable GPU/);
@@ -382,6 +389,144 @@ test('search finds menu choices and category context, and explains hidden depend
     assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
     await page.screenshot({ path: path.join(process.env.BUTTERPOLLO_TEST_ARTIFACTS, 'settings-search-mobile.png'), fullPage: true });
   }
+});
+
+test('inactive shortcuts hide defaults and keep saved or edited values until reset or undone', async t => {
+  const { page, writes } = await fixture(t, { couch_menu_open_with: ',', couch_menu_hold_ms: 1700 });
+  await page.goto(base + '/settings/sound');
+  const triggers = setting(page, 'couch_menu_open_with');
+  const pad = triggers.getByRole('switch', { name: 'Controller shortcut' });
+  await pad.waitFor();
+  const hold = setting(page, 'couch_menu_hold_ms');
+  const duration = hold.getByRole('spinbutton');
+  const chord = setting(page, 'couch_menu_controller_chord');
+  for (const key of ['controller_chord', 'keyboard_chord', 'corner_hold_ms']) {
+    assert.equal(await setting(page, 'couch_menu_' + key).count(), 0);
+  }
+  assert(await duration.isDisabled());
+  assert.equal(await duration.inputValue(), '1700');
+  await hold.getByText('Enable Controller shortcut under Couch menu triggers.').waitFor();
+  await pad.check();
+  await chord.getByRole('textbox').fill('select');
+  await duration.fill('100');
+  assert.equal(await duration.getAttribute('aria-invalid'), 'true');
+  await pad.uncheck();
+  assert(await chord.getByRole('textbox').isDisabled());
+  assert(await duration.isDisabled());
+  assert(await page.getByRole('button', { name: 'Save changes' }).isDisabled());
+  await hold.getByRole('button', { name: /^Undo/ }).click();
+  assert.equal(await duration.inputValue(), '1700');
+  await chord.getByRole('button', { name: /^Undo/ }).press('Enter');
+  await chord.waitFor({ state: 'detached' });
+  await page.locator('main:focus').waitFor();
+  await hold.getByRole('button', { name: /^Reset/ }).click();
+  assert(await duration.isDisabled());
+  await save(page);
+  await hold.waitFor({ state: 'detached' });
+  assert.deepEqual(writes, [{ couch_menu_hold_ms: null }]);
+});
+
+test('keyboard focus stays on an inactive row after Reset and Undo', async t => {
+  const { page, writes } = await fixture(t, { key_repeat_delay: 0, key_repeat_frequency: 45 });
+  await page.goto(base + '/settings/sound');
+  const rate = setting(page, 'key_repeat_frequency');
+  const reset = rate.getByRole('button', { name: /^Reset/ });
+  const undo = rate.getByRole('button', { name: /^Undo/ });
+  assert(await rate.getByRole('spinbutton').isDisabled());
+  assert.equal(await rate.locator('fieldset.control').getAttribute('role'), 'presentation');
+  await reset.press('Enter');
+  await undo.and(page.locator(':focus')).waitFor();
+  await undo.press('Enter');
+  await reset.and(page.locator(':focus')).waitFor();
+
+  assert.deepEqual(writes, []);
+});
+
+test('Undo focuses the inactive row itself when no actions remain', async t => {
+  const { page } = await fixture(t);
+  await page.goto(base + '/settings/sound?setting=key_repeat_frequency');
+  const rate = setting(page, 'key_repeat_frequency');
+  await rate.getByRole('spinbutton').fill('45');
+  await setting(page, 'key_repeat_delay').getByRole('spinbutton').fill('0');
+  await rate.getByRole('button', { name: /^Undo/ }).press('Enter');
+  await rate.and(page.locator(':focus')).waitFor();
+  assert(await rate.getByRole('spinbutton').isDisabled());
+});
+
+test('Undo focuses main when an inactive row disappears under reduced motion', async t => {
+  const { page } = await fixture(t);
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  await page.goto(base + '/settings/sound?setting=key_repeat_frequency');
+  const rate = setting(page, 'key_repeat_frequency');
+  await rate.getByRole('spinbutton').fill('45');
+  await setting(page, 'keyboard').getByRole('switch').uncheck();
+  assert(await rate.getByRole('spinbutton').isDisabled());
+  await rate.getByRole('button', { name: /^Undo/ }).press('Enter');
+  await rate.waitFor({ state: 'detached' });
+  await page.locator('main:focus').waitFor();
+});
+
+test('zero delay disables key repeat rate and turning the keyboard off locks pending edits', async t => {
+  const { page, writes } = await fixture(t, { key_repeat_delay: 0 });
+  await page.goto(base + '/settings/sound');
+  const rate = setting(page, 'key_repeat_frequency');
+  await rate.getByText('Set a key repeat delay above zero.').waitFor();
+  assert(await rate.getByRole('spinbutton').isDisabled());
+  await setting(page, 'key_repeat_delay').getByRole('spinbutton').fill('300');
+  await rate.getByRole('spinbutton').fill('50');
+  await setting(page, 'keyboard').getByRole('switch').uncheck();
+  assert(await rate.getByRole('spinbutton').isDisabled());
+  assert.match(await rate.innerText(), /Enable Keyboard input/);
+  await rate.getByRole('button', { name: /^Undo/ }).click();
+  await rate.waitFor({ state: 'detached' });
+  assert.deepEqual(writes, []);
+});
+
+test('the display picker offers connected monitors that are off', async t => {
+  const { page, writes } = await fixture(t, { virtual_display_mode: 'disabled' }, {
+    platform: 'linux',
+    capture_status: { displays: [{ display_name: 'DP-1' }], inactive_connectors: ['HDMI-A-1'] },
+  });
+  await page.goto(base + '/settings/picture?setting=output_name');
+  await setting(page, 'output_name').getByRole('combobox').selectOption({ label: 'HDMI-A-1 · Off' });
+  await save(page);
+  assert.deepEqual(writes, [{ output_name: 'HDMI-A-1' }]);
+});
+
+test('host-wide HDR and VSync switches remain editable with a physical display', async t => {
+  const { page, writes } = await fixture(t, { virtual_display_mode: 'disabled', encoder: 'nvenc' }, {
+    capture_status: { displays: [{ display_name: 'Desk' }], virtual_display_configured: false },
+    features: { virtual_display_os: true },
+  });
+  await page.goto(base + '/settings/picture?setting=vulkan_hdr_layer');
+  for (const key of ['vulkan_hdr_layer', 'virtual_display_hdr_calibration']) {
+    await setting(page, key).getByRole('switch').press('Space');
+  }
+  await page.getByRole('link', { name: /^Expert/ }).click();
+  await openGroup(page, 'NVIDIA NVENC');
+  await setting(page, 'nvidia_virtual_display_vsync').getByRole('switch').press('Space');
+  await save(page);
+  assert.deepEqual(writes, [{ vulkan_hdr_layer: false, virtual_display_hdr_calibration: true, nvidia_virtual_display_vsync: true }]);
+});
+
+test('RTX dependencies distinguish an unavailable GPU from a disabled enhancement', async t => {
+  const { page } = await fixture(t, { rtx_video_scale: 75, rtx_hdr_contrast: 10 }, {
+    features: { rtx_video: true, rtx_hdr: false },
+    nvidia_enhancements: { component: { state: 'ready', installed: true, nvidia_gpu: true }, errors: { rtx_hdr: 'the driver is too old' } },
+  });
+  await page.goto(base + '/settings/picture');
+  const scale = setting(page, 'rtx_video_scale');
+  await scale.getByText('Turn on RTX Video.').waitFor();
+  assert(await scale.getByRole('spinbutton').isDisabled());
+  await setting(page, 'rtx_video').getByRole('switch').check();
+  assert(await scale.getByRole('spinbutton').isEnabled());
+  await setting(page, 'rtx_video_intensity').getByRole('combobox').selectOption('0');
+  await scale.getByText('Choose an enhancement strength above Off.').waitFor();
+  assert(await scale.getByRole('spinbutton').isDisabled());
+  const contrast = setting(page, 'rtx_hdr_contrast');
+  await contrast.getByText('The driver is too old.').waitFor();
+  assert.equal(await contrast.getByRole('spinbutton').count(), 0);
+  assert(await contrast.getByRole('button', { name: /^Reset/ }).isEnabled());
 });
 
 test('a folded default can be pinned, undone and found without knowing its key', async t => {
@@ -549,6 +694,27 @@ test('discarding asks first, and the save bar stays in view on a phone', async t
   assert.deepEqual(writes, []);
 });
 
+test('a fixed resolution stays recoverable when the parent goes back to Automatic', async t => {
+  const { page, writes } = await fixture(t, { dd_manual_resolution: '1600x900' });
+  await page.goto(base + '/settings/picture?setting=dd_resolution_option');
+  const resolution = setting(page, 'dd_resolution_option');
+  const select = resolution.getByRole('combobox').first();
+  const fixed = resolution.locator('[data-fixed="dd_manual_resolution"]');
+  const input = fixed.getByRole('textbox');
+  assert(await input.isDisabled());
+  assert.equal(await input.inputValue(), '1600 × 900');
+  await select.selectOption('manual');
+  await input.fill('1600*900');
+  await select.selectOption('auto');
+  assert(await input.isDisabled());
+  await resolution.getByText('Needs correction').waitFor();
+  await resolution.getByRole('button', { name: /^Undo/ }).click();
+  assert.equal(await input.inputValue(), '1600 × 900');
+  await resolution.getByRole('button', { name: /^Reset/ }).click();
+  await save(page);
+  assert.deepEqual(writes, [{ dd_manual_resolution: null }]);
+});
+
 test('a malformed fixed resolution blocks saving and an empty one warns', async t => {
   const { page, writes } = await fixture(t);
   await page.goto(base + '/settings/picture');
@@ -659,9 +825,11 @@ test('editing a dependency does not hide unsaved child settings and review keeps
   await interval.fill('750');
   await toggle.press('Space');
   assert.equal(await interval.inputValue(), '750');
+  assert(await interval.isDisabled());
   assert.match(await setting(page, 'hardware_metrics_interval').innerText(), /Enable Hardware metrics/);
   await page.getByRole('button', { name: 'Review changes', exact: true }).click();
   assert.equal(await interval.inputValue(), '750');
+  assert(await interval.isDisabled());
   await setting(page, 'hardware_metrics_interval').getByRole('button', { name: /^Undo/ }).click();
   // Back to the saved value, which is a named choice again.
   assert.equal(await setting(page, 'hardware_metrics_interval').getByRole('combobox').inputValue(), '1000');
@@ -1021,5 +1189,96 @@ test('search results keep their places while a switch in them turns another sett
     const keys = [...document.querySelectorAll('main [data-setting]')].map(row => row.dataset.setting);
     return keys.indexOf('gamepad') > keys.indexOf('couch_menu') && keys.includes('couch_menu');
   });
+  assert.deepEqual(writes, []);
+});
+
+test('search results stand still as they come, and only those near the window are drawn', async t => {
+  const { page } = await fixture(t);
+  await page.goto(base + '/settings');
+  await setting(page, 'stream_preset').waitFor();
+  await page.evaluate(() => {
+    window.moved = 0;
+    const animate = Element.prototype.animate;
+    Element.prototype.animate = function (...args) {
+      if (this.matches('[data-setting]')) window.moved++;
+      return animate.apply(this, args);
+    };
+  });
+  for (const text of ['a', 'ab', 'a', 'bitrate', 'a']) {
+    await search(page, text);
+    await page.waitForTimeout(50);
+  }
+  assert.equal(await page.evaluate(() => window.moved), 0);
+  const rows = page.locator('main [data-setting]');
+  assert.ok(await rows.count() > 100);
+  const drawn = () => rows.evaluateAll(list => list.filter(row => row.firstElementChild.checkVisibility({ contentVisibilityAuto: true })).length);
+  await page.waitForFunction(() => {
+    const row = [...document.querySelectorAll('main [data-setting]')].at(-1);
+    return !row.firstElementChild.checkVisibility({ contentVisibilityAuto: true });
+  });
+  assert.ok(await drawn() < await rows.count() / 2);
+  // The guessed height is close: reading to the end hardly changes how long the page is.
+  const height = () => page.evaluate(() => document.documentElement.scrollHeight);
+  const before = await height();
+  await page.evaluate(async () => {
+    for (const row of document.querySelectorAll('main [data-setting]')) {
+      row.scrollIntoView();
+      await new Promise(requestAnimationFrame);
+    }
+  });
+  const after = await height();
+  assert.ok(Math.abs(after - before) < before * 0.15, `${before} became ${after}`);
+  // A focused control is never cut at the edge of its row.
+  await search(page, 'bitrate');
+  const control = setting(page, 'max_bitrate').locator('.control :is(input, select)').first();
+  await control.focus();
+  assert.equal(await setting(page, 'max_bitrate').evaluate(row => getComputedStyle(row).contentVisibility), 'visible');
+});
+
+test('resetting a disconnected card stages only its two keys and preserves the explicit encoder', async t => {
+  const { page, writes } = await fixture(t, {
+    adapter_name: 'Old card', adapter_pnp_id: 'OLD', encoder: 'nvenc', capture_window: 'window',
+  }, { gpus: [{ name: 'Current', vendor: 0x1002, pnp_id: 'NEW', luid: [1, 0] }] });
+  await page.goto(base + '/settings/expert');
+  await page.locator('#encoder').getByText('Only Windows Graphics Capture (WGC) can capture a single window.').waitFor();
+  await page.getByRole('button', { name: 'Use automatic GPU selection' }).click();
+  assert.deepEqual(writes, []);
+  await save(page);
+  assert.deepEqual(writes, [{ adapter_name: null, adapter_pnp_id: null }]);
+});
+
+test('pause controls follow the draft layout and keep a saved timeout reachable', async t => {
+  const { page, writes } = await fixture(t, {
+    dd_paused_virtual_display_timeout_secs: 743, dd_snapshot_restore_hotkey: 'F9',
+    virtual_display_mode: 'shared',
+  });
+  await page.goto(base + '/settings/picture');
+  await page.getByText('Ctrl+Alt+Shift+F9', { exact: true }).waitFor();
+  await openGroup(page, 'After a stream');
+  const hold = setting(page, 'dd_hold_layout_while_paused');
+  const timeout = setting(page, 'dd_paused_virtual_display_timeout_secs');
+  assert.equal(await hold.count(), 0);
+  assert(await timeout.getByRole('spinbutton').isDisabled());
+  await setting(page, 'dd_disconnect_behavior').getByRole('combobox').selectOption('keep_while_paused');
+  await hold.getByRole('switch').click();
+  assert(await timeout.getByRole('spinbutton').isEnabled());
+  await hold.getByRole('switch').click();
+  assert(await timeout.getByRole('spinbutton').isDisabled());
+  await save(page);
+  assert.deepEqual(writes, [{ dd_disconnect_behavior: 'keep_while_paused' }]);
+});
+
+test('virtual device precedence is shown before saving and responds to PC playback', async t => {
+  const { page, writes } = await fixture(t, {}, {
+    audio_sinks: [{ id: 'loop', name: 'Headset', description: '', adapter: '', virtual_sink: false }],
+  });
+  await page.goto(base + '/settings/sound?setting=virtual_sink');
+  await setting(page, 'virtual_sink').getByRole('combobox').selectOption('loop');
+  const preview = fold(page, 'Audio devices').locator('.routing');
+  assert.equal(await page.locator('.routing').count(), 1);
+  await preview.getByText(/PC playback requests bypass/).waitFor();
+  await preview.getByText(/Preview · Headset/).waitFor();
+  await setting(page, 'play_audio_on_pc').getByRole('switch').click();
+  await preview.getByText(/Preview · System default/).waitFor();
   assert.deepEqual(writes, []);
 });

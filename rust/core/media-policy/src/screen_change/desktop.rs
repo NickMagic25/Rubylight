@@ -44,6 +44,10 @@ pub trait Desktop {
     /// The scale the display should have at `size` when it showed `before`.
     fn scale_at(&mut self, size: Size, before: Option<u32>) -> Option<u32>;
     fn set_scale(&mut self, percent: u32) -> Result<()>;
+    /// The room the display takes on the desktop at `size`: fewer points than pixels on a Mac.
+    fn room(&mut self, size: Size) -> Size {
+        size
+    }
 }
 
 /// A change that may go ahead: how the display was, and the size it gets.
@@ -84,7 +88,8 @@ pub fn prepare(desktop: &mut impl Desktop, to: Size) -> Result<Prepared, Reason>
     if from.display.size == to && from.active == to {
         return Ok(Prepared::There);
     }
-    if !keeps_neighbours(&from, to) {
+    let (old, new) = (desktop.room(from.display.size), desktop.room(to));
+    if !keeps_neighbours(&from, old, new) {
         tracing::info!(
             ?to,
             "screen change: another display would have to move, so the display keeps its size"
@@ -218,13 +223,13 @@ fn settle(desktop: &mut impl Desktop, from: &Shown, size: Size) -> Result<Shown,
 
 /// Whether the desktop holds together around the display at its new size, with every other
 /// display where it is: none covered, and none that only touched the old edge left alone.
-fn keeps_neighbours(from: &Shown, to: Size) -> bool {
+fn keeps_neighbours(from: &Shown, old: Size, new: Size) -> bool {
     let edges = |at: Position, (width, height): Size| {
         let (x, y) = (i64::from(at.x), i64::from(at.y));
         (x, y, x + i64::from(width), y + i64::from(height))
     };
-    let old = edges(from.display.position, from.display.size);
-    let new = edges(from.display.position, to);
+    let old = edges(from.display.position, old);
+    let new = edges(from.display.position, new);
     let overlap = |a: (i64, i64, i64, i64), b: (i64, i64, i64, i64)| {
         a.0 < b.2 && b.0 < a.2 && a.1 < b.3 && b.1 < a.3
     };

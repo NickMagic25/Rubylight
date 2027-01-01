@@ -585,6 +585,7 @@ class ReleasePrepUnitTests(unittest.TestCase):
                          [("Bob Example", "Nightjar"), ("Bob Example", "Rubylight")])
         for assistant in ("Copilot <223556219+Copilot@users.noreply.github.com>", "Codex <codex@openai.com>",
                           "GPT-6.3 Astra <noreply@openai.com>",
+                          "GPT-6.2 Sol <noreply@openai.com>",
                           "GPT-6.3-Astra <gpt-6.3-astra@users.noreply.github.com>",
                           "DeepSeek V4.1 Flash <noreply@deepseek.com>",
                           "Cursor <cursoragent@cursor.com>", "Claude <noreply@anthropic.com>",

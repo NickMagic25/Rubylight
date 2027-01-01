@@ -231,6 +231,52 @@ fn a_pair_request_refuses_what_the_plain_one_does_and_a_bad_other_size() {
 }
 
 #[test]
+fn a_request_with_own_sizes_is_the_pair_request_with_a_list_behind_it() {
+    use crate::own_sizes::{MAX_OWN_SIZES, OwnSize};
+    assert_eq!(function_of(IOCTL_ADD_SIZES), 0xB11);
+    let caps_before = CAP_DIRECT_RGB | (CAP_DIRECT_RGB - 1);
+    assert_eq!((CAP_OWN_SIZES, CAP_OWN_SIZES & caps_before), (1 << 11, 0));
+    let caps_before = CAP_OWN_SIZES | (CAP_OWN_SIZES - 1);
+    assert_eq!(
+        (CAP_LAST_PICTURE, CAP_LAST_PICTURE & caps_before),
+        (1 << 12, 0)
+    );
+    let pair = fold_pair();
+    let size = |width, height| OwnSize {
+        width,
+        height,
+        refresh_mhz: 60_000,
+    };
+    let own = [size(1280, 1024), size(1281, 1024), size(640, 480)];
+    let request = AddSizesRequest::new(pair.add, Some(pair.other()), &own);
+    // An odd one never reaches the driver.
+    assert_eq!(request.sizes(), [size(1280, 1024), size(640, 480)]);
+    let bytes = request.encode();
+    assert_eq!(bytes.len(), 156);
+    assert_eq!(bytes[..56], pair.encode());
+    assert_eq!(bytes[56..64], [2, 0, 0, 0, 0, 5, 0, 0]);
+    assert_eq!(AddSizesRequest::decode(&bytes), Ok(request));
+    let plain = AddSizesRequest::new(pair.add, None, &own);
+    assert_eq!(plain.encode()[48..56], [0; 8]);
+    assert_eq!(AddSizesRequest::decode(&plain.encode()), Ok(plain));
+    let many = [size(1280, 1024); MAX_OWN_SIZES + 1];
+    let full = AddSizesRequest::new(pair.add, None, &many);
+    assert_eq!(full.sizes().len(), MAX_OWN_SIZES);
+
+    let refused = |at: usize, value: u8| {
+        let mut bytes = request.encode();
+        bytes[at] = value;
+        AddSizesRequest::decode(&bytes)
+    };
+    // More than there is room for, an odd width, and bytes behind the last size.
+    for (at, value) in [(56, 9), (56, 1), (60, 1), (84, 1)] {
+        assert_eq!(refused(at, value), Err(WireError::Invalid("own sizes")));
+    }
+    assert!(refused(44, 1).is_err(), "what the plain request refuses");
+    assert!(AddRequest::decode(&bytes).is_err() && AddPairRequest::decode(&bytes).is_err());
+}
+
+#[test]
 fn the_plain_create_request_keeps_its_bytes() {
     // What every installed driver and host exchange. The paired create must not move it.
     let mut expected = Vec::new();

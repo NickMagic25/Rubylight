@@ -12,6 +12,18 @@ fn the_hosts_sink_delivers_one_packet_per_cycle() {
     let Some(_server) = (unsafe { pipewire::serve(directory.path()) }) else {
         return;
     };
+    // Where the kernel grants realtime priority by itself, rtkit is not needed.
+    let direct = {
+        // SAFETY: a live structure, and the environment as above.
+        unsafe {
+            let mut limit: libc::rlimit = std::mem::zeroed();
+            assert_eq!(libc::getrlimit(libc::RLIMIT_RTPRIO, &mut limit), 0);
+            if limit.rlim_cur >= 20 {
+                std::env::set_var("DBUS_SYSTEM_BUS_ADDRESS", "unix:path=/nonexistent");
+            }
+            limit.rlim_cur >= 20
+        }
+    };
     let config = butterpollo_config::config::Config::parse("").unwrap();
     let until = Instant::now() + Duration::from_secs(10);
     // The session manager publishes the default devices a moment after it starts.
@@ -40,6 +52,13 @@ fn the_hosts_sink_delivers_one_packet_per_cycle() {
     // The first cycles may still run at the pace the graph had before.
     let late: Vec<_> = trace.captured.iter().skip(10).map(|c| c.frames).collect();
     assert!(late.iter().all(|frames| *frames == 240), "{late:?}");
+
+    // A second viewer must not replace the live stereo sink under the first capture.
+    let wider = Route::acquire(&config, directory.path(), false, 6).unwrap();
+    assert_eq!(wider.set_channels(6).unwrap(), 2);
+    capture.wait(Duration::from_millis(50));
+    capture.read_into(240, &mut packet).unwrap();
+    drop(wider);
 
     // A private game must keep its own monitor across a reconnect. Never open
     // the desktop sink by mistake, even if a stale route asks for it.
@@ -110,28 +129,127 @@ fn the_hosts_sink_delivers_one_packet_per_cycle() {
     };
     let mut stream = route.open_capture(2, 48_000, &name, false).unwrap();
     hears_a_clean_tone(&mut stream);
+    let playing = data_thread();
+    drop((stream, route, reservation, capture));
+    the_data_thread_keeps_its_priority(playing, &desktop.sink, direct);
+}
+
+/// PipeWire's data thread outlives the streams. `rt-watch` sleeps while there is none, and the next
+/// stream asks for no priority that the thread still has.
+fn the_data_thread_keeps_its_priority(playing: (i32, (i32, i32)), sink: &str, direct: bool) {
+    let (data, before) = playing;
+    assert!(!the_watch_looks(), "a closed stream is still watched");
+    assert_eq!(data_thread(), playing);
+    if before == (libc::SCHED_OTHER, 0) {
+        eprintln!("not run: no realtime priority here");
+        return;
+    }
+    if !direct {
+        eprintln!("not run: rtkit gives the priority here, which cannot be made to refuse");
+        return;
+    }
+    // SAFETY: a live structure, and the policy of a thread of this process. From here on the kernel
+    // refuses realtime priority, and rtkit is out of reach.
+    unsafe {
+        let mut limit: libc::rlimit = std::mem::zeroed();
+        assert_eq!(libc::getrlimit(libc::RLIMIT_RTPRIO, &mut limit), 0);
+        limit.rlim_cur = 0;
+        assert_eq!(libc::setrlimit(libc::RLIMIT_RTPRIO, &limit), 0);
+    }
+    let stream = delivering(sink);
+    assert!(the_watch_looks(), "the second stream asked");
+    assert_eq!(data_thread(), (data, before));
+    drop(stream);
+    assert!(!the_watch_looks());
+
+    // A thread that lost the priority asks, in vain here, and plays on as it is.
+    let none = libc::sched_param { sched_priority: 0 };
+    let ordinary = libc::SCHED_OTHER | libc::SCHED_RESET_ON_FORK;
+    // SAFETY: a live structure and a thread of this process.
+    let set = unsafe { libc::sched_setscheduler(data, ordinary, &none) };
+    assert_eq!(set, 0);
+    let stream = delivering(sink);
+    assert!(!the_watch_looks());
+    assert_eq!(data_thread(), (data, (libc::SCHED_OTHER, 0)));
+    drop(stream);
+}
+/// A capture of `sink` that has brought its first packet.
+fn delivering(sink: &str) -> Loopback {
+    let mut capture = Loopback::new_sink_traced(2, sink, false).unwrap();
+    let until = Instant::now() + Duration::from_secs(5);
+    while !capture.read_into(240, &mut Vec::new()).unwrap() {
+        assert!(Instant::now() < until, "no packet");
+        capture.wait(Duration::from_millis(50));
+    }
+    capture
+}
+/// The thread's number, its policy and its priority.
+fn data_thread() -> (i32, (i32, i32)) {
+    let thread = threads()
+        // `data-loop.0`, and `pw-data-loop` before PipeWire 1.2.
+        .find(|(_, name)| name.contains("data-loop"))
+        .expect("PipeWire's data thread")
+        .0;
+    let mut param = libc::sched_param { sched_priority: 0 };
+    // SAFETY: a live structure and a thread of this process.
+    let policy = unsafe {
+        assert_eq!(libc::sched_getparam(thread, &mut param), 0);
+        libc::sched_getscheduler(thread)
+    };
+    let policy = policy & !libc::SCHED_RESET_ON_FORK;
+    (thread, (policy, param.sched_priority))
+}
+/// Whether `rt-watch` looks at threads: how often it goes to sleep tells.
+fn the_watch_looks() -> bool {
+    let looks = || {
+        let (thread, _) = threads().find(|(_, name)| name == "rt-watch")?;
+        std::fs::read_to_string(format!("/proc/self/task/{thread}/status"))
+            .unwrap()
+            .lines()
+            .find_map(|line| line.strip_prefix("voluntary_ctxt_switches:"))
+            .map(str::to_owned)
+    };
+    // It notices a closed stream at its next look.
+    std::thread::sleep(Duration::from_millis(200));
+    let before = looks();
+    std::thread::sleep(Duration::from_millis(300));
+    looks() != before
+}
+fn threads() -> impl Iterator<Item = (i32, String)> {
+    std::fs::read_dir("/proc/self/task")
+        .unwrap()
+        .flatten()
+        .filter_map(|task| {
+            let name = std::fs::read_to_string(task.path().join("comm")).ok()?;
+            let thread = task.file_name().to_str()?.parse().ok()?;
+            Some((thread, name.trim_end().to_owned()))
+        })
 }
 
 /// The game's level on each side, in dB below full scale.
 const PLAYED: [f64; 2] = [6., 12.];
 
-/// Ten seconds of a stereo game: 440 Hz on the left, 550 Hz on the right.
+/// A stereo game that plays for as long as all clients together may listen to it, 16 seconds,
+/// and a while longer: 440 Hz on the left, 550 Hz on the right.
 fn stereo_game() -> Vec<u8> {
-    wave([(440., PLAYED[0]), (550., PLAYED[1])].map(|(hz, below)| {
-        // The level is an RMS, and a sine's peak is 3 dB above it.
-        (hz, 10f64.powf(-below / 20.) * std::f64::consts::SQRT_2)
-    }))
+    wave(
+        60,
+        [(440., PLAYED[0]), (550., PLAYED[1])].map(|(hz, below)| {
+            // The level is an RMS, and a sine's peak is 3 dB above it.
+            (hz, 10f64.powf(-below / 20.) * std::f64::consts::SQRT_2)
+        }),
+    )
 }
 
 /// Ten seconds of the same tone in all eight channels of a game.
 fn loud_surround_game() -> Vec<u8> {
-    wave([(LOUD_HZ, 0.9); 8])
+    wave(10, [(LOUD_HZ, 0.9); 8])
 }
 const LOUD_HZ: f64 = 110.;
 
-/// Ten seconds as a WAV file, with a sine of this frequency and peak in each channel.
-fn wave<const CHANNELS: usize>(sines: [(f64, f64); CHANNELS]) -> Vec<u8> {
-    let samples = (0..480_000).flat_map(|at| {
+/// So many seconds as a WAV file, with a sine of this frequency and peak in each channel.
+fn wave<const CHANNELS: usize>(seconds: u32, sines: [(f64, f64); CHANNELS]) -> Vec<u8> {
+    let samples = (0..seconds * 48_000).flat_map(|at| {
         sines.map(|(hz, peak)| {
             let phase = std::f64::consts::TAU * hz * f64::from(at) / 48_000.;
             (phase.sin() * peak * 32767.) as i16
@@ -191,11 +309,17 @@ fn hears_the_game(capture: &mut Loopback, channels: usize, name: &str) {
     let mut level = [f64::NEG_INFINITY; 2];
     let until = Instant::now() + Duration::from_secs(4);
     while Instant::now() < until {
-        // 200 ms at a time: the first ones may hold silence or the player's start.
+        // 200 ms at a time: the first ones may hold the player's start.
         let (mut packets, mut power) = (0, [0f64; 2]);
         while packets < 40 && Instant::now() < until {
             capture.wait(Duration::from_millis(50));
             while capture.read_into(240, &mut packet).unwrap() {
+                // On a busy machine the player comes too late for a cycle, and PipeWire fills it
+                // with silence. That says nothing about the level it plays at.
+                let silent = packet.chunks_exact(channels).filter(|f| f[..2] == [0.; 2]);
+                if silent.count() > 2 {
+                    continue;
+                }
                 for frame in packet.chunks_exact(channels) {
                     for (power, sample) in power.iter_mut().zip(frame) {
                         *power += f64::from(*sample).powi(2);
@@ -203,6 +327,9 @@ fn hears_the_game(capture: &mut Loopback, channels: usize, name: &str) {
                 }
                 packets += 1;
             }
+        }
+        if packets < 40 {
+            break;
         }
         level = power.map(|sum| 10. * (sum / f64::from(packets * 240)).log10());
         if level

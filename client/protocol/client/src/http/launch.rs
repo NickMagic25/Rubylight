@@ -48,6 +48,10 @@ pub struct LaunchRequest {
     /// [`Feature::DisplayScale`].
     pub virtual_display_dpi: u32,
     pub host_display: HostDisplay,
+    /// The monitor of the PC this stream starts on (`rlLaunchMonitor`), by the ID the PC listed
+    /// it under. Sent only to a host with [`Feature::LaunchMonitor`], by a stream with a picture
+    /// that asks for no virtual display; `None` leaves the monitor to the PC.
+    pub launch_monitor: Option<String>,
     pub vrr: bool,
     pub sops: bool,
     pub play_local_audio: bool,
@@ -89,12 +93,21 @@ pub struct LaunchRequest {
     /// state (`rlLaunchCurtain=1`, control message 0x5548), so the client can cover the PC's
     /// desktop and launchers until the game is in front. Only a stream with a picture asks.
     pub launch_curtain: bool,
+    /// Asks a Rubylight host which Steam game the stream shows (`rlRunningGame=1`, control message
+    /// 0x555D). Like a rate change, no host offers it before the launch.
+    pub running_game: bool,
+    /// Only a new, eligible Auto launch may use a check on this path.
+    pub auto_rate: Option<nightjar_policy::rate_check::AutoRate>,
     /// Opts this stream into Couch Party Audio control sync (`rlPartyAudio=1`, `0x554C`) when
     /// the host advertises [`Feature::PartyAudio`].
     pub party_audio: bool,
     /// Asks a host that offers [`Feature::MotionCover`] for the picture's moves
     /// (`rlMotionCover=1`, control message 0x5559). Only a stream with a picture asks.
     pub motion_cover: bool,
+    /// The start this stream's USB devices were brought under (`rlUsbStart`,
+    /// [`rubylight_native_api::usb::UsbAttach::start`]); `None` when nothing comes along. Only a
+    /// PC that takes devices before the launch gets one.
+    pub usb_start: Option<String>,
     /// The PC's headphone surround for this stream (`audioHeadphoneSurround=on` or `off`), for a
     /// host with [`Feature::HeadphoneSurround`]; `None` leaves it to the PC
     /// (`nightjar_policy::spatial_sound`).
@@ -126,6 +139,11 @@ pub struct LaunchRequest {
     /// [`Feature::GamepadOverride`] and only when the value matches a canonical
     /// [`rubylight_protocol::gamepad_override::GAMEPAD_PROFILES`] token.
     pub gamepad: Option<String>,
+    /// Opts into host-marked long-term reference frames (`rlLtrAck=1`, acknowledged via `0x0350`)
+    /// when the host advertises [`Feature::AckedLtr`]. Only meaningful when the stream negotiates
+    /// reference frame invalidation; disabling it avoids reserving extra LTR DPB slots on the host
+    /// encoder when RFI is off.
+    pub acked_ltr: bool,
 }
 
 impl Default for LaunchRequest {
@@ -146,6 +164,7 @@ impl Default for LaunchRequest {
             virtual_display_scale: 100,
             virtual_display_dpi: 0,
             host_display: HostDisplay::HostDefault,
+            launch_monitor: None,
             vrr: false,
             sops: true,
             play_local_audio: false,
@@ -164,9 +183,12 @@ impl Default for LaunchRequest {
             pause_and_play: None,
             session_switch: false,
             clipboard_sync: false,
+            running_game: false,
             launch_curtain: false,
+            auto_rate: None,
             party_audio: false,
             motion_cover: false,
+            usb_start: None,
             headphone_surround: None,
             other_screen: None,
             display_luminance: None,
@@ -175,6 +197,7 @@ impl Default for LaunchRequest {
             rtx_video: None,
             hdr_static_only: false,
             gamepad: None,
+            acked_ltr: true,
         }
     }
 }
@@ -316,12 +339,55 @@ impl super::HostClient {
         }
         let route = request.route(verb, caps)?;
         let mut query = request.query(caps, nvidia);
+        let plan = request.auto_rate.as_ref().filter(|_| {
+            caps.has(Feature::AutoRateCheck)
+                && verb == "launch"
+                && !self.second_screen
+                && request.role == AppRole::Stream
+                && request.pause_and_play.is_none()
+                && !request.mic_only
+                && !request.speakers_only
+                && !request.small_stream_input_only
+        });
+        let requested = self.take_auto_rate(plan, &mut query);
         if let Some(generation) = &request.pause_and_play {
             query.push_str("&rlPauseAndPlay=");
             query.push_str(generation);
         }
+        // The bootstrap TCP peer is a single-use local bridge. Launch on
+        // the authenticated tunnel so RTSP and media see that same peer.
+        let _route = self.host.pin_route();
+        let mut tunnel;
+        let client = if let Some(peer) = self.host.launch_peer(self.http_port) {
+            let info = self.server_info_https()?;
+            let (_, reply) = self
+                .internet_play(&info.capabilities)
+                .map_err(|err| match err {
+                    super::HostApiError::Host(cause) => cause,
+                    _ => Error::Io(std::io::ErrorKind::NotConnected.into()),
+                })?;
+            let (http, https) =
+                crate::internet::tailscale_stream(&info.unique_id, reply, &peer, || {
+                    self.is_cancelled()
+                })
+                .map_err(|e| {
+                    if self.is_cancelled() {
+                        Error::Cancelled
+                    } else {
+                        Error::Io(std::io::Error::other(e))
+                    }
+                })?;
+            tunnel = self.detached();
+            tunnel.cancel = self.cancel.clone();
+            tunnel.host = super::Host::parse(&http.ip().to_string())?;
+            tunnel.http_port = http.port();
+            tunnel.set_https_port(https);
+            &tunnel
+        } else {
+            self
+        };
         let started = std::time::Instant::now();
-        let (body, peer) = self
+        let (body, peer) = client
             .request(
                 Scheme::Https,
                 route,
@@ -335,6 +401,9 @@ impl super::HostClient {
             .map_err(|_| Error::Malformed("host reply is not UTF-8".into()))?;
         let mut launched = parse_launch_for(raw, verb == "resume", caps.targeted_quit())?;
         if let Some(launch) = &mut launched {
+            if requested && let (Some(peer), Some(plan)) = (peer, plan) {
+                client.launch_check(peer, raw, plan);
+            }
             launch.stream_address = peer.map(|peer| match peer {
                 std::net::SocketAddr::V6(v6) if v6.scope_id() != 0 => {
                     format!("{}%{}", v6.ip(), v6.scope_id())
@@ -443,6 +512,16 @@ impl LaunchRequest {
             && !scaled
             && screen_change::fits(first, other))
         .then_some(other)
+    }
+
+    /// The monitor this launch names to this host.
+    fn picked_monitor(&self, caps: &HostCapabilities) -> Option<&str> {
+        self.launch_monitor.as_deref().filter(|id| {
+            !id.is_empty()
+                && self.role == AppRole::Stream
+                && caps.has(Feature::LaunchMonitor)
+                && !self.wants_virtual_display(caps)
+        })
     }
 
     /// The query for `/launch` or `/resume`, including [`CORE_LAUNCH_PARAMETERS`].
@@ -575,6 +654,12 @@ impl LaunchRequest {
         if self.rate_change {
             q.push_str(&format!("&{}=1", rate_change::LAUNCH_PARAMETER));
         }
+        if self.running_game && self.role == AppRole::Stream {
+            q.push_str(&format!(
+                "&{}=1",
+                rubylight_protocol::running_game::LAUNCH_PARAMETER
+            ));
+        }
         if self.launch_curtain && self.role == AppRole::Stream && caps.has(Feature::LaunchCurtain) {
             q.push_str(&format!(
                 "&{}=1",
@@ -591,6 +676,13 @@ impl LaunchRequest {
             q.push_str(&format!(
                 "&{}=1",
                 rubylight_protocol::motion_cover::LAUNCH_PARAMETER
+            ));
+        }
+        if let Some(start) = &self.usb_start {
+            q.push_str(&format!(
+                "&{}={}",
+                rubylight_native_api::usb::START_OPTION,
+                encode_query(start)
             ));
         }
         if let Some(on) = self
@@ -610,10 +702,16 @@ impl LaunchRequest {
                 screen_change::format_size(other)
             ));
         }
-        if self.role == AppRole::Stream && caps.has(Feature::AckedLtr) {
+        if self.role == AppRole::Stream && self.acked_ltr && caps.has(Feature::AckedLtr) {
             q.push_str(&format!(
                 "&{}=1",
                 rubylight_protocol::session_cipher::LTR_ACK_LAUNCH_PARAMETER
+            ));
+        }
+        if self.role == AppRole::Stream && caps.has(Feature::GuestsChanged) {
+            q.push_str(&format!(
+                "&{}=1",
+                rubylight_protocol::guests_changed::LAUNCH_PARAMETER
             ));
         }
         if self.role != AppRole::RemoteMonitor && caps.has(Feature::InputRepeat) {
@@ -655,6 +753,13 @@ impl LaunchRequest {
                 rubylight_protocol::gamepad_override::GAMEPAD_PARAMETER
             ));
         }
+        if let Some(id) = self.picked_monitor(caps) {
+            q.push_str(&format!(
+                "&{}={}",
+                rubylight_native_api::launch_monitor::LAUNCH_OPTION,
+                encode_query(id)
+            ));
+        }
         q.push_str(CORE_LAUNCH_PARAMETERS);
         q
     }
@@ -667,6 +772,8 @@ pub struct Launched {
     pub game_target: Option<rubylight_native_api::session::GameTarget>,
     /// If true and the host did not issue a target, Quit is unavailable.
     pub targeted_quit: bool,
+    /// The stream shows the PC's desktop (`GameIsDesktop`): there is no game to quit.
+    pub desktop: bool,
     /// The HTTPS peer for this attempt. Resolving the name again can switch routes before RTSP.
     pub stream_address: Option<String>,
     /// `sessionUrl0`: the RTSP URL (rtsp:// or rtspenc://); missing on old GFE.
@@ -710,6 +817,7 @@ fn parse_launch_for(
             .filter(|_| targeted_quit)
             .and_then(|value| rubylight_native_api::session::GameTarget::parse(&value)),
         targeted_quit,
+        desktop: root.find_text("GameIsDesktop").as_deref() == Some("1"),
         stream_address: None,
         rtsp_session_url: root.find_text("sessionUrl0"),
         warning: super::launch_warning::parse(text, &root),

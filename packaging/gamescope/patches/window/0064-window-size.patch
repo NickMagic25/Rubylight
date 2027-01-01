@@ -1,0 +1,43 @@
+Punktfunk 0064 by unom, MIT, Copyright (c) 2026 unom - Enrico Bühler.
+Adapted 2026-12-31 for RamazanKara’s Rubylight (formerly Butterpollo), Gamescope 3.17.3,
+single PipeWire stream and packed RGB capture. See ../../README.md for licensing.
+
+Gamescope, Valve Corporation and NVIDIA Corporation, BSD-2-Clause.
+https://github.com/RamazanKara/Rubylight
+
+diff --git a/src/steamcompmgr.cpp b/src/steamcompmgr.cpp
+index 8cf507fc84063c9a940ee5f684bee2427621d96f..720aeec72fac063e440f19bddf70830b08c8a666 100644
+--- a/src/steamcompmgr.cpp
++++ b/src/steamcompmgr.cpp
+@@ -7049,0 +7050,6 @@ static void configure_request(xwayland_ctx_t *ctx, XConfigureRequestEvent *confi
++	// The cached geometry trails a resize of gamescope's own until its ConfigureNotify is read.
++	// The no-op test and the reply below take the server's geometry instead.
++	XWindowAttributes attr = {};
++	const bool bHaveGeometry = w && !w->xwayland().a.override_redirect &&
++		XGetWindowAttributes( ctx->dpy, configureRequest->window, &attr );
++
+@@ -7052 +7058 @@ static void configure_request(xwayland_ctx_t *ctx, XConfigureRequestEvent *confi
+-	if ( w && !w->xwayland().a.override_redirect )
++	if ( bHaveGeometry )
+@@ -7055,5 +7061,5 @@ static void configure_request(xwayland_ctx_t *ctx, XConfigureRequestEvent *confi
+-		bool bSameX = !( mask & CWX ) || changes.x == w->xwayland().a.x;
+-		bool bSameY = !( mask & CWY ) || changes.y == w->xwayland().a.y;
+-		bool bSameW = !( mask & CWWidth ) || changes.width == w->xwayland().a.width;
+-		bool bSameH = !( mask & CWHeight ) || changes.height == w->xwayland().a.height;
+-		bool bSameBorder = !( mask & CWBorderWidth ) || changes.border_width == w->xwayland().a.border_width;
++		bool bSameX = !( mask & CWX ) || changes.x == attr.x;
++		bool bSameY = !( mask & CWY ) || changes.y == attr.y;
++		bool bSameW = !( mask & CWWidth ) || changes.width == attr.width;
++		bool bSameH = !( mask & CWHeight ) || changes.height == attr.height;
++		bool bSameBorder = !( mask & CWBorderWidth ) || changes.border_width == attr.border_width;
+@@ -7090,5 +7096,5 @@ static void configure_request(xwayland_ctx_t *ctx, XConfigureRequestEvent *confi
+-			ev.xconfigure.x = w->xwayland().a.x;
+-			ev.xconfigure.y = w->xwayland().a.y;
+-			ev.xconfigure.width = w->xwayland().a.width;
+-			ev.xconfigure.height = w->xwayland().a.height;
+-			ev.xconfigure.border_width = w->xwayland().a.border_width;
++			ev.xconfigure.x = attr.x;
++			ev.xconfigure.y = attr.y;
++			ev.xconfigure.width = attr.width;
++			ev.xconfigure.height = attr.height;
++			ev.xconfigure.border_width = attr.border_width;

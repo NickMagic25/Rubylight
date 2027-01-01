@@ -77,7 +77,10 @@ impl super::Host {
 }
 
 /// Give each app a uuid and bring its settings to what the host reads now
-/// (`migrate_app`); true when anything changed.
+/// (`migrate_app`); true when anything changed. A cover an earlier import
+/// stored as a device path is repaired too (`repair_imported_cover`), which
+/// doesn't count: the file gets it with its next change, so a library that
+/// cannot be written still loads.
 pub(super) fn normalize_library(document: &mut Value) -> bool {
     let mut assigned = false;
     if let Some(list) = document.get_mut("apps").and_then(Value::as_array_mut) {
@@ -93,6 +96,8 @@ pub(super) fn normalize_library(document: &mut Value) -> bool {
             // A ViGEmBus controller type, say, becomes its VHF pad, and a
             // setting saved under an earlier name takes its current one.
             assigned |= butterpollo_config::config::migrate_app(app);
+            // A cover an earlier import stored as `\\?\C:\...` shows again.
+            butterpollo_session::migration::repair_imported_cover(app);
         }
     }
     assigned
@@ -132,4 +137,31 @@ pub(super) fn load_library(path: &std::path::Path, default: Value) -> Result<Val
             Ok(json!({"env":{},"apps":[]}))
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn playnite_fullscreen_identity_survives_reload_and_rediscovery() {
+    let f = crate::state::test_support::Fixture::new();
+    let identity = |doc: &Value| {
+        let mut apps: Vec<App> = serde_json::from_value(doc["apps"].clone()).unwrap();
+        f.host.assign_apps(&mut apps).unwrap();
+        let uuid = apps[0].extra["uuid"].as_str().unwrap();
+        assert_eq!(uuid::Uuid::parse_str(uuid).unwrap().get_version_num(), 5);
+        (uuid.to_owned(), apps[0].id())
+    };
+    let mut doc = json!({"apps":[]});
+    let menu = |doc: &mut Value, wanted| {
+        assert!(butterpollo_session::playnite::fullscreen_entry(
+            doc["apps"].as_array_mut().unwrap(),
+            wanted
+        ));
+    };
+    menu(&mut doc, true);
+    let initial = identity(&doc);
+    normalize_library(&mut doc);
+    assert_eq!(identity(&doc), initial);
+    menu(&mut doc, false);
+    menu(&mut doc, true);
+    assert_eq!(identity(&doc), initial);
 }

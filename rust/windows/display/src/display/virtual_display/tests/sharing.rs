@@ -353,7 +353,7 @@ fn exclusive_retime_applies_downward_fractional_refinement_and_waits_for_ntsc_mo
         assert_eq!(fake.looks.get(), 3);
         assert_eq!(fake.mode, (initial.0, initial.1, refined));
         assert_eq!(fake.shown.get(), (initial.0, initial.1, refined));
-        // Higher integer rate was pruned from `offered` to mirror driver `union_history`.
+        // The integer rate is offered again before it comes back.
         assert!(!fake.offered.contains(&initial));
         assert!(fake.offered.contains(&(initial.0, initial.1, refined)));
         // Returning from fractional back to integer re-offers and switches cleanly.

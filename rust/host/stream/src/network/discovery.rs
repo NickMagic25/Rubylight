@@ -719,18 +719,18 @@ mod tests {
     #[test]
     fn filter_addresses_respects_bind_canonicalizes_and_dedups() {
         let raw: Vec<IpAddr> = vec![
-            "192.168.4.2".parse().unwrap(),
-            "::ffff:192.168.4.2".parse().unwrap(),
+            "192.168.6.2".parse().unwrap(),
+            "::ffff:192.168.6.2".parse().unwrap(),
             "172.31.225.121".parse().unwrap(),
             "2001:db8::1".parse().unwrap(),
         ];
         assert_eq!(
             Some(filter_addresses("0.0.0.0".parse().unwrap(), raw.clone())),
-            ips(&["172.31.225.121", "192.168.4.2"])
+            ips(&["172.31.225.121", "192.168.6.2"])
         );
         assert_eq!(
             Some(filter_addresses("::".parse().unwrap(), raw.clone())),
-            ips(&["172.31.225.121", "192.168.4.2", "2001:db8::1"])
+            ips(&["172.31.225.121", "192.168.6.2", "2001:db8::1"])
         );
         assert_eq!(
             Some(filter_addresses("172.31.225.121".parse().unwrap(), raw)),

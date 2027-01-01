@@ -2,9 +2,9 @@
 
 [Rubylight](../README.md) · [Download](https://github.com/RamazanKara/Rubylight/releases/latest) · [Release notes](../rust/RELEASE_NOTES.md) · [Nightjar docs](../client/docs/index.md)
 
-Install Rubylight on the Windows PC that runs your games. Use [Nightjar](../client/docs/index.md), Moonlight or a browser on the device you play from. The host supports AMD AMF and NVIDIA NVENC, with [Intel Quick Sync](quick-sync.md) codec detection on Intel GPUs (AMD and NVIDIA stay preferred automatically on multi-GPU PCs). Check the [hardware matrix](hardware-matrix.md) for platform coverage and verification status.
+Install Rubylight on the Windows or Linux PC that runs your games. Use [Nightjar](../client/docs/index.md), Moonlight or a browser on the device you play from. On Windows the host supports AMD AMF, NVIDIA NVENC, and [Intel Quick Sync](quick-sync.md) codec detection on Intel GPUs (AMD and NVIDIA stay preferred automatically on multi-GPU PCs); on Linux it encodes with VA-API and NVENC. Check the [hardware matrix](hardware-matrix.md) for platform coverage and verification status.
 
-Use the task lists below to find a guide or search the [configuration reference](configuration.md) for an individual setting.
+Use the task lists below to find a guide or search [all settings](settings.md) for an individual one.
 
 <a id="start-here"></a>
 
@@ -14,7 +14,9 @@ For a first stream, [install the host](getting-started.md#install-or-run-portabl
 
 | I want to | Read |
 | --- | --- |
-| Stream from a Linux PC | [Install](linux-install.md) · [First stream, display capture and Gamescope](linux.md) |
+| Stream from a Linux PC | [Install](linux-install.md) · [NixOS](linux-nixos.md) · [First stream, display capture and Gamescope](linux.md) |
+| Manage the Linux host from a Steam Deck's or handheld's Quick Access menu | [Decky Loader plugin](linux-install.md#decky-loader-plugin) |
+| Stream from a Mac | [Build, permissions, sound and controllers](macos.md) |
 | Install Rubylight on Windows, or run it without installing | [Install or run portable](getting-started.md#install-or-run-portable) |
 | Install the host or an app with one command, and see how its updates come | [Install commands and updates](getting-started.md#install-commands-and-updates) |
 | Move from another Moonlight host, or keep it and try Rubylight beside it | [Coming from another host](getting-started.md#coming-from-another-host) · [Install alongside](getting-started.md#keep-another-host-and-install-alongside) · [Import a profile](getting-started.md#bring-an-existing-profile) |
@@ -40,7 +42,7 @@ Start with the [everyday use guide](everyday-use.md). **Home** shows live stream
 | Decide what each device may do | [Devices and permissions](everyday-use.md#devices-and-permissions) · [Host control](configuration.md#host-control-for-a-device) |
 | Keep each device's own in-game settings | [Managed game files](configuration.md#managed-game-files) |
 | Wake or sleep the PC from a device | [Sleep and wake](everyday-use.md#sleep-and-wake) |
-| Share the clipboard, files, folders or USB devices | [Sharing with a device](everyday-use.md#sharing-with-a-device) · [USB forwarding](usb-forwarding.md) |
+| Share the clipboard, files, folders or USB devices | [Sharing with a device](everyday-use.md#sharing-with-a-device) · [USB devices](usb-forwarding.md) |
 | Back up or move my settings | [Settings backup and restore](configuration.md#settings-backup-and-restore) |
 | Let Nightjar or a script control the PC | [Host control, session actions and Radeon settings](configuration.md#host-control-session-actions-and-radeon-settings) · [Webhooks](webhooks.md) |
 
@@ -52,6 +54,7 @@ Streaming from outside your home. Start with the [play anywhere guide](play-anyw
 | --- | --- |
 | Play away from home with the least setup | [Tailscale or another VPN](play-anywhere.md#tailscale-or-another-vpn) |
 | Reach the PC without a VPN | [Automatic port forwarding](play-anywhere.md#automatic-port-forwarding) · [Play over the internet](play-anywhere.md#play-over-the-internet) |
+| Join a Tailscale or ZeroTier network inside the apps, without a system VPN | [Private networks](internet-play.md#private-networks) |
 | Understand how a device finds the PC over the internet | [Play over the internet: how it works](internet-play.md) |
 | Wake the sleeping PC while I am away | [Wake the PC from away](play-anywhere.md#wake-the-pc-from-away) · [Remote wake relay](internet-play.md#away-wake-relay) |
 | Keep a phone's stream when it leaves Wi-Fi | [Roaming](configuration.md#roaming) |
@@ -90,7 +93,7 @@ Codecs, HDR, displays, frame pacing and an unsteady network. Start with the [pic
 | See camera turns sooner with Nightjar | [Frame Warp](frame-warp.md) |
 | Cap a game's frame rate | [Displays and RTSS](configuration.md#displays-and-rtss) · [Settings for one app or device](configuration.md#settings-for-one-app-or-device) |
 | Keep the stream steady on a slow or lossy link | [An unsteady network](picture-and-smoothness.md#an-unsteady-network) · [Link-rate adaptation](configuration.md#lower-bitrate-when-the-link-cannot-carry-it) |
-| Send PCM or Dolby Digital to a receiver, use 7.1.4, stream game-only sound or play on PC speakers too | [PCM and Dolby Digital audio](configuration.md#pcm-and-dolby-digital-audio) · [Surround, night mode and headphone surround](configuration.md#surround-night-mode-and-headphone-surround) · [Game-only audio](configuration.md#game-only-audio) · [Sound & controls](configuration.md#sound--controls) |
+| Send PCM or Dolby Digital to a receiver, use 7.1.4, stream game-only sound or play on PC speakers too | [PCM and Dolby Digital audio](configuration.md#pcm-and-dolby-digital-audio) · [Surround, night mode and headphone surround](configuration.md#surround-night-mode-and-headphone-surround) · [Game-only audio](configuration.md#game-only-audio) · [Sound & controls](settings.md#sound--controls) |
 | Stream from an NVIDIA GPU, or use RTX HDR | [NVENC](nvenc.md) · [RTX HDR and RTX Video enhancement](configuration.md#rtx-hdr-and-rtx-video-enhancement) |
 | Change Radeon or NVIDIA driver settings for a game | [Radeon settings per game](configuration.md#radeon-settings-per-game) · [Radeon settings with restore](configuration.md#radeon-settings-with-restore) |
 
@@ -108,7 +111,7 @@ Controllers, haptics, keyboard, mouse, touch and the microphone. Start with the 
 | Use a controller's motion in an emulator | [Motion server for emulators](configuration.md#motion-server-for-emulators-dsu) |
 | Launch Steam games from a Steam Deck with MoonDeck | [MoonDeck](configuration.md#moondeck) |
 | Talk through the device's microphone | [Microphone](microphone.md) |
-| Use a USB device plugged into my device | [USB forwarding](usb-forwarding.md) |
+| Use a USB device plugged into my device | [USB devices](usb-forwarding.md) |
 
 ## Troubleshooting
 
@@ -121,6 +124,7 @@ Controllers, haptics, keyboard, mouse, touch and the microphone. Start with the 
 | The stream stutters, freezes or drops | [The stream breaks up, drops or times out on the network](troubleshooting.md#the-stream-breaks-up-drops-or-times-out-on-the-network) · [Low latency is reported, but motion still stutters](troubleshooting.md#low-latency-is-reported-but-motion-still-stutters) |
 | HDR looks wrong | [HDR troubleshooting](troubleshooting.md#hdr-looks-washed-out-too-bright-or-different-between-clients) |
 | A controller does nothing | [A controller or other input does nothing](troubleshooting.md#a-controller-or-other-input-does-nothing) |
+| The numeric keypad moves the pointer | [The numeric keypad moves the pointer](troubleshooting.md#the-numeric-keypad-moves-the-pointer) |
 | The service is stopped or a driver is missing | [A driver is missing or out of date](troubleshooting.md#a-driver-is-missing-or-out-of-date) |
 | Monitors stay off after a stream | [Monitors stay on, or the display layout does not return](troubleshooting.md#monitors-stay-on-or-the-display-layout-does-not-return) |
 | Let my AI assistant look for the cause | [AI troubleshooting](ai-troubleshooting.md) |
@@ -130,7 +134,8 @@ Controllers, haptics, keyboard, mouse, touch and the microphone. Start with the 
 
 | Page | Contents |
 | --- | --- |
-| [Configuration](configuration.md) | Every feature's settings by topic, then every setting in the console with its configuration key and default. |
+| [Configuration](configuration.md) | Every feature's settings by topic. |
+| [All settings](settings.md) | Every setting in the console with its configuration key and default. |
 | [Features](features.md) | Everything Rubylight does, by area, with a link to where each is set up. |
 | [Work](workstation-mode.md) | Guided Console setup, isolated Windows apps, prerequisites, per-device grants, shared folders and `/work/` browser access. |
 | [Intel Quick Sync](quick-sync.md) | GPU selection, codec probing and Windows verification. |

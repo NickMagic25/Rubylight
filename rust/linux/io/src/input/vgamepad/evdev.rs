@@ -169,7 +169,7 @@ impl Pad {
         let device = Device::create(Description {
             name,
             id: Some((BUS_USB, 0x045e, product, version)),
-            phys: Some(&format!("rubylight/input{slot}")),
+            phys: Some(&crate::process::early_controllers::path(slot)),
             keys: &mut model.keys().map(|(_, key)| key),
             relative: &[],
             axes: &[

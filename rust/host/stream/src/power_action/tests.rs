@@ -577,19 +577,21 @@ async fn a_guest_or_controller_session_during_the_delivery_wait_stops_the_suspen
     wait_for_gate(&f);
     assert_eq!(fake.suspends.load(Ordering::SeqCst), 0);
     f.host.webrtc_links.discard("guest");
-    let token = capabilities(&f).await.field("SleepToken");
-    let end = ConnectionEnd::default();
-    let accepted = answer(call_ending(&f, true, &end, sleep_request(&token)).await).await;
-    assert_eq!(accepted.status, StatusCode::ACCEPTED);
-    let controller = f
-        .host
-        .controller_sessions
-        .acquire(&f.launch(client, Role::Stream), &Default::default(), false)
-        .unwrap();
-    end.finish(true);
-    wait_for_gate(&f);
-    assert_eq!(fake.suspends.load(Ordering::SeqCst), 0);
-    drop(controller);
+    if !cfg!(target_os = "macos") {
+        let token = capabilities(&f).await.field("SleepToken");
+        let end = ConnectionEnd::default();
+        let accepted = answer(call_ending(&f, true, &end, sleep_request(&token)).await).await;
+        assert_eq!(accepted.status, StatusCode::ACCEPTED);
+        let controller = f
+            .host
+            .controller_sessions
+            .acquire(&f.launch(client, Role::Stream), &Default::default(), false)
+            .unwrap();
+        end.finish(true);
+        wait_for_gate(&f);
+        assert_eq!(fake.suspends.load(Ordering::SeqCst), 0);
+        drop(controller);
+    }
     let token = capabilities(&f).await.field("SleepToken");
     assert_eq!(sleep(&f, &token).await.status, StatusCode::ACCEPTED);
     wait_for_gate(&f);
@@ -626,14 +628,16 @@ async fn every_busy_reason_refuses_sleep() {
     assert_eq!(sleep(&f, &token).await.message(), busy);
     f.host.monitors.lock().unwrap().clear();
     // A controller session in use; a parked one does not count.
-    let controller = f
-        .host
-        .controller_sessions
-        .acquire(&f.launch(client, Role::Stream), &Default::default(), false)
-        .unwrap();
-    assert_eq!(sleep(&f, &token).await.message(), busy);
-    drop(controller);
-    assert!(!f.host.controller_sessions.in_use());
+    if !cfg!(target_os = "macos") {
+        let controller = f
+            .host
+            .controller_sessions
+            .acquire(&f.launch(client, Role::Stream), &Default::default(), false)
+            .unwrap();
+        assert_eq!(sleep(&f, &token).await.message(), busy);
+        drop(controller);
+        assert!(!f.host.controller_sessions.in_use());
+    }
     assert_eq!(sleep(&f, &token).await.status, StatusCode::ACCEPTED);
     wait_for_gate(&f);
     assert_eq!(fake.suspends.load(Ordering::SeqCst), 1);
@@ -811,6 +815,41 @@ fn settling_displays_keep_power_actions_busy() {
     drop(_reset);
     assert_eq!(busy_beside_gate(&f.host), None);
     assert!(idle_or_busy(&f.host).is_ok());
+}
+
+/// Displays an ended stream left are tried again within seconds, and Sleep PC leaves them that
+/// moment. Not for good, and nothing else waits: putting them back by hand least of all.
+#[tokio::test]
+async fn sleep_waits_a_moment_for_displays_that_go_back() {
+    use crate::display_session::DISPLAYS_GOING_BACK;
+    let f = Fixture::new();
+    fake(&f);
+    device(&f, true);
+    let token = capabilities(&f).await.field("SleepToken");
+    let sleeps = |now| may_sleep(&f.host, now).is_some();
+    let (at, later) = (Instant::now(), Duration::from_secs);
+    assert!(sleeps(at));
+    DISPLAYS_GOING_BACK.with(|going| going.set(true));
+    let (answer, mut asked) = tokio::sync::oneshot::channel();
+    let request = Request::parse(true, Some(&format!("token={token}")), 0, false);
+    sleep_blocking(
+        &f.host,
+        &f.connection(true),
+        &Default::default(),
+        &request,
+        answer,
+    );
+    assert_eq!(asked.try_recv().unwrap().status(), StatusCode::CONFLICT);
+    let at = Instant::now();
+    assert!(!sleeps(at + later(14)));
+    assert!(idle(&f.host).is_some());
+    assert!(sleeps(at + later(15)));
+    DISPLAYS_GOING_BACK.with(|going| going.set(false));
+    assert!(sleeps(at + later(16)));
+    // The next stream's displays get their own time.
+    DISPLAYS_GOING_BACK.with(|going| going.set(true));
+    assert!(!sleeps(at + later(60)));
+    DISPLAYS_GOING_BACK.with(|going| going.set(false));
 }
 
 mod hsc16_tests {

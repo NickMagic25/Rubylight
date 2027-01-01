@@ -14,7 +14,12 @@ use crate::slab::Slab;
 
 static META_STORES: Slab<HostMetaStore> = Slab::new();
 
-fn jstr(env: &mut JNIEnv, value: &JString) -> Option<String> {
+/// The store behind a `metaStoreOpen` handle.
+pub(crate) fn meta_store(handle: jlong) -> Option<std::sync::Arc<HostMetaStore>> {
+    META_STORES.get(handle)
+}
+
+pub(crate) fn jstr(env: &mut JNIEnv, value: &JString) -> Option<String> {
     if value.is_null() {
         return None;
     }
@@ -128,18 +133,6 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarHostsJni_metaRese
         jstr(&mut env, &notice_name),
     ) {
         let _ = store.reset_notice(&uuid, &notice);
-    }
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarHostsJni_metaResetNoticeEverywhere(
-    mut env: JNIEnv,
-    _: JClass,
-    handle: jlong,
-    notice_name: JString,
-) {
-    if let (Some(store), Some(notice)) = (META_STORES.get(handle), jstr(&mut env, &notice_name)) {
-        let _ = store.reset_notice_everywhere(&notice);
     }
 }
 

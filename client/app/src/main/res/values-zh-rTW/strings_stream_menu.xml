@@ -16,8 +16,8 @@
     <string name="stream_keep_bitrate">保持我的位元速率</string>
     <string name="stream_keep_bitrate_off">從下一次串流起由電腦決定；本次串流保持其位元速率。</string>
     <string name="overlay_health_good">串流良好</string>
-    <string name="overlay_health_fair">串流不穩</string>
-    <string name="overlay_health_poor">串流不佳</string>
+    <string name="overlay_health_fair">串流普通</string>
+    <string name="overlay_health_poor">串流不穩</string>
     <string name="overlay_health_unknown">串流啟動中</string>
     <string name="stream_section_input">輸入</string>
     <string name="stream_section_display">顯示</string>
@@ -38,8 +38,8 @@
     <string name="stream_choice_not_selected">未選取</string>
     <string name="stream_web_ui_leaves">開啟瀏覽器會離開串流；遊戲會繼續在電腦上執行。</string>
     <string name="stream_menu_hint">如要開啟控制中心，請%1$s。</string>
-    <string name="stream_menu_hint_swipe">從螢幕邊緣向內滑動以返回</string>
-    <string name="stream_menu_hint_buttons">從底部向上滑動並輕觸「返回」</string>
+    <string name="stream_menu_hint_swipe">從螢幕邊緣向內滑動兩次</string>
+    <string name="stream_menu_hint_buttons">從頂部向下滑動並輕觸「返回」</string>
     <string name="stream_menu_hint_back">按下「返回」</string>
     <string name="stream_menu_hint_controller">按下控制器上的 %1$s</string>
     <string name="stream_menu_hint_keyboard">按下 %1$s</string>
@@ -59,8 +59,8 @@
     <string name="stream_menu_button_show">顯示選單按鈕</string>
     <string name="stream_menu_button_hide">隱藏選單按鈕</string>
     <string name="stream_menu_settings">控制中心</string>
-    <string name="title_floating_menu_button">浮動選單按鈕</string>
-    <string name="summary_floating_menu_button">顯示可拖曳的螢幕按鈕，輕觸一下即可開啟控制中心。</string>
+    <string name="title_floating_menu_button">螢幕選單按鈕</string>
+    <string name="summary_floating_menu_button">在串流畫面上顯示一個圓形按鈕。輕觸可開啟控制中心；拖曳可移動按鈕。</string>
     <string name="stream_tile_keyboard">鍵盤</string>
     <string name="stream_tile_pc_keyboard">電腦鍵盤</string>
     <string name="stream_tile_mouse">滑鼠</string>
@@ -170,4 +170,15 @@
     <string name="stream_tile_system_keys">系統按鍵</string>
     <string name="stream_system_keys_to_pc">Alt+Tab 等系統按鍵現在會送到電腦。</string>
     <string name="stream_system_keys_here">Alt+Tab 等系統按鍵現在留在本裝置。</string>
+    <string name="frame_generation_menu_title">幀生成</string>
+    <string name="frame_generation_source_device">這部裝置</string>
+    <string name="frame_generation_source_pc">電腦</string>
+    <string name="stream_privacy_curtain_count">已遮蔽的顯示器 %1$d/%2$d</string>
+    <string name="title_control_center_favorites">編輯控制中心</string>
+    <string name="summary_control_center_favorites">最多可選擇七項操作，還能啟用精簡配置。暫時無法使用的操作會保留到下次串流。</string>
+    <string name="stream_privacy_curtain_dismissed">已在電腦上關閉。</string>
+    <string name="stream_privacy_curtain_unconfirmed">尚未確認遮蔽</string>
+    <string name="stream_programs_keep_running">你開啟的程式仍在電腦上執行。</string>
+    <string name="stream_end_session_desktop_confirm">離開並還原電腦？\n電腦會恢復原本的螢幕和聲音，你開啟的程式仍在電腦上執行。</string>
+    <string name="stream_menu_hint_first">如要開啟選單或離開，請%1$s。</string>
 </resources>

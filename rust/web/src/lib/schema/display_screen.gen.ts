@@ -1,6 +1,6 @@
 // Generated from rust/core/config/settings.toml by tools/generated_docs.py; do not edit by hand.
 import { type Setting } from '../settings-types';
-import { VIRTUAL_DISPLAY_OS_GATE, on, read, scales, swapChainWords, virtualDisplayOs } from './rules.gen';
+import { VIRTUAL_DISPLAY_OS_GATE, ownSizesCaution, read, scales, swapChainWords, virtualDisplayOs } from './rules.gen';
 
 export const settings: Setting[] = [
   {
@@ -49,23 +49,23 @@ export const settings: Setting[] = [
     hostGated: VIRTUAL_DISPLAY_OS_GATE,
   },
   {
-    key: 'dd_activate_virtual_display',
-    label: 'Force virtual display',
-    description: 'Always create a virtual display even if Virtual display is turned off globally, per device, or per app.',
-    details: 'Devices or apps explicitly requesting a specific physical monitor still receive that monitor.',
+    key: 'virtual_display_sizes',
+    label: 'Your own virtual display sizes',
+    description: 'Add sizes a game can choose on the virtual display, such as 1280 × 1024 for an older game. They count from the next stream.',
+    details: "Choose the size in the game's own display settings. The picture keeps its shape, with black bars where it does not fill your screen. A stream leaves out sizes larger than its own picture, so games still start in the size of your device. Up to 8 sizes. Leave the refresh rate empty unless the game needs a certain one: the size then runs as fast as the virtual display.",
     category: 'display',
     group: 'Streamed display',
-    control: { kind: 'toggle' },
-    default: false,
-    inactiveHint: 'Only needed when Virtual display is Off or unset.',
-    visibleWhen: (values) => virtualDisplayOs(values) && (['', 'disabled'].includes(read(values, 'virtual_display_mode', '')) || on(values, 'dd_activate_virtual_display', false)),
-    advanced: true,
+    control: { kind: 'display-sizes' },
+    default: [],
+    visibleWhen: virtualDisplayOs,
+    cautionWhen: ownSizesCaution,
+    hostGated: VIRTUAL_DISPLAY_OS_GATE,
   },
   {
     key: 'virtual_display_d3d12',
     label: 'D3D12 for virtual displays',
     description: 'Keeps a stream smoother while a game uses the whole graphics card. If streams with a virtual display stutter or stay black, try D3D12, copy only first, then D3D11.',
-    details: 'Automatic uses D3D12 and copies the picture on every graphics card. With direct conversion, the display driver prepares the picture for the encoder itself, which is meant to save AMD Radeon cards work at high resolutions. It is untested on NVIDIA cards and not available on Intel cards. It needs a single viewer; otherwise the stream uses the copy, and Stream details says why. D3D12 needs Windows 11 24H2 or later. A change applies when the next virtual display is created. If D3D12 has trouble on this PC, Rubylight uses D3D11 until it restarts.',
+    details: 'Automatic tries D3D12 with direct conversion when supported. With direct conversion, the display driver prepares the picture for the encoder itself, which is meant to save AMD Radeon cards work at high resolutions. It is not available on Intel cards. It needs a single viewer; otherwise the stream uses the copy, and Stream details says why. D3D12 needs Windows 11 24H2 or later. A change applies when the next virtual display is created. If D3D12 has trouble on this PC, Rubylight uses D3D11 until it restarts.',
     category: 'encoders',
     group: 'Capture',
     control: { kind: 'select', options: [{ value: 'auto', label: 'Automatic' }, { value: 'enable', label: 'D3D12, direct conversion' }, { value: 'enabled', label: 'D3D12, copy only' }, { value: 'disabled', label: 'D3D11' }] },
@@ -189,23 +189,22 @@ export const settings: Setting[] = [
   {
     key: 'dd_snapshot_restore_hotkey',
     label: 'Emergency restore hotkey',
-    description: 'Key (F1-F24, letter, or digit) that ends all streams and restores your monitors if displays ever get stuck.',
-    details: 'Pressed with the Restore hotkey modifiers (default Ctrl+Alt+Shift). Also accepts hex virtual-key codes (e.g. 0x2E). Leave empty or set to off to disable.',
+    description: 'Keyboard shortcut (for example, Ctrl+Alt+Shift+F9) that ends all streams and restores your monitors if displays ever get stuck.',
+    details: 'Combines modifiers (Ctrl, Alt, Shift, Win) and a key (F1-F24, letter, digit, or hex virtual-key code such as 0x2E) joined with +. A bare key defaults to Ctrl+Alt+Shift; prefix with None+ for a single-key trigger. Leave empty or set to off to disable.',
     category: 'display',
     group: 'After a stream',
-    control: { kind: 'text', placeholder: 'Off', mono: true },
+    control: { kind: 'text', placeholder: 'Off (e.g. Ctrl+Alt+Shift+F9)', mono: true },
     default: '',
   },
   {
-    key: 'dd_snapshot_restore_hotkey_modifiers',
-    label: 'Restore hotkey modifiers',
-    description: 'Modifier keys held with the emergency restore hotkey (ctrl, alt, shift, win joined with +). Set to none for a single-key trigger.',
+    key: 'enable_remote_monitor',
+    label: 'Remote Monitor app entry',
+    description: 'Show Remote Monitor in the app list so a device can act as an extra, view-only display. Turn it off to remove the entry and refuse new Remote Monitor sessions.',
+    details: 'A device that still has a remote monitor can resume or disconnect it.',
     category: 'display',
-    group: 'After a stream',
-    control: { kind: 'text', placeholder: 'ctrl+alt+shift', mono: true },
-    default: 'ctrl+alt+shift',
-    inactiveHint: 'Set an Emergency restore hotkey to use this setting.',
-    visibleWhen: (values) => !['', '0', 'none', 'off', 'disabled'].includes(String(values.dd_snapshot_restore_hotkey ?? '').trim().toLowerCase()),
+    group: 'Remote monitors',
+    control: { kind: 'toggle' },
+    default: true,
   },
   {
     key: 'remote_monitor_mute_audio',

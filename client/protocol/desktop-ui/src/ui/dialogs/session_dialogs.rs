@@ -2,6 +2,17 @@
 
 use super::*;
 
+/// The question that ends a session which only shows the PC's desktop: title, body, button and the
+/// title when it fails. No game closes, so no progress is lost.
+fn end_session_words() -> (String, String, &'static str, &'static str) {
+    (
+        tr("End the session on the PC?").to_owned(),
+        tr(crate::session_page::PROGRAMS_KEEP_RUNNING).to_owned(),
+        en("End session"),
+        tr("Could not end the session"),
+    )
+}
+
 /// A poll can change both games while the player reads a replacement question.
 /// Keep only a local fingerprint of what was on screen when the prompt opened.
 fn quit_target<'a>(
@@ -425,18 +436,26 @@ impl Launcher {
                     dialog_title(ui, tr("Add a PC"));
                     // Keep the address and all buttons in reach above a controller keyboard.
                     if !keys_on_screen && ui.ctx().content_rect().height() >= 400.0 {
-                        ui.label(RichText::new(tr("Start the streaming app on your PC and connect both devices to the same network."))
-                            .font(regular(text::BODY)).color(ON_SURFACE_VARIANT));
+                        ui.label(
+                            RichText::new(tr(
+                                "Type the PC’s address. Rubylight shows it on the PC.",
+                            ))
+                            .font(regular(text::BODY))
+                            .color(ON_SURFACE_VARIANT),
+                        );
                     }
                     ui.add_space(space::M);
                     let edit = ui
                         .add(
                             egui::TextEdit::singleline(text)
-                                .hint_text(hint(tr("IP address or name"), regular(text::BODY)))
+                                .hint_text(hint(
+                                    tr("For example 192.168.1.20 or GAMING-PC"),
+                                    regular(text::BODY),
+                                ))
                                 .desired_width(f32::INFINITY)
                                 .margin(Margin::symmetric(12, 10)),
                         )
-                        .accessible_name(tr("IP address or name"));
+                        .accessible_name(tr("The PC’s address or name"));
                     if edit.changed() {
                         *error = None;
                     }
@@ -548,6 +567,10 @@ impl Launcher {
                 close = self.tip_reason(ctx, focus_first);
                 focused = focus_first;
             }
+            Dialog::UsbQuestion(question) => {
+                close = self.usb_question(ctx, question, view, focus_first, commands);
+                focused = focus_first;
+            }
             Dialog::Message { title, body } => {
                 // No PC at a typed address: the words may ask for a permission in Settings.
                 let permission = crate::device::HAS_APP_SETTINGS
@@ -602,19 +625,24 @@ impl Launcher {
             }
             Dialog::ConfirmClose { host, name } => {
                 let (host, name) = (*host, name.clone());
+                let desktop = view.hosts.get(host).is_some_and(Host::runs_desktop);
                 modal(ctx, "confirm-close", |ui| {
                     let target = quit_target(ui, view, host, None);
                     fit_width(ui, 440.0);
-                    dialog_title(ui, tr("Quit the game on the PC?"));
-                    ui.label(
-                        RichText::new(trf(
-                            "{} quits on the PC. Unsaved progress is lost.",
-                            &[&name],
-                        ))
-                        .color(ON_SURFACE_VARIANT),
-                    );
+                    let (title, body, quit, failed) = if desktop {
+                        end_session_words()
+                    } else {
+                        (
+                            tr("Quit the game on the PC?").to_owned(),
+                            trf("{} quits on the PC. Unsaved progress is lost.", &[&name]),
+                            en("Quit game"),
+                            tr("Could not quit the game"),
+                        )
+                    };
+                    dialog_title(ui, title);
+                    ui.label(RichText::new(body).color(ON_SURFACE_VARIANT));
                     dialog_buttons(ui, |ui| {
-                        let r = danger_button(ui, "Quit game");
+                        let r = danger_button(ui, quit);
                         if r.clicked() {
                             let checked = target.and_then(|pc| {
                                 if !Source::of(pc).host_control {
@@ -631,10 +659,7 @@ impl Launcher {
                             });
                             match checked {
                                 Ok(()) => commands.push(Command::CloseGame(host)),
-                                Err(why) => {
-                                    flow.next =
-                                        Some(action_failed(tr("Could not quit the game"), why))
-                                }
+                                Err(why) => flow.next = Some(action_failed(failed, why)),
                             }
                             close = true;
                         }
@@ -659,6 +684,7 @@ impl Launcher {
             } => {
                 let (host, start, running, resume, named) =
                     (*host, start.clone(), running.clone(), *resume, *named);
+                let desktop = view.hosts.get(host).is_some_and(Host::runs_desktop);
                 modal(ctx, "confirm-quit", |ui| {
                     let target = quit_target(ui, view, host, start.as_ref().map(|(id, _)| *id))
                         .and_then(|pc| {
@@ -673,17 +699,23 @@ impl Launcher {
                             }
                         });
                     fit_width(ui, 440.0);
-                    let title = match &start {
-                        Some((_, name)) => trf("Quit {} and start {}?", &[&running, &name]),
-                        None => trf("Quit {}?", &[&running]),
+                    let (title, body, quit, failed) = if desktop && start.is_none() {
+                        end_session_words()
+                    } else {
+                        (
+                            match &start {
+                                Some((_, name)) => trf("Quit {} and start {}?", &[&running, &name]),
+                                None => trf("Quit {}?", &[&running]),
+                            },
+                            tr("Unsaved progress in the running game is lost.").to_owned(),
+                            en("Quit game"),
+                            tr("Could not quit the game"),
+                        )
                     };
                     dialog_title(ui, title);
-                    ui.label(
-                        RichText::new(tr("Unsaved progress in the running game is lost."))
-                            .color(ON_SURFACE_VARIANT),
-                    );
+                    ui.label(RichText::new(body).color(ON_SURFACE_VARIANT));
                     dialog_buttons(ui, |ui| {
-                        let r = danger_button(ui, "Quit game");
+                        let r = danger_button(ui, quit);
                         // The question starts on the safe choice (Resume, else Cancel), never on the
                         // button that closes the game.
                         if r.clicked() {
@@ -692,10 +724,7 @@ impl Launcher {
                                     Some((app, _)) => Command::QuitAndLaunch { host, app, named },
                                     None => Command::QuitApp { host, named },
                                 }),
-                                Err(why) => {
-                                    flow.next =
-                                        Some(action_failed(tr("Could not quit the game"), why))
-                                }
+                                Err(why) => flow.next = Some(action_failed(failed, why)),
                             }
                             close = true;
                         }
@@ -734,6 +763,61 @@ impl Launcher {
                     });
                 });
             }
+            #[cfg(target_os = "macos")]
+            Dialog::InputMonitoring { help } => {
+                modal(ctx, "input-monitoring", |ui| {
+                    fit_width(ui, 480.0);
+                    dialog_title(ui, tr("Steam Controller access"));
+                    if *help == InputMonitoringHelp::Granted {
+                        ui.label(tr(
+                            "Input Monitoring is on, so Nightjar can read your Steam Controller.",
+                        ));
+                    } else {
+                        ui.label(tr("macOS requires Input Monitoring for Nightjar to read your Steam Controller."));
+                    }
+                    if *help == InputMonitoringHelp::Settings {
+                        ui.add_space(space::M);
+                        ui.label(tr("In System Settings › Privacy & Security › Input Monitoring, turn on Nightjar. If it’s already on, remove the entry with − and add this copy with +. Use Show in Finder to locate it."));
+                    }
+                    dialog_buttons(ui, |ui| {
+                        let primary = primary_button(
+                            ui,
+                            if *help == InputMonitoringHelp::Request {
+                                en("Request access")
+                            } else {
+                                en("Open System Settings")
+                            },
+                        );
+                        if focus_first {
+                            primary.request_focus();
+                            focused = true;
+                        }
+                        if primary.clicked() {
+                            if *help == InputMonitoringHelp::Request {
+                                commands.push(Command::RequestInputMonitoring);
+                                *help = InputMonitoringHelp::Settings;
+                            } else {
+                                commands.push(Command::OpenInputMonitoring);
+                            }
+                        }
+                        if *help == InputMonitoringHelp::Granted {
+                            close |= quiet_button(ui, "Close").clicked();
+                            return;
+                        }
+                        if *help == InputMonitoringHelp::Settings
+                            && quiet_button(ui, "Show in Finder").clicked()
+                        {
+                            commands.push(Command::RevealNightjar);
+                        }
+                        if quiet_button(ui, "Don’t show this again").clicked() {
+                            self.settings.input_monitoring_help_hidden = true;
+                            commands.push(Command::SaveSettings);
+                            close = true;
+                        }
+                        close |= quiet_button(ui, "Later").clicked();
+                    });
+                });
+            }
             Dialog::ConfirmUsbGiveBack { count } => {
                 let count = *count;
                 modal(ctx, "confirm-usb-give-back", |ui| {
@@ -751,6 +835,38 @@ impl Launcher {
                             close = true;
                         }
                         if quiet_button(ui, "Not now").clicked() {
+                            close = true;
+                        }
+                    });
+                });
+            }
+            Dialog::ConfirmWebosGameModeRestore => {
+                modal(ctx, "confirm-webos-game-mode-restore", |ui| {
+                    fit_width(ui, 440.0);
+                    dialog_title(ui, tr("Restore TV picture and sound?"));
+                    ui.label(
+                        RichText::new(tr(
+                            "An interrupted stream left the TV in Game mode. Restore puts back your own picture and sound settings that are still changed. Keep current leaves the TV as it is now.",
+                        ))
+                        .color(ON_SURFACE_VARIANT),
+                    );
+                    dialog_buttons(ui, |ui| {
+                        let restore = primary_button(ui, "Restore");
+                        let keep = quiet_button(ui, "Keep current");
+                        let later = quiet_button(ui, "Not now");
+                        if focus_first {
+                            later.request_focus();
+                            focused = true;
+                        }
+                        if restore.clicked() {
+                            commands.push(Command::RestoreWebosGameMode);
+                            close = true;
+                        }
+                        if keep.clicked() {
+                            commands.push(Command::DiscardWebosGameModeRestore);
+                            close = true;
+                        }
+                        if later.clicked() {
                             close = true;
                         }
                     });

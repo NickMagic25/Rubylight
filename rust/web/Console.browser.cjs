@@ -95,7 +95,7 @@ async function fixture(t, options = {}) {
       mapping: { enabled: false, mapped: [], failed: [], method: null, externalIpv4: null, error: null,
         ipv6Method: null, ipv6Pinholes: 0, ipv6Error: null },
     });
-    if (url.pathname === '/api/usb') return reply({ status: true, devices: [] });
+    if (url.pathname === '/api/usb') return reply({ status: true, state: 'ready', error: null, devices: [] });
     if (url.pathname === '/api/token/routes') return reply({ routes: [] });
     // Help's panels, so every page renders without a page error.
     if (url.pathname === '/api/coop/sessions') return reply({ sessions: [] });
@@ -324,6 +324,130 @@ test('signing out respects unsaved settings and only logs out after confirmation
   await page.getByRole('dialog').getByRole('button', { name: 'Leave', exact: true }).click();
   await page.getByRole('heading', { name: 'Sign in', exact: true }).waitFor();
   assert.equal(writes.filter(value => value === '/api/auth/logout').length, 1);
+});
+
+test('quick clicks in the rail all land, and a page seen before is there in the same frame', async t => {
+  const { page } = await fixture(t, { page: { locale: 'en-US' } });
+  await page.goto(base + '/');
+  await page.getByRole('heading', { level: 1, name: 'Home', exact: true }).waitFor();
+  const names = ['Devices', 'Settings', 'Games', 'Home'];
+  for (const name of names) {
+    await nav(page, name);
+    await page.getByRole('heading', { level: 1, name, exact: true }).waitFor();
+  }
+  // The real mouse: a picture held over the window would take the second press.
+  const spot = async name => {
+    const box = await page.getByRole('navigation', { name: 'Main' }).getByRole('link', { name, exact: true }).boundingBox();
+    return [box.x + box.width / 2, box.y + box.height / 2];
+  };
+  const devices = await spot('Devices'), settings = await spot('Settings');
+  for (const wait of [0, 60, 140]) {
+    await page.mouse.click(...devices);
+    await page.waitForTimeout(wait);
+    await page.mouse.click(...settings);
+    await page.waitForURL(/\/settings/);
+  }
+  // Two frames after the click the page is drawn, "Loading page…" never was, and the keyboard is in the page.
+  const seen = await page.evaluate(async names => {
+    const main = document.querySelector('main');
+    let loading = 0;
+    new MutationObserver(changes => {
+      for (const change of changes) for (const node of change.addedNodes) if (node.classList?.contains('loading-page')) loading++;
+    }).observe(main, { childList: true });
+    const titles = [];
+    for (const name of names) {
+      const link = [...document.querySelectorAll('#main-navigation a')].find(item => item.textContent.trim() === name);
+      link.focus();
+      link.click();
+      await new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)));
+      titles.push(main.querySelector('h1')?.textContent.trim());
+    }
+    return { titles, loading, focus: document.activeElement.id };
+  }, names);
+  assert.deepEqual(seen, { titles: names, loading: 0, focus: 'main-content' });
+});
+
+test('the other pages load while the console rests, so even a first visit does not wait', async t => {
+  const { page } = await fixture(t, { page: { locale: 'en-US' } });
+  const asked = new Set();
+  page.on('request', request => {
+    const name = /\/src\/pages\/(\w+)\.svelte$/.exec(new URL(request.url()).pathname)?.[1];
+    if (name) asked.add(name);
+  });
+  await page.goto(base + '/help');
+  await page.getByRole('heading', { level: 1, name: 'Help', exact: true }).waitFor();
+  for (let i = 0; i < 100 && !asked.has('Webhooks'); i++) await page.waitForTimeout(100);
+  assert.ok(asked.has('Library') && asked.has('Settings') && asked.has('Webhooks'), [...asked].join(', '));
+  assert.ok(!asked.has('Login') && !asked.has('Setup'), 'the account forms stay out');
+});
+
+test('a page that arrives late never takes the place of the one opened since, and nothing loads ahead while data is saved', async t => {
+  const { page } = await fixture(t, { page: { locale: 'en-US', viewport: { width: 1440, height: 400 } } });
+  await page.addInitScript(() => Object.defineProperty(navigator, 'connection', { value: { saveData: true } }));
+  const asked = new Set();
+  let release;
+  const held = new Promise(resolve => { release = resolve; });
+  await page.route('**/src/pages/*.svelte', async route => {
+    const name = /(\w+)\.svelte$/.exec(new URL(route.request().url()).pathname)[1];
+    asked.add(name);
+    if (name === 'Devices') await held;
+    await route.continue();
+  });
+  await page.goto(base + '/');
+  await page.getByRole('heading', { level: 1, name: 'Home', exact: true }).waitFor();
+  const entries = await page.evaluate(() => history.length);
+  await nav(page, 'Devices');
+  await page.getByText('Loading page…').waitFor();
+  await nav(page, 'Help');
+  const help = page.getByRole('heading', { level: 1, name: 'Help', exact: true });
+  await help.waitFor();
+  await page.waitForFunction(() => document.documentElement.scrollHeight > innerHeight + 200);
+  const state = () => page.evaluate(() => ({ path: location.pathname, entries: history.length, scroll: scrollY,
+    focus: document.activeElement.id, title: document.title, same: window.shown === document.querySelector('main h1') }));
+  await page.evaluate(() => { window.shown = document.querySelector('main h1'); scrollTo(0, 150); });
+  const before = await state();
+  assert.deepEqual(before, { path: '/help', entries: entries + 2, scroll: 150, focus: 'main-content', title: 'Help · Rubylight', same: true });
+  const arrived = page.waitForResponse(response => /\/src\/pages\/Devices\.svelte$/.test(new URL(response.url()).pathname));
+  release();
+  await (await arrived).finished();
+  // The very import the console waits for is done, and so is what it does with it.
+  await page.evaluate(() => import('/src/pages/Devices.svelte').then(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)))));
+  assert.deepEqual(await state(), before);
+  // Back still leads through each entry, and the late page is there for its own.
+  await page.goBack();
+  await page.getByRole('heading', { level: 1, name: 'Devices', exact: true }).waitFor();
+  assert.equal(await help.count(), 0);
+  await page.goBack();
+  await page.getByRole('heading', { level: 1, name: 'Home', exact: true }).waitFor();
+  assert.deepEqual([...asked].sort(), ['Devices', 'Help', 'Overview']);
+});
+
+test('a cover morphs between Games and its game, and leaving a game for another page takes no clicks', async t => {
+  const { page } = await fixture(t, { page: { locale: 'en-US' }, apps: [{ uuid: 'fixture-game', name: 'Fixture game' }] });
+  await page.goto(base + '/library');
+  await page.locator('[data-cover="fixture-game"]').first().waitFor();
+  const starts = () => page.evaluate(() => window.starts.splice(0).length);
+  await page.evaluate(() => {
+    window.starts = [];
+    const start = document.startViewTransition;
+    document.startViewTransition = function (update) { window.starts.push(1); return start.call(this, update); };
+  });
+  const open = () => page.evaluate(() => document.querySelector('main a[href="/library/fixture-game"]').click());
+  await open();
+  await page.waitForURL(/fixture-game$/);
+  assert.equal(await starts(), 1);
+  await page.waitForTimeout(700);
+  assert.equal(await page.evaluate(() => document.querySelectorAll('[style*="view-transition-name"]').length), 0);
+  await nav(page, 'Devices');
+  await page.getByRole('heading', { level: 1, name: 'Devices', exact: true }).waitFor();
+  assert.equal(await starts(), 0);
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  await nav(page, 'Games');
+  await page.locator('[data-cover="fixture-game"]').first().waitFor();
+  await open();
+  await page.waitForURL(/fixture-game$/);
+  assert.equal(await starts(), 0);
+  assert.equal(await page.evaluate(() => document.getAnimations().length), 0);
 });
 
 test('a slow first-run check never mounts Home while opening account setup', async t => {
@@ -916,8 +1040,10 @@ test('Home keeps ordinary streaming separate from Work setup and protects edits 
   const main = page.getByRole('main');
   await main.getByRole('heading', { name: 'Ready to play' }).waitFor();
   assert.equal(reads, 0, 'Windows discovery belongs to Work');
-  const work = main.getByRole('link', { name: /Work.*Check availability/ });
-  await work.press('Enter');
+  // Until Work is set up on this PC, Home is about games: Work has its page in the menu.
+  assert.equal(await main.getByRole('navigation', { name: 'Work' }).count(), 0);
+  await page.getByRole('button', { name: 'Menu', exact: true }).click();
+  await page.getByRole('link', { name: 'Work', exact: true }).press('Enter');
   await main.getByRole('heading', { name: 'Set up Work' }).waitFor();
   await main.getByRole('heading', { name: 'Device access' }).waitFor();
   const button = await main.getByRole('button', { name: 'Set up', exact: true }).boundingBox();
@@ -1305,7 +1431,8 @@ test('Home offers one PIN entry for a pending request, with the permission contr
     await page.goto(base + '/');
     await page.getByLabel(paired_devices ? 'PIN for Tablet' : 'PIN shown on Tablet', { exact: true }).waitFor();
     assert.equal(await page.getByPlaceholder('PIN', { exact: true }).count(), 1);
-    if (!paired_devices) await page.getByText('The first device gets Everything. Work needs separate permission.').waitFor();
+    if (!paired_devices) await page.getByText('The first device can play, share the clipboard, run PC commands and approve new devices. Change that any time in Devices.').waitFor();
+    assert.equal(await page.getByRole('link', { name: 'rubylight.de/nightjar' }).count(), 0, 'a device that asks has the app');
   }
 });
 
@@ -1317,8 +1444,8 @@ test('a device that pairs while Home shows the code becomes its card, and Home i
   await page.goto(base + '/');
   const hero = page.getByRole('region', { name: 'PC status' });
   await hero.getByRole('heading', { name: 'Let’s connect your device', exact: true }).waitFor();
-  // The first device gets everything, so there is nothing to choose yet.
-  await hero.getByText('The first device gets Everything. Work needs separate permission.').waitFor();
+  // What the first device may do is fixed, so there is nothing to choose yet.
+  await hero.getByText('The first device can play, share the clipboard, run PC commands and approve new devices. Change that any time in Devices.').waitFor();
   assert.equal(await page.getByRole('group', { name: 'This device can' }).count(), 0);
   clients.push({ uuid: 'pixel', name: 'Pixel 9', enabled: true, perm: 0x071f1f00 });
   metadata.paired_devices = 1;
@@ -1825,13 +1952,67 @@ test('QR and PIN methods switch by touch, and a locked PIN link never changes ho
   assert(writes.every(path => path === '/api/pairing/qr'));
 });
 
+test('a newcomer gets the app from its code first, then the code that pairs, and keeps the keyboard throughout', async t => {
+  const { page } = await fixture(t, { clients: [],
+    metadata: { paired_devices: 0, capture_status: { virtual_display_configured: false, displays: [{ active: true, display_name: 'Monitor' }] } } });
+  await page.goto(base + '/');
+  const hero = page.getByRole('region', { name: 'PC status' });
+  const pairing = hero.getByRole('heading', { name: 'Scan with Nightjar', exact: true });
+  await pairing.waitFor();
+  assert.equal(await hero.getByRole('link', { name: 'rubylight.de/nightjar' }).getAttribute('href'), 'https://rubylight.de/nightjar');
+  await hero.getByRole('button', { name: 'Show its QR code' }).press('Enter');
+  const camera = hero.getByRole('heading', { name: 'Scan with the device’s camera', exact: true });
+  await camera.waitFor();
+  assert(await focused(camera));
+  await hero.getByRole('img', { name: 'QR code for rubylight.de/nightjar' }).waitFor();
+  assert.equal(await pairing.count(), 0, 'one code at a time');
+  await hero.getByRole('button', { name: 'Scan QR code' }).press('Enter');
+  await pairing.waitFor();
+  assert(await focused(pairing));
+  assert.equal(await camera.count(), 0);
+});
+
+test('Home lets devices through Windows Firewall after one question, then goes on to pairing', async t => {
+  const { page, writes, metadata } = await fixture(t, { clients: [],
+    metadata: { paired_devices: 0, capture_status: { virtual_display_configured: false, displays: [{ active: true, display_name: 'Monitor' }] },
+      warnings: [{ code: 'firewall_rules', message: 'Windows Firewall rule "butterpollo.exe" blocks incoming connections to the host.' }] },
+    api: (method, path) => {
+      if (method !== 'POST' || path !== '/api/firewall/allow') return null;
+      metadata.warnings = [];
+      return { json: { status: true, turned_off: ['butterpollo.exe'] } };
+    } });
+  const asked = () => writes.filter(path => path === '/api/firewall/allow').length;
+  await page.goto(base + '/');
+  const hero = page.getByRole('region', { name: 'PC status' });
+  await hero.getByRole('heading', { name: 'Windows Firewall blocks Rubylight', exact: true }).waitFor();
+  const code = hero.getByRole('heading', { name: 'Scan with Nightjar', exact: true });
+  assert.equal(await code.count(), 0, 'no code to scan while no device gets through');
+  const allow = hero.getByRole('button', { name: 'Allow Rubylight' });
+  await allow.click();
+  const dialog = page.getByRole('dialog');
+  await dialog.getByText(/on every network this PC is on.*completely are turned off\. All other rules stay/).waitFor();
+  await page.keyboard.press('Escape');
+  await dialog.waitFor({ state: 'hidden' });
+  assert.equal(asked(), 0);
+  await allow.press('Enter');
+  await dialog.getByRole('button', { name: 'Allow Rubylight' }).click();
+  await code.waitFor();
+  await page.getByText('Turned off in Windows Firewall: butterpollo.exe', { exact: true }).waitFor();
+  assert.equal(asked(), 1);
+});
+
+/** A pairing code that says which one it is: on the PC itself the page has no link to tell by. */
+const pairingCode = (address, count) => ({
+  address, svg: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1 1"><title>code-${count}</title></svg>`, uri: `rubylight://pair?fixture=${count}`,
+});
+const shownCode = (page, count) => page.locator(`img[src*="code-${count}"]`);
+
 /** A host whose codes keep the access they were made with; `asked` is what each request wanted. */
 function pairingCodes(asked, more) {
   return (method, path, request) => {
     if (path === '/api/pairing/qr') {
       asked.push(request.postDataJSON().access);
-      return { json: { status: true, name: 'Fixture host', expires_in_seconds: 180, codes: [{ address: '127.0.0.1',
-        svg: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1 1"/>', uri: `rubylight://pair?fixture=${asked.length}` }] } };
+      return { json: { status: true, name: 'Fixture host', expires_in_seconds: 180, codes: [pairingCode('127.0.0.1', asked.length)] } };
     }
     return more?.(method, path);
   };
@@ -1846,19 +2027,14 @@ test('unpairing every device while a code shows replaces it with one for the fir
     return { json: { status: true } };
   }) });
   await page.goto(base + '/devices?pair=qr');
-  const link = page.getByRole('link', { name: 'Open in Nightjar' });
-  await link.waitFor();
-  const before = await link.getAttribute('href');
+  await shownCode(page, 1).waitFor();
   await page.locator('summary', { hasText: 'Manage' }).click();
   await page.getByRole('button', { name: 'Unpair all' }).click();
   await page.getByRole('dialog').getByRole('button', { name: 'Unpair all', exact: true }).click();
-  // The page now promises the next device everything, which the code for a later one never gives.
-  await page.getByText(/^The first device gets Everything\./).waitFor();
+  // The page now promises what the first device gets, which the code for a later one never gives.
+  await page.getByText(/^The first device can play, /).waitFor();
   assert.equal(await page.locator('summary', { hasText: 'Pairing access' }).count(), 0);
-  await page.waitForFunction(old => {
-    const now = document.querySelector('a[href^="rubylight:"]')?.getAttribute('href');
-    return now && now !== old;
-  }, before);
+  await shownCode(page, 2).waitFor();
 });
 
 test('the access choice goes with the last device, although the console’s own stays listed', async t => {
@@ -1867,15 +2043,15 @@ test('the access choice goes with the last device, although the console’s own 
   const { page, metadata } = await fixture(t, { clients, api: pairingCodes(asked) });
   await page.clock.install();
   await page.goto(base + '/devices?pair=qr');
-  await page.locator('a[href="rubylight://pair?fixture=1"]').waitFor();
+  await shownCode(page, 1).waitFor();
   const choice = page.locator('summary', { hasText: 'Pairing access' });
   await choice.click();
   await page.getByRole('radio', { name: /^Watch only/ }).check();
-  await page.locator('a[href="rubylight://pair?fixture=2"]').waitFor();
+  await shownCode(page, 2).waitFor();
   clients.shift();
   metadata.paired_devices = 0;
   await page.clock.runFor(5_100);
-  await page.locator('a[href="rubylight://pair?fixture=3"]').waitFor();
+  await shownCode(page, 3).waitFor();
   assert.equal(await choice.count(), 0);
   assert.deepEqual(asked, ['play', 'view', 'play']);
 });
@@ -1886,14 +2062,14 @@ test('a Watch only link sent to someone does not choose for the next device', as
   await page.goto(base + '/devices');
   const pair = page.getByRole('button', { name: 'Pair a device', exact: true });
   await pair.click();
-  await page.getByRole('link', { name: 'Open in Nightjar' }).waitFor();
+  await shownCode(page, 1).waitFor();
   const choice = page.locator('summary', { hasText: 'Pairing access' });
   await choice.click();
   await page.getByRole('radio', { name: /^Watch only/ }).check();
-  await page.waitForFunction(() => document.querySelector('a[href="rubylight://pair?fixture=2"]'));
+  await shownCode(page, 2).waitFor();
   await page.getByRole('button', { name: 'Close pairing', exact: true }).click();
   await pair.click();
-  await page.waitForFunction(() => document.querySelector('a[href="rubylight://pair?fixture=3"]'));
+  await shownCode(page, 3).waitFor();
   assert.match(await choice.innerText(), /Play games/);
   assert.deepEqual(asked, ['play', 'view', 'play']);
 });
@@ -2377,11 +2553,14 @@ test('closing the review gives focus back to Review changes', async t => {
 });
 
 test('a button that disappears when it is pressed leaves the focus on the page', async t => {
+  const games = Array.from({ length: 40 }, (_, index) => {
+    const id = String(index + 1);
+    return { source: 'steam', id, uuid: 'game-' + id, name: 'Game ' + id, install_dir: '', has_cover: false, already_added: false, unavailable_reason: null };
+  });
   const device = { id: 'a'.repeat(64), name: 'Tablet', enabled: true, grant: { ...workstationGrant, view: true, require_approval: true } };
   const work = { enabled: false, checks: [], background_mode: 'workstation', access: { revision: 1, profile: 'balanced', devices: [device], activity: [] } };
   const { page } = await fixture(t, { apps: [{ uuid: 'one', name: 'One' }, { uuid: 'two', name: 'Two' }], api: (method, path, request) => {
-    if (path === '/api/library/discovery') return { json: { status: true, sources: [{ source: 'steam', name: 'Steam', state: 'available', errors: [] }],
-      games: ['1', '2'].map(id => ({ source: 'steam', id, uuid: 'game-' + id, name: 'Game ' + id, install_dir: '', has_cover: false, already_added: false, unavailable_reason: null })) } };
+    if (path === '/api/library/discovery') return { json: { status: true, sources: [{ source: 'steam', name: 'Steam', state: 'available', errors: [] }], games } };
     if (path === '/api/library/import') return { json: { status: true, results: request.postDataJSON().games.map(game => ({ ...game, result: 'added', error: null })) } };
     if (path !== '/api/workstations') return null;
     if (method === 'GET') return { json: work };
@@ -2406,7 +2585,15 @@ test('a button that disappears when it is pressed leaves the focus on the page',
   await game.press('Space');
   await press('Add games: Clear', button('Clear'));
   await game.press('Space');
+  // Start below the result banner so focus must bring it back into view.
+  await page.getByRole('list', { name: 'Installed games' }).getByRole('listitem').last().scrollIntoViewIfNeeded();
   await press('Add games: Add selected games', button('Add selected games'), page.getByText('1 game added.', { exact: true }));
+  const result = page.getByRole('status').filter({ hasText: '1 game added.' });
+  assert(await focused(result));
+  assert(await result.evaluate(node => {
+    const box = node.getBoundingClientRect();
+    return box.top >= 0 && box.bottom <= innerHeight;
+  }), 'focus scrolls the import result into view');
   await page.goto(base + '/library');
   await press('Games: Select', button('Select'));
   await press('Games: Done', button('Done'));
@@ -2895,7 +3082,7 @@ test('the game leads with playtime and clips, keeps unsaved changes and shares o
   await page.goto(base + '/library/horizon');
   await page.getByLabel('Game activity').getByText('1 h 25 min played').waitFor();
   const recent = page.getByRole('region', { name: 'Clips', exact: true });
-  await recent.getByText('Horizon', { exact: true }).waitFor();
+  await recent.getByRole('button', { name: /^Horizon\b/ }).waitFor();
   assert.equal(await recent.getByText('Other').count(), 0);
   assert.equal(await page.getByLabel('Name', { exact: true }).isVisible(), false);
   assert.equal(await page.locator('#game-overrides').isVisible(), false);
@@ -2933,6 +3120,95 @@ test('Home offers the latest session clips with a download when sharing is unava
   assert.equal(await sheet.getByRole('link', { name: 'Download' }).getAttribute('href'), '/api/dvr/clips/horizon1/download');
   await sheet.getByRole('button', { name: 'Cancel' }).click();
   assert.deepEqual(writes, []);
+});
+
+test('the play mark on a clip keeps 3:1 over white art, at rest and under the pointer', async t => {
+  const now = Date.now();
+  const { page } = await fixture(t, { page: { reducedMotion: 'reduce' }, apps: [{ uuid: 'horizon', name: 'Horizon' }], api: (_, path) => ({
+    '/api/dvr/clips': { json: { clips: [{ id: 'horizon1', app_title: 'Horizon', created_unix_ms: now, duration_ms: 20_000, container: 'mp4', size_bytes: 4 }] } },
+    '/api/sessions/history': { json: { sessions: [] } },
+  })[path] });
+  await page.goto(base + '/library/horizon');
+  const clip = page.getByRole('region', { name: 'Clips', exact: true }).getByRole('button', { name: /^Horizon\b/ });
+  // The mark's colour against its shade, drawn over the brightest cover there can be.
+  const contrast = () => clip.locator('.film').evaluate(node => {
+    const numbers = text => text.match(/[\d.]+/g).map(Number);
+    const shade = getComputedStyle(node, '::before');
+    const [r, g, b, alpha = 1] = numbers(shade.backgroundColor);
+    const cover = alpha * Number(shade.opacity);
+    const luminance = rgb => rgb.map(value => value / 255).map(value => (value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4))
+      .reduce((sum, value, i) => sum + value * [0.2126, 0.7152, 0.0722][i], 0);
+    const back = luminance([r, g, b].map(value => value * cover + 255 * (1 - cover)));
+    const mark = luminance(numbers(getComputedStyle(node).color).slice(0, 3));
+    return (Math.max(mark, back) + 0.05) / (Math.min(mark, back) + 0.05);
+  });
+  await clip.waitFor();
+  const rest = await contrast();
+  assert.ok(rest >= 3, `at rest ${rest.toFixed(2)}`);
+  await clip.hover();
+  const hover = await contrast();
+  assert.ok(hover >= rest, `under the pointer ${hover.toFixed(2)}, at rest ${rest.toFixed(2)}`);
+});
+
+/** In the page: the words of an element that stand on more than one line. */
+function brokenWords() {
+  window.brokenWords = element => {
+    const words = [], walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT), range = document.createRange();
+    for (let node; (node = walker.nextNode());) for (const word of node.data.matchAll(/\S+/g)) {
+      range.setStart(node, word.index);
+      range.setEnd(node, word.index + word[0].length);
+      if (new Set([...range.getClientRects()].map(box => Math.round(box.top))).size > 1) words.push(word[0]);
+    }
+    return words;
+  };
+}
+
+// Brazilian Portuguese has the longest words for a running game, Polish the longest single one.
+for (const [locale, running] of [['pt-BR', 'Em andamento'], ['pl-PL', 'Uruchomiona']]) {
+  test(`a running game's cover stays in its column with a long state, ${locale}`, async t => {
+    const apps = ['Horizon', 'Circuit', 'Summit', 'Courier', 'Vanguard', 'Harbour'].map((name, i) => ({ uuid: `game${i}`, name, cmd: `${name}.exe` }));
+    const { page } = await fixture(t, { page: { locale, viewport: { width: 320, height: 800 } }, apps, api: (_, path) => (path === '/api/session/status'
+      ? { json: { status: true, activeSessions: 0, appRunning: true, app: apps[2], appName: apps[2].name } } : undefined) });
+    await page.addInitScript(brokenWords);
+    await page.goto(base + '/');
+    const state = page.locator('.shelf .plays').getByText(running, { exact: true });
+    await state.waitFor({ timeout: 30000 }); // the language loads first
+    for (const width of [320, 360, 861]) {
+      await page.setViewportSize({ width, height: 800 });
+      const seen = await page.locator('.shelf').evaluate(shelf => {
+        const columns = getComputedStyle(shelf).gridTemplateColumns.split(' ').map(parseFloat);
+        const plays = shelf.querySelector('.plays'), pill = plays.querySelector('[data-status]');
+        return {
+          column: columns[0], cover: plays.querySelector('.thumbnail').getBoundingClientRect().width,
+          past: pill.getBoundingClientRect().right - plays.getBoundingClientRect().right,
+          cut: pill.scrollWidth - pill.clientWidth, sideways: document.documentElement.scrollWidth - innerWidth,
+          broken: window.brokenWords(pill),
+        };
+      });
+      assert.ok(Math.abs(seen.cover - seen.column) < 1, `${width} px: a ${seen.cover} px cover in a ${seen.column} px column`);
+      assert.ok(seen.past < 1 && seen.cut < 1, `${width} px: the state leaves its column by ${seen.past} px, ${seen.cut} px cut`);
+      assert.ok(seen.sideways < 1, `${width} px: the page scrolls sideways`);
+      assert.deepEqual(seen.broken, [], `${width} px: a word breaks inside`);
+    }
+  });
+}
+
+test('the privacy curtain keeps its longest words whole and inside their buttons', async t => {
+  const { page } = await fixture(t, { page: { locale: 'uk-UA', viewport: { width: 320, height: 800 } },
+    streams: [{ uuid: 'phone', device_name: 'Phone', role: 'stream', state: 'RUNNING', encoder: 'amf', warnings: [],
+      fps: 60, video_format: 1, bit_depth: 8, width: 1920, height: 1080, audio_channels: 2, performance: { history: [], sample_frames: 0 } }],
+    api: (_, path) => (path === '/api/privacy-curtain'
+      ? { json: { status: true, mode: 'blank', active: true, emergency_dismissed: false, can_toggle: true, monitors_covered: 1 } } : undefined) });
+  await page.addInitScript(brokenWords);
+  await page.goto(base + '/');
+  await page.locator('.curtain-pill').first().waitFor({ timeout: 30000 }); // the language loads first
+  for (const width of [320, 360, 390]) {
+    await page.setViewportSize({ width, height: 800 });
+    const faults = await page.locator('.curtain-pill').evaluateAll(pills => pills.flatMap(pill => [
+      ...window.brokenWords(pill), ...(pill.scrollWidth > pill.clientWidth ? [`cut: ${pill.textContent.trim()}`] : []),
+    ]));
+    assert.deepEqual(faults, [], `${width} px`);
+  }
 });
 
 for (const [before, after] of [['ready', 'ready'], ['suspended', 'suspended'], ['ready', 'suspended'], ['suspended', 'ready'], ['ready', 'withdrawn']]) {
@@ -3024,7 +3300,7 @@ async function continueFromHome(t, refuse = false) {
   await page.goto(base + '/');
   const button = page.getByRole('button', { name: 'Continue here', exact: true });
   await button.waitFor();
-  assert.match(await button.locator('..').innerText(), /Playing on\s+Phone\s*·\s*Continue here/);
+  assert.match(await button.locator('..').innerText(), /Playing on\s+Phone\s+Continue here/);
   assert.deepEqual(await page.evaluate(() => window.streamRequests), []);
   await button.click();
   await page.waitForURL(base + '/stream');
@@ -3090,4 +3366,45 @@ test('Quit game sends only the foreground confirmation shown before a return', a
   await page.getByText('Quitting the game failed', { exact: false }).first().waitFor();
   assert.deepEqual(requests, [{ launch }]);
   assert.deepEqual(writes, ['/api/apps/close']);
+});
+
+test('QR replacement removes the old image and links during loading, failure and retry', async t => {
+  const { page } = await fixture(t);
+  const replacement = Promise.withResolvers();
+  let requests = 0;
+  await page.route('**/api/pairing/qr', async route => {
+    if (++requests === 2) {
+      await replacement.promise;
+      return route.fulfill({ status: 503, json: { error: 'Offline' } });
+    }
+    return route.fulfill({ json: { status: true, expires_in_seconds: 180, codes: [pairingCode('fixture', requests)] } });
+  });
+  await page.clock.install();
+  await page.goto(base + '/devices?pair=qr');
+  const qr = page.locator('#qr-method');
+  await shownCode(qr, 1).waitFor();
+  const frame = qr.locator('.frame');
+  const height = await frame.evaluate(node => node.offsetHeight);
+  async function empty() {
+    assert.equal(await qr.locator('img, a').count(), 0);
+    assert.equal(await qr.getByText('Copy pairing link').count(), 0);
+    assert.equal(await frame.evaluate(node => node.offsetHeight), height);
+  }
+  await page.locator('summary', { hasText: 'Pairing access' }).click();
+  await page.getByRole('radio', { name: /^Watch only/ }).check();
+  await qr.getByText('Making a code…').waitFor();
+  await empty();
+  replacement.resolve();
+  const retry = qr.getByRole('button', { name: 'Try again' });
+  await retry.waitFor();
+  await empty();
+  await retry.click();
+  await shownCode(qr, 3).waitFor();
+  await page.clock.fastForward(181000);
+  const renew = qr.getByRole('button', { name: 'Show a new code' });
+  await renew.waitFor();
+  assert.equal(requests, 3);
+  assert.equal(await qr.getByText('Copy pairing link').count(), 0, 'nothing to copy from an expired code');
+  await renew.click();
+  await shownCode(qr, 4).waitFor();
 });

@@ -79,6 +79,7 @@ impl Target for &mut Injector {
                 contacts_len,
                 ..
             } => {
+                self.touchpad_buttons = buttons;
                 self.touchpad_packet(
                     buttons,
                     width_mm,
@@ -128,6 +129,7 @@ impl Target for &mut Injector {
                 let _ = vhf_input::VHF_KEYBOARD.release_all();
             });
         }
+        self.touchpad_buttons = 0;
         if self.touchpad {
             if self.vhf_touchpad {
                 vhf_input::VHF_TOUCHPAD.release_all(Instant::now());
@@ -184,6 +186,7 @@ impl Target for &mut Injector {
         forced: Option<MouseRoute>,
     ) -> (usize, Option<String>) {
         let sent = self.deliver(inputs, routes, forced);
+        butterpollo_input_policy::local_use::sent();
         let refused = (sent < inputs.len()).then(|| {
             format!(
                 "Windows input injection failed: {}",

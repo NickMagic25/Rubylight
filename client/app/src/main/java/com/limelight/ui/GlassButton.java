@@ -37,6 +37,10 @@ public class GlassButton extends MaterialButton {
     private final int quietInk;
     private boolean danger;
     private int restInk;
+    private boolean startsLine;
+    private boolean chosen;
+    /** The room its words have beside others, kept while it starts a line. */
+    private int restStart, restEnd;
 
     public GlassButton(Context context, AttributeSet attrs) {
         super(context, attrs);
@@ -46,11 +50,14 @@ public class GlassButton extends MaterialButton {
         a.recycle();
         Resources res = context.getResources();
         shape.setCornerRadius(res.getDimension(R.dimen.nj_radius_control));
-        quietInk = moon ? MaterialColors.getColor(context, com.google.android.material.R.attr.colorOnSurface, Color.WHITE) : getCurrentTextColor();
+        // One made in code has no style to say its ink.
+        quietInk = moon || attrs == null ? MaterialColors.getColor(context, com.google.android.material.R.attr.colorOnSurface, Color.WHITE) : getCurrentTextColor();
         restInk = moon ? MaterialColors.getColor(context, R.attr.nightjarFilledCtaText, Color.WHITE) : quietInk;
         hover = MaterialColors.getColor(context, R.attr.glassHover, 0);
         press = MaterialColors.getColor(context, R.attr.glassPress, 0);
-        rimWidth = AppTheme.isHighContrast(context) ? res.getDimensionPixelSize(R.dimen.nj_glass_chrome_solid_rim_width) : 0;
+        PluginContext plugin = PluginContext.of(context);
+        rimWidth = AppTheme.isHighContrast(context) ? res.getDimensionPixelSize(R.dimen.nj_glass_chrome_solid_rim_width)
+                : plugin == null ? 0 : Math.round(plugin.line * res.getDisplayMetrics().density);
         setBackgroundTintList(null);
         setBackground(shape);
         setStateListAnimator(null);
@@ -60,6 +67,34 @@ public class GlassButton extends MaterialButton {
         if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) setDefaultFocusHighlightEnabled(false);
         constructed = true;
         applyLook();
+    }
+
+    /** Whether this is the quiet kind, whose words alone show while nothing is on it. */
+    boolean isLink() {
+        return link;
+    }
+
+    /**
+     * A link that starts a line of its own has less room around its words. With them on the page's margin its box and ring then still end
+     * inside the narrowest one, and a finger has as much as before. It is measured as it stands beside others when this is called.
+     */
+    void setStartsLine(boolean starts) {
+        if (starts == startsLine) return;
+        startsLine = starts;
+        if (!starts) {
+            setPaddingRelative(restStart, getPaddingTop(), restEnd, getPaddingBottom());
+            return;
+        }
+        restStart = getPaddingStart();
+        restEnd = getPaddingEnd();
+        int words = getMeasuredWidth() - restStart - restEnd;
+        int room = getResources().getDimensionPixelSize(R.dimen.nj_space_s);
+        int touch = getResources().getDimensionPixelSize(R.dimen.touch_target);
+        setPaddingRelative(room, getPaddingTop(), Math.max(room, touch - room - words), getPaddingBottom());
+    }
+
+    boolean startsLine() {
+        return startsLine;
     }
 
     /** A button that cannot be pressed keeps its shape and fades its words, so nothing around it moves. */
@@ -97,6 +132,13 @@ public class GlassButton extends MaterialButton {
         this.moon = moon;
         restInk = moon ? color(R.attr.nightjarFilledCtaText) : quietInk;
         applyLook();
+    }
+
+    /** Shows the ring without the focus: over a stream the focus stays with the game. */
+    void setChosen(boolean chosen) {
+        if (this.chosen == chosen) return;
+        this.chosen = chosen;
+        invalidate();
     }
 
     /** Quit game, Delete, Unpair: danger ink on the soft danger fill. */
@@ -143,6 +185,6 @@ public class GlassButton extends MaterialButton {
     @Override
     public void draw(Canvas canvas) {
         super.draw(canvas);
-        if (isFocused()) focusRing.drawRing(canvas, 0, 0, getWidth(), getHeight(), shape.getCornerRadius());
+        if (isFocused() || chosen) focusRing.drawRing(canvas, 0, 0, getWidth(), getHeight(), shape.getCornerRadius());
     }
 }

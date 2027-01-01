@@ -25,6 +25,7 @@ import argparse, datetime, pathlib, re, sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 NOTES_D = 'client/notes.d'
+HEADLINE = 'headline.md'  # The opening of the next beta's text (rust/release/beta.py), no fragment.
 CHANGELOGS = 'client/fastlane/metadata/android/{locale}/changelogs/{code}.txt'
 METAINFO = 'client/protocol/desktop/packaging/linux/io.github.ramazankara.nightjar.metainfo.xml'
 LANGUAGES = {'en': 'en-US'}
@@ -34,35 +35,39 @@ DESKTOP = 'desktop'
 PLAY_LIMIT = 500
 
 
+def parse(text, path):
+    """{language or DESKTOP: [bullet, ...]} of one fragment. `path` names it in errors."""
+    bullets = {section: [] for section in (*LANGUAGES, DESKTOP)}
+    # Only what stands inside the comment is held back; a comment above the bullets holds nothing.
+    for comment in re.findall(r'(?s)<!--(.*?)-->', text):
+        if 'held back' in comment.lower() and not re.search(r'(?m)^- ', comment):
+            raise SystemExit(f'{path}: put the held back bullets inside the comment')
+    text = re.sub(r'(?s)<!--.*?-->', '', text)
+    sections = dict(re.findall(r'(?ms)^## (\w+)\s*\n(.*?)(?=^## |\Z)', text))
+    unknown = set(sections) - set(LANGUAGES) - IGNORED - {DESKTOP}
+    if unknown:
+        raise SystemExit(f'{path}: unknown section {", ".join(sorted(unknown))}; use ## en or ## desktop')
+    for language in (*LANGUAGES, DESKTOP):
+        # A fragment needs bullets for the store unless it has only desktop ones.
+        if language not in sections and (language == DESKTOP or DESKTOP in sections):
+            continue
+        lines = [line.rstrip() for line in sections.get(language, '').split('\n') if line.strip()]
+        if not lines or any(not line.startswith('- ') and not line[:1].isspace() for line in lines):
+            raise SystemExit(f'{path}: "## {language}" needs a list of "- " bullets')
+        # Continuation lines join their bullet.
+        for line in lines:
+            if line.startswith('- '):
+                bullets[language].append(line[2:].strip())
+            else:
+                bullets[language][-1] += ' ' + line.strip()
+    return bullets
+
+
 def read(directory):
     """{language or DESKTOP: [bullet, ...]} over every fragment in file name order, and the files."""
     files = sorted(p for p in pathlib.Path(directory).glob('*.md') if p.name.lower() != 'readme.md')
-    bullets = {section: [] for section in (*LANGUAGES, DESKTOP)}
-    for path in files:
-        text = path.read_text(encoding='utf-8')
-        # Only what stands inside the comment is held back; a comment above the bullets holds nothing.
-        for comment in re.findall(r'(?s)<!--(.*?)-->', text):
-            if 'held back' in comment.lower() and not re.search(r'(?m)^- ', comment):
-                raise SystemExit(f'{path}: put the held back bullets inside the comment')
-        text = re.sub(r'(?s)<!--.*?-->', '', text)
-        sections = dict(re.findall(r'(?ms)^## (\w+)\s*\n(.*?)(?=^## |\Z)', text))
-        unknown = set(sections) - set(LANGUAGES) - IGNORED - {DESKTOP}
-        if unknown:
-            raise SystemExit(f'{path}: unknown section {", ".join(sorted(unknown))}; use ## en or ## desktop')
-        for language in (*LANGUAGES, DESKTOP):
-            # A fragment needs bullets for the store unless it has only desktop ones.
-            if language not in sections and (language == DESKTOP or DESKTOP in sections):
-                continue
-            lines = [line.rstrip() for line in sections.get(language, '').split('\n') if line.strip()]
-            if not lines or any(not line.startswith('- ') and not line[:1].isspace() for line in lines):
-                raise SystemExit(f'{path}: "## {language}" needs a list of "- " bullets')
-            # Continuation lines join their bullet.
-            for line in lines:
-                if line.startswith('- '):
-                    bullets[language].append(line[2:].strip())
-                else:
-                    bullets[language][-1] += ' ' + line.strip()
-    return bullets, files
+    every = [parse(path.read_text(encoding='utf-8'), path) for path in files if path.name != HEADLINE]
+    return {section: [bullet for bullets in every for bullet in bullets[section]] for section in (*LANGUAGES, DESKTOP)}, files
 
 
 def plain(bullet):

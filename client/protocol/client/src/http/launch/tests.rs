@@ -13,7 +13,9 @@ fn targeted_quit_is_negotiated_and_separate_streams_keep_their_own_scope() {
         };
         let field = format!("<GameQuitTarget>{identity}</GameQuitTarget>");
         let accepted = reply(&field, true);
-        assert!(accepted.targeted_quit);
+        assert!(accepted.targeted_quit && !accepted.desktop);
+        // A guest of the desktop hears it too, without a target to quit.
+        assert!(reply("<GameIsDesktop>1</GameIsDesktop>", true).desktop);
         assert_eq!(accepted.game_target.unwrap().to_string(), identity);
         for omitted in [
             "",
@@ -349,6 +351,70 @@ fn motion_cover_is_asked_only_by_a_picture_stream_of_a_host_that_offers_it() {
         assert_eq!(asked.query(&caps, false), request().query(&caps, false));
     }
     assert!(!request().query(&offered, false).contains("rlMotionCover"));
+}
+
+#[test]
+fn a_launch_names_the_start_its_usb_devices_came_under() {
+    let caps = rubylight();
+    let brings = LaunchRequest {
+        usb_start: Some("a1b2".into()),
+        ..request()
+    };
+    assert_eq!(
+        brings.query(&caps, false),
+        request()
+            .query(&caps, false)
+            .replace("&corever=1", "&rlUsbStart=a1b2&corever=1")
+    );
+}
+
+#[test]
+fn a_picked_monitor_goes_only_to_a_host_that_offers_it_and_only_for_a_monitor_stream() {
+    let native: super::super::NativeCapabilities = serde_json::from_str(
+        r#"{"api_version":1,"host":{"name":"PC","version":"8.0.0","unique_id":"pc"},"features":["session.launch_monitor"],"permissions":{"list":true,"view":true,"launch":true,"host_control":false}}"#,
+    )
+    .unwrap();
+    let xml =
+        include_str!("../../../../../app/src/test/resources/protocol/rubylight-30-serverinfo.xml");
+    let old = ServerInfo::parse(xml, 47989).unwrap().capabilities;
+    let offered = old.with_native(&native);
+    let picked = LaunchRequest {
+        launch_monitor: Some("{4d36e96e-e325 & more}".into()),
+        ..request()
+    };
+    let plain = request().query(&offered, false);
+    assert_eq!(
+        picked.query(&offered, false),
+        plain.replace(
+            "&corever=1",
+            "&rlLaunchMonitor=%7B4d36e96e-e325%20%26%20more%7D&corever=1"
+        )
+    );
+    assert!(!plain.contains("rlLaunchMonitor"));
+
+    // Nothing of it reaches a host that does not list it: the query stays what it was.
+    for caps in [old.clone(), rubylight(), HostCapabilities::UNKNOWN] {
+        assert_eq!(picked.query(&caps, false), request().query(&caps, false));
+    }
+    let left_out = |launch: LaunchRequest| {
+        let query = launch.query(&offered, false);
+        assert!(!query.contains("rlLaunchMonitor"), "{query}");
+    };
+    // A virtual display is a screen of its own, and the other roles start no picture of a monitor.
+    left_out(LaunchRequest {
+        virtual_display: true,
+        ..picked.clone()
+    });
+    for role in [AppRole::InputOnly, AppRole::RemoteMonitor] {
+        left_out(LaunchRequest {
+            role,
+            ..picked.clone()
+        });
+    }
+    left_out(LaunchRequest {
+        launch_monitor: Some(String::new()),
+        ..picked
+    });
 }
 
 #[test]
@@ -781,6 +847,7 @@ fn launch_replies() {
         Some(Launched {
             game_target: None,
             targeted_quit: false,
+            desktop: false,
             stream_address: None,
             rtsp_session_url: Some("rtspenc://10.0.0.2:48010".into()),
             warning: None,
@@ -993,6 +1060,29 @@ fn gamepad_override_parameter_is_capability_gated_and_validated() {
 }
 
 #[test]
+fn acked_ltr_parameter_is_omitted_when_disabled() {
+    let offering = ServerInfo::parse(
+        &RUBYLIGHT.replace("</root>", "<LtrAckVersion>1</LtrAckVersion></root>"),
+        47989,
+    )
+    .unwrap()
+    .capabilities;
+    assert!(offering.has(Feature::AckedLtr));
+
+    let no_ltr = LaunchRequest {
+        acked_ltr: false,
+        ..request()
+    };
+    assert!(request().query(&offering, false).contains("&rlLtrAck=1"));
+    assert!(!no_ltr.query(&offering, false).contains("rlLtrAck"));
+    assert!(
+        !request()
+            .query(&HostCapabilities::UNKNOWN, false)
+            .contains("rlLtrAck")
+    );
+}
+
+#[test]
 fn a_refusal_has_a_reason_only_where_the_host_names_one_this_client_knows() {
     let answer = |verb: &str, extra: &str| {
         let reply = format!(
@@ -1052,4 +1142,46 @@ fn a_paused_launch_never_falls_through_to_an_ordinary_launch() {
     launch.confirm_replace = false;
     launch.pause_and_play = Some("".to_owned());
     assert!(launch.route("launch", &offered).is_err());
+}
+
+#[test]
+fn only_a_full_stream_that_wants_the_running_game_asks_for_it() {
+    for role in [AppRole::Stream, AppRole::InputOnly, AppRole::RemoteMonitor] {
+        for running_game in [false, true] {
+            let launch = LaunchRequest {
+                role,
+                running_game,
+                ..request()
+            };
+            assert_eq!(
+                launch
+                    .query(&rubylight(), false)
+                    .contains("&rlRunningGame=1"),
+                running_game && role == AppRole::Stream
+            );
+        }
+    }
+}
+
+#[test]
+fn guests_changed_requires_an_offered_version_and_a_full_stream() {
+    for version in ["", "0", "1", "2"] {
+        let field = format!("<GuestsChangedVersion>{version}</GuestsChangedVersion></root>");
+        let caps = ServerInfo::parse(&RUBYLIGHT.replace("</root>", &field), 47989)
+            .unwrap()
+            .capabilities;
+        let caps = HostCapabilities::from_versioned_json(&caps.to_versioned_json().unwrap());
+        for role in [AppRole::Stream, AppRole::InputOnly, AppRole::RemoteMonitor] {
+            let launch = LaunchRequest { role, ..request() };
+            assert_eq!(
+                launch.query(&caps, false).contains("&rlGuestsChanged=1&"),
+                role == AppRole::Stream && version == "1"
+            );
+        }
+    }
+    assert!(
+        !request()
+            .query(&rubylight(), false)
+            .contains("rlGuestsChanged")
+    );
 }

@@ -1,4 +1,4 @@
-import { linuxHost } from './platform';
+import { linuxHost, macHost } from './platform';
 import type { IconName } from '../components/Icon.svelte';
 
 /** A page of the console: in the sidebar, and found by the quick switcher (Ctrl+K). */
@@ -11,7 +11,7 @@ export interface NavItem {
 }
 
 /** The everyday pages; Help last. */
-export const primary: NavItem[] = [
+const pages: NavItem[] = [
   { path: '/', label: 'Home', icon: 'overview', keywords: 'overview status streaming now' },
   { path: '/library', label: 'Games', icon: 'library', keywords: 'library apps covers' },
   {
@@ -22,8 +22,10 @@ export const primary: NavItem[] = [
   },
   { path: '/devices', label: 'Devices', icon: 'devices', keywords: 'clients phones tablets tv paired' },
   { path: '/settings', label: 'Settings', icon: 'settings', keywords: 'preferences options every setting configuration' },
-  { path: '/help', label: 'Help', icon: 'help', keywords: 'connect address log analysis findings support bundle problem' },
+  { path: '/help', label: 'Help', icon: 'help', keywords: 'connect address log analysis findings support bundle problem report bug issue' },
 ];
+
+export const primary = macHost ? pages.filter(({ path }) => path !== '/workstations') : pages;
 
 /** Everything else: folded in the sidebar under Advanced. */
 export const advanced: NavItem[] = [
@@ -31,7 +33,7 @@ export const advanced: NavItem[] = [
     path: '/troubleshoot',
     label: 'Troubleshoot',
     icon: 'maintenance',
-    keywords: linuxHost ? 'Restart, displays, crash reports and settings backup.' : 'maintenance quit displays layout virtual windows session remote desktop crash co-op',
+    keywords: macHost ? 'Reports and backup' : linuxHost ? 'Restart, displays, crash reports and settings backup.' : 'maintenance quit displays layout virtual windows session remote desktop crash co-op',
   },
   {
     path: '/sessions',

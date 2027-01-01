@@ -4,6 +4,8 @@ use butterpollo_session::background::{Rect, placement};
 use std::{
     collections::{BTreeMap, BTreeSet},
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
+    sync::Weak,
+    time::{Duration, Instant},
 };
 use windows::{
     Win32::{
@@ -372,10 +374,463 @@ pub(crate) fn move_window(candidate: &Candidate, to: Rect) -> bool {
     }
 }
 
+/// Visible game windows just before their monitor leaves. When it is back, they return to it,
+/// whatever happened at the PC meanwhile.
+#[derive(Clone, Default)]
+pub struct Displaced {
+    windows: BTreeMap<(isize, u32), (Rect, Rect)>,
+    /// Alive while somebody still looks whether the returned windows stay.
+    pub returning: Weak<()>,
+}
+
+impl Displaced {
+    pub fn capture(pids: &BTreeSet<u32>, source: Rect) -> Option<Self> {
+        let windows: BTreeMap<_, _> = windows_of(pids)
+            .into_iter()
+            .filter(|c| c.monitor == source)
+            .map(|c| ((c.window.0 as isize, c.pid), (c.rect, c.monitor)))
+            .collect();
+        tracing::info!(
+            windows = windows.len(),
+            "noted the game's windows on the stream's display before it goes"
+        );
+        (!windows.is_empty()).then(|| Self {
+            windows,
+            ..Default::default()
+        })
+    }
+
+    /// Add the windows of an earlier list that had not returned yet.
+    pub fn with_earlier(mut self, earlier: Self) -> Self {
+        for (window, place) in earlier.windows {
+            self.windows.entry(window).or_insert(place);
+        }
+        self
+    }
+
+    /// Put the windows back on `target`, and say which ones were moved: Windows
+    /// can still take them away again ([`Returned::look`]).
+    pub fn restore(&self, pids: &BTreeSet<u32>, target: Rect) -> Returned {
+        let mut returned = Returned::default();
+        // From here on: a press before the return moved nothing off the stream.
+        snap_keys();
+        for (&(handle, pid), &(rect, monitor)) in &self.windows {
+            if !pids.contains(&pid) {
+                continue;
+            }
+            let window = HWND(handle as _);
+            // SAFETY: recheck the saved window's process before any change.
+            // These queries and the asynchronous restore do not wait on a game.
+            let (minimized, zoomed) = unsafe {
+                let mut owner = 0;
+                GetWindowThreadProcessId(window, Some(&mut owner));
+                if owner != pid || !IsWindowVisible(window).as_bool() {
+                    continue;
+                }
+                (IsIconic(window).as_bool(), IsZoomed(window).as_bool())
+            };
+            let mut now = RECT::default();
+            // SAFETY: the output is a live RECT and a stale window fails.
+            if unsafe { GetWindowRect(window, &mut now) }.is_err() {
+                continue;
+            }
+            // Windows can be first and put the window back itself, but at the size
+            // it had on the PC's own monitor, which has another scale.
+            let to = destination(rect, monitor, target);
+            if !minimized && in_place(rect_of(now), zoomed, to, target) {
+                continue;
+            }
+            // An exclusive game may have minimised on output loss. Restore
+            // without activation, then queue placement on the same thread.
+            // Use the pre-loss size, never the iconic window's tiny rectangle.
+            let candidate = Candidate {
+                window,
+                pid,
+                rect,
+                monitor,
+                maximized: minimized || zoomed,
+            };
+            if move_window(&candidate, to) {
+                tracing::info!("returned a game window to the resumed virtual display");
+                returned.windows.push(ReturnedWindow {
+                    window: handle,
+                    pid,
+                    saved: (rect, monitor),
+                    watch: Watch::default(),
+                    moved: Instant::now(),
+                });
+            }
+        }
+        returned
+    }
+}
+
+/// Whether a Windows key is down or was pressed since the last call: the shortcuts
+/// that move a window to another monitor all take one.
+fn snap_keys() -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LWIN, VK_RWIN};
+    // SAFETY: only reads the state of two keys. Both are read, so both start anew.
+    let states = [VK_LWIN, VK_RWIN].map(|key| unsafe { GetAsyncKeyState(i32::from(key.0)) });
+    states.into_iter().any(|state| state != 0)
+}
+
+/// How often one returned window is put back once more after Windows took it away.
+const RETURN_AGAIN: u32 = 3;
+/// How long a move may be on its way: a game that was just resumed answers late.
+const MOVE_LANDS: Duration = Duration::from_millis(400);
+
+/// What a look at one returned window asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Next {
+    Wait,
+    MoveBack,
+    /// The player moved it, or it keeps leaving: never touch it again.
+    LeaveAlone,
+}
+
+/// One returned window between two looks. While the PC's displays settle after a
+/// resume, Windows puts a window back where it last stood in that layout, which
+/// for a game that was paused is the PC's own monitor. Input alone says nothing
+/// about who moved it: the start of a stream is input too.
+#[derive(Debug, Default)]
+struct Watch {
+    /// The player was moving it at the last look.
+    held: bool,
+    arrived: bool,
+    again: u32,
+}
+
+impl Watch {
+    /// `held`: the player moves it now, or since the last look. `moving`: how long
+    /// ago it was last moved from here.
+    fn next(&mut self, on_stream: bool, held: bool, moving: Duration) -> Next {
+        let player = std::mem::replace(&mut self.held, held) || held;
+        if on_stream {
+            self.arrived = true;
+            return Next::Wait;
+        }
+        if player || self.again >= RETURN_AGAIN {
+            return Next::LeaveAlone;
+        }
+        if !self.arrived && moving < MOVE_LANDS {
+            return Next::Wait;
+        }
+        self.again += 1;
+        self.arrived = false;
+        Next::MoveBack
+    }
+}
+
+struct ReturnedWindow {
+    window: isize,
+    pid: u32,
+    saved: (Rect, Rect),
+    watch: Watch,
+    moved: Instant,
+}
+
+/// The windows a [`Displaced::restore`] moved, to be looked at again for a
+/// moment. No other window is ever touched.
+#[derive(Default)]
+pub struct Returned {
+    windows: Vec<ReturnedWindow>,
+}
+
+impl Returned {
+    pub fn is_empty(&self) -> bool {
+        self.windows.is_empty()
+    }
+
+    /// Put those windows back on `target` that Windows took off it since.
+    pub fn look(&mut self, target: Rect) {
+        let snap = snap_keys();
+        self.windows.retain_mut(|returned| {
+            let window = HWND(returned.window as _);
+            let mut now = RECT::default();
+            // SAFETY: these queries take plain values and a live RECT, fail for a
+            // closed window and never wait on the game.
+            let (zoomed, dragged) = unsafe {
+                let mut owner = 0;
+                let thread = GetWindowThreadProcessId(window, Some(&mut owner));
+                if owner != returned.pid || !IsWindowVisible(window).as_bool() {
+                    return false;
+                }
+                // Minimised, by the player or until the first move lands.
+                if IsIconic(window).as_bool() {
+                    return true;
+                }
+                if GetWindowRect(window, &mut now).is_err() {
+                    return false;
+                }
+                let mut gui = GUITHREADINFO {
+                    cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+                    ..Default::default()
+                };
+                let dragged = GetGUIThreadInfo(thread, &mut gui).is_ok()
+                    && gui.flags.contains(GUI_INMOVESIZE);
+                (IsZoomed(window).as_bool(), dragged)
+            };
+            let now = rect_of(now);
+            let on_stream = placement(now, now, target).is_none();
+            let next = returned
+                .watch
+                .next(on_stream, dragged || snap, returned.moved.elapsed());
+            match next {
+                Next::Wait => true,
+                Next::LeaveAlone => false,
+                Next::MoveBack => {
+                    let (rect, monitor) = returned.saved;
+                    let candidate = Candidate {
+                        window,
+                        pid: returned.pid,
+                        rect: now,
+                        monitor,
+                        maximized: zoomed,
+                    };
+                    returned.moved = Instant::now();
+                    let moved = move_window(&candidate, destination(rect, monitor, target));
+                    if moved {
+                        tracing::info!(
+                            again = returned.watch.again,
+                            "Windows moved a returned game window off the stream's display; put it back"
+                        );
+                    }
+                    moved
+                }
+            }
+        });
+    }
+}
+
+/// Whether a returned window is where it belongs. A maximised one fills the display it is on,
+/// with a frame past its edges that depends on the scale.
+fn in_place(now: Rect, zoomed: bool, to: Rect, target: Rect) -> bool {
+    if zoomed {
+        placement(now, now, target).is_none()
+    } else {
+        now == to
+    }
+}
+
+fn destination(rect: Rect, source: Rect, target: Rect) -> Rect {
+    if rect.width >= source.width - 16 && rect.height >= source.height - 16 {
+        return target;
+    }
+    let width = rect.width.min(target.width);
+    let height = rect.height.min(target.height);
+    Rect {
+        x: target.x + (rect.x - source.x).clamp(0, target.width - width),
+        y: target.y + (rect.y - source.y).clamp(0, target.height - height),
+        width,
+        height,
+    }
+}
+
+#[test]
+fn resume_preserves_window_offsets_and_fullscreen_across_monitor_changes() {
+    let source = Rect {
+        x: 0,
+        y: 0,
+        width: 2400,
+        height: 1080,
+    };
+    let target = Rect {
+        x: -1920,
+        width: 1920,
+        ..source
+    };
+    assert_eq!(destination(source, source, target), target);
+    let window = Rect {
+        x: 300,
+        y: 40,
+        width: 800,
+        height: 600,
+    };
+    assert_eq!(
+        destination(window, source, target),
+        Rect { x: -1620, ..window }
+    );
+    assert_eq!(
+        destination(Rect { x: 1500, ..window }, source, target).x,
+        -800
+    );
+}
+
+#[test]
+fn a_window_that_windows_returned_at_another_size_is_not_as_before() {
+    let screen = Rect {
+        x: 0,
+        y: 0,
+        width: 2560,
+        height: 1440,
+    };
+    let window = Rect {
+        x: 300,
+        y: 200,
+        width: 916,
+        height: 639,
+    };
+    // Seen after a reconnect with the PC's own monitor at 125 %.
+    let grown = Rect {
+        x: 375,
+        y: 250,
+        width: 1145,
+        height: 799,
+    };
+    let to = destination(window, screen, screen);
+    assert!(!in_place(grown, false, to, screen));
+    assert!(in_place(window, false, to, screen));
+    // Maximised at 200 %, and maximised on the PC's own monitor.
+    let maximised = Rect {
+        x: -16,
+        y: -16,
+        width: 2592,
+        height: 1472,
+    };
+    assert_eq!(destination(maximised, screen, screen), screen);
+    assert!(in_place(maximised, true, screen, screen));
+    let elsewhere = Rect {
+        x: 2560 - 8,
+        ..maximised
+    };
+    assert!(!in_place(elsewhere, true, screen, screen));
+}
+
+/// The display went again before all windows were back on it.
+#[test]
+fn windows_that_had_not_returned_yet_stay_on_the_list() {
+    let place = |x| {
+        let rect = Rect {
+            x,
+            y: 0,
+            width: 800,
+            height: 600,
+        };
+        (rect, rect)
+    };
+    let list = |windows: &[(isize, i32)]| Displaced {
+        windows: windows.iter().map(|&(w, x)| ((w, 7), place(x))).collect(),
+        ..Default::default()
+    };
+    let now = list(&[(1, 50)]).with_earlier(list(&[(1, 10), (2, 20)]));
+    assert_eq!(now.windows, list(&[(1, 50), (2, 20)]).windows);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use anyhow::{Context, Result};
+
+    const SOON: Duration = Duration::from_millis(100);
+
+    /// #465: whatever happened at the PC, and maximised as well.
+    #[test]
+    #[ignore = "opens a window for a moment and needs a signed-in desktop"]
+    fn a_game_window_returns_wherever_it_was_put_meanwhile() -> Result<()> {
+        let pids = BTreeSet::from([std::process::id()]);
+        let class = windows::core::w!("STATIC");
+        let style = WS_POPUP | WS_VISIBLE;
+        // SAFETY: a window of this thread, moved and destroyed only here.
+        let window = unsafe {
+            CreateWindowExW(
+                WS_EX_NOACTIVATE,
+                class,
+                None,
+                style,
+                100,
+                100,
+                300,
+                200,
+                None,
+                None,
+                None,
+                None,
+            )?
+        };
+        let now = || windows_of(&pids).pop().context("window lost");
+        let source = now()?.monitor;
+        let target = Rect {
+            width: source.width / 2,
+            height: source.height / 2,
+            ..source
+        };
+        let saved = Displaced::capture(&pids, source).context("nothing noted")?;
+        let first = Rect {
+            x: source.x + 100,
+            y: source.y + 100,
+            width: 300,
+            height: 200,
+        };
+        assert!(saved.restore(&pids, target).is_empty(), "it is in place");
+        // SAFETY: as above.
+        unsafe { SetWindowPos(window, None, 600, 300, 375, 250, SWP_NOACTIVATE)? };
+        assert!(!saved.restore(&pids, target).is_empty());
+        assert_eq!(now()?.rect, first);
+        // SAFETY: as above.
+        let _ = unsafe { ShowWindow(window, SW_MAXIMIZE) };
+        assert!(now()?.maximized);
+        let beside = Rect {
+            x: source.x + source.width,
+            ..source
+        };
+        assert!(!saved.restore(&pids, beside).is_empty());
+        let after = now()?;
+        assert!(!after.maximized);
+        assert_eq!((after.rect.width, after.rect.height), (300, 200));
+        // SAFETY: as above.
+        unsafe { DestroyWindow(window)? };
+        Ok(())
+    }
+
+    #[test]
+    fn a_window_windows_takes_off_the_stream_returns_to_it() {
+        let mut watch = Watch::default();
+        // The first move is still on its way.
+        assert_eq!(watch.next(false, false, SOON), Next::Wait);
+        assert_eq!(watch.next(true, false, SOON), Next::Wait);
+        assert_eq!(watch.next(false, false, SOON), Next::MoveBack);
+        assert_eq!(watch.next(false, false, SOON), Next::Wait);
+        assert_eq!(watch.next(true, false, SOON), Next::Wait);
+        assert_eq!(watch.again, 1);
+    }
+
+    #[test]
+    fn a_move_that_was_undone_between_two_looks_is_repeated() {
+        let mut watch = Watch::default();
+        assert_eq!(watch.next(false, false, SOON), Next::Wait);
+        assert_eq!(watch.next(false, false, MOVE_LANDS), Next::MoveBack);
+    }
+
+    #[test]
+    fn a_window_the_player_moves_is_left_alone() {
+        // Let go of between two looks, and still held.
+        for held in [false, true] {
+            let mut watch = Watch::default();
+            assert_eq!(watch.next(true, false, SOON), Next::Wait);
+            assert_eq!(watch.next(true, true, SOON), Next::Wait);
+            assert_eq!(watch.next(false, held, SOON), Next::LeaveAlone);
+        }
+        // By a shortcut between two looks.
+        let mut watch = Watch::default();
+        assert_eq!(watch.next(true, false, SOON), Next::Wait);
+        assert_eq!(watch.next(false, true, SOON), Next::LeaveAlone);
+        // Moved about on the stream's display it is where it belongs.
+        let mut watch = Watch::default();
+        assert_eq!(watch.next(true, true, SOON), Next::Wait);
+        assert_eq!(watch.next(true, false, SOON), Next::Wait);
+        assert_eq!(watch.next(false, false, SOON), Next::MoveBack);
+    }
+
+    #[test]
+    fn a_window_that_keeps_leaving_is_given_up() {
+        let mut watch = Watch::default();
+        for _ in 0..RETURN_AGAIN {
+            assert_eq!(watch.next(true, false, SOON), Next::Wait);
+            assert_eq!(watch.next(false, false, SOON), Next::MoveBack);
+        }
+        assert_eq!(watch.next(true, false, SOON), Next::Wait);
+        assert_eq!(watch.next(false, false, SOON), Next::LeaveAlone);
+    }
 
     #[test]
     #[ignore = "temporarily changes this test process's power throttling"]

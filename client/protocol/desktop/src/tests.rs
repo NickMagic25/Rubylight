@@ -1,3 +1,6 @@
+use crate::ios_bridge::DisplayInfo;
+use crate::startup::ios_window_pixels;
+
 use super::{first_frame_line, window_needs_a_frame};
 
 #[test]
@@ -319,7 +322,6 @@ fn speakers_only_plays_in_the_background_without_microphone_input_or_display_cha
         mute_on_focus_loss: true,
         controllers: true,
         clipboard_sync: true,
-        usb_forwarding: true,
         virtual_display: true,
         vrr: true,
         host_display: config::HostDisplay::Exclusive,
@@ -328,7 +330,7 @@ fn speakers_only_plays_in_the_background_without_microphone_input_or_display_cha
     };
     super::audio_only_settings(&mut settings, direction);
     assert!(!settings.microphone && !settings.mute_audio && !settings.mute_on_focus_loss);
-    assert!(!settings.controllers && !settings.clipboard_sync && !settings.usb_forwarding);
+    assert!(!settings.controllers && !settings.clipboard_sync && settings.no_usb_devices);
     assert!(!settings.virtual_display && !settings.vrr);
     assert_eq!(settings.host_display, config::HostDisplay::HostDefault);
     assert!(settings.play_audio_on_host);
@@ -355,7 +357,7 @@ fn microphone_only_sends_the_microphone_and_names_no_app() {
         settings.microphone,
         "the microphone goes, whatever the stream setting says"
     );
-    assert!(!settings.controllers && !settings.clipboard_sync && !settings.usb_forwarding);
+    assert!(!settings.controllers && !settings.clipboard_sync && settings.no_usb_devices);
     assert!(settings.play_audio_on_host, "the PC keeps its sound");
     let app = super::audio_only_app(super::stream::AudioOnly::Microphone);
     assert_eq!(app.id, super::AUDIO_ONLY_APP_ID);
@@ -826,6 +828,165 @@ fn native_resolution_is_the_display_in_pixels_at_any_scaling() {
     assert_eq!(mode_pixels(2560, 1440, 0.0), (2560, 1440));
 }
 
+/// SDL's pixel density as measured on an iPad with a 2420x1668 panel and Display Zoom on More Space,
+/// where the window that fills the screen is 1408x970 points.
+const IPAD_MORE_SPACE_DENSITY: f32 = 1.7194602;
+
+#[test]
+fn ios_window_pixels_use_panel_pixels_when_an_ipad_fills_its_screen() {
+    for (label, window, density, panel) in [
+        (
+            "11-inch More Space",
+            (1408, 970),
+            IPAD_MORE_SPACE_DENSITY,
+            (2420, 1668),
+        ),
+        ("11-inch Default", (1210, 834), 2.0, (2420, 1668)),
+        (
+            "11-inch portrait",
+            (970, 1408),
+            IPAD_MORE_SPACE_DENSITY,
+            (1668, 2420),
+        ),
+        ("13-inch Default", (1376, 1032), 2.0, (2752, 2064)),
+    ] {
+        let info = DisplayInfo {
+            is_pad: true,
+            fills_screen: true,
+            native_width: panel.0,
+            native_height: panel.1,
+            ..Default::default()
+        };
+        assert_eq!(ios_window_pixels(&info, window, density), panel, "{label}");
+    }
+}
+
+#[test]
+fn ios_window_pixels_use_window_density_outside_full_screen_ipad() {
+    let info = DisplayInfo {
+        is_pad: true,
+        native_width: 2420,
+        native_height: 1668,
+        ..Default::default()
+    };
+    // UIKit's side gives the panel turned as the window is.
+    let upright = DisplayInfo {
+        native_width: 1668,
+        native_height: 2420,
+        ..info
+    };
+    for (label, info, window, expected) in [
+        (
+            "the screen's size, not said to fill it",
+            info,
+            (1408, 970),
+            (2421, 1668),
+        ),
+        ("half the screen", upright, (704, 970), (1211, 1668)),
+        ("a point narrower", info, (1407, 970), (2419, 1668)),
+    ] {
+        assert_eq!(
+            ios_window_pixels(&info, window, IPAD_MORE_SPACE_DENSITY),
+            expected,
+            "{label}"
+        );
+    }
+    // Synthetic: no iPhone has this panel. Only `is_pad` differs from an iPad that fills its screen.
+    let phone = DisplayInfo {
+        is_pad: false,
+        fills_screen: true,
+        ..info
+    };
+    assert_eq!(
+        ios_window_pixels(&phone, (1408, 970), IPAD_MORE_SPACE_DENSITY),
+        (2421, 1668)
+    );
+}
+
+#[test]
+fn ios_window_pixels_handle_missing_native_dimensions_density_and_window_size() {
+    for (label, native_width, native_height) in
+        [("no native width", 0, 1668), ("no native height", 2420, 0)]
+    {
+        let info = DisplayInfo {
+            is_pad: true,
+            fills_screen: true,
+            native_width,
+            native_height,
+            ..Default::default()
+        };
+        assert_eq!(
+            ios_window_pixels(&info, (1408, 970), IPAD_MORE_SPACE_DENSITY),
+            (2421, 1668),
+            "{label}"
+        );
+    }
+    let info = DisplayInfo {
+        is_pad: true,
+        native_width: 1668,
+        native_height: 2420,
+        scale: 2.0,
+        ..Default::default()
+    };
+    assert_eq!(ios_window_pixels(&info, (704, 970), 0.0), (1408, 1940));
+    assert_eq!(ios_window_pixels(&info, (0, 0), 0.0), (1668, 2420));
+    // Neither a density nor a scale: a point counts as one pixel.
+    assert_eq!(
+        ios_window_pixels(&DisplayInfo::default(), (704, 970), 0.0),
+        (704, 970)
+    );
+    assert_eq!(
+        ios_window_pixels(&DisplayInfo::default(), (0, 0), 0.0),
+        (1, 1)
+    );
+}
+
+#[test]
+fn ios_window_pixels_feed_native_stream_modes_at_every_scale() {
+    use crate::config::Settings;
+    use crate::stream_types::{Display, stream_mode};
+
+    let info = DisplayInfo {
+        is_pad: true,
+        fills_screen: true,
+        native_width: 2420,
+        native_height: 1668,
+        ..Default::default()
+    };
+    let (width, height) = ios_window_pixels(&info, (1408, 970), IPAD_MORE_SPACE_DENSITY);
+    let display = Display {
+        width,
+        height,
+        refresh_hz: 120.0,
+        refresh_reported: true,
+    };
+    let mut settings = Settings {
+        width: 0,
+        height: 0,
+        fps: 0,
+        ..Default::default()
+    };
+    // Round each scaled axis to the nearest pixel, then align up to an even number.
+    // 67% uses two thirds, so 2420 * 2 / 3 rounds to 1613 before alignment.
+    // Only 100% and 50% differ from what the 2421x1668 read before gave (2422 and 1212 wide). The
+    // other steps and the fixed size below guard against regressions.
+    for (percent, expected) in [
+        (100, (2420, 1668, 120)),
+        (85, (2058, 1418, 120)),
+        (75, (1816, 1252, 120)),
+        (67, (1614, 1112, 120)),
+        (50, (1210, 834, 120)),
+    ] {
+        settings.native_scale = percent;
+        let (width, height, fps, _) = stream_mode(&settings, display);
+        assert_eq!((width, height, fps), expected, "{percent}%");
+    }
+    settings.width = 1920;
+    settings.height = 1080;
+    let (width, height, fps, _) = stream_mode(&settings, display);
+    assert_eq!((width, height, fps), (1920, 1080, 120));
+}
+
 // nightjar#118: a Mac's scaled mode draws a backing store larger than the panel (a 3840x2160 Dell
 // at "looks like 2560x1440" is 5120x2880), and Native asked the PC for that. The panel's own size
 // from its native mode wins; without one SDL's mode stays.
@@ -912,7 +1073,7 @@ fn pyrowave_fallback_stays_visible_with_connection_warnings_hidden() {
             Some(fallback),
             None,
             true,
-            (hdr, Some(fallback)),
+            [hdr, None, Some(fallback)],
         )
     };
     let hidden = toast(true, None).unwrap();
@@ -1001,14 +1162,14 @@ fn a_stream_starts_with_what_became_of_4_4_4_and_10_bit_next_to_the_warning() {
             defaults.hide_connection_warnings,
             Some("Wi-Fi name unavailable."),
             Some("Streaming in YUV 4:4:4."),
-            Some("Start+Back opens the Control Center".into()),
+            Some("Press Start+Back for the menu or to leave".into()),
             true,
-            (None, None),
+            [None; 3],
         ),
         None
     );
     assert_eq!(
-        stream_start_toast(false, None, Some("Streaming in YUV 4:4:4."), None, true, (None, None))
+        stream_start_toast(false, None, Some("Streaming in YUV 4:4:4."), None, true, [None; 3])
             .as_deref(),
         Some("Streaming in YUV 4:4:4.")
     );
@@ -1192,7 +1353,7 @@ fn under_gamescope_a_stream_starts_with_start_back_and_the_hdr_note() {
     let pad = |menu| pad_menu_hint(menu, GamepadQuitCombo::StartSelectLbRb, None, name);
     assert_eq!(
         start_toast(None, None, pad(GamepadMenuCombo::StartSelect), true),
-        "Start+Back opens the Control Center"
+        "Press Start+Back for the menu or to leave"
     );
     assert_eq!(
         pad_menu_hint(
@@ -1201,7 +1362,7 @@ fn under_gamescope_a_stream_starts_with_start_back_and_the_hdr_note() {
             Some("Options+Share".into()),
             name
         ),
-        Some("Options+Share opens the Control Center".into()),
+        Some("Press Options+Share for the menu or to leave".into()),
         "a DualSense's own names, on an Apple TV"
     );
     assert_eq!(
@@ -1217,7 +1378,7 @@ fn under_gamescope_a_stream_starts_with_start_back_and_the_hdr_note() {
     // The hint follows "Buttons to show/hide the Control Center"; Unset leaves it to the hotkeys.
     assert_eq!(
         start_toast(None, None, pad(GamepadMenuCombo::LbRbAB), true),
-        "LbRbAB opens the Control Center"
+        "Press LbRbAB for the menu or to leave"
     );
     assert_eq!(pad(GamepadMenuCombo::Unset), None);
     assert_eq!(
@@ -1314,6 +1475,7 @@ fn a_launch_waits_for_an_app_list_being_read_again_instead_of_dropping() {
         uuid: String::new(),
         host_index: None,
         art_version: String::new(),
+        desktop: false,
         control: nightjar_core::http::AppControl::None,
         monitor_resume: false,
     };
@@ -1337,18 +1499,58 @@ fn a_launch_waits_for_an_app_list_being_read_again_instead_of_dropping() {
 
 #[test]
 fn the_window_on_another_display_or_mode_is_told_apart() {
-    assert!(another_display(SDL_EVENT_WINDOW_DISPLAY_CHANGED));
-    assert!(another_display(SDL_EVENT_DISPLAY_CURRENT_MODE_CHANGED));
+    for kind in [
+        SDL_EVENT_WINDOW_DISPLAY_CHANGED,
+        SDL_EVENT_DISPLAY_CURRENT_MODE_CHANGED,
+        SDL_EVENT_DISPLAY_DESKTOP_MODE_CHANGED,
+        SDL_EVENT_DISPLAY_ADDED,
+        SDL_EVENT_DISPLAY_REMOVED,
+        SDL_EVENT_DISPLAY_MOVED,
+    ] {
+        assert!(another_display(kind), "{:#x}", kind.0);
+    }
     assert!(!another_display(SDL_EVENT_WINDOW_MOVED) && !another_display(SDL_EVENT_WINDOW_RESIZED));
 }
 
-// #315: on a Mac an SDR picture's layer names its display's color space, which three events change.
+#[test]
+fn mac_display_reconfigured_covers_hotplug_clamshell_scale_notch_and_hdr_events() {
+    for kind in [
+        SDL_EVENT_WINDOW_DISPLAY_CHANGED,
+        SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED,
+        SDL_EVENT_WINDOW_HDR_STATE_CHANGED,
+        SDL_EVENT_WINDOW_ICCPROF_CHANGED,
+        SDL_EVENT_DISPLAY_CURRENT_MODE_CHANGED,
+        SDL_EVENT_DISPLAY_DESKTOP_MODE_CHANGED,
+        SDL_EVENT_DISPLAY_CONTENT_SCALE_CHANGED,
+        SDL_EVENT_DISPLAY_USABLE_BOUNDS_CHANGED,
+        SDL_EVENT_DISPLAY_ORIENTATION,
+        SDL_EVENT_DISPLAY_ADDED,
+        SDL_EVENT_DISPLAY_REMOVED,
+        SDL_EVENT_DISPLAY_MOVED,
+    ] {
+        assert!(mac_display_reconfigured(kind), "{:#x}", kind.0);
+    }
+    for kind in [
+        SDL_EVENT_WINDOW_MOVED,
+        SDL_EVENT_WINDOW_RESIZED,
+        SDL_EVENT_MOUSE_MOTION,
+        SDL_EVENT_KEY_DOWN,
+    ] {
+        assert!(!mac_display_reconfigured(kind), "{:#x}", kind.0);
+    }
+}
+
+// #315: on a Mac an SDR picture's layer names its display's color space, which display/mode/profile events change.
 #[test]
 fn a_new_color_profile_counts_as_other_display_colors_like_another_display_or_mode() {
     for kind in [
         SDL_EVENT_WINDOW_ICCPROF_CHANGED,
         SDL_EVENT_WINDOW_DISPLAY_CHANGED,
         SDL_EVENT_DISPLAY_CURRENT_MODE_CHANGED,
+        SDL_EVENT_DISPLAY_DESKTOP_MODE_CHANGED,
+        SDL_EVENT_DISPLAY_ADDED,
+        SDL_EVENT_DISPLAY_REMOVED,
+        SDL_EVENT_DISPLAY_MOVED,
     ] {
         assert!(other_display_colors(kind), "{:#x}", kind.0);
     }
@@ -1372,8 +1574,12 @@ fn hdr_display_refreshes_on_hdr_display_hotplug_and_focus_events() {
     assert!(app::refreshes_hdr_display(
         SDL_EVENT_DISPLAY_CURRENT_MODE_CHANGED
     ));
+    assert!(app::refreshes_hdr_display(
+        SDL_EVENT_DISPLAY_DESKTOP_MODE_CHANGED
+    ));
     assert!(app::refreshes_hdr_display(SDL_EVENT_DISPLAY_ADDED));
     assert!(app::refreshes_hdr_display(SDL_EVENT_DISPLAY_REMOVED));
+    assert!(app::refreshes_hdr_display(SDL_EVENT_DISPLAY_MOVED));
     assert!(app::refreshes_hdr_display(SDL_EVENT_WINDOW_FOCUS_GAINED));
     assert!(!app::refreshes_hdr_display(SDL_EVENT_WINDOW_MOVED));
     assert!(!app::refreshes_hdr_display(SDL_EVENT_KEY_DOWN));
@@ -2328,12 +2534,12 @@ fn startup_hooks_propagate_internet_play_setting_to_core() {
 fn overlay_diagnostics_has_single_report_a_problem_control() {
     let pages = include_str!("app/control_center/pages.rs");
     let start = pages
-        .find("\"export_statistics\" =>")
-        .expect("export_statistics arm");
+        .find("fn overlay_diagnostics(")
+        .expect("overlay_diagnostics method");
     let rest = &pages[start..];
     let end = rest
-        .find("\"help\" =>")
-        .expect("help arm follows export_statistics");
+        .find("fn doctor(")
+        .expect("doctor follows overlay_diagnostics");
     let arm = &rest[..end];
     assert_eq!(
         arm.matches("tr(\"Copy diagnostics\")").count(),

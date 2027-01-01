@@ -26,7 +26,7 @@ function powerStatus(changes = {}) {
   return {
     status: true,
     wake: { revision: 1, primary: 'aa:bb:cc:dd:ee:01', targets: [{
-      mac: 'aa:bb:cc:dd:ee:01', kind: 'ethernet', connected: true, route: true, broadcasts: ['192.168.4.255'], state: 'ready',
+      mac: 'aa:bb:cc:dd:ee:01', kind: 'ethernet', connected: true, route: true, broadcasts: ['192.168.6.255'], state: 'ready',
       checks: [{ id: 'wake_enabled', state: 'ok' }, { id: 'magic_packet', state: 'ok' }, { id: 'magic_packet_only', state: 'ok' }],
     }], system: { sleep: 's3', modern_standby: false, hibernate: false, fast_startup: 'off', shutdown_wake: 'unknown' }, ...changes.wake },
     idle_sleep: { state: 'off', minutes: 0, reason: null, remaining_seconds: null, ...changes.idle_sleep },
@@ -89,7 +89,7 @@ async function fixture(t, intercept = async () => false, warnings = []) {
         install: { state: 'missing', path: null, chosen: '', version: null, problem: null, error: null }, available: true, reason: null, sessions: [] },
       '/api/coop/sessions': { sessions: [] },
       '/api/logs/analysis': { status: true, findings: [], since: null, until: null, read_bytes: 0 },
-      '/api/usb': { status: true, devices: [] },
+      '/api/usb': { status: true, state: 'ready', error: null, devices: [] },
       '/api/tokens': { status: true, tokens: [] },
     };
     return reply(replies[url.pathname] ?? { status: true, available: false, enabled: false });

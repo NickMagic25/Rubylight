@@ -99,7 +99,10 @@ pub(super) fn handle_input_packet(
         apply_guest_release(p, kind);
     }
     match event {
-        Ok(event) => {
+        Ok(mut event) => {
+            // The client's own mask: its direct datagrams name the same one.
+            let notice = reliable_direct_input_notice(&event);
+            p.joined_pads.observe(&mut event, p.seen);
             let permission = required_permission(&event);
             // Remember setup even when denied. Read the unplug generation before
             // admission so a later permission change is still seen on the next state.
@@ -116,9 +119,10 @@ pub(super) fn handle_input_packet(
             }
             // Say once per kind that the device may not
             // send it: dropped silently, a phone's
-            // controller looked undetected.
+            // controller looked undetected. A sound-only session takes no input whatever the
+            // device may do, so there is nothing to turn on for it.
             if !s.launch.client.allows(permission) {
-                if p.denied & permission == 0 {
+                if p.denied & permission == 0 && !s.launch.sound_only() {
                     p.denied |= permission;
                     let (code, message) = input::denied_warning(&event, &s.launch.client.name);
                     s.launch.warnings.set(&code, message);
@@ -149,9 +153,7 @@ pub(super) fn handle_input_packet(
                     }
                 }
             }
-            let mut event = event;
             s.note_input(&event, p.seen);
-            let notice = reliable_direct_input_notice(&event);
             super::ps_speaker::input(p, &mut event, speaker);
             p.audio_haptics
                 .input(&mut event, haptics_negotiated(&s.config, peer_channels));
@@ -173,6 +175,14 @@ pub(super) fn handle_input_packet(
                     | input::Input::Pen { .. }
             ) && let Some(window) = p.pointer_gaps.note(Instant::now())
             {
+                #[cfg(windows)]
+                let (queue, injected) = p
+                    .injector
+                    .as_ref()
+                    .map(Injector::take_desktop_peaks)
+                    .unwrap_or_default();
+                #[cfg(not(windows))]
+                let (queue, injected) = (Duration::ZERO, Duration::ZERO);
                 tracing::info!(
                     client = %s.launch.client.name,
                     moves = window.arrivals,
@@ -180,7 +190,8 @@ pub(super) fn handle_input_packet(
                     gaps_50_plus = window.gaps_50_plus,
                     pauses = window.pauses,
                     max_gap_ms = window.max_gap_ms,
-                    inject_max_ms = std::mem::take(&mut p.inject_max).as_secs_f32() * 1000.,
+                    queue_max_ms = queue.as_secs_f32() * 1000.,
+                    inject_max_ms = std::mem::take(&mut p.inject_max).max(injected).as_secs_f32() * 1000.,
                     "pointer arrivals"
                 );
             }
@@ -286,12 +297,29 @@ pub(super) fn ensure_input_ready(
         } else {
             &output
         };
-        match Injector::new_options_reported(
+        #[cfg(windows)]
+        let injector = {
+            let session = Arc::downgrade(s);
+            Injector::new_control(
+                target,
+                config::gamepad_setting(&c),
+                &c,
+                s.launch.warnings.clone(),
+                move |events, received, injected| {
+                    if let Some(session) = session.upgrade() {
+                        note_delivery(&session, events, received, injected);
+                    }
+                },
+            )
+        };
+        #[cfg(not(windows))]
+        let injector = Injector::new_options_reported(
             target,
             config::gamepad_setting(&c),
             &c,
             s.launch.warnings.clone(),
-        ) {
+        );
+        match injector {
             Ok(mut i) => {
                 i.set_feedback_waker(control_wake.clone());
                 i.set_client_controller_allowed(
@@ -385,6 +413,24 @@ pub(super) fn follow_session(h: &Shared, p: &mut ControlPeer, s: &Session) {
     }
 }
 
+/// Record completed desktop input, including time spent waiting for the
+/// driver. Only a capture after injection can prove the cursor was held.
+fn note_delivery(
+    s: &Session,
+    events: &[input::Input],
+    received: Option<Instant>,
+    injected: Instant,
+) {
+    s.client_cursor.note_mouse_input(events, injected);
+    if let Some(received) = received {
+        s.stats
+            .input_latency
+            .lock()
+            .unwrap()
+            .record(injected.saturating_duration_since(received));
+    }
+}
+
 /// Applies `p`'s queued input: a co-op player's goes to its slot, and otherwise the
 /// couch menu takes what it needs and the game gets the rest. `received` is when the
 /// pass read its first datagram; the wait to injection goes to `stream timings`.
@@ -424,22 +470,37 @@ pub(super) fn apply_input(
     if s.launch.nucleus.is_none() && p.injector.is_some() {
         crate::mcp_bridge::note_stream_input(h, &p.inputs);
     }
+    // With the other roles the player looks at the PC's own monitors too. An open menu takes
+    // the input itself.
+    if let Some(i) = &mut p.injector
+        && s.launch.role == butterpollo_session::session::Role::Stream
+        && !butterpollo_input_policy::couch_menu::Shared::is_open(s.couch_menu.load())
+    {
+        s.first_pointer
+            .lock()
+            .unwrap()
+            .bring(&mut p.inputs, || i.pointer_elsewhere());
+    }
+    #[cfg(windows)]
+    if let Some(i) = &mut p.injector {
+        i.begin_input_pass(received);
+    }
     let injecting = Instant::now();
     let batch =
         crate::couch_menu::apply_batch(&mut p.couch, p.injector.as_mut(), &mut p.inputs, injecting);
     let injected = Instant::now();
-    // Automatic mouse mode: record injected mouse input with the post-injection timestamp so only
-    // a genuinely post-injection capture sample can prove the PC held the cursor against it.
-    if s.client_cursor.state_session() {
-        s.client_cursor.note_mouse_input(&p.inputs, injected);
-    }
-    p.inject_max = p.inject_max.max(injected - injecting);
-    if measured && let Some(received) = received {
-        s.stats
-            .input_latency
-            .lock()
-            .unwrap()
-            .record(injected.saturating_duration_since(received));
+    #[cfg(windows)]
+    let queued = p
+        .injector
+        .as_ref()
+        .is_some_and(Injector::queued_desktop_input);
+    #[cfg(not(windows))]
+    let queued = false;
+    if !queued {
+        p.inject_max = p.inject_max.max(injected - injecting);
+        // Input that reached no injector still moved the client's own pointer: it has to hear
+        // where the PC's stayed. It says nothing about the time injection takes.
+        note_delivery(s, &p.inputs, received.filter(|_| measured), injected);
     }
     if let Some(reason) = batch.refused {
         tracing::warn!(client = %s.launch.client.name, "{reason}");
@@ -454,7 +515,9 @@ pub(super) fn apply_input(
     }
     menus.send(h, s, batch.nav);
     for e in batch.errors {
-        let advice = if cfg!(target_os = "linux") {
+        let advice = if cfg!(target_os = "macos") {
+            "Check that Rubylight is allowed in System Settings, Privacy & Security, Accessibility."
+        } else if cfg!(target_os = "linux") {
             "Check the Gamescope input socket for a headless game, or access to /dev/uinput for a desktop stream."
         } else {
             "Unlock the desktop and check Windows input permissions or disable native touch and pen if unsupported."
@@ -462,6 +525,55 @@ pub(super) fn apply_input(
         s.launch.warnings.event("input_injection", format!("Input injection failed ({e:#}). Keyboard, mouse, touch or pen actions may be missing. {advice}"), butterpollo_session::session::EVENT_PERIOD);
     }
     p.inputs.clear();
+}
+
+/// Release already injected input, including controllers and delayed button taps.
+/// With `revoke` what still waits is dropped, otherwise a paste finishes.
+pub(super) fn release_input(_h: &Shared, p: &mut ControlPeer, revoke: bool) {
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(fixture) = _h.reconnect_fixture() {
+        fixture.input_releases.fetch_add(1, Ordering::Release);
+    }
+    if let Some(injector) = &mut p.injector {
+        if revoke {
+            injector.revoke_all();
+        } else {
+            injector.release_all();
+        }
+    }
+    if let Some(player) = &p.coop {
+        player.release_all();
+    }
+    p.let_go();
+    p.monitor_switch.reset();
+    p.input_released = true;
+}
+
+/// Run even without a new packet. The old session's next release may never
+/// arrive, and input queued before the role changed must not land afterwards.
+fn follow_guest_access(h: &Shared, p: &mut ControlPeer) {
+    let Some(s) = &p.session else { return };
+    let blocked = h.device_guests.other_role_of_guest(s);
+    if p.guest_blocked == blocked {
+        return;
+    }
+    p.guest_blocked = blocked;
+    if !blocked {
+        s.launch.warnings.clear("guest_input");
+        return;
+    }
+    s.launch.warnings.set(
+        "guest_input",
+        "While you play as a guest, use the controls in your game stream.",
+    );
+    p.inputs.clear();
+    p.pads_wait.held.clear();
+    p.couch = Default::default();
+    crate::dsu::forget(&s.launch.id);
+    if let Some(cache) = &mut p.announcements {
+        cache.require_replay();
+    }
+    release_input(h, p, true);
 }
 
 /// Lets go of the input kinds in `kind`: mouse handoffs release only mouse/pointer state so held
@@ -476,6 +588,9 @@ pub(super) fn apply_guest_release(p: &mut ControlPeer, kind: crate::multiclient:
             p.inputs
                 .retain(|event| !is_keyboard_mouse(required_permission(event)));
             if let Some(i) = &mut p.injector {
+                #[cfg(windows)]
+                i.release_for_handoff(false);
+                #[cfg(not(windows))]
                 i.release_mouse();
             }
         }
@@ -485,6 +600,9 @@ pub(super) fn apply_guest_release(p: &mut ControlPeer, kind: crate::multiclient:
                 !is_keyboard_mouse(required) && required != KEYBOARD_PERMISSION
             });
             if let Some(i) = &mut p.injector {
+                #[cfg(windows)]
+                i.release_for_handoff(true);
+                #[cfg(not(windows))]
                 i.release_keyboard_mouse();
             }
             p.monitor_switch.reset();
@@ -509,6 +627,7 @@ pub(super) fn inject_pending_inputs(
     // Any peer that lost pointer ownership or keyboard-and-mouse permission lets go before the
     // new holder's input lands.
     for p in peers.values_mut() {
+        follow_guest_access(h, p);
         if let Some(kind) = p
             .session
             .as_deref()

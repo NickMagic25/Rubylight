@@ -1,14 +1,18 @@
 //! The PipeWire end of a screen cast.
-use crate::{Cast, Options, Way};
+use crate::{
+    Cast, Copying, Options, Way,
+    copy::{Copier, Outcome},
+};
 use std::{
     ffi::{c_char, c_int, c_void},
     fmt,
-    os::fd::{AsRawFd, BorrowedFd, IntoRawFd},
+    os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, IntoRawFd, OwnedFd},
     ptr::NonNull,
-    sync::{Arc, Mutex, PoisonError},
+    sync::{Arc, Mutex, OnceLock, PoisonError},
+    time::Instant,
 };
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 #[non_exhaustive]
 pub enum Error {
     /// The desktop has no such interface.
@@ -38,23 +42,39 @@ impl From<zbus::Error> for Error {
 
 const PLANES: usize = 4;
 #[repr(C)]
-struct Raw {
-    width: u32,
-    height: u32,
-    fourcc: u32,
-    dmabuf: u32,
-    planes: u32,
-    bytes_length: u32,
-    fds: [i32; PLANES],
-    offsets: [u32; PLANES],
-    strides: [u32; PLANES],
-    modifier: u64,
-    id: u64,
-    presented_ns: u64,
-    bytes: *const u8,
-    buffer: *mut c_void,
-    memory: *mut c_void,
+pub(crate) struct Raw {
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) fourcc: u32,
+    pub(crate) dmabuf: u32,
+    pub(crate) planes: u32,
+    pub(crate) bytes_length: u32,
+    pub(crate) fds: [i32; PLANES],
+    pub(crate) offsets: [u32; PLANES],
+    pub(crate) strides: [u32; PLANES],
+    pub(crate) modifier: u64,
+    pub(crate) id: u64,
+    pub(crate) presented_ns: u64,
+    pub(crate) bytes: *const u8,
+    pub(crate) buffer: *mut c_void,
+    pub(crate) memory: *mut c_void,
+    pub(crate) copy: *mut c_void,
 }
+impl Raw {
+    /// Only what says how a picture lies in memory, without a share of any.
+    pub(crate) fn layout(&self) -> Self {
+        Self {
+            fds: [-1; PLANES],
+            bytes: std::ptr::null(),
+            buffer: std::ptr::null_mut(),
+            memory: std::ptr::null_mut(),
+            copy: std::ptr::null_mut(),
+            ..*self
+        }
+    }
+}
+// SAFETY: only pictures without a share of any memory go to another thread by themselves.
+unsafe impl Send for Raw {}
 #[repr(C)]
 struct RawCursor {
     position: [i32; 2],
@@ -123,6 +143,7 @@ unsafe extern "C" {
         render_node: c_int,
         hdr: bool,
         metadata: bool,
+        on_streaming: Option<extern "C" fn()>,
         message: *mut c_char,
         room: usize,
     ) -> *mut c_void;
@@ -137,6 +158,10 @@ unsafe extern "C" {
         room: usize,
     ) -> c_int;
     fn rl_cast_release(cast: *mut c_void, picture: *mut Raw);
+    fn rl_cast_drops(cast: *const c_void) -> bool;
+    fn rl_cast_fence(picture: *const Raw) -> c_int;
+    fn rl_cast_read_until(cast: *mut c_void, picture: *mut Raw, read: c_int) -> bool;
+    fn rl_copy_free(copy: *const Raw);
 }
 const ROOM: usize = 256;
 /// How long a compositor may take to start its stream.
@@ -158,6 +183,7 @@ pub(crate) struct Stream {
     open: Arc<Open>,
     fd: c_int,
     last: Option<Arc<Buffer>>,
+    copier: Copier,
     shape: Option<Arc<[u8]>>,
 }
 fn text(message: &[u8]) -> String {
@@ -170,6 +196,7 @@ fn text(message: &[u8]) -> String {
 impl Stream {
     /// KWin takes 0 for "as they are drawn" and marks unchanged pictures.
     pub(super) fn open(cast: &mut Cast, options: &Options, way: Way) -> Result<Self, Error> {
+        // Portal casts identify their producer on the restricted PipeWire socket.
         let unpaced = way == Way::Kwin;
         let (cookie, serial) = match way {
             Way::Gamescope { serial: 0, .. } => {
@@ -220,17 +247,30 @@ impl Stream {
                 node_file.as_ref().map_or(-1, AsRawFd::as_raw_fd),
                 options.hdr,
                 cast.metadata,
+                options.on_streaming,
                 message.as_mut_ptr().cast(),
                 ROOM,
             )
         };
         let cast = NonNull::new(cast).ok_or_else(|| Error::Refused(text(&message)))?;
         // SAFETY: a live cast; its descriptor lives as long.
-        let fd = unsafe { rl_cast_fd(cast.as_ptr()) };
+        let (fd, drops) = unsafe { (rl_cast_fd(cast.as_ptr()), rl_cast_drops(cast.as_ptr())) };
+        let mut copier = Copier::new(node_file.filter(|_| drops && options.copies));
+        if drops && !copier.on() {
+            let why = if options.modifiers.is_empty() {
+                "the pictures come through the PC's memory"
+            } else if !options.copies {
+                "the encoder uses another GPU than the desktop"
+            } else {
+                "the GPU cannot be opened"
+            };
+            copier.stop(why.into());
+        }
         Ok(Self {
             open: Arc::new(Open(Mutex::new(Some(cast)))),
             fd,
             last: None,
+            copier,
             shape: None,
         })
     }
@@ -265,15 +305,26 @@ impl Stream {
         let separated = pointer.provided;
         let cursor = pointer.read(&mut self.shape);
         let desktop_updated = result == 1;
+        let place = cursor.as_ref().map(|cursor| cursor.position);
+        let moving = self.copier.follow(place, Instant::now());
         let data = if desktop_updated {
-            Arc::new(Buffer {
+            let original = Buffer {
                 // SAFETY: a result of one transfers a picture.
                 raw: unsafe { raw.assume_init() },
-                open: self.open.clone(),
+                from: Origin::Desktop(self.open.clone()),
+                drawn: OnceLock::new(),
+            };
+            let copier = &mut self.copier;
+            // SAFETY: a whole picture with its memory.
+            let copy = |raw: &Raw| copier.run(raw, || unsafe { rl_cast_fence(raw) });
+            Arc::new(if moving {
+                original.or_copy(copy)?
+            } else {
+                original
             })
         } else {
-            // Motion on a still desktop borrows the last completed picture. No
-            // extra pixel copy, GPU wait or return to PipeWire until its final use.
+            // A cursor update can reach the encoder before the desktop it
+            // refers to. Both own the same acquire point and its result.
             let Some(data) = self.last.clone() else {
                 return Ok(None);
             };
@@ -286,10 +337,12 @@ impl Stream {
             desktop_updated,
         };
         if desktop_updated {
-            frame.wait_drawn()?;
             self.last = separated.then(|| frame.data.clone());
         }
         Ok(Some(frame))
+    }
+    pub fn note(&mut self) -> Option<Copying> {
+        self.copier.note()
     }
 }
 impl Drop for Stream {
@@ -324,10 +377,48 @@ pub struct PlaneLayout {
     pub offset: u32,
     pub stride: u32,
 }
-/// The compositor gets its buffer back when the last picture using it is dropped.
+enum Origin {
+    /// The compositor gets its buffer back when the last picture using it is dropped.
+    Desktop(Arc<Open>),
+    /// Something of the copies' owner, which has to outlive them.
+    Copy { _of: Arc<dyn Send + Sync> },
+}
 struct Buffer {
     raw: Raw,
-    open: Arc<Open>,
+    from: Origin,
+    drawn: OnceLock<Result<(), Error>>,
+}
+impl Buffer {
+    /// The copy that `copy` makes, and then the compositor has its buffer back when this returns:
+    /// none is held while the stream waits for the next picture. Else the picture itself.
+    fn or_copy(mut self, copy: impl FnOnce(&Raw) -> Outcome) -> Result<Self, Error> {
+        if self.raw.dmabuf == 0 {
+            return Ok(self);
+        }
+        let Outcome::Copied(raw, copies, fence) = copy(&self.raw) else {
+            return Ok(self);
+        };
+        let copy = Self {
+            raw,
+            from: Origin::Copy { _of: copies },
+            drawn: OnceLock::new(),
+        };
+        // -1: the copy is done.
+        if fence >= 0
+            && let Origin::Desktop(open) = &self.from
+        {
+            // SAFETY: a new fence, owned here alone.
+            let fence = unsafe { OwnedFd::from_raw_fd(fence) };
+            let raw = &mut self.raw;
+            // SAFETY: a whole picture, which this marks as given back.
+            let told =
+                open.with(|cast| unsafe { rl_cast_read_until(cast, raw, fence.as_raw_fd()) });
+            if !told && !wait(fence.as_fd(), 1000) {
+                return Err(Error::Lost("the GPU did not finish a copy".into()));
+            }
+        }
+        Ok(copy)
+    }
 }
 // SAFETY: the memory is read only, belongs to the picture, and the C side locks.
 unsafe impl Send for Buffer {}
@@ -375,6 +466,7 @@ impl Frame {
             }
         })
     }
+    /// Layout only. Call [`Self::wait_drawn`] before reading any pixels.
     pub fn dmabuf(&self) -> Option<impl Iterator<Item = (BorrowedFd<'_>, PlaneLayout)>> {
         (self.data.raw.dmabuf != 0).then(|| {
             (0..self.data.raw.planes as usize).map(|plane| {
@@ -388,10 +480,14 @@ impl Frame {
             })
         })
     }
-    /// The producer supplied an explicit timeline or an implicit DMA-BUF fence.
-    fn wait_drawn(&self) -> Result<(), Error> {
+    /// Wait once per dequeue, on the reader. A skipped picture has none, and goes back at once.
+    pub fn wait_drawn(&self) -> Result<(), Error> {
+        self.data.drawn.get_or_init(|| self.acquire()).clone()
+    }
+
+    fn acquire(&self) -> Result<(), Error> {
         if let Some((fd, _)) = self.dmabuf().and_then(|mut planes| planes.next()) {
-            // SAFETY: this newly dequeued frame holds its memory until after the wait.
+            // SAFETY: this is the sole acquire and the frame owns the imported sync objects.
             match unsafe { rl_cast_acquire(&self.data.raw) } {
                 0 if !wait(fd, 1000) => {
                     return Err(Error::Lost(
@@ -411,8 +507,100 @@ impl Frame {
 }
 impl Drop for Buffer {
     fn drop(&mut self) {
-        // SAFETY: released once; without its stream only the memory is given up.
-        self.open
-            .with(|cast| unsafe { rl_cast_release(cast, &mut self.raw) });
+        let raw = &mut self.raw;
+        match &self.from {
+            // SAFETY: a copy of these, given back once.
+            Origin::Copy { .. } => unsafe { rl_copy_free(raw) },
+            // SAFETY: released once; without its stream only the memory is given up.
+            Origin::Desktop(open) => open.with(|cast| unsafe { rl_cast_release(cast, raw) }),
+        }
     }
+}
+
+#[cfg(test)]
+mod release_tests;
+
+#[test]
+fn only_a_kwin_video_producer_gets_the_portal_exception() {
+    unsafe extern "C" {
+        fn rl_cast_is_kwin(name: *const c_char, kind: *const c_char) -> bool;
+    }
+    let output = c"Stream/Output/Video".as_ptr();
+    // SAFETY: the two properties are either null or live C strings.
+    unsafe {
+        assert!(rl_cast_is_kwin(c"kwin_wayland".as_ptr(), output));
+        for other in [
+            c"gnome-shell".as_ptr(),
+            c"kwin_wayland_test".as_ptr(),
+            std::ptr::null(),
+        ] {
+            assert!(!rl_cast_is_kwin(other, output));
+        }
+        assert!(!rl_cast_is_kwin(
+            c"kwin_wayland".as_ptr(),
+            c"Video/Source".as_ptr()
+        ));
+        assert!(!rl_cast_is_kwin(c"kwin_wayland".as_ptr(), std::ptr::null()));
+    }
+}
+
+#[test]
+fn the_cursor_can_be_first_to_read_a_replaced_picture_and_only_waits_once() {
+    use std::{
+        io::{Read, Write},
+        os::unix::net::UnixStream,
+    };
+    let (mut signal, mut fence) = UnixStream::pair().unwrap();
+    // SAFETY: Raw contains only integers and nullable pointers. No PipeWire
+    // memory means implicit sync, and the fixture keeps its own fd open.
+    let mut raw: Raw = unsafe { std::mem::zeroed() };
+    raw.dmabuf = 1;
+    raw.planes = 1;
+    raw.fds[0] = fence.as_raw_fd();
+    let data = Arc::new(Buffer {
+        raw,
+        from: Origin::Desktop(Arc::new(Open(Mutex::new(None)))),
+        drawn: OnceLock::new(),
+    });
+    let cursor = Frame {
+        data: data.clone(),
+        cursor: None,
+        separated: true,
+        desktop_updated: false,
+    };
+    drop(data);
+    assert!(cursor.data.drawn.get().is_none());
+    signal.write_all(&[1]).unwrap();
+    cursor.wait_drawn().unwrap();
+    fence.read_exact(&mut [0]).unwrap();
+    assert!(!wait(cursor.dmabuf().unwrap().next().unwrap().0, 0));
+    cursor.wait_drawn().unwrap();
+}
+
+#[test]
+fn no_buffer_of_the_desktops_is_held_while_the_stream_waits_for_the_next_picture() {
+    let open = Arc::new(Open(Mutex::new(None)));
+    let picture = || {
+        // SAFETY: integers and nullable pointers. Without PipeWire memory there is nothing to free.
+        let mut raw: Raw = unsafe { std::mem::zeroed() };
+        raw.dmabuf = 1;
+        Buffer {
+            raw,
+            from: Origin::Desktop(open.clone()),
+            drawn: OnceLock::new(),
+        }
+    };
+    let held = || Arc::strong_count(&open) - 1;
+    // What the pointer, the repeats and the encoder may keep between two pictures.
+    let mut kept: Vec<Arc<Buffer>> = Vec::new();
+    for _ in 0..3 {
+        let copy = |raw: &Raw| Outcome::Copied(raw.layout(), Arc::new(()), -1);
+        kept.push(Arc::new(picture().or_copy(copy).unwrap()));
+        assert_eq!(held(), 0);
+    }
+    // Without a copy the picture keeps its buffer until its last user is done.
+    let original = picture().or_copy(|_| Outcome::Original).unwrap();
+    assert_eq!(held(), 1);
+    drop((original, kept));
+    assert_eq!(held(), 0);
 }

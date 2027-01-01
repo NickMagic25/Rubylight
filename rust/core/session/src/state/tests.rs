@@ -1,5 +1,6 @@
 //! Tests for client permission grants, credentials, and app/override deserialization.
 mod paired;
+mod usb;
 
 use super::*;
 fn client_with(perm: u32, extra: Value) -> Client {
@@ -114,29 +115,6 @@ fn restart_and_shutdown_are_off_by_default_and_no_other_grant_or_role_implies_th
     let mut disabled = granted;
     disabled.enabled = false;
     assert!(!disabled.allows_restart_shutdown());
-}
-#[test]
-fn usb_is_off_by_default_and_reads_only_a_json_true() {
-    assert!(!client_with(0x071f1f00, json!({})).allows_usb());
-    assert!(!client_with(u32::MAX, json!({})).allows_usb());
-    assert!(!client_with(u32::MAX, json!({"host_control":true,"allow_sleep":true})).allows_usb());
-    assert!(client_with(0, json!({"allow_usb":true})).allows_usb());
-    for value in [
-        json!("true"),
-        json!(1),
-        json!("1"),
-        json!(false),
-        json!(null),
-        json!([true]),
-    ] {
-        assert!(
-            !client_with(u32::MAX, json!({"allow_usb":value})).allows_usb(),
-            "{value}"
-        );
-    }
-    let mut disabled = client_with(0, json!({"allow_usb":true}));
-    disabled.enabled = false;
-    assert!(!disabled.allows_usb());
 }
 #[test]
 fn coop_join_never_set_follows_launch_apps_and_false_refuses() {
@@ -369,7 +347,8 @@ fn approve_new_devices_is_only_a_json_true_and_grants_nothing_else() {
     let client = client_with(u32::MAX, json!({"pairing_approve": true}));
     assert!(client.allows_pairing_approve() && client.may_approve_pairing());
     assert!(!client.allows_host_control() && !client.allows_sleep());
-    assert!(!client.allows_restart_shutdown() && !client.allows_usb());
+    assert!(!client.allows_restart_shutdown());
+    assert!(!client_with(0, json!({"pairing_approve": true})).allows_usb());
     // Host control approves too, without holding this flag.
     let client = client_with(0, json!({"host_control": true}));
     assert!(client.may_approve_pairing() && !client.allows_pairing_approve());

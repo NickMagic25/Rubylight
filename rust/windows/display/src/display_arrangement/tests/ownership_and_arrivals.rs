@@ -282,6 +282,39 @@ fn a_remote_monitor_left_alone_saves_no_entry_that_keeps_the_monitors_off() {
     assert!(!saves(&mut state, None));
 }
 #[test]
+fn an_isolated_stream_that_joined_has_no_entry_to_put_back() {
+    let mut state = saving_state("a");
+    join_owner(&mut state, "isolated", Arrangement::Isolated, true);
+    assert!(!saves(&mut state, None));
+    assert!(!release_owner(&mut state, "isolated").saved);
+    assert!(saves(&mut state, None));
+    // The same with the exclusive one leaving first.
+    join_owner(&mut state, "isolated", Arrangement::Isolated, true);
+    assert!(release_owner(&mut state, "a").saved);
+    assert_eq!(state.arrangement, Some(Arrangement::Isolated));
+    // The monitors are on again: a display that arrives now switches none of them off.
+    state.users = 1;
+    let off = |ids: &[String]| panic!("only {ids:?} would stay on");
+    settle_arrival(&state, "c", off, || panic!("nothing to save")).unwrap();
+    // Nor does whoever joins it then start to save a layout that keeps the monitors on.
+    join_owner(&mut state, "c", Arrangement::Extended, true);
+    assert!(!release_owner(&mut state, "isolated").saved);
+    assert!(!saves(&mut state, None));
+    assert!(!release_owner(&mut state, "c").saved);
+}
+#[test]
+fn an_exclusive_stream_saves_its_layout_once_the_isolated_one_before_it_is_gone() {
+    let mut state = State::default();
+    join_owner(&mut state, "isolated", Arrangement::Isolated, true);
+    state.arrangement = Some(Arrangement::Isolated);
+    join_owner(&mut state, "a", Arrangement::Exclusive, true);
+    assert_eq!(state.arrangement, Some(Arrangement::Exclusive));
+    assert!(!saves(&mut state, None));
+    assert!(!release_owner(&mut state, "isolated").saved);
+    assert!(saves(&mut state, None));
+    assert!(release_owner(&mut state, "a").saved);
+}
+#[test]
 fn a_physical_display_left_alone_never_writes_the_users_own_entry() {
     let mut state = saving_state("a");
     add_owner(&mut state, "p2", false);
@@ -341,6 +374,9 @@ fn a_display_that_could_not_be_laid_out_is_no_owner_and_saves_nothing() {
     remove_added_owner(&mut state, "b");
     assert_eq!(state.owners, [("a".to_owned(), 1)]);
     assert_eq!(state.persists_for, ["a"]);
+    join_owner(&mut state, "isolated", Arrangement::Isolated, true);
+    remove_added_owner(&mut state, "isolated");
+    assert!(saves(&mut state, None));
 }
 #[test]
 fn only_the_stream_the_layout_makes_primary_has_a_primary_to_watch() {
@@ -382,6 +418,74 @@ fn a_display_leaving_a_layout_the_user_changed_lays_nothing_out_again() {
     assert!(applied);
     assert_eq!(departures(), before + 1);
     assert!(minimized_before_departure().is_some());
+}
+#[test]
+fn monitors_a_stream_kept_off_come_back_as_they_were_beside_an_isolated_stream() {
+    let before = snapshot(vec![node("desk", true, true), node("side", true, false)]);
+    // The exclusive stream has just left; the isolated one and a remote monitor go on.
+    let off = |arrangement| State {
+        users: 1,
+        owners: vec![("isolated".to_owned(), 1)],
+        isolated_owners: ["isolated".to_owned()].into(),
+        retained: vec!["remote".to_owned()],
+        applied: vec![
+            node("desk", false, false),
+            node("side", false, false),
+            node("isolated", true, false),
+            node("exclusive", true, true),
+        ],
+        arrangement: Some(arrangement),
+        before: Some(before.clone()),
+        ..Default::default()
+    };
+    let restored = |state: &State, arrangement| {
+        let kept = std::cell::RefCell::new(Vec::new());
+        let shown = || {
+            let on = ["isolated", "exclusive", "remote", "arriving", "recalled"];
+            let on = on.map(|id| node(id, true, false)).to_vec();
+            Ok((on, vec!["recalled".to_owned()]))
+        };
+        monitors_come_back(state, arrangement, shown, |layout, keep| {
+            assert!(std::ptr::eq(layout, state.before.as_ref().unwrap()));
+            kept.borrow_mut().push(keep.to_vec());
+            Ok(())
+        });
+        kept.into_inner()
+    };
+    let state = off(Arrangement::Isolated);
+    // All of the layout, and no other stream's display goes off for it.
+    assert_eq!(
+        restored(&state, Arrangement::Isolated),
+        [["isolated", "remote", "arriving"]]
+    );
+    // Another exclusive stream still keeps them off.
+    assert!(restored(&off(Arrangement::Exclusive), Arrangement::Exclusive).is_empty());
+    // They were on all the time: what the player set there stays.
+    let on = State {
+        applied: before.nodes.clone(),
+        ..state
+    };
+    assert!(restored(&on, Arrangement::Isolated).is_empty());
+}
+#[test]
+fn monitors_a_stream_kept_off_come_back_although_windows_moved_a_display() {
+    let mut state = State {
+        applied: vec![
+            node("desk", false, false),
+            node("isolated", true, false),
+            node("exclusive", true, true),
+        ],
+        before: Some(snapshot(vec![node("desk", true, true)])),
+        ..Default::default()
+    };
+    let changed = || Ok(false);
+    assert!(lays_out_again(&state, Arrangement::Isolated, changed));
+    // Another exclusive stream keeps them off, and the layout is somebody's.
+    assert!(!lays_out_again(&state, Arrangement::Exclusive, changed));
+    // They were on all the time: what the player set there stays.
+    state.applied[0].active = true;
+    assert!(!lays_out_again(&state, Arrangement::Isolated, changed));
+    assert!(lays_out_again(&state, Arrangement::Isolated, || Ok(true)));
 }
 #[test]
 fn only_a_recent_departure_explains_a_minimised_window() {
@@ -608,6 +712,57 @@ fn a_remote_monitor_switched_on_mid_stream_keeps_the_streams_layout() {
         true
     ));
     assert!(idle.applied.is_empty() && idle.retained.is_empty());
+}
+
+#[test]
+fn a_layout_a_dead_hosts_display_left_goes_back_unless_somebody_changed_it() {
+    let at = |id: &str, x: i32| Node {
+        desired_position: Position { x, y: 0 },
+        ..node(id, true, x == 0)
+    };
+    let before = snapshot(vec![at("desk", 0), at("side", 1920)]);
+    let applied = [at("stream", 0), at("desk", 1920), at("side", 3840)];
+    let goes_back = |now: &[Node], connected: &[&str]| {
+        let listing = |ids: Vec<&str>| crate::display::RecoveryListing {
+            monitors: ids
+                .into_iter()
+                .map(|id| crate::display::monitor(id, 1, false))
+                .collect(),
+            complete: true,
+        };
+        let on = listing(now.iter().map(|n| n.device_id.as_str()).collect());
+        let mut back = false;
+        restore_arrangement_with(
+            &before,
+            &applied,
+            now,
+            &on,
+            &listing(connected.to_vec()),
+            || {
+                back = true;
+                Ok(())
+            },
+        )
+        .unwrap();
+        back
+    };
+    let both = ["desk", "side"];
+    // Windows moved the rest together, at whatever refresh rate it remembers for them.
+    assert!(goes_back(&[at("desk", 0), at("side", 1920)], &both));
+    // Another main display, one moved by itself, one more and one less are somebody's choice.
+    assert!(!goes_back(&[at("desk", -1920), at("side", 0)], &both));
+    assert!(!goes_back(&[at("desk", 0), at("side", -1920)], &both));
+    let tv = ["desk", "side", "tv"];
+    assert!(!goes_back(
+        &[at("desk", 0), at("side", 1920), at("tv", 3840)],
+        &tv
+    ));
+    assert!(!goes_back(&[at("desk", 0)], &both));
+    // The main one is gone as well, so Windows had to take the other.
+    assert!(goes_back(&[at("side", 0)], &["side"]));
+    // The stream's display is still there: nobody but a person moved the others.
+    let all = ["stream", "desk", "side"];
+    assert!(!goes_back(&[at("desk", 0), at("side", 1920)], &all));
 }
 
 #[test]

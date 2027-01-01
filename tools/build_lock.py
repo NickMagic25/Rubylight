@@ -19,7 +19,7 @@ owner exits, so a crashed stage never leaves a lane taken and no lane file is
 ever removed. Cargo and Gradle lock their own target and cache folders against
 a surviving child.
 """
-import argparse, collections, ctypes, datetime, math, os, pathlib, re, shutil, subprocess, sys, threading, time, uuid
+import argparse, collections, contextlib, ctypes, datetime, math, os, pathlib, re, shutil, signal, subprocess, sys, threading, time, uuid
 
 def _user_cache_dir():
     xdg = os.environ.get('XDG_CACHE_HOME', '').strip()
@@ -314,6 +314,7 @@ def peek(path):
 
 NORMAL_PRIORITY_CLASS = 0x00000020
 BELOW_NORMAL_PRIORITY_CLASS = 0x00004000
+POSIX_BUILD_NICE = 10
 NORMAL_PRIORITY_ENV = 'RUBYLIGHT_BUILD_NORMAL_PRIORITY'
 
 
@@ -321,7 +322,7 @@ def lower_handle_priority(handle):
     """Lower a Windows process from Normal to BelowNormal so parallel Cargo/Gradle builds
     never starve DWM or user-mode desktop input hooks (`WH_MOUSE_LL`), while still using
     100% of idle cores. Leaves non-Normal processes (e.g. High-priority stream hosts) alone."""
-    if os.name != 'nt' or not isinstance(handle, int) or handle <= 0:
+    if os.name != 'nt' or isinstance(handle, bool) or not isinstance(handle, int) or handle <= 0:
         return False
     if os.environ.get(NORMAL_PRIORITY_ENV, '').strip() == '1':
         return False
@@ -334,9 +335,33 @@ def lower_handle_priority(handle):
     return bool(kernel.SetPriorityClass(handle, BELOW_NORMAL_PRIORITY_CLASS))
 
 
+def lower_process_priority(pid=0):
+    """Lower a POSIX process from nice 0 to POSIX_BUILD_NICE so parallel Cargo/Gradle
+    builds yield to agents, SSH, and the desktop under load while still using 100% of
+    idle cores. Leaves already-niced (>0) or elevated (<0) processes alone."""
+    if os.name == 'nt' or not hasattr(os, 'getpriority') or not hasattr(os, 'setpriority'):
+        return False
+    if os.environ.get(NORMAL_PRIORITY_ENV, '').strip() == '1':
+        return False
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid < 0:
+        return False
+    try:
+        if os.getpriority(os.PRIO_PROCESS, pid) != 0:
+            return False
+        os.setpriority(os.PRIO_PROCESS, pid, POSIX_BUILD_NICE)
+        return True
+    except OSError:
+        return False
+
+
 def wait_child(child):
     """Keep the lease until the command exits, including while it handles Ctrl+C."""
-    lower_handle_priority(getattr(child, '_handle', None))
+    if os.name == 'nt':
+        lower_handle_priority(getattr(child, '_handle', None))
+    else:
+        pid = getattr(child, 'pid', None)
+        if not isinstance(pid, bool) and isinstance(pid, int) and pid > 0:
+            lower_process_priority(pid)
     while True:
         try:
             return child.wait()
@@ -370,6 +395,7 @@ def end_children_with_me():
     dev check leaves no build running in a slot it no longer holds (lane handles end with
     this process, not with its children). Best effort: False when Windows refuses."""
     if os.name != 'nt':
+        lower_process_priority(0)
         return False
     from ctypes import wintypes
 
@@ -423,6 +449,14 @@ def _sync_lanes_env():
 
 def held_lanes():
     with _LANES_LOCK:
+        return {p for p in os.environ.get(LANES_ENV, '').split(os.pathsep) if p}
+
+
+def inherited_lanes():
+    """Lane files already held by an ancestor process (excluding sibling threads here)."""
+    with _LANES_LOCK:
+        if _ACTIVE_LANES:
+            return set(_EXTERNAL_LANES or ())
         return {p for p in os.environ.get(LANES_ENV, '').split(os.pathsep) if p}
 
 
@@ -574,7 +608,7 @@ class FileSlot:
         self.guard = None
 
     def try_take(self, label):
-        if own_exclusive(self.path):
+        if own_exclusive(self.path) or str(self.path) in inherited_lanes():
             return True
         try:
             self.text, self.guard = _claim_file(self.path, label)
@@ -751,16 +785,109 @@ def drain(directory=None, timeout=1800, poll=.5, pool=None, say=print, exclude=N
         time.sleep(poll)
 
 
+class LeaseCancelled(RuntimeError):
+    """Raised when a StageLease waiter's cancel callback requests early abort while queued."""
+
+
+_SHARED_QUEUE_LANES = frozenset({'cargo', 'gradle', 'web'})
+_TICKET_RE = re.compile(r'^\d{20}-\d+-\d+-[0-9a-f]+-([a-z_]+)\.ticket$')
+_REAL_TIME_NS = time.time_ns
+
+
+class _WaitTicket:
+    """Crash-safe FIFO wait ticket for shared build lanes (cargo, gradle, web).
+
+    The requested lane names are encoded in the filename so Windows waiters can inspect
+    earlier tickets without opening an unshared file for reading. since is the time of an
+    earlier ticket of the same waiter: it gets that place back.
+    """
+
+    def __init__(self, folder, lanes, since=None):
+        self.folder = pathlib.Path(folder)
+        self.lanes = frozenset(lanes)
+        self.since = since
+        self.path = None
+        self.handle = None
+
+    def acquire(self):
+        if self.handle is not None or not self.lanes:
+            return
+        self.folder.mkdir(parents=True, exist_ok=True)
+        tag = '_'.join(sorted(self.lanes))
+        for _ in range(8):
+            raw_ns = self.since or time.time_ns()
+            ts_ns = raw_ns if type(raw_ns) is int else _REAL_TIME_NS()
+            name = f'{ts_ns:020d}-{os.getpid()}-{threading.get_ident()}-{uuid.uuid4().hex[:6]}-{tag}.ticket'
+            candidate = self.folder / name
+            handle = _open_unshared(candidate, create=True)
+            if handle:
+                self.path = candidate
+                self.handle = handle
+                self.since = ts_ns
+                return
+            time.sleep(0.001)
+
+    def ahead(self):
+        """Count live earlier tickets waiting for any overlapping shared lane."""
+        if not self.lanes or not self.folder.is_dir():
+            return 0
+        own_name = self.path.name if self.path is not None else None
+        count = 0
+        try:
+            entries = sorted(self.folder.iterdir(), key=lambda p: p.name)
+        except OSError:
+            return 0
+        for entry in entries:
+            if own_name is not None and entry.name >= own_name:
+                break
+            match = _TICKET_RE.fullmatch(entry.name)
+            if not match:
+                continue
+            ticket_lanes = frozenset(match.group(1).split('_'))
+            if not (ticket_lanes & self.lanes):
+                continue
+            try:
+                probe = _open_unshared(entry, create=False)
+            except OSError:
+                continue
+            if probe is False:
+                continue
+            if probe is None:
+                count += 1
+            else:
+                _close(probe)
+                try:
+                    entry.unlink(missing_ok=True)
+                except OSError:
+                    pass
+        return count
+
+    def release(self):
+        handle, path = self.handle, self.path
+        self.handle = None
+        self.path = None
+        if handle is not None:
+            _close(handle)
+        if path is not None:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
 class StageLease:
     """The lanes of one dev-check stage: one free slot from each group, all or none.
 
     groups: [(name, callable returning the candidate slots in preference order)].
-    Waits while BUILD-LOCK or a live release PRIORITY ticket is held by someone else.
+    Waits in FIFO order per shared lane while busy, or while BUILD-LOCK or a live
+    release PRIORITY ticket is held by someone else. Optional `cancel` is polled
+    while waiting so stale runs can leave the queue immediately.
     After entering, taken[name] is the slot taken from that group.
     """
 
-    def __init__(self, groups, directory=None, label='stage', timeout=1800, poll=.5, say=print):
+    def __init__(self, groups, directory=None, label='stage', timeout=1800, poll=.5, say=print, cancel=None):
         self.groups, self.label, self.timeout, self.poll, self.say = groups, label, timeout, poll, say
+        self.cancel = cancel
         self.build = lock_directory(directory) / 'BUILD-LOCK'
         self.taken = {}
         self.waited = 0.0
@@ -804,35 +931,61 @@ class StageLease:
         global _EXTERNAL_LANES
         start = time.monotonic()
         deadline, last = start + self.timeout, None
-        while True:
-            holder = None
-            priority = peek(self.build.with_name('PRIORITY'))
-            if priority and priority_alive(priority) and not own_exclusive(self.build):
-                holder = f'release priority: {priority}'
-            else:
-                for name, candidates in self.groups:
-                    slots = candidates()
-                    slot = next((s for s in slots if s.try_take(self.label)), None)
-                    if slot is None:
-                        holder = f'{name} slots busy: ' + '; '.join(s.holder() for s in slots)
-                        break
-                    self.taken[name] = slot
-                if holder is None and not own_exclusive(self.build):
-                    exclusive = peek(self.build)
-                    if exclusive is not None:
-                        holder = f'BUILD-LOCK: {exclusive}'
-                if holder is not None:
-                    self._release()
-            if holder is None:
-                break
-            if holder != last:
-                self.say(f'{self.label} waiting: {holder}', flush=True)
-                last = holder
-            now = time.monotonic()
-            if now >= deadline:
-                self.waited = now - start
-                raise TimeoutError(f'{self.label}: still waiting after {self.timeout:g}s: {holder}. No lock removed.')
-            time.sleep(self.poll)
+        shared_lanes = [name for name, _ in self.groups if name in _SHARED_QUEUE_LANES]
+        queue_dir = self.build.parent / 'lanes' / '.queue'
+        ticket = _WaitTicket(queue_dir, shared_lanes)
+        try:
+            while True:
+                if self.cancel and self.cancel():
+                    self.waited = time.monotonic() - start
+                    raise LeaseCancelled(f'{self.label}: cancelled while waiting for lanes')
+                holder = None
+                blocked_shared = None
+                priority = peek(self.build.with_name('PRIORITY'))
+                if priority and priority_alive(priority) and not own_exclusive(self.build):
+                    holder = f'release priority: {priority}'
+                    blocked_shared = shared_lanes
+                else:
+                    ahead = ticket.ahead()
+                    if ahead > 0:
+                        holder = f'FIFO queue ({ahead} waiting ahead for {", ".join(shared_lanes)})'
+                        blocked_shared = shared_lanes
+                    else:
+                        for name, candidates in self.groups:
+                            slots = candidates()
+                            slot = next((s for s in slots if s.try_take(self.label)), None)
+                            if slot is None:
+                                holder = f'{name} slots busy: ' + '; '.join(s.holder() for s in slots)
+                                if name in _SHARED_QUEUE_LANES:
+                                    blocked_shared = [name]
+                                break
+                            self.taken[name] = slot
+                        if holder is None and not own_exclusive(self.build):
+                            exclusive = peek(self.build)
+                            if exclusive is not None:
+                                holder = f'BUILD-LOCK: {exclusive}'
+                                blocked_shared = shared_lanes
+                        if holder is not None:
+                            self._release()
+                if holder is None:
+                    break
+                if holder != last:
+                    self.say(f'{self.label} waiting: {holder}', flush=True)
+                    last = holder
+                now = time.monotonic()
+                if now >= deadline:
+                    self.waited = now - start
+                    raise TimeoutError(f'{self.label}: still waiting after {self.timeout:g}s: {holder}. No lock removed.')
+                if blocked_shared:
+                    if ticket.handle is None:
+                        ticket = _WaitTicket(queue_dir, blocked_shared, ticket.since)
+                        ticket.acquire()
+                elif ticket.handle is not None:
+                    # Only a target folder of its own is busy: let the others pass, keep the place.
+                    ticket.release()
+                time.sleep(min(self.poll, max(0.0, deadline - now)))
+        finally:
+            ticket.release()
         self.waited = time.monotonic() - start
         held = [str(s.path) for s in self.taken.values()]
         with _LANES_LOCK:
@@ -946,7 +1099,25 @@ def builds_without_target_dir(cargo_args):
     return True
 
 
-def main(argv=None):
+def _ancestor_owns_lane(lane, directory=None):
+    """Whether an ancestor process already holds the exclusive BUILD-LOCK or this lane,
+    so a nested wrapper can run directly without AB-BA deadlocking against a new BUILD-LOCK
+    or PRIORITY waiter draining the ancestor's lane."""
+    if own_exclusive(lock_directory(directory) / 'BUILD-LOCK'):
+        return True
+    if lane == 'gradle':
+        gradle_lock = gradle_lane(directory) / 'BUILD-LOCK'
+        return own_exclusive(gradle_lock) or str(gradle_lock) in inherited_lanes()
+    return False
+
+
+def _exit_code(returncode):
+    if os.name != 'nt' and isinstance(returncode, int) and returncode < 0:
+        return 128 + (-returncode)
+    return returncode
+
+
+def main(argv=None, _from_cli=False):
     parser = argparse.ArgumentParser(description=__doc__.split('\n')[0])
     parser.add_argument('--lock-directory')
     parser.add_argument('--timeout', type=float, default=1800)
@@ -985,13 +1156,59 @@ def main(argv=None):
         if args.drain:
             drain(args.lock_directory, args.timeout)
             return 0
-        lease = StageLease(LANE_GROUPS[args.lane](args.lock_directory), args.lock_directory, args.label, args.timeout) if args.lane else BuildLock(args.lock_directory, args.label, args.timeout)
-        with lease:
-            return wait_child(subprocess.Popen(command, env=build_env()))
+        if args.lane and _ancestor_owns_lane(args.lane, args.lock_directory):
+            lease = contextlib.nullcontext()
+        elif args.lane:
+            lease = StageLease(LANE_GROUPS[args.lane](args.lock_directory), args.lock_directory, args.label, args.timeout)
+        else:
+            lease = BuildLock(args.lock_directory, args.label, args.timeout)
+        active_child = [None]
+        lease_entered = [False]
+        terminated = [False]
+        install_sigterm = (
+            os.name != 'nt'
+            and hasattr(signal, 'SIGTERM')
+            and threading.current_thread() is threading.main_thread()
+        )
+        previous_sigterm = None
+        if install_sigterm:
+            def _on_sigterm(_signum, _frame):
+                terminated[0] = True
+                if not lease_entered[0]:
+                    raise SystemExit(128 + signal.SIGTERM)
+                proc = active_child[0]
+                if proc is not None:
+                    try:
+                        proc.terminate()
+                    except OSError:
+                        pass
+            previous_sigterm = signal.signal(signal.SIGTERM, _on_sigterm)
+        try:
+            with lease:
+                lease_entered[0] = True
+                if _from_cli and os.name != 'nt':
+                    lower_process_priority(0)
+                child_env = build_env()
+                if args.lock_directory is not None:
+                    child_env['RUBYLIGHT_LOCK_DIRECTORY'] = str(lock_directory(args.lock_directory))
+                if terminated[0]:
+                    return 128 + signal.SIGTERM
+                proc = subprocess.Popen(command, env=child_env)
+                active_child[0] = proc
+                if terminated[0]:
+                    try:
+                        proc.terminate()
+                    except OSError:
+                        pass
+                rc = wait_child(proc)
+                return (128 + signal.SIGTERM) if (terminated[0] and rc == 0) else _exit_code(rc)
+        finally:
+            if install_sigterm and previous_sigterm is not None:
+                signal.signal(signal.SIGTERM, previous_sigterm)
     except (OSError, RuntimeError) as error:
         print(str(error), file=sys.stderr)
         return 1
 
 
 if __name__ == '__main__':
-    sys.exit(main())
+    sys.exit(main(_from_cli=True))

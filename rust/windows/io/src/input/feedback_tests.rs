@@ -12,6 +12,7 @@ fn a_chosen_vigem_pad_without_its_driver_says_what_to_install() {
         panic!("a backend without its driver");
     };
     let message = unavailable(&error);
+    assert_eq!(open_warning(&error).0, "input_gamepad");
     assert!(message.starts_with("Xbox 360 (ViGEmBus)"), "{message}");
     assert!(message.contains("ViGEmBus is not installed"), "{message}");
     assert!(message.contains("nefarius/ViGEmBus/releases"), "{message}");
@@ -71,6 +72,7 @@ fn a_pad_first_checks_whom_windows_delivers_it_to() {
 #[test]
 fn a_driver_without_the_unfocused_pad_says_how_to_get_it() {
     let error = anyhow::Error::from(XinputPadMissing);
+    assert_eq!(open_warning(&error).0, "input_gamepad_repair");
     let message = unavailable(&error);
     for part in [
         "Xbox 360 (works without focus)",
@@ -277,3 +279,44 @@ fn stack_built_vhf_packets_match_wire_layout() {
 #[cfg(windows)]
 #[path = "feedback_tests/hardware.rs"]
 mod hardware;
+
+/// nightjar#535: a slot whose XInput pad didn't come or has left is the VHF driver's again, so
+/// what an earlier stream left there is really unplugged and the next pad finds it free.
+#[cfg(windows)]
+#[test]
+fn a_slot_goes_back_to_the_vhf_driver_after_a_failed_or_ended_xinput_pad() {
+    let mut mixed = Mixed {
+        vhf: Backend::Fake(fake::Driver::default()),
+        xinput: Backend::Fake(fake::Driver::default()),
+        slots: 0,
+    };
+    let calls = |backend: &mut Backend| {
+        let Backend::Fake(driver) = backend else {
+            unreachable!("a scripted driver")
+        };
+        std::mem::take(&mut driver.calls)
+    };
+    let Backend::Fake(xinput) = &mut mixed.xinput else {
+        unreachable!("a scripted driver")
+    };
+    xinput.plugs.push_back(Err(anyhow::anyhow!("no place")));
+    mixed.plug(2, XINPUT_X360).unwrap_err();
+    assert_eq!(calls(&mut mixed.xinput), ["plug 2"]);
+    mixed.unplug(2).unwrap();
+    assert_eq!(
+        calls(&mut mixed.vhf),
+        ["unplug 2"],
+        "the failed one never had it"
+    );
+
+    mixed.plug(2, XINPUT_X360).unwrap();
+    mixed.unplug(2).unwrap();
+    assert_eq!(calls(&mut mixed.xinput), ["plug 2", "unplug 2"]);
+    mixed.unplug(2).unwrap();
+    mixed
+        .plug(2, butterpollo_input_policy::input_policy::VHF_XBOX_SERIES)
+        .unwrap();
+    mixed.of(2).feedback(2).unwrap();
+    assert_eq!(calls(&mut mixed.vhf), ["unplug 2", "plug 2", "feedback 2"]);
+    assert!(calls(&mut mixed.xinput).is_empty());
+}

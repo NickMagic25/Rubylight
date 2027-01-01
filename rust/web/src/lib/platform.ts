@@ -1,3 +1,7 @@
-// Match the console bundle to the host it ships with. Standalone tools read the Windows defaults.
-declare const __RUBYLIGHT_LINUX__: boolean;
-export const linuxHost = typeof __RUBYLIGHT_LINUX__ !== 'undefined' && __RUBYLIGHT_LINUX__;
+export * from './host-platform';
+
+/** What a Mac host can't do yet. The host's own words where it has them. */
+export const MAC_UNAVAILABLE = {
+  work: "Work isn't available on macOS yet.",
+  usb: "USB devices aren't available on macOS yet.",
+} as const;

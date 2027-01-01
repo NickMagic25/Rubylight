@@ -152,22 +152,47 @@ pub(super) fn unavailable(error: &anyhow::Error) -> String {
 /// What the stream says about a driver that won't open, with what fixes it.
 #[cfg(windows)]
 pub(super) fn unavailable(error: &anyhow::Error) -> String {
+    open_warning(error).1
+}
+
+#[cfg(windows)]
+pub(super) fn open_warning(error: &anyhow::Error) -> (&'static str, String) {
     if chosen_pad_missing(error) {
-        return unavailable_detail(
-            error,
-            None,
-            recovery::DevnodeState::Unknown,
-            recovery::RecoveryState::Idle,
+        // ViGEmBus is installed separately, so Rubylight setup cannot repair it.
+        let code = if error.downcast_ref::<XinputPadMissing>().is_some() {
+            "input_gamepad_repair"
+        } else {
+            "input_gamepad"
+        };
+        return (
+            code,
+            unavailable_detail(
+                error,
+                None,
+                recovery::DevnodeState::Unknown,
+                recovery::RecoveryState::Idle,
+            ),
         );
     }
     if refused_for_good(error) {
-        return administrator::CONTROLLERS.into();
+        return ("input_gamepad_admin", administrator::CONTROLLERS.into());
     }
-    unavailable_detail(
-        error,
-        gamepad_driver_problem(),
-        recovery::inspect(),
-        recovery::state(),
+    let device = recovery::inspect();
+    let state = recovery::state();
+    let code = if matches!(
+        without_interface(device),
+        GamepadDriver::Missing | GamepadDriver::Broken(_)
+    ) && matches!(
+        state,
+        recovery::RecoveryState::Idle | recovery::RecoveryState::Exhausted
+    ) {
+        "input_gamepad_repair"
+    } else {
+        "input_gamepad"
+    };
+    (
+        code,
+        unavailable_detail(error, gamepad_driver_problem(), device, state),
     )
 }
 #[cfg(all(test, windows))]
@@ -337,10 +362,61 @@ pub(super) enum Backend {
     /// The VHF driver's pads that work without focus, each a device of its own.
     #[cfg(windows)]
     Xinput(xinput_pad::Client),
+    /// The VHF driver's pads with one that works without focus among them, which a Windows that
+    /// can't show its Xbox pads to games needs ([`super::unseen_pads`]).
+    #[cfg(windows)]
+    Mixed(Box<Mixed>),
     /// Tests: a driver whose answers are scripted, for the paths that need a
     /// real driver's failures and recovery.
     #[cfg(test)]
     Fake(fake::Driver),
+}
+#[cfg(windows)]
+pub(super) struct Mixed {
+    vhf: Backend,
+    xinput: Backend,
+    /// The slots of the pads that work without focus.
+    slots: u32,
+}
+#[cfg(windows)]
+impl Mixed {
+    fn of(&mut self, slot: u32) -> &mut Backend {
+        if self.slots & (1 << slot) != 0 {
+            &mut self.xinput
+        } else {
+            &mut self.vhf
+        }
+    }
+    /// A slot changes hands only once its new pad is in, and [`Self::unplug`] gives it back to
+    /// the VHF driver, whose pad an earlier stream may have left there.
+    fn plug(&mut self, slot: u32, profile: u16) -> Result<()> {
+        let xinput = profile == XINPUT_X360;
+        let backend = if xinput {
+            &mut self.xinput
+        } else {
+            &mut self.vhf
+        };
+        backend.plug(slot, profile)?;
+        self.slots &= !(1 << slot);
+        self.slots |= u32::from(xinput) << slot;
+        Ok(())
+    }
+    fn unplug(&mut self, slot: u32) -> Result<()> {
+        let unplugged = self.of(slot).unplug(slot);
+        self.slots &= !(1 << slot);
+        unplugged
+    }
+}
+/// What [`Backend::hold_xinput`] says.
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Hold {
+    /// The next plug of the pad that works without focus has its place.
+    Held,
+    /// XInput's four places are taken.
+    Full,
+    /// The driver just failed to start such a pad and isn't asked again yet.
+    Resting,
 }
 /// Whether the installed driver has the pad that works without focus, the only one that can
 /// belong to one Windows session.
@@ -365,6 +441,14 @@ impl Backend {
     /// Whether another slot may help when the driver refuses one: each VHF
     /// slot is the driver's own, and ViGEmBus has none.
     pub(super) fn every_slot_differs(&self) -> bool {
+        #[cfg(windows)]
+        if matches!(self, Self::Mixed(_)) {
+            return true;
+        }
+        #[cfg(all(windows, test))]
+        if let Self::Fake(driver) = self {
+            return driver.every_slot;
+        }
         matches!(self, Self::Vhf(_))
     }
     /// Whether the driver removes a client's pads as its handle closes, as
@@ -372,7 +456,7 @@ impl Backend {
     pub(super) fn frees_pads_on_close(&self) -> bool {
         match self {
             #[cfg(windows)]
-            Self::Vigem(_) | Self::Xinput(_) => true,
+            Self::Vigem(_) | Self::Xinput(_) | Self::Mixed(_) => true,
             Self::Vhf(device) => device.is_some(),
             #[cfg(test)]
             Self::Fake(_) => false,
@@ -440,7 +524,7 @@ impl Backend {
         #[cfg(windows)]
         if profile == XINPUT_X360 {
             // Offered alone: every other pad of the driver stops with the focus.
-            let client = xinput_pad::Client::open(None);
+            let client = xinput_pad::Client::of_stream();
             return Ok((Self::Xinput(client), 1 << (XINPUT_X360 - 1)));
         }
         Ok((backend, available))
@@ -455,6 +539,8 @@ impl Backend {
             Self::Vigem(_) => "ViGEmBus",
             #[cfg(windows)]
             Self::Xinput(_) => "XInput",
+            #[cfg(windows)]
+            Self::Mixed(_) => "VHF and XInput",
             #[cfg(test)]
             Self::Fake(_) => "fake",
         }
@@ -522,6 +608,10 @@ impl Backend {
         if let Self::Xinput(client) = self {
             return client.plug(slot);
         }
+        #[cfg(windows)]
+        if let Self::Mixed(mixed) = self {
+            return mixed.plug(slot, profile);
+        }
         // Windows' own drivers for the pads below serve the window manager that a state names. It
         // must be the console's, not one that ended with its session.
         #[cfg(windows)]
@@ -542,7 +632,35 @@ impl Backend {
         self.ioctl_into(0x801, &b, &mut []).map_err(plug_error)?;
         Ok(())
     }
+    /// Takes one of XInput's four places for the next pad that works without focus, before
+    /// another pad goes for it.
+    #[cfg(windows)]
+    pub(super) fn hold_xinput(&mut self) -> Hold {
+        match self {
+            Self::Vhf(_) => {
+                let mut xinput = xinput_pad::Client::of_stream();
+                let hold = xinput.hold();
+                if hold == Hold::Held {
+                    *self = Self::Mixed(Box::new(Mixed {
+                        vhf: std::mem::replace(self, Self::Vhf(None)),
+                        xinput: Self::Xinput(xinput),
+                        slots: 0,
+                    }));
+                }
+                hold
+            }
+            Self::Mixed(mixed) => mixed.xinput.hold_xinput(),
+            Self::Xinput(client) => client.hold(),
+            Self::Vigem(_) => Hold::Full,
+            #[cfg(test)]
+            Self::Fake(driver) => driver.hold.unwrap_or(Hold::Held),
+        }
+    }
     pub(super) fn unplug(&mut self, slot: u32) -> Result<()> {
+        #[cfg(windows)]
+        if let Self::Mixed(mixed) = self {
+            return mixed.unplug(slot);
+        }
         #[cfg(test)]
         if let Self::Fake(driver) = self {
             return driver.unplug(slot);
@@ -566,6 +684,10 @@ impl Backend {
         right: u8,
         sticks: &[i16; 4],
     ) -> Result<()> {
+        #[cfg(windows)]
+        if let Self::Mixed(mixed) = self {
+            return mixed.of(slot).submit(slot, buttons, left, right, sticks);
+        }
         #[cfg(test)]
         if let Self::Fake(driver) = self {
             driver.last_buttons = Some(buttons);
@@ -587,6 +709,10 @@ impl Backend {
         DRIVER_CALLS.timed(Device::Gamepad, || self.call_empty(0x803, &b))
     }
     pub(super) fn motion(&mut self, slot: u32, kind: u8, xyz: &[f32; 3]) -> Result<()> {
+        #[cfg(windows)]
+        if let Self::Mixed(mixed) = self {
+            return mixed.of(slot).motion(slot, kind, xyz);
+        }
         #[cfg(test)]
         if let Self::Fake(driver) = self {
             driver.motion_calls.push((slot, kind));
@@ -604,6 +730,10 @@ impl Backend {
         DRIVER_CALLS.timed(Device::Gamepad, || self.call_empty(0x806, &b))
     }
     pub(super) fn touch(&mut self, update: &GamepadTouchRequest) -> Result<()> {
+        #[cfg(windows)]
+        if let Self::Mixed(mixed) = self {
+            return mixed.of(update.global).touch(update);
+        }
         #[cfg(test)]
         if let Self::Fake(_) = self {
             return Ok(());
@@ -621,6 +751,10 @@ impl Backend {
         DRIVER_CALLS.timed(Device::Gamepad, || self.call_empty(0x805, &update.packet))
     }
     pub(super) fn battery(&mut self, slot: u32, state: u8, percent: u8) -> Result<()> {
+        #[cfg(windows)]
+        if let Self::Mixed(mixed) = self {
+            return mixed.of(slot).battery(slot, state, percent);
+        }
         #[cfg(test)]
         if let Self::Fake(driver) = self {
             driver.battery_calls.push((slot, state, percent));
@@ -645,6 +779,10 @@ impl Backend {
         slot: u32,
         attributes: &butterpollo_input_policy::steam_pad::SteamAttributes,
     ) -> Result<()> {
+        #[cfg(windows)]
+        if let Self::Mixed(mixed) = self {
+            return mixed.of(slot).steam_attributes(slot, attributes);
+        }
         use butterpollo_input_policy::steam_pad::{ATTRIBUTES_IOCTL, attributes_request};
         #[cfg(test)]
         if let Self::Fake(driver) = self {
@@ -654,6 +792,10 @@ impl Backend {
         self.call_empty(ATTRIBUTES_IOCTL, &attributes_request(slot, attributes))
     }
     pub(super) fn feedback(&mut self, slot: u32) -> Result<Option<(u16, Vec<u8>)>> {
+        #[cfg(windows)]
+        if let Self::Mixed(mixed) = self {
+            return mixed.of(slot).feedback(slot);
+        }
         #[cfg(test)]
         if let Self::Fake(driver) = self {
             return driver.feedback(slot);
@@ -679,6 +821,8 @@ impl Backend {
         match self {
             #[cfg(windows)]
             Self::Xinput(client) => client.started(_slot),
+            #[cfg(windows)]
+            Self::Mixed(mixed) if mixed.slots & (1 << _slot) != 0 => mixed.xinput.started(_slot),
             _ => true,
         }
     }
@@ -687,6 +831,8 @@ impl Backend {
         match self {
             #[cfg(windows)]
             Self::Xinput(client) => client.failure().map(|(at, why)| (at, why.to_owned())),
+            #[cfg(windows)]
+            Self::Mixed(mixed) => mixed.xinput.start_failure(),
             _ => None,
         }
     }
@@ -699,7 +845,7 @@ impl Backend {
             #[cfg(target_os = "linux")]
             Self::Vhf(Some(driver)) => Some(driver.feedback_event()),
             #[cfg(windows)]
-            Self::Xinput(_) => None,
+            Self::Xinput(_) | Self::Mixed(_) => None,
             Self::Vhf(_) => None,
             #[cfg(test)]
             Self::Fake(_) => None,
@@ -712,7 +858,7 @@ impl Backend {
             #[cfg(target_os = "linux")]
             Self::Vhf(Some(driver)) => driver.feedback_ready(slot),
             #[cfg(windows)]
-            Self::Xinput(_) => false,
+            Self::Xinput(_) | Self::Mixed(_) => false,
             Self::Vhf(_) => false,
             #[cfg(test)]
             Self::Fake(_) => false,
@@ -727,7 +873,7 @@ impl Backend {
             client.reset_feedback_state();
         }
     }
-    /// Keeps a ViGEmBus DualShock 4's report flowing; VHF pads need nothing.
+    /// Keeps a ViGEmBus DualShock 4's report flowing. Gamepads refreshes VHF reports.
     pub(super) fn refresh(&mut self) -> Result<()> {
         match self {
             #[cfg(windows)]
@@ -830,6 +976,12 @@ pub(crate) mod fake {
         pub(crate) motion_calls: Vec<(u32, u8)>,
         /// `(slot, state, percent)` triples passed to `battery`.
         pub(crate) battery_calls: Vec<(u32, u8, u8)>,
+        /// What asking for one of XInput's places answers; unset, there is one.
+        #[cfg(windows)]
+        pub(in crate::input) hold: Option<Hold>,
+        /// Another slot may help after a refusal, as with the VHF driver.
+        #[cfg(windows)]
+        pub(crate) every_slot: bool,
     }
     pub(crate) type FeedbackQueue = VecDeque<Result<Option<(u16, Vec<u8>)>>>;
     impl Driver {

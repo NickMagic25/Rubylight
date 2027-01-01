@@ -460,6 +460,11 @@ test('a warning put together from parts is shown whole in the language', () => {
         'Der Host wurde während einer Sitzung beendet ("Streaming"). Die Sitzung wurde aufgeräumt; ein von ihr gestartetes Spiel läuft vielleicht noch.',
       'The host stopped during a session of Portal 2 ("Streaming"). The session was cleared; a game it started may still be running.':
         'Der Host wurde während einer Sitzung von Portal 2 beendet ("Streaming"). Die Sitzung wurde aufgeräumt; ein von ihr gestartetes Spiel läuft vielleicht noch.',
+      // The reason has commas and lines of its own.
+      'Your organization manages Windows Firewall on this PC, so rules made here have no effect. Ask its administrator to allow Rubylight. Devices on the network may not find or reach this PC.':
+        'Deine Organisation verwaltet die Windows-Firewall auf diesem PC, Regeln von hier haben deshalb keine Wirkung. Bitte ihren Administrator, Rubylight zu erlauben. Geräte im Netzwerk finden oder erreichen diesen PC womöglich nicht.',
+      'Some streaming ports are closed in ufw. If you trust this network, run\nsudo ufw allow 47984,47989,48010/tcp && sudo ufw allow 47998:48000/udp\nThen try connecting again. Devices on the network may not find or reach this PC.':
+        'Einige Streaming-Ports sind in ufw geschlossen. Wenn du diesem Netzwerk vertraust, führe das aus:\nsudo ufw allow 47984,47989,48010/tcp && sudo ufw allow 47998:48000/udp\nVersuche danach noch einmal, dich zu verbinden. Geräte im Netzwerk finden oder erreichen diesen PC womöglich nicht.',
     };
     for (const [english, german] of Object.entries(cases)) assert.equal(i18n.hostText(english), german);
     const interrupted = i18n.hostText('Audio capture interrupted (lost); sending silence until this display has a verified app again.');

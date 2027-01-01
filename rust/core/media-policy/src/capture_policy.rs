@@ -2,6 +2,7 @@
 use std::time::{Duration, Instant};
 
 pub mod picture;
+pub mod place;
 
 /// Preserve short active polls and pending GPU handoffs. After 100 ms without
 /// a frame, notifications can interrupt a longer wait; the 10 ms bound still

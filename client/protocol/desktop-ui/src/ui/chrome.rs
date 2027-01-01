@@ -20,6 +20,8 @@ pub(crate) const BACK_SIZE: f32 = t::SIZE_TOUCH_MIN;
 pub(super) const ICON_OVERHANG: f32 = 13.0;
 /// How far a page scrolls under the bar before the bar needs a ground of its own.
 pub(super) const GROUND_FROM: f32 = 8.0;
+/// How far that ground fades out below the bar.
+const GROUND_FADE: f32 = 16.0;
 /// Between the bar's groups, and between a phone's Back and its page's title: a ring around one stays clear
 /// of the next.
 const GAP: f32 = 12.0;
@@ -187,10 +189,16 @@ pub(super) fn measure(ui: &Ui, text: &str, font: egui::FontId) -> f32 {
 
 /// Whether Home offers split screen: on a computer (`split_screen::OFFERED`, and not in the LG TV app,
 /// which has one stream), with a paired PC for each side.
-fn splits_screen(tv: bool, view: &View<'_>) -> bool {
+fn splits_screen(launcher: &Launcher, view: &View<'_>) -> bool {
     super::split_screen::OFFERED
-        && !tv
-        && view.hosts.list.iter().filter(|h| h.paired()).count() >= 2
+        && !launcher.tv
+        && view
+            .hosts
+            .list
+            .iter()
+            .filter(|h| h.paired() && launcher.in_library(h))
+            .nth(1)
+            .is_some()
 }
 
 /// The layer of the bar over every page.
@@ -218,19 +226,23 @@ fn paint_mark(ui: &Ui, key: Id, rect: Rect, slid: f32, r: f32) {
     )
     .translate(vec2(0.0, -slid));
     let mut out = Vec::new();
-    Tone::Selected.paint(&mut out, ctx, rect, r);
+    Tone::Selected.paint(
+        &mut out,
+        ctx,
+        rect,
+        crate::theme::plugin::control(r, rect.height()),
+    );
     ui.painter().extend(out);
 }
 
 /// `ground` in the page's colour, so nothing beneath it shows, and a fade below it.
 pub(super) fn lay_ground(painter: &egui::Painter, ground: Rect) {
-    const FADE: f32 = 16.0;
     let canvas = frame::canvas(painter.ctx());
     painter.rect_filled(ground, 0.0, canvas);
     let mut fade = egui::epaint::Mesh::default();
     for (y, color) in [
         (ground.bottom(), canvas),
-        (ground.bottom() + FADE, Color32::TRANSPARENT),
+        (ground.bottom() + GROUND_FADE, Color32::TRANSPARENT),
     ] {
         fade.colored_vertex(pos2(ground.left(), y), color);
         fade.colored_vertex(pos2(ground.right(), y), color);
@@ -238,6 +250,32 @@ pub(super) fn lay_ground(painter: &egui::Painter, ground: Rect) {
     fade.add_triangle(0, 1, 2);
     fade.add_triangle(1, 3, 2);
     painter.add(fade);
+}
+
+/// Where the ground ends, from the window's top.
+fn ground_end(ctx: &egui::Context) -> f32 {
+    if Form::of(ctx) == Form::Phone {
+        safe_area::safe_area(ctx).top
+    } else {
+        frame::bar_end(ctx)
+    }
+}
+
+/// The highest a stage's words show on a page that has `scrolled` so far: under the bar's ground and its fade,
+/// or where the bar goes with the page, at the window's top. That is for a TV and a controller, whose focus
+/// decides where a page rests. With a mouse or a finger words pass beneath the bar like the rest of the page.
+pub(super) fn words_from(ctx: &egui::Context, scrolled: f32) -> f32 {
+    let top = ctx.content_rect().top();
+    if frame::bar_slides(ctx) {
+        return top;
+    }
+    let end = ground_end(ctx);
+    let by_focus = Form::of(ctx) == Form::Tv || frame::hints_at(ctx).is_some();
+    if by_focus && end > 0.0 && scrolled > GROUND_FROM {
+        top + end + GROUND_FADE
+    } else {
+        f32::NEG_INFINITY
+    }
 }
 
 impl Launcher {
@@ -263,7 +301,9 @@ impl Launcher {
             Screen::Home | Screen::AllGames | Screen::Game { .. } | Screen::Apps(_) => {
                 Some(Place::Games)
             }
-            Screen::Hosts | Screen::HostDetails(_) | Screen::Files(_) => Some(Place::Pcs),
+            Screen::Hosts | Screen::HostDetails(_) | Screen::Files(_) | Screen::UsbDevices(_) => {
+                Some(Place::Pcs)
+            }
             Screen::Help | Screen::SplitScreen => None,
             _ => Some(Place::Settings),
         }
@@ -278,11 +318,7 @@ impl Launcher {
         if frame::bar_slides(ctx) {
             return;
         }
-        let end = if Form::of(ctx) == Form::Phone {
-            safe_area::safe_area(ctx).top
-        } else {
-            frame::bar_end(ctx)
-        };
+        let end = ground_end(ctx);
         if self.page_scrolled <= GROUND_FROM || end <= 0.0 {
             return;
         }
@@ -306,6 +342,73 @@ impl Launcher {
         let screen = ctx.content_rect();
         let form = Form::of(&ctx);
         self.search_in_bar = false;
+        if form != Form::Phone && !blocked {
+            self.walk_game_page(&ctx);
+        }
+        if form != Form::Phone
+            && let Some(look) = &self.plugins.look
+        {
+            let recipe = match self.screen {
+                Screen::Home => Some(&look.parts.home),
+                Screen::Game { .. } => Some(&look.parts.game),
+                _ => None,
+            };
+            // Up from the top of the stage goes to navigation, and on a TV reveals it. It stays for a reader, pointer
+            // or while any item in the bar holds focus.
+            let hidden = recipe.is_some_and(|p| p.bar == nightjar_policy::plugin::Bar::Hidden);
+            let title = ctx.memory(|m| m.has_focus(Id::unique("hero-cover")));
+            let home_action = matches!(self.screen, Screen::Home)
+                && ctx.memory(|m| {
+                    ["hero-play", "hero-retry", "hero-options"]
+                        .iter()
+                        .any(|key| m.has_focus(Id::unique(*key)))
+                });
+            // Play is where the bar's Down goes: on Home once there is a game on the stage.
+            let play = match self.screen {
+                Screen::Home => self.hero.as_ref().map(|_| "hero-play"),
+                Screen::Game { .. } => Some("play"),
+                _ => None,
+            };
+            if !blocked
+                && (title || hidden && home_action)
+                && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::ArrowUp))
+            {
+                ctx.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
+                self.restore_key = Some(Place::Games.focus_key());
+                self.page_to_top = ToTop::Glide;
+            } else if !blocked
+                && let Some(play) = play
+                && self
+                    .walk
+                    .at(&self.focused_key)
+                    .is_some_and(|key| key.starts_with("top-"))
+                && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::ArrowDown))
+            {
+                ctx.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
+                self.restore_key = Some(play.into());
+            }
+            if self.tv
+                && hidden
+                && !ctx.memory(|m| m.has_focus(Place::Games.id()))
+                && self.restore_key.is_none()
+                && self
+                    .focused_key
+                    .as_deref()
+                    .is_none_or(|key| !key.starts_with("top-"))
+                && ctx
+                    .accesskit_node_builder(page.unique_id(), |_| ())
+                    .is_none()
+                && {
+                    let edge = frame::bar_end(&ctx);
+                    !ctx.input(|i| {
+                        i.key_pressed(Key::ArrowUp)
+                            || i.pointer.hover_pos().is_some_and(|p| p.y <= edge)
+                    })
+                }
+            {
+                return;
+            }
+        }
         if !blocked
             && !ctx.text_edit_focused()
             && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::K))
@@ -366,7 +469,7 @@ impl Launcher {
             rect
         });
         let search = square(end, bar);
-        let split = splits_screen(self.tv, view);
+        let split = splits_screen(self, view);
         let split_w = if split { GAP + bar.height() } else { 0.0 };
         let room = search.left() - GAP - bar.left() - split_w;
         let width = self.picker_width(ui, view).min(room);
@@ -410,12 +513,13 @@ impl Launcher {
     ) {
         let low = form.is_low();
         let narrow = frame::is_narrow(ui.ctx());
+        let brand = |size| egui::FontId::new(size, egui::FontFamily::Name("bold".into()));
         let (mark, name_font, name_gap, after) = if low {
-            (26.0, bold(17.0), 8.0, 16.0)
+            (26.0, brand(17.0), 8.0, 16.0)
         } else if narrow {
-            (30.0, bold(19.0), 10.0, 8.0)
+            (30.0, brand(19.0), 10.0, 8.0)
         } else {
-            (30.0, bold(19.0), 10.0, 24.0)
+            (30.0, brand(19.0), 10.0, 24.0)
         };
         // High contrast sets the current destination bold. All of them keep the room for it, so nothing moves.
         let dest_font = |on: bool| {
@@ -455,7 +559,7 @@ impl Launcher {
             } else {
                 0.0
             },
-            split: if splits_screen(self.tv, view) {
+            split: if splits_screen(self, view) {
                 GAP + bar.height()
             } else {
                 0.0
@@ -503,7 +607,13 @@ impl Launcher {
             .collect();
         if let Some(slot) = current.map(|n| slots[n]) {
             let key = Id::unique(("bar-mark", fit.words, fit.icons, places.len()));
-            paint_mark(ui, key, slot, self.bar_slid(ui.ctx()), t::RADIUS_CONTROL);
+            paint_mark(
+                ui,
+                key,
+                slot,
+                self.bar_slid(ui.ctx()),
+                crate::theme::plugin_metrics::control(t::RADIUS_CONTROL),
+            );
         }
         for (n, (place, slot)) in places.iter().zip(&slots).enumerate() {
             let on = current == Some(n);
@@ -533,14 +643,18 @@ impl Launcher {
             });
             // They stand closer to each other than a ring around one reaches.
             if response.has_focus() {
-                focus_ring_inside(ui.painter(), *slot, radius::CONTROL);
+                focus_ring_inside(
+                    ui.painter(),
+                    *slot,
+                    crate::theme::plugin_metrics::control_u8(radius::CONTROL),
+                );
             }
             let response = if worded {
                 response
             } else {
                 response.on_hover_text(tr(place.name()))
             };
-            if response.clicked() {
+            if self.activate_place(*place, &response) {
                 self.go_place(ui, *place, commands);
             }
         }
@@ -574,7 +688,7 @@ impl Launcher {
         if quit.is_some() || help.is_some() {
             end -= GAP / 2.0;
         }
-        let split = splits_screen(self.tv, view).then(|| {
+        let split = splits_screen(self, view).then(|| {
             let rect = square(end, bar);
             end = rect.left() - GAP;
             rect
@@ -630,7 +744,13 @@ impl Launcher {
         let feel = glass::feel(ui.ctx(), &response, 1.0, 1.0);
         if !on {
             let mut out = Vec::new();
-            paint_lift(&mut out, ui.ctx(), lift, t::RADIUS_CONTROL, feel.lift);
+            paint_lift(
+                &mut out,
+                ui.ctx(),
+                lift,
+                crate::theme::plugin_metrics::control(t::RADIUS_CONTROL),
+                feel.lift,
+            );
             ui.painter().extend(out);
         }
         paint(ui, feel);

@@ -545,10 +545,10 @@ fn a_failed_first_install_removes_the_profile_it_made() -> Result<()> {
 }
 #[test]
 fn the_result_gives_the_address_with_its_port() {
-    let text = side_by_side_result(48590, "192.168.4.12", &["Vibepollo".to_owned()]);
+    let text = side_by_side_result(48590, "192.168.6.12", &["Vibepollo".to_owned()]);
     assert!(text.contains("beside Vibepollo"), "{text}");
     assert!(text.contains("RubylightService"), "{text}");
-    assert!(text.contains("add this PC as 192.168.4.12:48589"), "{text}");
+    assert!(text.contains("add this PC as 192.168.6.12:48589"), "{text}");
     let alone = side_by_side_result(48590, "PC", &[]);
     assert!(alone.contains("Rubylight runs as the"), "{alone}");
 }

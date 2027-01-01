@@ -1,8 +1,34 @@
 # Installing the Linux virtual display driver
 
-For CachyOS and Arch. The driver is a kernel module that DKMS builds for each installed kernel.
+For Debian 13, Ubuntu 24.04 and newer, CachyOS and Arch. The driver is a kernel module that DKMS
+builds for each installed kernel, from Linux 6.8 on.
 
 ## Install
+
+### Debian and Ubuntu
+
+Download `rubylight-vdisplay-dkms_<version>_all.deb` from the
+[newest release](https://github.com/RamazanKara/Rubylight/releases/latest). It has a version of its
+own, which changes only when the driver does. Then, in the download folder:
+
+```sh
+sudo apt install ./rubylight-vdisplay-dkms_*_all.deb
+sudo modprobe rubylight_vdisplay
+```
+
+You need the headers of every kernel you boot. `apt` installs those of the distribution's usual
+kernel if you have none. For another kernel, install the matching package, and the driver is built
+at once:
+
+```sh
+sudo apt install linux-headers-$(uname -r)
+```
+
+Debian's cloud kernel (`uname -r` ends in `cloud-amd64`) comes without graphics, so it can't have
+virtual displays. In a virtual machine that runs it, install `linux-image-amd64` and
+`linux-headers-amd64`, restart, and pick the kernel without `cloud` in its name.
+
+### CachyOS and Arch
 
 You need the headers of every kernel you boot, for example:
 
@@ -12,11 +38,14 @@ cd packaging/dkms && makepkg -si
 sudo modprobe rubylight_vdisplay
 ```
 
-`makepkg` runs as an ordinary user, in a checkout of this repository. The module loads by
-itself at the next start. Check it:
+`makepkg` runs as an ordinary user, in a checkout of this repository.
+
+### After the installation
+
+The module loads by itself at the next start. Check it:
 
 ```sh
-dkms status rubylight-vdisplay      # "installed" for each kernel
+sudo dkms status rubylight-vdisplay   # "installed" for each kernel
 ls -l /dev/rubylight-vdisplay
 ```
 
@@ -35,12 +64,31 @@ compositor and the encoder use different GPUs is `linear_only=1`.
 
 ## Secure Boot
 
-The kernels of Arch and CachyOS load a module that is not signed by a key they know, and mark
-themselves tainted. Nothing to do.
+The kernels of Debian and Ubuntu load only signed modules while Secure Boot is on
+(`mokutil --sb-state` tells). `modprobe` otherwise says "Key was rejected by service". DKMS signs
+the driver with a key of this PC, which must be enrolled once. If another DKMS driver, such as
+NVIDIA's, already works with Secure Boot, that is done.
 
-A kernel that enforces signatures (`CONFIG_MODULE_SIG_FORCE`, `module.sig_enforce=1` or
-lockdown) refuses it. `modprobe` then says "Key was rejected by service". DKMS signs
-modules with its own key, which must be enrolled once. This needs a boot chain with shim:
+**Ubuntu** asks for a password while it installs the driver. If it didn't, run
+`sudo update-secureboot-policy --enroll-key`.
+
+**Debian** leaves it to you:
+
+```sh
+sudo apt install mokutil openssl
+sudo mokutil --import /var/lib/dkms/mok.pub   # choose a password
+```
+
+If `/var/lib/dkms/mok.pub` is missing, the driver was built without a key. With `openssl` installed,
+`sudo apt install --reinstall ./rubylight-vdisplay-dkms_*_all.deb` makes one and signs the driver.
+
+On both, restart, choose "Enroll MOK" in the blue screen and enter the password. The screen shows
+only on a monitor, or in the console of a virtual machine, and only at this one start.
+
+The kernels of **Arch and CachyOS** load a module that is not signed by a key they know, and mark
+themselves tainted. Nothing to do. One that enforces signatures (`CONFIG_MODULE_SIG_FORCE`,
+`module.sig_enforce=1` or lockdown) refuses it. The key must then be enrolled, which needs a boot
+chain with shim:
 
 ```sh
 sudo mokutil --import /var/lib/dkms/mok.pub   # choose a password
@@ -52,22 +100,30 @@ Restart, choose "Enroll MOK" in the blue screen and enter the password. A key ma
 
 ## Update
 
-`pacman -U` or `makepkg -si` with the new version builds it for all kernels. The running
-module stays until a restart, or until `modprobe -r rubylight_vdisplay && modprobe
+Installing the new version, with `apt install`, `pacman -U` or `makepkg -si`, builds it for all
+kernels. The running module stays until a restart, or until `modprobe -r rubylight_vdisplay && modprobe
 rubylight_vdisplay` when no compositor has the device open.
 
-DKMS rebuilds the module when a kernel is updated. If a build fails, that kernel
-starts without virtual displays and with everything else. The log is
+The module is built again when a kernel is updated. If a build fails, the update goes on, and that
+kernel starts without virtual displays and with everything else. The log is
 `/var/lib/dkms/rubylight-vdisplay/1.0.0/build/make.log`.
+
+If the build log names the running kernel and reports a compiler error, opening
+the console also shows the kernel and log path. Check `uname -r` and install the
+matching headers first. Linux 7.4 needs package 1.0.0-2 or newer. Install the package
+again, then check
+`sudo dkms status rubylight-vdisplay -k "$(uname -r)"` before loading the module.
+If the kernel was upgraded while the PC was running, boot that kernel first.
 
 ## Remove
 
 ```sh
-sudo pacman -R rubylight-vdisplay-dkms
+sudo apt purge rubylight-vdisplay-dkms   # or: sudo pacman -R rubylight-vdisplay-dkms
 ```
 
 Removal leaves a running module in place so the compositor can keep using its displays.
-Reboot to unload it. The `rubylight` group remains available for other packages.
+Reboot to unload it. `apt purge` also removes the options and the `rubylight` group. With `pacman`,
+the group stays.
 
 ## If something goes wrong
 
@@ -100,5 +156,5 @@ echo rubylight-vdisplay | sudo tee /sys/bus/platform/drivers/rubylight-vdisplay/
 **`modprobe -r` says the module is in use.** A compositor has the device open. The `unbind`
 above works all the same; then log out.
 
-**Reporting a problem.** Send `dkms status`, `uname -r`, and
+**Reporting a problem.** Send `sudo dkms status`, `uname -r`, and
 `journalctl -k -b | grep -i -e rubylight -e drm`.

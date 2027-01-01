@@ -78,6 +78,8 @@
     <string name="pad_zone_preset_custom">Zone libre</string>
     <string name="pad_zone_auto_sprint">Sprint auto en poussée</string>
     <string name="pad_zone_deadzone">Zone morte</string>
+    <string name="pad_zone_game_deadzone">Passer la zone morte du jeu</string>
+    <string name="pad_zone_game_deadzone_hint">Augmentez jusqu’à ce qu’un glissement lent fasse tout juste tourner la caméra.</string>
     <string name="pad_zone_sensitivity">Sensibilité</string>
     <string name="pad_zone_invert_y">Inverser Y</string>
     <string name="pad_zone_accel_linear">Courbe : Linéaire</string>
@@ -206,4 +208,6 @@
     <string name="pad_slider_spring">Revenir au repos au relâchement</string>
     <string name="pad_slider_lt">Gâchette gauche</string>
     <string name="pad_slider_rt">Gâchette droite</string>
+    <string name="title_osc_below">Commandes sous l’image</string>
+    <string name="summary_osc_below">L’image remonte et rétrécit si nécessaire, pour que les commandes soient en dessous sans masquer le jeu.</string>
 </resources>

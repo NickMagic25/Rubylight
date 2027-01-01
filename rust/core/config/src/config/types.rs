@@ -103,8 +103,13 @@ pub enum PacketPacing {
     Auto,
     /// Adaptive pacing for every client and codec, PyroWave included.
     Always,
-    /// No adaptive pacing; the loss latch may still pace after video loss.
+    /// No adaptive pacing and nothing slower after a loss, but a Wi-Fi device or a PC on
+    /// Wi-Fi gets three times the bitrate. What `wireless_adaptive_pacing = false` became:
+    /// nobody with it chose bursts as fast as a cable, so it keeps its meaning and
+    /// [`Self::Unpaced`] is the console's Off.
     Off,
+    /// As fast as the network ports carry, over Wi-Fi too: `none`, the console's Off.
+    Unpaced,
     /// A fixed send rate in kbps that takes over pacing.
     Fixed(i64),
 }
@@ -147,6 +152,30 @@ impl AssistDuration {
             Self::FourHours => Some(4 * HOUR),
             Self::UntilRestart => None,
         }
+    }
+}
+
+/// Confirmation required before another paired device quits or replaces a running app
+/// (`Config::remote_takeover_confirm`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RemoteTakeoverConfirm {
+    /// Require confirmation before quitting or replacing the running app.
+    Always,
+    /// Confirm quitting, but allow switching apps immediately.
+    QuitOnly,
+    /// Allow instant quit, but confirm before replacing with a different app.
+    ReplaceOnly,
+    /// Allow another paired device to quit or replace immediately.
+    Never,
+}
+
+impl RemoteTakeoverConfirm {
+    pub fn confirms_quit(self) -> bool {
+        matches!(self, Self::Always | Self::QuitOnly)
+    }
+
+    pub fn confirms_replacement(self) -> bool {
+        matches!(self, Self::Always | Self::ReplaceOnly)
     }
 }
 

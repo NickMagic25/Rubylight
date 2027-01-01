@@ -1,35 +1,47 @@
-//! What the setup window asks. An installed Rubylight already has its answers: running setup over
-//! it asks one question, not the optional pages of a first installation again.
+//! What the setup window asks: one page, whose first button installs. The optional pages come only
+//! with a button of their own, because whoever installs Rubylight for the first time cannot answer
+//! them, and the web console offers the same where it matters.
 use crate::install::Activity;
-use std::path::Path;
 
-/// The button that brings the optional pages back.
-pub const CHANGE_OPTIONS: &str = "Change options…";
+pub const CHANGE_FOLDER: &str = "Change folder…";
+/// The button that opens the optional pages.
+pub const OPTIONS: &str = "Options…";
 
-/// The optional pages that follow the first one.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// The optional page for the virtual gamepad driver: heading, text and checkbox.
+pub const GAMEPAD: [&str; 3] = [
+    "Controllers in games",
+    "Rubylight’s virtual gamepad driver makes the controllers of your devices work in games on this PC. Without it, only mouse, keyboard and touch do.",
+    "Install the virtual gamepad driver for controllers",
+];
+
+/// The optional pages; by default none is asked.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Pages {
+    pub gamepad: bool,
     pub usbip: bool,
     pub wake: bool,
 }
 impl Pages {
     /// Every page the command line did not answer.
-    pub fn all(usbip: Option<bool>, wake: Option<bool>) -> Self {
+    pub fn all(no_gamepad: bool, usbip: Option<bool>, wake: Option<bool>) -> Self {
         Self {
+            gamepad: !no_gamepad,
             usbip: usbip.is_none(),
             wake: wake.is_none(),
         }
     }
-    /// Those still without an answer from an earlier run, for an update in place.
-    pub fn unanswered(self, profile: &Path) -> Self {
-        Self {
-            usbip: self.usbip && crate::usbip::remembered(profile).is_none(),
-            wake: self.wake && crate::wake::remembered(profile).is_none(),
-        }
-    }
-    pub fn any(self) -> bool {
-        self.usbip || self.wake
-    }
+}
+
+/// The first page's other buttons: a new installation chooses its folder, and what the command
+/// line did not answer opens with [`OPTIONS`].
+pub fn others(choosable: bool, every_page: Pages) -> Vec<&'static str> {
+    [
+        (choosable, CHANGE_FOLDER),
+        (every_page != Pages::default(), OPTIONS),
+    ]
+    .into_iter()
+    .filter_map(|(shown, label)| shown.then_some(label))
+    .collect()
 }
 
 /// The first page's heading and the button that starts the work.
@@ -84,30 +96,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn an_update_asks_only_what_was_never_answered() -> anyhow::Result<()> {
-        let temp = tempfile::tempdir()?;
-        let profile = temp.path();
-        let all = Pages::all(None, None);
-        assert_eq!(all.unanswered(profile), all, "nothing was answered yet");
-        crate::usbip::remember(profile, false)?;
-        assert_eq!(
-            all.unanswered(profile),
-            Pages {
-                usbip: false,
-                wake: true
-            },
-            "a no is an answer too"
-        );
-        crate::wake::remember(profile, true)?;
-        assert!(!all.unanswered(profile).any());
-        // Change options… asks both again, except what the command line answered.
-        assert!(all.usbip && all.wake);
-        let explicit = Pages::all(Some(true), None);
+    fn the_first_page_installs_and_the_optional_ones_wait_behind_a_button() {
+        // Not a page more for whoever does not ask for one, first installation or update.
+        let none = Pages::default();
+        assert!(!none.gamepad && !none.usbip && !none.wake);
+        let all = Pages::all(false, None, None);
+        assert!(all.gamepad && all.usbip && all.wake);
+        assert_eq!(others(true, all), ["Change folder…", "Options…"]);
+        // An installation in place has no folder to change.
+        assert_eq!(others(false, all), ["Options…"]);
+        // What the command line answered is not asked, and with all of it answered nothing is.
+        let explicit = Pages::all(false, Some(true), None);
         assert!(!explicit.usbip && explicit.wake);
-        // A damaged answer is asked again.
-        std::fs::write(profile.join("wake-on-lan.json"), b"interrupted write")?;
-        assert!(all.unanswered(profile).wake);
-        Ok(())
+        assert_eq!(
+            others(true, Pages::all(true, Some(false), Some(true))),
+            ["Change folder…"]
+        );
     }
 
     #[test]

@@ -81,7 +81,17 @@ Copyright (c) 2026 unom - Enrico Bühler, under the
   free textures on the compositor thread, recycle displaced frames and
   send the first picture again on reconnect. These include work by luxus
   (0009) and Maxime Imperatori (0068).
+* The window patches 0002 and 0064, adapted on 2026-12-31 from
+  c3b4addcd48269497faf2ad687b08f72b9ea1450, paint the pointer into the captured pictures and tell a
+  resized window its real size. The pointer is always painted: Rubylight's
+  capture has no other source for it. It gets a picture of its own only where
+  the game draws fewer than 30 a second, so it never holds back a game's next
+  picture. Without 0064 Steam's Big Picture could stay laid out at 1280x800 in
+  the corner of a larger display. Gamescope without these patches shows no
+  pointer in a stream.
 
 The build checks the full patched Git tree against a fixed hash. On an update,
 rebase the numbered patches in order, review the result and record the new
 `git write-tree` value before running the headless checks again.
+[check.py](check.py) covers the pointer and the window size, also on software
+Vulkan; its head says how to start it.

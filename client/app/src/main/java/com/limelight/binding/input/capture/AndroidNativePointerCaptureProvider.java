@@ -56,7 +56,7 @@ public class AndroidNativePointerCaptureProvider extends AndroidPointerIconCaptu
             // Only skip on non ChromeOS devices cause the ChromeOS pointer else
             // gets disabled removing relative mouse capabilities
             // on Chromebooks with touchscreens
-            if (device.supportsSource(InputDevice.SOURCE_TOUCHSCREEN) && !isChromeOs) {
+            if (device.supportsSource(InputDevice.SOURCE_TOUCHSCREEN) && !isChromeOs && !isKeyboardWithTouchpad(device)) {
                 continue;
             }
 
@@ -68,6 +68,16 @@ public class AndroidNativePointerCaptureProvider extends AndroidPointerIconCaptu
         }
 
         return false;
+    }
+
+    /**
+     * A keyboard cover that reports itself as touchscreen, keyboard, mouse and touchpad at once. Without capture its
+     * touchpad loses taps, two-finger scrolling and gestures. The Samsung device above names no touchpad here.
+     * From Moonlight V+ (Yundi339, GPL-3.0), commit 10efaffc (#1117).
+     */
+    private static boolean isKeyboardWithTouchpad(InputDevice device) {
+        return device.supportsSource(InputDevice.SOURCE_TOUCHPAD) && device.supportsSource(InputDevice.SOURCE_KEYBOARD)
+                && device.supportsSource(InputDevice.SOURCE_MOUSE);
     }
 
     @Override
@@ -82,6 +92,17 @@ public class AndroidNativePointerCaptureProvider extends AndroidPointerIconCaptu
         targetView.releasePointerCapture();
     }
 
+    private void requestCapture() {
+        // Android 17's no-argument request converts a touchpad to SOURCE_MOUSE_RELATIVE.
+        // Both TrackpadContext and native PC gestures need the individual contacts, even
+        // when the pad connects after a mouse. Mice stay relative in either capture mode.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.CINNAMON_BUN) {
+            targetView.requestPointerCapture(View.POINTER_CAPTURE_MODE_ABSOLUTE);
+        } else {
+            targetView.requestPointerCapture();
+        }
+    }
+
     @Override
     public void hideCursor() {
         super.hideCursor();
@@ -91,7 +112,7 @@ public class AndroidNativePointerCaptureProvider extends AndroidPointerIconCaptu
 
         // Capture now if we have a capture-capable device
         if (hasCaptureCompatibleInputDevice()) {
-            targetView.requestPointerCapture();
+            requestCapture();
         }
     }
 
@@ -176,7 +197,7 @@ public class AndroidNativePointerCaptureProvider extends AndroidPointerIconCaptu
         // Check if we've added a capture-compatible device
         if (isCapturing && !isCursorVisible && targetView.hasWindowFocus() &&
                 !targetView.hasPointerCapture() && hasCaptureCompatibleInputDevice()) {
-            targetView.requestPointerCapture();
+            requestCapture();
         }
     }
 

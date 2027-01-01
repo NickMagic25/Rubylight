@@ -82,9 +82,28 @@ pub(super) struct Virtual {
     started: Instant,
     _queue: Mutex<EventQueue<State>>,
 }
+/// Interrupt both blocking registry round trips on timeout. Shutting down
+/// the duplicate descriptor also wakes the reader on the original one.
+fn handshake_timeout(
+    fd: std::os::fd::BorrowedFd<'_>,
+    limit: std::time::Duration,
+) -> Result<std::sync::mpsc::Sender<()>> {
+    let socket = std::os::unix::net::UnixStream::from(fd.try_clone_to_owned()?);
+    let (done, wait) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("input handshake".into())
+        .spawn(move || {
+            if wait.recv_timeout(limit) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+                let _ = socket.shutdown(std::net::Shutdown::Both);
+            }
+        })?;
+    Ok(done)
+}
+
 impl Virtual {
     pub(super) fn open() -> Result<Self> {
         let connection = rubylight_linux_desktop::connect()?;
+        let _deadline = handshake_timeout(connection.as_fd(), std::time::Duration::from_secs(5))?;
         let (globals, mut queue) = registry_queue_init::<State>(&connection)?;
         let handle = queue.handle();
         let seat: WlSeat = globals.bind(&handle, 1..=1, ()).context("no seat")?;
@@ -134,6 +153,11 @@ impl Virtual {
             .flush()
             .context("the compositor's connection for input ended")
     }
+    pub(super) fn disconnected(&self) -> bool {
+        // A full outgoing queue can also fail flush. Only a terminal
+        // connection error is remembered by the Wayland backend.
+        self.connection.backend().last_error().is_some()
+    }
     pub(super) fn caps(&self) -> bool {
         self.held
             .lock()
@@ -179,20 +203,17 @@ impl Virtual {
             match (kind, code) {
                 (EV_REL, 0) => dx += value,
                 (EV_REL, 1) => dy += value,
-                // High-resolution wheel steps: a notch is 15 units, and up is negative.
-                (EV_REL, 11 | 12) => {
-                    let (axis, value) = if code == 11 {
-                        (Axis::VerticalScroll, -value)
-                    } else {
-                        (Axis::HorizontalScroll, value)
+                (EV_REL, code) => {
+                    let Some((axis, distance, notches)) = wheel(code, value) else {
+                        continue;
                     };
                     self.pointer.axis_source(AxisSource::Wheel);
-                    self.pointer.axis_discrete(
-                        time,
-                        axis,
-                        f64::from(value) * 15. / 120.,
-                        value / 120,
-                    );
+                    match notches {
+                        Some(notches) => {
+                            self.pointer.axis_discrete(time, axis, distance, notches);
+                        }
+                        None => self.pointer.axis(time, axis, distance),
+                    }
                 }
                 (EV_KEY, button) => {
                     let state = if value != 0 {
@@ -266,4 +287,69 @@ pub(super) fn keymap() -> Result<Vec<u8>> {
     let mut keymap = vec![0; size as usize];
     std::fs::File::from(fd).read_exact_at(&mut keymap, 0)?;
     Ok(keymap)
+}
+
+/// One turn of a wheel, up and left negative: as whole notches when it is made of nothing else, or
+/// as a distance alone. Programs add the two up when they get both, and X programs get their wheel
+/// clicks from either.
+/// Whole notches come with the 15 units a real wheel has. A distance alone is 10 a notch, by which
+/// XWayland, SDL, Qt, GTK 3 and Chromium divide it. GTK 4 takes it for pixels.
+fn wheel(code: u16, value: i32) -> Option<(Axis, f64, Option<i32>)> {
+    let (axis, value) = match code {
+        // Evdev counts up as positive, Wayland as negative.
+        11 => (Axis::VerticalScroll, -value),
+        12 => (Axis::HorizontalScroll, value),
+        _ => return None,
+    };
+    let notches = (value % 120 == 0).then_some(value / 120);
+    let distance = if notches.is_some() {
+        f64::from(value) * 15. / 120.
+    } else {
+        // Wayland counts in 256ths and cuts off the rest, and three thirds would be no notch.
+        let parts = f64::from(value) * 10. * 256. / 120.;
+        parts.abs().ceil().copysign(parts) / 256.
+    };
+    (value != 0).then_some((axis, distance, notches))
+}
+
+#[test]
+fn a_scroll_is_whole_notches_or_smooth_and_never_both() {
+    let turned = |events: &[(u16, i32)]| -> Vec<_> {
+        let each = events
+            .iter()
+            .filter_map(|(code, value)| wheel(*code, *value));
+        each.collect()
+    };
+    let (up, right) = (Axis::VerticalScroll, Axis::HorizontalScroll);
+    // Halves of a notch, as the device reports them: the second one completes it.
+    assert_eq!(turned(&[(11, 60)]), [(up, -5., None)]);
+    assert_eq!(turned(&[(11, 60), (8, 1)]), [(up, -5., None)]);
+    // More than a notch, but not two.
+    assert_eq!(turned(&[(11, -180), (8, -1)]), [(up, 15., None)]);
+    // Two notches of a plain wheel.
+    assert_eq!(turned(&[(12, 240), (6, 2)]), [(right, 30., Some(2))]);
+    // No turn: a distance of zero would tell programs that the scrolling has ended.
+    assert_eq!(turned(&[(11, 0)]), []);
+    // However finely a notch is divided, it is a whole one in the end and hardly more.
+    for steps in [2, 3, 4, 8, 12, 15] {
+        let sent = (wheel(12, 120 / steps).unwrap().1 * 256.) as i32 * steps;
+        assert!((2_560..2_600).contains(&sent), "{steps}: {sent}");
+    }
+}
+
+#[test]
+fn stalled_input_handshake_is_closed_but_a_finished_one_survives() -> Result<()> {
+    use std::{io::Read, os::unix::net::UnixStream, time::Duration};
+    let (mut client, _silent) = UnixStream::pair()?;
+    client.set_read_timeout(Some(Duration::from_secs(2)))?;
+    let _timeout = handshake_timeout(client.as_fd(), Duration::from_millis(10))?;
+    assert_eq!(client.read(&mut [0])?, 0);
+    let (mut client, mut desktop) = UnixStream::pair()?;
+    let done = handshake_timeout(client.as_fd(), Duration::from_secs(1))?;
+    drop(done);
+    desktop.write_all(b"x")?;
+    let mut reply = [0];
+    client.read_exact(&mut reply)?;
+    assert_eq!(reply, *b"x");
+    Ok(())
 }

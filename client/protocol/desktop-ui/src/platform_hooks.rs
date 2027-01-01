@@ -12,7 +12,8 @@ use std::sync::{Arc, OnceLock};
 use crate::conn_test::Outcome as ConnTestOutcome;
 use crate::hosts::Waker;
 use crate::pin_lock::PinStoreBackend;
-use crate::theme::{FontLoaderFn, FontValidateFn};
+use crate::strings::Lang;
+use crate::theme::{FontLoaderFn, FontValidateFn, SystemFonts};
 
 /// Proleptic Gregorian civil date to days since 1970-01-01 (Howard Hinnant algorithm).
 pub fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
@@ -73,6 +74,8 @@ pub struct PrivateNetworks {
     pub login_again: fn(&str) -> Result<String, String>,
 }
 
+pub type RoutePreference = fn(&str, bool) -> Result<(), String>;
+pub static PRIVATE_NETWORK_ROUTES: OnceLock<RoutePreference> = OnceLock::new();
 pub static PRIVATE_NETWORKS: OnceLock<PrivateNetworks> = OnceLock::new();
 
 static LOGIN_GENERATION: AtomicUsize = AtomicUsize::new(0);
@@ -84,6 +87,18 @@ pub fn hide_network_login() {
 
 pub(crate) fn login_generation() -> usize {
     LOGIN_GENERATION.load(Ordering::Relaxed)
+}
+
+/// Whether the app may act as root on the LG TV it runs on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TvRoot {
+    /// Every app but Nightjar Root: settings have no row for it.
+    NotThisApp,
+    /// Homebrew Channel has not answered yet.
+    Asking,
+    Granted,
+    /// Homebrew Channel is missing or has no root access.
+    Refused,
 }
 
 /// Callbacks provided by `nightjar-desktop` (or `nightjar-webos`) at startup for hardware/platform queries.
@@ -106,6 +121,14 @@ pub struct PlatformHooks {
     pub fullscreen_spaces: fn() -> bool,
     /// `(power_saving_name, high_performance_name)` on Windows multi-GPU systems.
     pub gpu_pair: fn() -> Option<(String, String)>,
+    /// Windows, or Linux with PipeWire: "Sound output delay" can change something.
+    pub sound_period: fn() -> bool,
+    /// A computer where Steam started Nightjar, so Steam's controller layouts reach it.
+    pub launched_in_steam: fn() -> bool,
+    /// Linux: this computer has an AMD graphics chip, which "AMD low-latency decode" is for.
+    pub amd_graphics: fn() -> bool,
+    /// The same without a system battery, so "AMD stable clocks" can work.
+    pub amd_stable_clocks: fn() -> bool,
     pub video_driver: fn() -> String,
     pub local_day: fn(u64) -> i64,
     /// Puts text on the system clipboard; false when this session has none (a tty, KMSDRM, webOS).
@@ -124,6 +147,13 @@ pub struct PlatformHooks {
     pub pin_store: Option<PinStoreHook>,
     /// OS system font discovery and face validator (`(loader, validator)`).
     pub font_loader: Option<(FontLoaderFn, FontValidateFn)>,
+    /// The letters of a language's own texts, when `font_loader` takes long to bring all of them.
+    /// Runs on the UI thread, so it must answer within a few frames.
+    pub first_letters: fn(Lang) -> Option<SystemFonts>,
+    /// Whether this device can render HDR calibration patterns (`false` on legacy webOS 4 NDL v1).
+    pub hdr_calibration_supported: fn() -> bool,
+    /// What Nightjar Root, the app for rooted LG TVs, may do on this one.
+    pub tv_root: fn() -> TvRoot,
 }
 
 const DEFAULT_HOOKS: PlatformHooks = PlatformHooks {
@@ -147,13 +177,35 @@ const DEFAULT_HOOKS: PlatformHooks = PlatformHooks {
     fills_screen: || false,
     fullscreen_spaces: || false,
     gpu_pair: || None,
+    #[cfg(test)]
+    sound_period: || SOUND_PERIOD_FOR_TEST.with(Cell::get),
+    #[cfg(not(test))]
+    sound_period: || cfg!(windows),
+    #[cfg(test)]
+    launched_in_steam: || IN_STEAM_FOR_TEST.with(Cell::get),
+    #[cfg(not(test))]
+    launched_in_steam: || false,
+    #[cfg(test)]
+    amd_graphics: || AMD_FOR_TEST.with(Cell::get) != AmdForTest::None,
+    #[cfg(not(test))]
+    amd_graphics: || false,
+    #[cfg(test)]
+    amd_stable_clocks: || AMD_FOR_TEST.with(Cell::get) == AmdForTest::Desktop,
+    #[cfg(not(test))]
+    amd_stable_clocks: || false,
     video_driver: String::new,
     local_day: |secs| (secs / 86_400) as i64,
     #[cfg(test)]
     copy_text: |_| true,
     #[cfg(not(test))]
     copy_text: |_| false,
-    #[cfg(any(target_os = "ios", test))]
+    #[cfg(test)]
+    game_sheet: |menu, title, rows, cancel| {
+        GAME_SHEET_FOR_TEST
+            .with(Cell::get)
+            .and_then(|show| show(menu, title, rows, cancel))
+    },
+    #[cfg(all(target_os = "ios", not(test)))]
     game_sheet: |_, _, _, _| None,
     audio_playback_devices: Vec::new,
     audio_recording_devices: Vec::new,
@@ -161,6 +213,12 @@ const DEFAULT_HOOKS: PlatformHooks = PlatformHooks {
     conn_test_start: crate::conn_test::default_start,
     pin_store: None,
     font_loader: None,
+    first_letters: |_| None,
+    hdr_calibration_supported: || true,
+    #[cfg(test)]
+    tv_root: || TV_ROOT_FOR_TEST.with(Cell::get),
+    #[cfg(not(test))]
+    tv_root: || TvRoot::NotThisApp,
 };
 
 impl Default for PlatformHooks {
@@ -179,6 +237,54 @@ static HOOKS: OnceLock<PlatformHooks> = OnceLock::new();
 #[cfg(test)]
 thread_local! {
     static PYROWAVE_PROBE_STARTED_FOR_TEST: Cell<bool> = const { Cell::new(false) };
+    static SOUND_PERIOD_FOR_TEST: Cell<bool> =
+        const { Cell::new(cfg!(any(windows, target_os = "linux"))) };
+    static IN_STEAM_FOR_TEST: Cell<bool> = const { Cell::new(false) };
+    static AMD_FOR_TEST: Cell<AmdForTest> = const { Cell::new(AmdForTest::None) };
+    static GAME_SHEET_FOR_TEST: Cell<Option<GameSheet>> = const { Cell::new(None) };
+    static TV_ROOT_FOR_TEST: Cell<TvRoot> = const { Cell::new(TvRoot::NotThisApp) };
+}
+
+/// Gives this test's thread the app and the TV `root` says.
+#[cfg(test)]
+pub(crate) fn set_tv_root_for_test(root: TvRoot) {
+    TV_ROOT_FOR_TEST.with(|cell| cell.set(root));
+}
+
+/// Gives this test's thread a sound system that takes "Sound output delay", or one that doesn't.
+#[cfg(test)]
+pub(crate) fn offer_sound_period_for_test(offered: bool) {
+    SOUND_PERIOD_FOR_TEST.with(|cell| cell.set(offered));
+}
+
+/// Starts Nightjar through Steam for this test's thread, or without it.
+#[cfg(test)]
+pub(crate) fn start_in_steam_for_test(in_steam: bool) {
+    IN_STEAM_FOR_TEST.with(|cell| cell.set(in_steam));
+}
+
+/// The computer a test runs on, as the settings for AMD graphics see it.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AmdForTest {
+    /// Another maker's graphics.
+    None,
+    /// AMD graphics and a battery.
+    Battery,
+    /// AMD graphics on mains power.
+    Desktop,
+}
+
+/// Gives this test's thread the computer `amd`.
+#[cfg(test)]
+pub(crate) fn set_amd_for_test(amd: AmdForTest) {
+    AMD_FOR_TEST.with(|cell| cell.set(amd));
+}
+
+/// Shows the game menus of this test's thread with `show`, in place of the shared popover.
+#[cfg(test)]
+pub(crate) fn show_game_sheets_for_test(show: GameSheet) {
+    GAME_SHEET_FOR_TEST.with(|sheet| sheet.set(Some(show)));
 }
 
 /// Registers the real platform/media callbacks from `nightjar-desktop` or `nightjar-webos`.

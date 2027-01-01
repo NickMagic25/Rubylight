@@ -379,6 +379,75 @@ fn slow_feedback_poll_anchors_next_deadline_after_completion() {
     );
 }
 
+/// nightjar#535: whoever changed the pads' type waits for it, and nobody looks at pads after a
+/// stream, nor before a poll could make them again after a sleep.
+#[test]
+fn a_policy_is_waited_for_and_pads_are_looked_at_only_in_a_stream_after_their_poll() {
+    struct Looked {
+        plugged: bool,
+        log: Arc<Mutex<Vec<&'static str>>>,
+    }
+    impl Pads for Looked {
+        fn apply(&mut self, _: &Event) -> Result<()> {
+            self.plugged = true;
+            Ok(())
+        }
+        fn set_policy(&mut self, _: Policy) -> Result<()> {
+            std::thread::sleep(Duration::from_millis(50));
+            self.log.lock().unwrap().push("policy");
+            Ok(())
+        }
+        fn refresh(&mut self) -> Result<()> {
+            self.log.lock().unwrap().push("refresh");
+            Ok(())
+        }
+        fn feedback(&mut self) -> Vec<(u16, u16, Vec<u8>)> {
+            self.log.lock().unwrap().push("feedback");
+            Vec::new()
+        }
+        fn look_at_pads(&mut self) {
+            self.log.lock().unwrap().push("look");
+        }
+        idle!(motion_supported release_all);
+        fn plugged(&self) -> bool {
+            self.plugged
+        }
+    }
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let pads = GamepadThread::spawn_reported(
+        {
+            let log = Arc::clone(&log);
+            move || {
+                Ok(Looked {
+                    plugged: false,
+                    log: Arc::clone(&log),
+                })
+            }
+        },
+        Default::default(),
+    )
+    .unwrap();
+    let seen = |what| log.lock().unwrap().iter().filter(|&&l| l == what).count();
+    assert!(pads.policy_applied(Duration::ZERO), "none was set");
+    pads.send(state(0, 1, 0, 0));
+    Gate::default().wait_until(|| seen("look") > 1);
+    let first: Vec<_> = log.lock().unwrap()[..3].to_vec();
+    assert_eq!(first, ["refresh", "feedback", "look"]);
+    pads.set_policy(Policy::resolve(&Default::default()).unwrap());
+    assert!(pads.policy_applied(Duration::from_secs(5)));
+    assert_eq!(seen("policy"), 1, "applied when the wait ended");
+    pads.park();
+    // The poll under way may still look.
+    let polls = seen("feedback");
+    Gate::default().wait_until(|| seen("feedback") > polls + 1);
+    let (looks, polls) = (seen("look"), seen("feedback"));
+    Gate::default().wait_until(|| seen("feedback") > polls + 2);
+    assert_eq!(seen("look"), looks, "nobody streams");
+    pads.activate();
+    Gate::default().wait_until(|| seen("look") > looks);
+    pads.stop_within(Duration::from_secs(5)).unwrap();
+}
+
 #[test]
 fn warnings_updates_propagate_to_open_pads_when_version_advances() {
     struct WarningSpy {

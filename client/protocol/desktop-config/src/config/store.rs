@@ -1,5 +1,9 @@
 //! Persistent JSON config directory store, atomic private writes, and recovery backups.
 
+mod game_pads;
+pub(super) mod plugin;
+pub use game_pads::{GamePads, PadPreset};
+pub use plugin::PluginView;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -10,10 +14,12 @@ use serde::{Deserialize, Serialize};
 
 use super::files::{Files, Kind, LAST_WAIT, turn};
 use super::kinds::{
-    COLOR_LUTS, CONTROLLERS, FAVOURITES, HDR_CALIBRATIONS, HIDDEN_GAMES, HOSTS, HOTKEYS,
-    OSC_LANDSCAPE, OSC_PORTRAIT, PAD_SHORTCUTS, PROFILES, RECENTS, SETTINGS, SHORTCUTS,
+    COLOR_LUTS, CONTROLLERS, FAVOURITES, HDR_CALIBRATIONS, HIDDEN_GAMES, HOSTS, HOTKEYS, OSC_BELOW,
+    OSC_BELOW_PORTRAIT, OSC_LANDSCAPE, OSC_PORTRAIT, PAD_SHORTCUTS, PROFILES, RECENTS, SETTINGS,
+    SHORTCUTS, each_hosts_settings,
 };
 use super::{HostRecord, Identity, Profile, Profiles, ScanUntrusted, Settings};
+use crate::menu_button_place::MenuButtonPlace;
 use crate::notify_internet_enabled;
 pub use crate::{downloads_dir, register_internet_hook};
 pub use nightjar_policy::console::{
@@ -99,7 +105,7 @@ pub(super) fn keep_readable_profiles(profiles: &mut serde_json::Value) {
         ids.extend(entries.iter().filter_map(|entry| entry["id"].as_u64()));
     }
     // A new profile may get a lost one's number; no rule may pick it up.
-    for key in ["active", "mobile", "home", "wifi"] {
+    for key in ["active", "external", "mobile", "home", "wifi"] {
         if let Some(id) = map.get_mut(key)
             && !id.as_u64().is_some_and(|id| ids.contains(&id))
         {
@@ -267,6 +273,11 @@ pub(super) fn put_in_place(from: &Path, to: &Path) -> std::io::Result<()> {
     unless_held(|| std::fs::rename(from, to))
 }
 
+#[cfg(test)]
+thread_local! {
+    static FILE_SYNCS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Writes `bytes` to `path` whole or not at all: a temporary file of its own name, synced to disk,
 /// then renamed over `path`, so neither a crash nor a second writer leaves half a file. On Unix only
 /// the user can read it (0600): the identity holds the client's private key, the PIN lock its hash.
@@ -294,6 +305,8 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         #[cfg(unix)]
         file.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
         file.write_all(bytes)?;
+        #[cfg(test)]
+        FILE_SYNCS.set(FILE_SYNCS.get() + 1);
         file.sync_all()?;
         drop(file);
         put_in_place(&temporary, path)
@@ -313,6 +326,9 @@ pub struct Backup {
     pub save: fn(&str, &[u8]) -> bool,
     /// The bytes last kept for the named file.
     pub load: fn(&str) -> std::io::Result<Option<Vec<u8>>>,
+    /// Removes the kept copy of the named file (e.g. when the PIN lock is cleared); false on
+    /// storage failure.
+    pub remove: fn(&str) -> bool,
 }
 
 static BACKUP: std::sync::OnceLock<Backup> = std::sync::OnceLock::new();
@@ -324,11 +340,12 @@ pub fn set_backup(backup: Backup) {
 
 const TIPS_FILE: &str = "tips.json";
 
-/// The files worth keeping a copy of: the pairing identity, the PC list and what the player set up.
-/// Recents, window placement and the like are left to be rebuilt.
+/// The files worth keeping a copy of: the pairing identity, the PC list, the PIN lock and what the
+/// player set up. Recents, window placement and the like are left to be rebuilt.
 pub const BACKED_UP_FILES: &[&str] = &[
     "identity.json",
     "hosts.json",
+    crate::pin_lock::FILE,
     "settings.json",
     "profiles.json",
     "hdr-calibration.json",
@@ -343,7 +360,7 @@ pub const BACKED_UP_FILES: &[&str] = &[
 /// Which controller combo sends which saved shortcut, this device's own: never in a shortcut export.
 pub(super) const PAD_SHORTCUTS_FILE: &str = "shortcut-combos.json";
 
-/// Called after a successful write, both here and by the shared host and identity stores.
+/// Called after a successful write, both here and by the shared host, identity and PIN stores.
 pub fn back_up_copy(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let Some(backup) = BACKUP.get() else {
         return Ok(());
@@ -354,6 +371,23 @@ pub fn back_up_copy(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     if BACKED_UP_FILES.contains(&name) && !(backup.save)(name, bytes) {
         return Err(std::io::Error::other(format!(
             "could not keep a backup of {name}"
+        )));
+    }
+    Ok(())
+}
+
+/// Called when a backed-up file (such as `pin_lock.json`) is intentionally cleared, so the
+/// platform copy is removed too and does not reappear after a cache purge.
+pub fn remove_backed_up_copy(path: &Path) -> std::io::Result<()> {
+    let Some(backup) = BACKUP.get() else {
+        return Ok(());
+    };
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return Ok(());
+    };
+    if BACKED_UP_FILES.contains(&name) && !(backup.remove)(name) {
+        return Err(std::io::Error::other(format!(
+            "could not remove the backup of {name}"
         )));
     }
     Ok(())
@@ -525,8 +559,38 @@ impl Store {
         kind: &'static Kind,
         keep_readable: fn(&mut serde_json::Value),
     ) -> T {
+        self.read_layers(kind, keep_readable, |_, _| {})
+    }
+
+    /// [`Self::read_shared`] for the PCs and the profiles, which have settings of their own (`each`
+    /// goes through them). Up to 8.3 USB forwarding could be on for one of them while Automatic was
+    /// off for all. The fold of that switch (`migrate::fold_usb_forwarding`) turns Automatic on for
+    /// it, so the switch goes before.
+    fn read_layers<T: Default + Serialize + for<'de> Deserialize<'de>>(
+        &self,
+        kind: &'static Kind,
+        keep_readable: fn(&mut serde_json::Value),
+        each: fn(&mut serde_json::Value, fn(&mut serde_json::Value)),
+    ) -> T {
         let text = read_text(&self.dir.join(kind.name));
-        let value = self.readable(kind.name, &text, keep_readable);
+        let old = |text: &&String| text.contains("\"usb_forwarding\"");
+        let without = text.as_ref().ok().filter(old).and_then(|text| {
+            let settings = read_text(&self.dir.join(SETTINGS.name)).ok()?;
+            let settings: serde_json::Value = serde_json::from_str(&settings).ok()?;
+            // Saved since: an "off" there may be the fold of its own switch.
+            let off = settings.get("usb_forwarding").is_some()
+                && settings["usb_auto_forwarding"] == serde_json::Value::Bool(false);
+            let mut layers = serde_json::from_str(text).ok().filter(|_| off)?;
+            each(&mut layers, |layer| {
+                if let Some(layer) = layer.as_object_mut()
+                    && layer.get("usb_forwarding") == Some(&serde_json::Value::Bool(true))
+                {
+                    layer.remove("usb_forwarding");
+                }
+            });
+            Some(Ok(layers.to_string()))
+        });
+        let value = self.readable(kind.name, without.as_ref().unwrap_or(&text), keep_readable);
         self.files.has_read(kind, &value, text.ok());
         value
     }
@@ -587,12 +651,30 @@ impl Store {
     }
 
     pub fn settings(&self) -> Settings {
+        self.read_settings(false)
+    }
+
+    /// Older TV builds wrote the desktop default even though the TV had no switch.
+    /// Only a preference saved since the switch appeared can opt into extra sampling.
+    pub fn webos_settings(&self) -> Settings {
+        self.read_settings(true)
+    }
+
+    fn read_settings(&self, webos: bool) -> Settings {
+        let mut tv_opt_in = false;
         let path = self.dir.join("settings.json");
         let text = read_text(&path);
         let mut settings = match text.as_deref() {
             Ok(text) => match serde_json::from_str::<serde_json::Value>(text) {
                 Ok(mut value) => {
                     if let Some(map) = value.as_object_mut() {
+                        tv_opt_in = webos
+                            && map
+                                .get("settings_version")
+                                .and_then(serde_json::Value::as_u64)
+                                .is_some_and(|version| version >= 8)
+                            && map.get("phase_lock").and_then(serde_json::Value::as_bool)
+                                == Some(true);
                         super::migrate::migrate_raw_settings(map);
                     }
                     match serde_json::from_value::<Settings>(value.clone()) {
@@ -625,6 +707,9 @@ impl Store {
             }
         };
         settings.migrate();
+        if webos {
+            settings.phase_lock = tv_opt_in;
+        }
         self.files.has_read(&SETTINGS, &settings, text.ok());
         notify_internet_enabled(settings.internet_play);
         settings
@@ -651,7 +736,13 @@ impl Store {
     }
 
     pub fn profiles(&self) -> Profiles {
-        self.read_shared(&PROFILES, keep_readable_profiles)
+        let mut profiles: Profiles =
+            self.read_layers(&PROFILES, keep_readable_profiles, each_profiles_settings);
+        // Another window or an older client may have deleted the bound profile.
+        profiles.external = profiles
+            .external
+            .filter(|id| profiles.entries.iter().any(|p| p.id == *id));
+        profiles
     }
 
     pub fn save_profiles(&self, profiles: &Profiles) -> std::io::Result<()> {
@@ -917,6 +1008,16 @@ impl Store {
         )
     }
 
+    pub fn osc_below(&self) -> [PadLayout; 2] {
+        [&OSC_BELOW, &OSC_BELOW_PORTRAIT]
+            .map(|kind| self.osc_layout(kind, PadLayout::default_below))
+    }
+
+    pub fn save_osc_below(&self, layouts: &[PadLayout; 2]) -> std::io::Result<()> {
+        self.save(&OSC_BELOW, &layouts[0])?;
+        self.save(&OSC_BELOW_PORTRAIT, &layouts[1])
+    }
+
     fn osc_layout(&self, kind: &'static Kind, default: fn() -> PadLayout) -> PadLayout {
         let path = self.dir.join(kind.name);
         let text = read_text(&path);
@@ -1022,9 +1123,9 @@ impl Store {
         self.write(&self.dir.join("window.json"), placement)
     }
 
-    /// Where the player left the magnifier; None before its first use or when it doesn't read.
-    pub fn magnifier(&self) -> Option<nightjar_policy::magnifier::Saved> {
-        let path = self.dir.join("magnifier.json");
+    /// What `name` holds; None when there is no such file yet or it doesn't read.
+    fn read_or_none<T: for<'de> Deserialize<'de>>(&self, name: &str) -> Option<T> {
+        let path = self.dir.join(name);
         let text = match read_text(&path) {
             Ok(text) => text,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
@@ -1038,8 +1139,23 @@ impl Store {
             .ok()
     }
 
+    /// Where the player left the magnifier; None before its first use or when it doesn't read.
+    pub fn magnifier(&self) -> Option<nightjar_policy::magnifier::Saved> {
+        self.read_or_none("magnifier.json")
+    }
+
     pub fn save_magnifier(&self, saved: &nightjar_policy::magnifier::Saved) -> std::io::Result<()> {
         self.write(&self.dir.join("magnifier.json"), saved)
+    }
+
+    /// Where the player left the on-screen menu button; None until it is moved or when it doesn't
+    /// read.
+    pub fn menu_button_place(&self) -> Option<MenuButtonPlace> {
+        self.read_or_none("menu_button.json")
+    }
+
+    pub fn save_menu_button_place(&self, place: &MenuButtonPlace) -> std::io::Result<()> {
+        self.write(&self.dir.join("menu_button.json"), place)
     }
 
     pub fn save_shortcuts(&self, shortcuts: &crate::shortcuts::Shortcuts) -> std::io::Result<()> {
@@ -1186,7 +1302,7 @@ impl Store {
     }
 
     pub fn hosts(&self) -> Vec<HostRecord> {
-        self.read_shared(&HOSTS, keep_readable_hosts)
+        self.read_layers(&HOSTS, keep_readable_hosts, each_hosts_settings)
     }
 
     pub fn save_hosts(&self, hosts: &[HostRecord]) -> std::io::Result<()> {
@@ -1384,6 +1500,18 @@ impl Store {
 
     pub fn save_favourites(&self, favourites: &[Favourite]) -> std::io::Result<()> {
         self.save(&FAVOURITES, &favourites)
+    }
+
+    /// Discovery-only PCs have no saved host record. Keep their local keys separately.
+    pub fn hidden_devices(&self) -> std::collections::BTreeSet<String> {
+        self.read_or_keep_readable("hidden-devices.json", keep_readable_array::<String>)
+    }
+
+    pub fn save_hidden_devices(
+        &self,
+        keys: &std::collections::BTreeSet<String>,
+    ) -> std::io::Result<()> {
+        self.write(&self.dir().join("hidden-devices.json"), keys)
     }
 
     /// The games hidden on this device, like the favourites' file; no other device reads it.
@@ -1742,6 +1870,22 @@ mod tests {
         scanner.join().unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"new");
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_menu_buttons_place_comes_back_and_a_broken_file_does_not_stop_it() {
+        let dir = std::env::temp_dir().join(format!("nightjar-menu-button-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Store::at(dir.clone()).unwrap();
+        assert_eq!(store.menu_button_place(), None, "never moved");
+        let left = MenuButtonPlace { x: 0.0, y: 0.62 };
+        store.save_menu_button_place(&left).unwrap();
+        assert_eq!(store.menu_button_place(), Some(left));
+        std::fs::write(dir.join("menu_button.json"), "{").unwrap();
+        assert_eq!(store.menu_button_place(), None);
+        store.save_menu_button_place(&left).unwrap();
+        assert_eq!(store.menu_button_place(), Some(left));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

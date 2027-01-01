@@ -4,7 +4,7 @@ use super::{
     element::{
         bounding_rect, bounding_rect_now, cache, describe, off_screen, read_text, runtime_id,
     },
-    page::{Focus, Pages},
+    page::{Focus, Pages, limited},
     post,
 };
 use anyhow::{Context, Result};
@@ -12,10 +12,10 @@ use butterpollo_input_policy::text_input::{self, Field, Focused, Watch};
 use std::time::{Duration, Instant};
 use windows::{
     Win32::{
-        Foundation::RECT,
-        System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance},
+        Foundation::{HWND, RECT},
+        Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromWindow},
         UI::Accessibility::{
-            CUIAutomation, IUIAutomation, IUIAutomationCacheRequest, IUIAutomationElement,
+            IUIAutomation, IUIAutomationCacheRequest, IUIAutomationElement,
             IUIAutomationEventHandler, IUIAutomationEventHandler_Impl,
             IUIAutomationFocusChangedEventHandler, IUIAutomationFocusChangedEventHandler_Impl,
             TreeScope_Element, UIA_EVENT_ID, UIA_Text_TextChangedEventId,
@@ -58,6 +58,39 @@ pub(super) fn window_in_front() -> Window {
             [rect.left, rect.top, rect.right, rect.bottom],
         ))
     }
+}
+
+/// Whether `window` covers the whole display it is on, as a game in borderless full screen does.
+fn fills_its_display((window, [left, top, right, bottom]): (isize, [i32; 4])) -> bool {
+    let mut display = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: both only read; `display` is a live local with its size set, and a window that is
+    // gone is on no display.
+    let found = unsafe {
+        let monitor = MonitorFromWindow(HWND(window as _), MONITOR_DEFAULTTONULL);
+        GetMonitorInfoW(monitor, &mut display).as_bool()
+    };
+    let at = display.rcMonitor;
+    found && left <= at.left && top <= at.top && right >= at.right && bottom >= at.bottom
+}
+
+/// Where `element` is now, asked of its program unless that hung a moment ago.
+unsafe fn place_now(
+    pages: &mut Pages,
+    window: Window,
+    element: &IUIAutomationElement,
+) -> Option<[i32; 4]> {
+    let window = window.map_or(0, |(window, _)| window);
+    if pages.left_alone(window) {
+        return None;
+    }
+    let began = Instant::now();
+    // SAFETY: the caller is on the watcher's thread, with COM initialized.
+    let at = unsafe { bounding_rect_now(element) };
+    pages.hung(window, began);
+    at
 }
 
 /// The text events followed in a field whose text is read.
@@ -124,15 +157,15 @@ pub(super) struct Watcher {
     /// The timer that wakes the watcher to [`Self::look`], and how often.
     timer: Option<(usize, Duration)>,
     pub(super) pages: Pages,
+    /// The window that fills its display and had the focus itself, without anything in it: a game.
+    game: Option<isize>,
 }
 
 impl Watcher {
     pub(super) unsafe fn new(thread: u32) -> Result<Self> {
         // SAFETY: the caller initialized COM on this thread.
         unsafe {
-            let automation: IUIAutomation =
-                CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
-                    .context("UI Automation is not available")?;
+            let automation = limited()?;
             let cache = cache(&automation)?;
             let wake = Wake(thread);
             let focus_handler: IUIAutomationFocusChangedEventHandler = wake.into();
@@ -159,13 +192,19 @@ impl Watcher {
                 moved: None,
                 timer: None,
                 pages: Pages::default(),
+                game: None,
             })
         }
     }
 
     /// Pauses for [`Watch::Off`]: no handlers and no field, so the next `On` reads the id of
     /// the field it finds again. `On` follows the focus again and reports it.
-    pub(super) unsafe fn apply(&mut self, watch: Watch, report: &Report<'_>) -> Result<()> {
+    pub(super) unsafe fn apply(
+        &mut self,
+        watch: Watch,
+        window: Window,
+        report: &Report<'_>,
+    ) -> Result<()> {
         // SAFETY: on the watcher's thread, with COM initialized.
         unsafe {
             match watch {
@@ -197,7 +236,7 @@ impl Watcher {
                     } else if self.listening.is_none() {
                         self.listening = Some(Listening::new(self.thread));
                     }
-                    self.focus_moved(report);
+                    self.focus_moved(window, report);
                 }
             }
             Ok(())
@@ -233,11 +272,15 @@ impl Watcher {
         }
     }
 
-    /// Reads the newest focus and reports it.
-    pub(super) unsafe fn focus_moved(&mut self, report: &Report<'_>) {
+    /// Reads the newest focus, with `window` in front, and reports it.
+    pub(super) unsafe fn focus_moved(&mut self, window: Window, report: &Report<'_>) {
+        let front = window.map_or(0, |(window, _)| window);
+        if self.pages.left_alone(front) {
+            return;
+        }
+        let began = Instant::now();
         // SAFETY: on the watcher's thread, with COM initialized.
         unsafe {
-            let window = window_in_front();
             let focused = match (self.focused)(&self.automation, &self.cache) {
                 Ok(element) => {
                     let mut described = describe(&element);
@@ -261,7 +304,8 @@ impl Watcher {
                 // The app is busy or the element went away as it was read: the next focus
                 // event says where the focus went, and a lower and raise now would flap.
                 Err(error) if passing(error.code()) => {
-                    tracing::debug!(%error, "the focus could not be read for now");
+                    let hangs = self.pages.hung(front, began);
+                    tracing::debug!(%error, hangs, "the focus could not be read for now");
                     return;
                 }
                 // The focus may be nowhere, or in an app that UI Automation cannot reach (a
@@ -285,6 +329,13 @@ impl Watcher {
                     "the focus left the text field"
                 );
             }
+            self.game = focused.as_ref().and_then(|(element, described)| {
+                let bare = element
+                    .CachedNativeWindowHandle()
+                    .is_ok_and(|focused| focused.0 as isize == front)
+                    && text_input::classify(described).is_none();
+                (bare && window.is_some_and(fills_its_display)).then_some(front)
+            });
             let field = focused.and_then(|(element, described)| {
                 let field = text_input::classify(&described)?;
                 let bounds = bounding_rect(&element);
@@ -337,7 +388,7 @@ impl Watcher {
             if let Some(looks) = &mut self.held {
                 *looks = looks.saturating_add(1);
                 self.window = window;
-                let at = bounding_rect_now(element);
+                let at = place_now(&mut self.pages, window, element);
                 // Still sliding in: where it is now says nothing.
                 let still = *told == at;
                 *told = at;
@@ -366,7 +417,7 @@ impl Watcher {
                     return;
                 }
             }
-            let at = bounding_rect_now(element);
+            let at = place_now(&mut self.pages, window, element);
             self.moved_to(at, window, report);
         }
     }
@@ -378,7 +429,7 @@ impl Watcher {
     ///
     /// No event told of the field of a program that opened without coming to the front, and a tap
     /// on it moves no focus: with the finger on it, it is told now. Only for a touch device, and
-    /// asked with a time limit, see [`Pages::field_at`].
+    /// asked with a time limit, see [`Pages::field_at`]. A game in full screen is asked nothing.
     pub(super) unsafe fn tapped(&mut self, point: [i32; 2], window: Window, report: &Report<'_>) {
         // SAFETY: on the watcher's thread, with COM initialized.
         unsafe {
@@ -387,16 +438,17 @@ impl Watcher {
             }
             let on = |at: Option<[i32; 4]>| at.is_some_and(|at| text_input::holds(at, point));
             if let Some((element, _, _)) = &self.field {
-                let at = bounding_rect_now(element);
+                let at = place_now(&mut self.pages, window, element);
                 if on(at) {
                     self.moved_to(at, window, report);
                     return;
                 }
             }
-            if let Some((window, _)) = window.filter(|_| self.listening.is_some())
-                && self.pages.field_at(self.focused, window, point)
+            if let Some((front, _)) = window.filter(|_| self.listening.is_some())
+                && self.game != Some(front)
+                && self.pages.field_at(self.focused, front, point)
             {
-                self.focus_moved(report);
+                self.focus_moved(window, report);
             }
         }
     }

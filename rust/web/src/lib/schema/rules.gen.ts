@@ -1,7 +1,7 @@
 // Generated from rust/core/config/settings.toml by tools/generated_docs.py; do not edit by hand.
 import type { ConfigValue } from '../api';
-import { NATIVE_ENCODERS, VIRTUAL_DISPLAY_OS, offersEnhancement, type Aliases, type Option } from '../settings-types';
-import { toList } from '../../components/settings/values';
+import { NATIVE_ENCODERS, VIRTUAL_DISPLAY_OS, VIRTUAL_DISPLAY_SIZES, offersEnhancement, type Aliases, type Option } from '../settings-types';
+import { couchTriggers, toList } from '../../components/settings/values';
 
 export type Values = Record<string, ConfigValue>;
 
@@ -36,7 +36,12 @@ export const keyboardOn = (values: Values): boolean => on(values, 'keyboard', tr
 export const mouseOn = (values: Values): boolean => on(values, 'mouse', true);
 export const controllerOn = (values: Values): boolean => on(values, 'controller', true);
 export const couchMenuOn = (values: Values): boolean => on(values, 'couch_menu', true);
-export const couchMenuCorner = (values: Values): boolean => couchMenuOn(values) && text(values, 'couch_menu_open_with', 'controller,keyboard,touch').includes('touch');
+function couchTrigger(values: Values, name: string): boolean {
+  return couchMenuOn(values) && couchTriggers(values.couch_menu_open_with).includes(name);
+}
+export const couchMenuController = (values: Values): boolean => couchTrigger(values, 'controller');
+export const couchMenuKeyboard = (values: Values): boolean => couchTrigger(values, 'keyboard');
+export const couchMenuCorner = (values: Values): boolean => couchTrigger(values, 'touch');
 export const rumbleOn = (values: Values): boolean => controllerOn(values) && on(values, 'forward_rumble', true);
 export const audioHapticsOn = (values: Values): boolean => rumbleOn(values) && on(values, 'audio_haptics', false);
 
@@ -69,8 +74,18 @@ export const rtxHdr = (values: Values): boolean => offersEnhancement(values, 'rt
 export const virtualDisplayOs = (values: Values): boolean => values[VIRTUAL_DISPLAY_OS] !== false;
 export const VIRTUAL_DISPLAY_OS_GATE = (): string => 'Needs Windows 11 23H2 or later';
 
-export function pyrowaveCustomFec(values: Values): boolean {
-  return values.pyrowave_critical_fec_percentage != null && Number(values.pyrowave_critical_fec_percentage) !== Number(values.fec_percentage ?? 20);
+export function ownSizesCaution(values: Values): string | undefined {
+  return values[VIRTUAL_DISPLAY_SIZES] === false && toList(values.virtual_display_sizes).length > 0
+    ? 'Games will see these sizes once the virtual display driver on this PC is updated. Run the installer of your Rubylight version to update it. Until then, streams work as before.'
+    : undefined;
+}
+
+export function rtxVideoZeroIntensityCaution(values: Values): string | undefined {
+  const raw = values.rtx_video_intensity;
+  const zero = raw !== undefined && raw !== null && String(raw).trim() !== '' && Number(raw) === 0;
+  return on(values, 'rtx_video', false) && zero
+    ? 'Enhancement strength is Off, so RTX Video enhancement will not run until you choose a level.'
+    : undefined;
 }
 
 export function amfUsageCaution(values: Values): string | undefined {
@@ -187,6 +202,5 @@ export const rotations: Option[] = [
   { value: '270', label: '270°' },
 ];
 
-export const coderWords: Aliases = { spellings: { ac: 'cabac', vlc: 'cavlc' } };
 export const switchWords: Aliases = { match: 'case', spellings: { '0': 'disabled', '1': 'enabled', true: 'enabled', yes: 'enabled', enable: 'enabled', on: 'enabled', false: 'disabled', no: 'disabled', disable: 'disabled', off: 'disabled' } };
 export const swapChainWords: Aliases = { match: 'case', spellings: { '0': 'disabled', '1': 'enabled', true: 'enabled', yes: 'enabled', direct: 'enable', on: 'enabled', false: 'disabled', no: 'disabled', disable: 'disabled', off: 'disabled' } };

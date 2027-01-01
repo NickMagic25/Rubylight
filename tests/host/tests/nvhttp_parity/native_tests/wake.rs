@@ -10,7 +10,7 @@ const FIXTURE: &str =
 /// The request reached the fixture's PC on its Ethernet address.
 pub(super) fn lan(s: &Setup) -> Connection {
     Connection {
-        local: "192.168.4.20:47984".parse().unwrap(),
+        local: "192.168.6.20:47984".parse().unwrap(),
         ..s.connection.clone()
     }
 }

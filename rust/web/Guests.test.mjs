@@ -5,7 +5,7 @@ import { createTestServer } from './test-server.mjs';
 import { WebIdlGamepad } from './test-gamepad.mjs';
 
 // Guests of the Stream page (docs/browser-guests.md): the owner's links and the guest page's client.
-globalThis.location = new URL('https://192.168.4.69:47990/guest/');
+globalThis.location = new URL('https://192.168.6.69:47990/guest/');
 globalThis.window = new EventTarget();
 const server = await createTestServer();
 const guests = await server.ssrLoadModule('/src/lib/guests.ts');
@@ -32,26 +32,26 @@ test('a link lasts one hour, a day, or five minutes to seven days', () => {
 });
 
 test('the link carries the token in its fragment, at an address a guest can open', () => {
-  assert.equal(guests.guestLink('192.168.4.69:47990', TOKEN), `https://192.168.4.69:47990/guest/#${TOKEN}`);
+  assert.equal(guests.guestLink('192.168.6.69:47990', TOKEN), `https://192.168.6.69:47990/guest/#${TOKEN}`);
   // A console opened on this PC gives the PC's LAN address instead of localhost.
   const page = (host) => {
     const url = new URL(`https://${host}/`);
     return { hostname: url.hostname, host: url.host, port: url.port };
   };
   // The link goes to the guest page's own port, never the console's.
-  assert.equal(guests.linkAddress(page('localhost:47990'), ['192.168.4.69'], 47991), '192.168.4.69:47991');
-  assert.equal(guests.linkAddress(page('127.0.0.1:47990'), ['192.168.4.69'], 47991), '192.168.4.69:47991');
-  assert.equal(guests.linkAddress(page('[::1]:47990'), ['192.168.4.69'], 47991), '192.168.4.69:47991');
-  assert.equal(guests.linkAddress(page('pc.local:47990'), ['192.168.4.69'], 47991), 'pc.local:47991');
+  assert.equal(guests.linkAddress(page('localhost:47990'), ['192.168.6.69'], 47991), '192.168.6.69:47991');
+  assert.equal(guests.linkAddress(page('127.0.0.1:47990'), ['192.168.6.69'], 47991), '192.168.6.69:47991');
+  assert.equal(guests.linkAddress(page('[::1]:47990'), ['192.168.6.69'], 47991), '192.168.6.69:47991');
+  assert.equal(guests.linkAddress(page('pc.local:47990'), ['192.168.6.69'], 47991), 'pc.local:47991');
   assert.equal(guests.linkAddress(page('localhost:47990'), [], 47991), 'localhost:47991');
   // An address the owner typed without a port gets the guest port; one with a port keeps it.
   assert.equal(guests.withPort('home.example.org', 47991), 'home.example.org:47991');
   assert.equal(guests.withPort(' home.example.org:443 ', 47991), 'home.example.org:443');
   assert.equal(guests.withPort('[2001:db8::1]', 47991), '[2001:db8::1]:47991');
   assert.equal(guests.withPort('[2001:db8::1]:8443', 47991), '[2001:db8::1]:8443');
-  for (const good of ['192.168.4.69:47990', 'home.example.org', '[2001:db8::1]:47990']) assert.ok(guests.validAddress(good), good);
+  for (const good of ['192.168.6.69:47990', 'home.example.org', '[2001:db8::1]:47990']) assert.ok(guests.validAddress(good), good);
   for (const bad of ['', 'a b', 'host/path', 'https://host', 'host:port', 'host#x']) assert.ok(!guests.validAddress(bad), bad);
-  assert.equal(guests.addressProblem('192.168.4.69:47990'), undefined);
+  assert.equal(guests.addressProblem('192.168.6.69:47990'), undefined);
   assert.equal(guests.addressProblem('host/path'), 'A host name or IP address, with an optional port');
   for (const local of ['localhost:47990', '127.0.0.1', '[::1]:47990', 'pc.localhost'])
     assert.equal(guests.addressProblem(local), 'Only this PC opens this address', local);
@@ -296,22 +296,23 @@ function pad(overrides = {}) {
 }
 
 test('pad buttons map to the host’s bits, triggers and sticks as the Gamepad API reads them', () => {
-  // Gamepad API index and the bit rust/core/src/webrtc/gamepad.rs expects.
+  const firstState = (snapshot) => new gamepad.Pads().poll([snapshot], 0).gamepad[0];
+  // Gamepad API index and the bit rust/core/session/src/webrtc/gamepad.rs expects.
   const bits = { 0: 0, 1: 1, 2: 2, 3: 3, 4: 4, 5: 5, 8: 6, 9: 7, 10: 8, 11: 9, 12: 10, 13: 11, 14: 12, 15: 13, 16: 14 };
   for (const [index, bit] of Object.entries(bits)) {
     const buttons = pad().buttons;
     buttons[index] = { pressed: true, value: 1 };
-    assert.equal(gamepad.stateMessage(pad({ buttons }), 1).buttons, 1 << bit, `button ${index}`);
+    assert.equal(firstState(pad({ buttons })).buttons, 1 << bit, `button ${index}`);
   }
   const buttons = pad().buttons;
   buttons[6] = { pressed: true, value: 0.25 };
   buttons[7] = { pressed: false, value: 0.5 };
-  const state = gamepad.stateMessage(pad({ buttons, axes: [0.5, -1, 0.25, 1] }), 7);
+  const state = firstState(pad({ buttons, axes: [0.5, -1, 0.25, 1] }));
   assert.deepEqual(state, {
     v: 2,
     type: 'gamepad-state',
     controllerId: 0,
-    seq: 7,
+    seq: 1,
     buttons: 0,
     leftTrigger: 0.25,
     rightTrigger: 0.5,
@@ -486,10 +487,10 @@ test('an internet invite names the guest ports and takes the address the host fo
   assert.equal(guests.guestPorts(47991, []), 'TCP 47991');
   assert.deepEqual(guests.AUDIENCES.map((a) => a.value), ['local', 'internet']);
   // The local choice keeps the console's address; the internet one takes the host's, or none.
-  assert.equal(guests.suggestedAddress('local', '192.168.4.69:47991', reachFixture()), '192.168.4.69:47991');
-  assert.equal(guests.suggestedAddress('internet', '192.168.4.69:47991', reachFixture()), '203.0.113.5:47991');
-  assert.equal(guests.suggestedAddress('internet', '192.168.4.69:47991', reachFixture({ address: null })), '');
-  assert.equal(guests.suggestedAddress('internet', '192.168.4.69:47991', null), '');
+  assert.equal(guests.suggestedAddress('local', '192.168.6.69:47991', reachFixture()), '192.168.6.69:47991');
+  assert.equal(guests.suggestedAddress('internet', '192.168.6.69:47991', reachFixture()), '203.0.113.5:47991');
+  assert.equal(guests.suggestedAddress('internet', '192.168.6.69:47991', reachFixture({ address: null })), '');
+  assert.equal(guests.suggestedAddress('internet', '192.168.6.69:47991', null), '');
   assert.deepEqual(
     guests.portLines([
       { protocol: 'TCP', port: 47991, external: 47991, reason: null },
@@ -660,19 +661,9 @@ test('idle polling preserves controller identity and keepalives without reading 
   assert.equal(pads.poll([live], 3 + gamepad.KEEPALIVE_MS).gamepad[0].buttons, active.gamepad[0].buttons);
 });
 
-test('releasedPad() and GuestStream.pollPads preserve prototype-getter WebIDL Gamepad attributes on blur/hide', () => {
-  const actuator = { playEffect() {}, reset() {} };
-  const live = new WebIdlGamepad({ index: 3, pressed: [0, 1], axes: [0.5, -1, 0.25, 0.75], vibrationActuator: actuator });
+test('GuestStream.pollPads preserves prototype-getter WebIDL Gamepad attributes on blur/hide', () => {
+  const live = new WebIdlGamepad({ index: 3, pressed: [0, 1, 6, 7], axes: [0.5, -1, 0.25, 0.75] });
   assert.deepEqual(Object.keys(live), [], 'WebIDL Gamepad exposes no own enumerable properties');
-
-  const idle = gamepad.releasedPad(live);
-  assert.equal(idle.index, 3);
-  assert.equal(idle.id, live.id);
-  assert.equal(idle.mapping, 'standard');
-  assert.equal(idle.vibrationActuator, actuator);
-  assert.equal(idle.buttons.length, 17);
-  assert.ok(idle.buttons.every((b) => !b.pressed && b.value === 0));
-  assert.deepEqual(idle.axes, [0, 0, 0, 0]);
 
   const { stream, socket } = joining();
   socket.open();
@@ -689,6 +680,9 @@ test('releasedPad() and GuestStream.pollPads preserve prototype-getter WebIDL Ga
   assert.equal(control.sent[0].type, 'gamepad-connected');
   assert.equal(control.sent[0].controllerId, 3);
   assert.equal(control.sent[0].id, live.id);
+  assert.equal(control.sent[0].mapping, 'standard');
+  assert.equal(control.sent[0].buttons, 17);
+  assert.equal(control.sent[0].axes, 4);
   assert.equal(control.sent[0].dualRumble, true);
   assert.equal(gamepads.sent.length, 1);
   assert.equal(gamepads.sent[0].buttons, 0b11);
@@ -699,6 +693,8 @@ test('releasedPad() and GuestStream.pollPads preserve prototype-getter WebIDL Ga
   assert.equal(gamepads.sent.length, 2);
   assert.equal(gamepads.sent[1].controllerId, 3);
   assert.equal(gamepads.sent[1].buttons, 0);
+  assert.equal(gamepads.sent[1].leftTrigger, 0);
+  assert.equal(gamepads.sent[1].rightTrigger, 0);
   assert.equal(gamepads.sent[1].leftStickX, 0);
   assert.equal(gamepads.sent[1].leftStickY, 0);
   assert.equal(gamepads.sent[1].rightStickX, 0);

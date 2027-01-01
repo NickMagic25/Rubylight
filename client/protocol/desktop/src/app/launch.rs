@@ -18,13 +18,71 @@ pub(crate) fn cli_stream_settled(
     !streaming && !connecting && !pending_reconnect && !pending_end
 }
 
+#[cfg(target_os = "linux")]
+fn refresh_linux_output(
+    plan: &mut LaunchPlan,
+    gpu: bool,
+    dmabuf: bool,
+    hdr: bool,
+    planes: impl Fn(&config::Settings) -> bool,
+) {
+    let lost_gpu = plan.gpu_renderer && !gpu;
+    plan.gpu_renderer = gpu;
+    plan.dmabuf = dmabuf;
+    if lost_gpu {
+        // Both PyroWave decoders and the packed formats need shader passes.
+        plan.packed_modes = 0;
+        plan.gpu_decoder = None;
+        if plan.settings.codec.is_pyrowave() {
+            plan.settings.codec = config::CodecPreference::Auto;
+        }
+        kms::without_gpu(&mut plan.settings, &planes);
+    }
+    plan.kms_planes = planes(&plan.settings);
+    // `hdr`: the swapchain takes it. A graphics renderer made again can still get an SDR one.
+    if !hdr && !plan.kms_planes {
+        plan.settings.hdr = false;
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_reconnect_forgets_the_old_renderers_formats() {
+    let mut plan = super::tests::launch_plan(config::Settings {
+        codec: config::CodecPreference::PyroWave444,
+        prefer_yuv444: true,
+        hdr: true,
+        ..Default::default()
+    });
+    plan.packed_modes = 3;
+    refresh_linux_output(&mut plan, true, false, true, |_| false);
+    assert!(plan.settings.hdr && plan.settings.codec.is_pyrowave());
+    assert_eq!(plan.packed_modes, 3);
+    refresh_linux_output(&mut plan, true, false, false, |_| false);
+    assert!(!plan.settings.hdr, "no HDR picture on an SDR swapchain");
+    assert!(plan.settings.codec.is_pyrowave());
+
+    plan.settings.hdr = true;
+    plan.dmabuf = true;
+    plan.kms_planes = true;
+    refresh_linux_output(&mut plan, false, false, false, |_| false);
+    assert!(!plan.gpu_renderer && !plan.dmabuf && !plan.kms_planes);
+    assert_eq!(plan.packed_modes, 0);
+    assert!(!plan.settings.prefer_yuv444 && !plan.settings.codec.is_pyrowave());
+    assert!(!plan.settings.hdr);
+    // EGL import and direct display planes can be available on OpenGL.
+    plan.settings.hdr = true;
+    refresh_linux_output(&mut plan, false, true, false, |_| true);
+    assert!(plan.dmabuf && plan.kms_planes && plan.settings.hdr);
+}
+
 impl App {
     /// From the initial check of who plays through the stream worker. While the launch
     /// scene owns the controls, another start or a launcher shortcut must not take over.
     pub(crate) fn launch_pending(&self) -> bool {
         self.select_read.target().is_some()
             || self.network_launch.is_some()
-            || self.probe.is_some()
+            || self.probe.as_ref().and_then(LaunchProbe::launch).is_some()
             || self.attempts.is_connecting()
     }
 
@@ -110,22 +168,16 @@ impl App {
             .get(&self.launcher.current_display_id)
     }
 
-    /// Computes `(vrr_for_recovery, vrr_for_launch)` for preflight checks.
-    /// Opt-in Linux dock VRR recovery may run when the connector currently reports no VRR, but
-    /// post-preflight warnings and final stream pacing gate strictly on `tearing_supported`.
-    pub(crate) fn vrr_launch_flags(
+    /// Whether this launch plays with VRR on the current display: a video stream, the setting on,
+    /// a fullscreen-like window and a display that can.
+    pub(crate) fn vrr_for_launch(
         small: bool,
         audio_only: bool,
         settings: &config::Settings,
         tearing_supported: bool,
         fullscreen_like: bool,
-    ) -> (bool, bool) {
-        let base = !small && !audio_only && settings.vrr && fullscreen_like;
-        let recovery_override = cfg!(target_os = "linux") && settings.steamos_dock_vrr_recovery;
-        (
-            base && (tearing_supported || recovery_override),
-            base && tearing_supported,
-        )
+    ) -> bool {
+        !small && !audio_only && settings.vrr && fullscreen_like && tearing_supported
     }
 
     /// Synchronizes the cached SteamOS Performance Overlay VRR warning with `vrr_for_launch`:
@@ -148,13 +200,79 @@ impl App {
         false
     }
 
-    /// Recomputes a `LaunchPlan`'s effective VRR flag and pacing mode against `tearing_supported`
-    /// without allowing opt-in dock-recovery flags to override an explicit negative probe.
+    /// Recomputes a `LaunchPlan`'s effective VRR flag and pacing mode against `tearing_supported`.
     pub(crate) fn apply_plan_vrr_pacing(plan: &mut LaunchPlan, tearing_supported: bool) {
         let (pacing, vrr) =
             stream::present::pacing_for(&plan.settings, tearing_supported, plan.packed_modes != 0);
         plan.pacing = pacing;
         plan.vrr = vrr;
+    }
+
+    /// Only the automatic start request uses the upper pane. The saved scale, the
+    /// launcher's display and the negotiated size all survive later turns and folds.
+    #[cfg(target_os = "ios")]
+    pub(crate) fn size_above_pad(&self, mut plan: LaunchPlan) -> LaunchPlan {
+        plan.above_pad = false;
+        let s = &plan.settings;
+        if !s.osc_below
+            || !s.controllers
+            || s.osc_only_l3_r3
+            || (s.width != 0 && s.height != 0)
+            || self.split.is_some()
+            || plan.audio_only.is_some()
+            || plan.app.role(plan.small_stream_input_only) != nightjar_core::http::AppRole::Stream
+            || !nightjar_policy::onscreen_pad::should_show_onscreen_pad(
+                s.show_onscreen_controls,
+                s.osc_auto_hide,
+                s.osc_only_l3_r3,
+                self.pads.connected_count() > 0,
+            )
+        {
+            return plan;
+        }
+        let ui = ios_bridge::uikit_window(self.window);
+        let Some(info) = ios_bridge::display_info(ui) else {
+            return plan;
+        };
+        if ios_bridge::monitor::for_next_stream(ui).is_some() {
+            return plan;
+        }
+        let (mut w, mut h) = (0, 0);
+        // SAFETY: the live launcher window, on the main thread.
+        let density = unsafe {
+            SDL_GetWindowSize(self.window, &mut w, &mut h);
+            SDL_GetWindowPixelDensity(self.window)
+        };
+        let safe = nightjar_policy::panel_follow::Insets {
+            top: info.safe_top.max(0.),
+            bottom: info.safe_bottom.max(0.),
+            left: info.safe_left.max(0.),
+            right: info.safe_right.max(0.),
+        };
+        let fold = ios_bridge::known_foldable()
+            .then(|| ios_bridge::fold_division(ui))
+            .flatten();
+        // The window turns only once the stream stands (`request_orientation`).
+        use nightjar_policy::touch_modes::StreamOrientation as Turn;
+        let sideways = match s.stream_orientation {
+            Turn::Portrait => Some(false),
+            Turn::Rotate => None,
+            // A Duo standing half open turns upright.
+            Turn::Auto if info.is_pad || fold.is_some_and(|fold| fold.w > fold.h) => None,
+            _ => Some(true),
+        };
+        if let Some(size) = nightjar_policy::panel_follow::controls_below_size(
+            (w as f32, h as f32),
+            safe,
+            fold,
+            sideways,
+            if info.is_pad { 132. } else { 160. } / 25.4,
+            density,
+        ) {
+            (plan.display.width, plan.display.height) = size;
+            plan.above_pad = true;
+        }
+        plan
     }
 
     /// A plan made earlier, with this moment's display and controllers.
@@ -168,6 +286,26 @@ impl App {
         crate::startup::refresh_linux_vrr_support(self.window, &mut self.launcher);
         #[cfg(target_os = "macos")]
         crate::startup::refresh_mac_vrr_support(self.window, &mut self.launcher);
+        #[cfg(target_os = "linux")]
+        {
+            let (pyrowave, hdr) = (plan.settings.codec.is_pyrowave(), plan.settings.hdr);
+            refresh_linux_output(
+                plan,
+                sdl::renderer_is(self.renderer, "gpu"),
+                self.dmabuf_import(),
+                sdl::swapchain_takes_hdr(self.renderer),
+                |settings| kms_planned(settings, self.renderer),
+            );
+            if pyrowave && !plan.settings.codec.is_pyrowave() {
+                self.pyrowave_note = Some(tr("PyroWave output unavailable").to_owned());
+            }
+            if hdr && !plan.settings.hdr {
+                self.hdr_note = Some(trf(
+                    "HDR is off for this stream. {}",
+                    &[&tr("HDR output unavailable")],
+                ));
+            }
+        }
         Self::apply_plan_vrr_pacing(plan, self.launcher.tearing_supported);
         let fullscreen_like = plan.settings.window_mode != config::WindowMode::Windowed
             || handheld::gamescope()
@@ -190,7 +328,10 @@ impl App {
         plan.hardware = self.hardware(&plan.settings);
         plan.gpu_decoder = plan.gpu_decoder.and(self.gpu_device());
         plan.metal_renderer = sdl::renderer_is(self.renderer, "metal");
-        plan.gpu_renderer = sdl::renderer_is(self.renderer, "gpu");
+        #[cfg(not(target_os = "linux"))]
+        {
+            plan.gpu_renderer = sdl::renderer_is(self.renderer, "gpu");
+        }
         plan.device = media::DeviceRef::of_device(self.renderer_device());
         plan.display_luminance = self
             .current_hdr_calibration()
@@ -272,6 +413,7 @@ impl App {
     pub(crate) fn cli_step(&mut self) {
         let pending_reconnect = self.has_pending_device_reconnect();
         let starting = self.launch_pending();
+        let usb = self.usb_awaited();
         let Some(cli) = self.cli.as_mut() else { return };
         if cli.failed.is_some() {
             return;
@@ -290,6 +432,7 @@ impl App {
                 waking: self.waking.host() == Some(second.host),
                 busy: false,
                 confirming: false,
+                usb: false,
             };
             match second.next(&seen) {
                 cli::Step::Wait | cli::Step::OpenApps(_) => {}
@@ -349,6 +492,7 @@ impl App {
             waking: self.waking.host() == Some(cli.host),
             busy: self.streaming.is_some() || starting,
             confirming: self.pending_replace.is_some() || self.pin_pending.is_some(),
+            usb,
         };
         match cli.next(&seen) {
             cli::Step::Wait => {}
@@ -462,13 +606,17 @@ impl App {
         kind: LaunchKind,
         from: LaunchFrom,
     ) {
+        // Dropping the visit signals its worker. Returning from play opens a new visit
+        // even when the launcher returns to this same PC.
+        self.rate_page = Default::default();
         let busy = self.launch_pending();
         // A new start asks for full chroma as its settings say, and waits for the HDR report anew.
         if !busy {
             self.full_chroma_off = None;
             self.hdr_wait = None;
-            self.dock_vrr_checked = false;
-            self.dock_vrr_note = None;
+            self.sdr_once &= from == LaunchFrom::Retry;
+            #[cfg(windows)]
+            self.hdr_switch.new_start();
             self.steamos_vrr_overlay_note = None;
             self.pending_client_commands = None;
         }
@@ -598,14 +746,42 @@ impl App {
         settings: &config::Settings,
         what: &str,
         advice: &str,
+        failure: ui::Failure,
     ) {
         let mode = stream::stream_mode(settings, stream_display_of(self.window));
-        self.start_failed(
-            launch,
-            Some(name),
-            Some(mode),
-            format!("{what}\n\n{advice}"),
-        );
+        self.pending_client_commands = None;
+        if self.split_launch_failed() {
+            return;
+        }
+        let body = refusal_text(what, advice, failure);
+        self.show_failure(launch, Some(name), Some(mode), body, failure);
+    }
+
+    /// What the player can do about a stream without its HDR here.
+    fn no_hdr_advice(&self, refusal: handheld::HdrRefusal, why: &str, hdr_auto: bool) -> String {
+        #[cfg(windows)]
+        if let Some(advice) = self.screen_hdr_trouble(refusal, hdr_auto) {
+            return advice.to_owned();
+        }
+        #[cfg(not(windows))]
+        let _ = hdr_auto;
+        match refusal {
+            handheld::HdrRefusal::TurnHdrOn => {
+                tr("Turn HDR on for this display, then start the stream again.").to_owned()
+            }
+            handheld::HdrRefusal::RendererSdr => {
+                self.gpu_missing(strings::en("HDR")).unwrap_or_else(|| {
+                    trf(
+                        "This display has HDR on, but the renderer cannot present HDR: {}.",
+                        &[&why],
+                    )
+                })
+            }
+            handheld::HdrRefusal::MoveWindow => tr(
+                "Move this window to the display with HDR on, then start the stream again.",
+            )
+            .to_owned(),
+        }
     }
 
     /// The PC refused full chroma after `plan`'s launch, so its app runs there: the PC is
@@ -714,6 +890,72 @@ impl App {
         }
     }
 
+    pub(crate) fn forget_decoder_checks(&mut self) {
+        self.color_probed = None;
+        self.base_probed = None;
+        self.base_probe_retried = None;
+        self.packed_probed = None;
+        self.library_probe.forget_display();
+        if let Some(probe) = &mut self.probe {
+            probe.stale = true;
+        }
+    }
+
+    /// The open PC's library gives us its usual codec choices. Don't switch
+    /// renderers, negotiate with the PC, or guess game-specific overrides.
+    /// A launch still checks the exact device, planes and formats it needs.
+    pub(crate) fn check_library_decoders(&mut self) {
+        let Screen::Apps(id) = self.launcher.screen else {
+            return;
+        };
+        if !cfg!(any(windows, target_os = "linux", target_os = "macos"))
+            || self.library_probe != LibraryProbe::Ready
+            || self.probe.is_some()
+            || self.stream_holds_renderer()
+            || self.stream_comes()
+            || self.attempts.is_busy()
+            || !self.ending_probes.is_empty()
+            || self.teardowns_busy()
+            || self.is_renderer_lost()
+        {
+            return;
+        }
+        let Some(host) = self.hosts.get(id).filter(|pc| pc.paired()) else {
+            return;
+        };
+        if !self.library_probe.begin() {
+            return;
+        }
+        let settings = host.record.settings(&self.launcher.settings);
+        if settings.decoder == DecoderPreference::Software || settings.codec.is_pyrowave() {
+            return;
+        }
+        let native = full_chroma::native_probe_settings(&settings);
+        let hardware = self.hardware(&settings);
+        let formats = stream::base_probe_formats(&native);
+        let key = base_probe_key(hardware, formats, kms_planned(&settings, self.renderer));
+        let base = (hardware != Hardware::None && formats != 0 && self.base_probed.is_none())
+            .then_some((key, formats));
+        let wanted = stream::color_probe_formats(&native);
+        let color = (wanted != 0 && self.color_probed.is_none() && !self.probe_device().is_null())
+            .then_some(((hardware, wanted, false), wanted));
+        if base.is_none() && color.is_none() {
+            return;
+        }
+        self.probe = Some(LaunchProbe::start(
+            ProbeWork::ColorAndBase {
+                color,
+                base,
+                device: self.probe_device(),
+            },
+            media::DeviceRef::of_device(self.renderer_device()),
+            None,
+            String::new(),
+            hardware,
+            self.waker.clone(),
+        ));
+    }
+
     /// Runs the start's decoder checks on a worker (`LaunchProbe`): the connecting screen shows
     /// them and Cancel ends them. The start goes on when `probe_step` reads their result.
     fn decoder_probe(
@@ -727,9 +969,10 @@ impl App {
         self.probe = Some(LaunchProbe::start(
             work,
             media::DeviceRef::of_device(self.renderer_device()),
-            launch,
+            Some(launch),
             app_name,
             hardware,
+            self.waker.clone(),
         ));
     }
 
@@ -740,62 +983,43 @@ impl App {
         let Some(mut probe) = self.probe.take() else {
             return;
         };
-        match probe.poll() {
-            ProbeStep::Waiting => self.probe = Some(probe),
-            ProbeStep::Overdue => {
-                if probe.is_dock_vrr() {
-                    let (host, app, resume, kind) = probe.launch();
-                    eprintln!(
-                        "nightjar: BenQ GR10 preflight timed out after {} s; continuing stream launch",
-                        DOCK_RECOVERY_TIMEOUT.as_secs()
-                    );
-                    probe.cancel();
-                    self.ending_probes.push(probe);
-                    self.dock_vrr_checked = true;
-                    self.dock_vrr_note = stream::steamos_vrr::gr10_recovery::Outcome::Failed(
-                        stream::steamos_vrr::gr10_recovery::FailReason::DockDidNotReenumerate,
-                    )
-                    .user_warning();
-                    self.launch_ready(host, app, resume, kind);
-                } else {
-                    let (launch, app_name) = (probe.launch(), probe.app_name().to_owned());
-                    eprintln!(
-                        "nightjar: the decoder checks did not answer within {} s; the start ends",
-                        PROBE_TIMEOUT.as_secs()
-                    );
-                    self.ending_probes.push(probe);
-                    self.start_failed(launch, Some(app_name), None, stream::connect_timeout_text());
-                }
+        match (probe.poll(), probe.launch()) {
+            (ProbeStep::Waiting, _) => self.probe = Some(probe),
+            (ProbeStep::Overdue | ProbeStep::Failed, None) => {
+                self.ending_probes.push(probe);
             }
-            ProbeStep::Failed => {
-                if probe.is_dock_vrr() {
-                    let (host, app, resume, kind) = probe.launch();
-                    eprintln!(
-                        "nightjar: BenQ GR10 preflight ended without an answer; continuing stream launch"
-                    );
-                    self.dock_vrr_checked = true;
-                    self.dock_vrr_note = stream::steamos_vrr::gr10_recovery::Outcome::Failed(
-                        stream::steamos_vrr::gr10_recovery::FailReason::StateUnavailable,
-                    )
-                    .user_warning();
-                    self.launch_ready(host, app, resume, kind);
-                } else {
-                    let (launch, app_name) = (probe.launch(), probe.app_name().to_owned());
-                    eprintln!("nightjar: a decoder check ended without an answer");
-                    self.start_failed(
-                        launch,
-                        Some(app_name),
-                        None,
-                        tr("The decoder checks could not finish. Connect again.").to_owned(),
-                    );
-                }
-            }
-            ProbeStep::Done(result) => {
-                let (host, app, resume, kind) = probe.launch();
+            (ProbeStep::Overdue, Some(launch)) => {
+                let app_name = probe.app_name().to_owned();
                 eprintln!(
-                    "nightjar: the checks before this start took {} ms",
-                    probe.elapsed().as_millis()
+                    "nightjar: the decoder checks did not answer within {} s; the start ends",
+                    PROBE_TIMEOUT.as_secs()
                 );
+                self.ending_probes.push(probe);
+                self.start_failed(launch, Some(app_name), None, stream::connect_timeout_text());
+            }
+            (ProbeStep::Failed, Some(launch)) => {
+                let app_name = probe.app_name().to_owned();
+                eprintln!("nightjar: a decoder check ended without an answer");
+                self.start_failed(
+                    launch,
+                    Some(app_name),
+                    None,
+                    tr("The decoder checks could not finish. Connect again.").to_owned(),
+                );
+            }
+            (ProbeStep::Done(result), launch) => {
+                if probe.stale {
+                    if let Some((host, app, resume, kind)) = launch {
+                        self.launch_ready(host, app, resume, kind);
+                    }
+                    return;
+                }
+                if launch.is_some() {
+                    eprintln!(
+                        "nightjar: the checks before this start took {} ms",
+                        probe.elapsed().as_millis()
+                    );
+                }
                 match result {
                     ProbeResult::ColorAndBase { color, base } => {
                         if let Some((key, found)) = color {
@@ -829,13 +1053,10 @@ impl App {
                             });
                         self.packed_probed = Some((hardware, found));
                     }
-                    ProbeResult::DockVrrRecovery(outcome) => {
-                        eprintln!("nightjar: BenQ GR10 preflight: {}", outcome.log_code());
-                        self.dock_vrr_checked = true;
-                        self.dock_vrr_note = outcome.user_warning();
-                    }
                 }
-                self.launch_ready(host, app, resume, kind);
+                if let Some((host, app, resume, kind)) = launch {
+                    self.launch_ready(host, app, resume, kind);
+                }
             }
         }
     }
@@ -855,9 +1076,23 @@ impl App {
         if self.attempts.is_connecting() {
             return;
         }
+        // Finish a library check already holding the renderer before
+        // choosing this launch's renderer. Its keyed results are rechecked below.
+        if let Some(probe) = self.probe.as_mut().filter(|probe| probe.launch().is_none()) {
+            let name = self
+                .hosts
+                .get(host_id)
+                .and_then(|host| app_name_of(host, app_id))
+                .unwrap_or_default();
+            probe.claim((host_id, app_id, resume, kind), name);
+            return;
+        }
         // The screen the stream starts on picks the profile kept for it, read now in case a
         // move went unseen while another stream had the window.
         self.launcher.profiles.screen = screen_of(self.window);
+        if external_display::refresh(&mut self.launcher.profiles, true) {
+            self.forget_decoder_checks();
+        }
         let Some(host) = self.hosts.get(host_id) else {
             self.start_failed(
                 (host_id, app_id, resume, kind),
@@ -923,6 +1158,13 @@ impl App {
                 }
             }
         };
+        #[cfg(target_os = "ios")]
+        if let Some(why) = self.open_play.run.as_ref().and_then(|run| {
+            crate::open_play::shortcut_refusal(run, host, &app, resume, self.full_chroma_off)
+        }) {
+            self.open_play_stop(why);
+            return;
+        }
         if app.is_control_action() {
             self.pending_client_commands = None;
             self.hosts.control_action(host_id, app_id);
@@ -986,6 +1228,9 @@ impl App {
             ],
             cli_options.is_some_and(|options| options.hdr.is_some()),
         );
+        if self.sdr_once {
+            settings.hdr = false;
+        }
         let input_only = input_only_launch(audio_only, app.role(small));
         if input_only {
             input_only_settings(&mut settings);
@@ -1033,35 +1278,13 @@ impl App {
         let fullscreen_like = settings.window_mode != config::WindowMode::Windowed
             || handheld::gamescope()
             || kms::active();
-        let (vrr_for_recovery, vrr_for_launch) = Self::vrr_launch_flags(
+        let vrr_for_launch = Self::vrr_for_launch(
             small,
             audio_only.is_some(),
             &settings,
             self.launcher.tearing_supported,
             fullscreen_like,
         );
-        // Opt-in SteamOS BenQ GR10 pre-stream dock VRR recovery runs off the UI thread before
-        // presentation probing and host launch; zero side effects when disabled or off Linux.
-        if cfg!(target_os = "linux")
-            && settings.steamos_dock_vrr_recovery
-            && vrr_for_recovery
-            && !self.dock_vrr_checked
-        {
-            eprintln!("nightjar: running opt-in BenQ GR10 dock VRR preflight off the UI thread");
-            let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            self.probe = Some(LaunchProbe::start(
-                ProbeWork::DockVrrRecovery {
-                    enabled: settings.steamos_dock_vrr_recovery,
-                    vrr_active: vrr_for_recovery,
-                    cancel,
-                },
-                media::DeviceRef::of_device(self.renderer_device()),
-                (host_id, app_id, resume, kind),
-                app.name.clone(),
-                Hardware::None,
-            ));
-            return;
-        }
         // Non-blocking SteamOS Gamescope Performance Overlay VRR check: warns clearly if level 0
         // is detected while VRR is genuinely enabled on this display, clearing any stale warning
         // if VRR is inactive.
@@ -1073,6 +1296,12 @@ impl App {
             eprintln!(
                 "nightjar: steamos: Steam Performance Overlay is off with VRR enabled; set it to level 1 or higher if Gamescope VRR pacing stalls"
             );
+        }
+        // The screen first: the renderer, the stream's rate and the decoder checks below follow it.
+        #[cfg(windows)]
+        if self.screen_hdr_waits(&settings, hdr_auto) {
+            self.network_launch = Some((host_id, app_id, resume, kind));
+            return;
         }
         self.gpu_failure = None;
         // Sharper colored text without the GPU renderer starts without it (`full_chroma::decide`), as
@@ -1144,6 +1373,13 @@ impl App {
         let hdr_output = sdl::hdr_available(self.renderer)
             || monitor_hdr
             || (settings.hdr && kms_planes && kms_display_hdr(self.window));
+        // The renderer's report stays when the window moves off a screen with HDR on.
+        #[cfg(windows)]
+        let hdr_output = hdr_output && (!settings.hdr || self.start_shows_hdr(true));
+        #[cfg(windows)]
+        let may_come = self.hdr_switch.refusal().is_none();
+        #[cfg(not(windows))]
+        let may_come = true;
         // The window's HDR report can come a moment after it is shown. The start waits for it
         // over the next frames and comes back here (`network_launch`), so the launcher keeps
         // drawing and Cancel works; at the wait's end it goes on with what the window reports.
@@ -1153,7 +1389,7 @@ impl App {
             && hdr_wait_goes_on(
                 &mut self.hdr_wait,
                 Instant::now(),
-                sdl::window_hdr_may_come(self.renderer),
+                may_come && sdl::window_hdr_may_come(self.renderer),
             )
         {
             self.network_launch = Some((host_id, app_id, resume, kind));
@@ -1172,37 +1408,25 @@ impl App {
         let kms_auto = hdr_auto && kms::active();
         // Auto can outlive a TV or mode change. Also keep streams needing the shader renderer
         // playable on Apple TV, where only the plain Metal renderer presents HDR.
-        let tv_sdr = cfg!(target_os = "tvos")
-            && (hdr_auto || sdl::renderer_is(self.renderer, "gpu"));
+        let tv_sdr =
+            cfg!(target_os = "tvos") && (hdr_auto || sdl::renderer_is(self.renderer, "gpu"));
         match handheld::hdr_stream(settings.hdr, hdr_output, gamescope, kms_auto || tv_sdr) {
             handheld::HdrStream::Refuse => {
                 let why = sdl::output_decision().and_then(Result::err).map_or(
                     "the compositor reports no HDR for this window",
                     handheld::SdrReason::says,
                 );
-                eprintln!("nightjar: HDR asked for, refused: {why}");
-                let advice = match sdl::hdr_refusal(self.renderer) {
-                    // No desktop here to turn HDR on in.
-                    _ if kms::active() => kms_no_hdr(kms_renderer_work(&settings), kms_planes),
-                    handheld::HdrRefusal::TurnHdrOn => {
-                        tr("Turn HDR on for this display, then start the stream again.").to_owned()
-                    }
-                    handheld::HdrRefusal::RendererSdr => {
-                        self.gpu_missing(strings::en("HDR")).unwrap_or_else(|| {
-                            trf(
-                                "This display has HDR on, but the renderer cannot present HDR: {}.",
-                                &[&why],
-                            )
-                        })
-                    }
-                    handheld::HdrRefusal::ReopenHere => tr(
-                        "HDR is on for this display, but Nightjar only sees that when it opens there. Close Nightjar here, open it again, then start the stream.",
-                    )
-                    .to_owned(),
-                    handheld::HdrRefusal::MoveWindow => tr(
-                        "Move this window to the display with HDR on, then start the stream again.",
-                    )
-                    .to_owned(),
+                let refusal = sdl::hdr_refusal(self.renderer);
+                eprintln!(
+                    "nightjar: HDR asked for, refused ({}): {why}{}",
+                    refusal.case(),
+                    self.screen_hdr_facts()
+                );
+                // No desktop with KMS to turn HDR on in.
+                let advice = if kms::active() {
+                    kms_no_hdr(kms_renderer_work(&settings), kms_planes)
+                } else {
+                    self.no_hdr_advice(refusal, why, hdr_auto)
                 };
                 self.output_refused(
                     (host_id, app_id, resume, kind),
@@ -1210,6 +1434,7 @@ impl App {
                     &settings,
                     tr("HDR output unavailable"),
                     &advice,
+                    ui::Failure::NoHdr,
                 );
                 return;
             }
@@ -1220,7 +1445,10 @@ impl App {
                 eprintln!("nightjar: HDR asked for, streaming in SDR: {why}");
                 settings.hdr = false;
                 self.hdr_note = Some(if tv_sdr {
-                    trf("HDR is off for this stream. {}", &[&tr("HDR output unavailable")])
+                    trf(
+                        "HDR is off for this stream. {}",
+                        &[&tr("HDR output unavailable")],
+                    )
                 } else if gamescope {
                     tr(HDR_OFF_NOTE).to_owned()
                 } else {
@@ -1287,6 +1515,7 @@ impl App {
                         &settings,
                         tr("PyroWave output unavailable"),
                         &advice,
+                        ui::Failure::Start,
                     );
                     return;
                 }
@@ -1305,6 +1534,7 @@ impl App {
                         &settings,
                         tr("PyroWave GPU decoding unavailable"),
                         &advice,
+                        ui::Failure::Start,
                     );
                     return;
                 }
@@ -1416,27 +1646,26 @@ impl App {
             );
             return;
         }
-        let Some(host) = self.hosts.get_mut(host_id) else {
+        let Some(host) = self.hosts.get(host_id) else {
             self.pending_client_commands = None;
             return;
         };
-        let chroma =
-            full_chroma::decide(&mut settings, &mut host.record, &known, refused_now, || {
-                if packed_without_gpu {
-                    eprintln!("nightjar: full chroma: no GPU renderer for its shader pass");
-                    return (0, None);
+        let chroma = full_chroma::decide(&mut settings, &host.record, &known, refused_now, || {
+            if packed_without_gpu {
+                eprintln!("nightjar: full chroma: no GPU renderer for its shader pass");
+                return (0, None);
+            }
+            let modes = match packed_cached {
+                Some(Ok(modes)) => modes,
+                Some(Err(reason)) => {
+                    eprintln!("nightjar: full chroma: no decoder passed the check: {reason}");
+                    0
                 }
-                let modes = match packed_cached {
-                    Some(Ok(modes)) => modes,
-                    Some(Err(reason)) => {
-                        eprintln!("nightjar: full chroma: no decoder passed the check: {reason}");
-                        0
-                    }
-                    None => 0,
-                };
-                packed_modes_that_fit(hardware, modes, size)
-            });
-        if chroma.record_changed || renewed {
+                None => 0,
+            };
+            packed_modes_that_fit(hardware, modes, size)
+        });
+        if renewed {
             self.save_hosts();
         }
         // The restart after a refusal decided without full chroma; the next start is a new one.
@@ -1505,9 +1734,6 @@ impl App {
         // SAFETY: a live window.
         self.launcher.fullscreen_modes =
             fullscreen_modes(unsafe { SDL_GetDisplayForWindow(self.window) });
-        // Re-probe DRM connector VRR capability after any preflight dock recovery has completed;
-        // do NOT let `steamos_dock_vrr_recovery` override a negative connector result for final
-        // pacing if recovery was skipped, failed, or timed out.
         #[cfg(target_os = "linux")]
         crate::startup::refresh_linux_vrr_support(self.window, &mut self.launcher);
         #[cfg(target_os = "macos")]
@@ -1563,6 +1789,25 @@ impl App {
                 .kind(&self.launcher.profiles.home_wifi),
             &settings,
         );
+        // Joining what runs leaves it where the player who runs it has it.
+        let launch_monitor = nightjar_policy::launch_monitor::sent(
+            host.record
+                .launch_monitor
+                .as_deref()
+                .filter(|_| kind != LaunchKind::JoinRunning),
+            host.native.launch_monitors.list.as_deref(),
+            nightjar_policy::launch_monitor::Ask {
+                app_id: app.id as u32,
+                host_display: settings.host_display.into(),
+                virtual_display: settings.virtual_display,
+            },
+        )
+        .map(str::to_owned);
+        if launch_monitor.is_none() && host.record.launch_monitor.is_some() {
+            eprintln!(
+                "nightjar: the stream starts on the PC's own monitor: the picked one is not offered for it"
+            );
+        }
         let plan = LaunchPlan {
             host_id,
             profile_id,
@@ -1573,12 +1818,15 @@ impl App {
             app,
             listed,
             resume,
+            launch_monitor,
             reconnecting: false,
             pyrowave_fallback_shown: false,
+            full_color_lost_shown: false,
             negotiated_packet_size: 0,
             join: kind == LaunchKind::JoinRunning,
             joined: kind == LaunchKind::JoinRunning,
             small_stream_input_only: small,
+            above_pad: false,
             audio_only,
             settings: settings.clone(),
             identity,
@@ -1627,6 +1875,7 @@ impl App {
             resume_bitrate_kbps: None,
             resume_quality: None,
             client_commands,
+            usb: self.usb.along(&settings, self.launcher.usb.once(host_id)),
         };
         let names = pads.connected_names();
         eprintln!(
@@ -1663,9 +1912,7 @@ fn client_commands_for_launch(
     Arc::new(
         nightjar_desktop_media::client_commands::ClientCommandSide::new(
             nightjar_desktop_media::client_commands::ClientCommandRun::new(
-                commands,
-                layer,
-                config_dir,
+                commands, layer, config_dir,
             ),
         ),
     )
@@ -1725,6 +1972,7 @@ pub(crate) fn audio_only_app(direction: stream::AudioOnly) -> nightjar_core::htt
         uuid: String::new(),
         host_index: None,
         art_version: String::new(),
+        desktop: false,
         control: nightjar_core::http::AppControl::None,
         monitor_resume: false,
     }
@@ -1733,6 +1981,15 @@ pub(crate) fn audio_only_app(direction: stream::AudioOnly) -> nightjar_core::htt
 pub(crate) use crate::app_types::{ControllersFrom, controllers_line, hdr_is_auto};
 #[cfg(test)]
 pub(crate) use crate::app_types::{ControllersOffNotice, controllers_notice};
+
+/// The card's text for a start this device cannot show. Only its first sentence stands on the card,
+/// the rest under Details (`error_details::split`): for HDR that is the reason.
+pub(crate) fn refusal_text(what: &str, advice: &str, failure: ui::Failure) -> String {
+    match failure {
+        ui::Failure::NoHdr => format!("{advice}\n\n{what}"),
+        _ => format!("{what}\n\n{advice}"),
+    }
+}
 
 /// Why no read of the list a launch waits for could start: the PC was removed, or this device's
 /// key is still being made.

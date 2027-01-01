@@ -4,7 +4,7 @@
     <string name="title_frame_warp">Frame Warp</string>
     <string name="summary_frame_warp">Makes camera turns feel quicker. The picture moves with your mouse or stick before the PC’s next frame arrives. Rubylight learns each game first, so it starts working after a little play. May replace upscaling. Needs a compatible PC.</string>
     <string name="title_motion_cover">Smooth over lost frames</string>
-    <string name="summary_motion_cover">For weak Wi-Fi or mobile connections. When a frame is lost, the picture keeps moving with the camera instead of freezing. Edges may blur. Does nothing on a clean connection. Needs a compatible PC.</string>
+    <string name="summary_motion_cover">Keeps the camera moving through brief gaps on a compatible PC. Even on a clean link, Vulkan or OpenGL ES can add delay, use more power and replace upscaling or Dolby Vision.</string>
     <string name="motion_cover_unavailable">Smooth over lost frames is off for this stream: %1$s</string>
     <string name="motion_cover_replaces_upscaling">Smooth over lost frames draws the picture without upscaling.</string>
     <string name="frame_warp_overlay_mouse">Frame Warp: locked %1$s px/count, lag %2$s ms, shift %3$s px (peak %4$s)</string>
@@ -13,7 +13,7 @@
     <string name="frame_warp_overlay_not_offered">Frame Warp: not offered by the PC</string>
     <string name="frame_warp_overlay_off">Frame Warp: off for this stream</string>
     <string name="frame_warp_unavailable">Frame Warp is off for this stream: %1$s</string>
-    <string name="frame_warp_reason_hdr">this device shows HDR only straight from the decoder</string>
+    <string name="frame_warp_reason_hdr">this stream needs direct output to keep its color format</string>
     <string name="frame_warp_reason_full_chroma">Full chroma is on</string>
     <string name="frame_warp_reason_renderer">the GPU path did not start</string>
     <string name="frame_warp_replaces_upscaling">Frame Warp draws the picture without upscaling.</string>
@@ -52,10 +52,10 @@
     <string name="pair_pc_offline">Wake the PC and start its streaming app.\nUse the same network, then retry.</string>
     <string name="pair_pc_ingame">Stop the PC’s stream, then pair again.</string>
     <string name="pair_pairing_title">Pair with PC</string>
-    <string name="pair_pairing_help">On the PC, open the streaming app’s web interface and look for the pairing request.</string>
     <string name="pair_incorrect_pin">PIN rejected. Start pairing again and enter the new PIN on the PC.</string>
     <string name="pair_fail">The PC ended the pairing, for example because the PIN was not entered in time. Start pairing again and enter the new PIN on the PC.</string>
     <string name="pair_unverified">The PC failed its identity check, so nothing was paired. Another device on this network may be posing as your PC: pair only on a network you trust.</string>
+    <string name="pair_older_way">Update Rubylight on this PC. It no longer offers the safe way to pair.</string>
     <string name="pair_already_in_progress">Another pairing request is pending. Finish it on the PC or wait for it to expire, then try again.</string>
 
     <!-- WOL messages -->
@@ -84,12 +84,12 @@
     <string name="error_usb_prohibited">Your device administrator has blocked USB access.</string>
     <string name="unable_to_pin_shortcut">Your launcher cannot add shortcuts.</string>
     <string name="video_decoder_init_failed">Video could not start on this device.</string>
-    <string name="no_video_received_error">The PC answered, but no video arrived. A firewall is probably blocking the stream.</string>
-    <string name="no_frame_received_error">No complete picture arrived from the PC.</string>
+    <string name="no_video_received_error">The PC answered, but no video arrived. A firewall is probably blocking the stream.\nAllow the streaming app in the PC’s firewall, then try again.</string>
+    <string name="no_frame_received_error">No complete picture arrived from the PC.\nThe network loses data. Connect this device or the PC by cable, or move closer to the router.</string>
     <string name="early_termination_error">The PC is showing protected video, which can’t be streamed. Close it on the PC, then start the stream again.</string>
     <string name="early_stop_error">The PC ended the stream before the first picture.\nThe game may have closed. Start it again.</string>
     <string name="host_failure_reason">The PC reported: %1$s</string>
-    <string name="frame_conversion_error">The PC couldn’t prepare the video.</string>
+    <string name="frame_conversion_error">The PC couldn’t prepare the video.\nTry again. If it keeps happening, restart the PC and update its graphics driver.</string>
     <string name="check_ports_msg">Ports to allow in the PC’s firewall, and to forward on the router if you play over the internet:</string>
 
     <!-- Start application messages -->
@@ -107,7 +107,7 @@
     <string name="conn_terminated_title">Stream ended</string>
 
     <!-- General strings -->
-    <string name="ip_hint">IP address or PC name</string>
+    <string name="ip_hint">The PC’s address or name</string>
     <string name="searching_pc">Searching for PCs…</string>
     <string name="yes">Yes</string>
     <string name="lost_connection">Lost connection to PC</string>
@@ -140,6 +140,10 @@
     <string name="applist_menu_cancel">Cancel</string>
     <string name="applist_menu_details">View details</string>
     <string name="applist_menu_scut">Create shortcut</string>
+    <string name="hide_device">Hide device</string>
+    <string name="unhide_device">Unhide device</string>
+    <string name="show_hidden_devices">Show hidden (%1$d)</string>
+    <string name="show_fewer_devices">Show fewer (%1$d)</string>
     <string name="applist_menu_hide_app">Hide game</string>
     <string name="applist_quit_app">Quitting</string>
     <string name="applist_quit_success">Successfully quit</string>
@@ -150,7 +154,7 @@
     <!-- Add computer manually activity -->
     <string name="title_add_pc">Add PC</string>
     <string name="msg_add_pc">Connecting to the PC…</string>
-    <string name="addpc_fail">Nightjar couldn’t reach the streaming app on your PC.</string>
+    <string name="addpc_fail">No PC answered at this address.\nCheck it, and that the PC is on and its streaming app is running.</string>
     <string name="addpc_success">PC added</string>
     <string name="addpc_unknown_host">Nightjar couldn’t find a PC at this address.</string>
     <string name="addpc_enter_ip">Enter an IP address or PC name</string>
@@ -410,7 +414,7 @@
     <string name="latency_csv_failed">Could not save the latency CSV.</string>
     <string name="latency_csv_lost">CSV rows lost to backlog: %1$d</string>
     <string name="title_phone_performance_hints">Phone performance hints</string>
-    <string name="summary_phone_performance_hints">Report decode times to Android so CPU clocks boost if decoding falls behind. Off by default; turn on to test if decoding falls behind.</string>
+    <string name="summary_phone_performance_hints">Tell Android how long decoding takes. For Vulkan, change the drawing target from 2 ms to the time between pictures.</string>
     <string name="title_fractional_vsync">Fractional V-Sync</string>
     <string name="summary_fractional_vsync">Keep frames evenly spaced on screens running at two to four times the stream’s frame rate, such as 60 fps on a 120 Hz screen.</string>
     <string name="stream_menu">Stream</string>
@@ -436,7 +440,7 @@
     <string name="stream_bitrate_help">Setting a speed in Mbps turns off Auto for this stream.</string>
     <string name="stream_bitrate_invalid">Enter a bitrate from 0.5 to %1$d Mbps</string>
     <string name="stream_bitrate_applied">PC applied %1$.1f Mbps</string>
-    <string name="stream_video_safe">Video stopped, so Nightjar reconnected with simpler picture settings.</string>
+    <string name="stream_video_safe">Video stopped, so this stream uses a simpler picture. The next one uses your settings again.</string>
     <string name="stream_video_restored">Nightjar undid the last automatic change after video stopped.</string>
     <string name="stream_auto_smoother">Lowered the bitrate to %1$.1f Mbps for smoother play.</string>
     <string name="summary_bitrate_pyrowave_below_minimum">Below the level where the project’s test scenes kept detail for PyroWave: %1$d Mbps or more at %2$d × %3$d, %4$d fps. Text and textures may lose detail; raise the bitrate or use HEVC or AV1.</string>
@@ -536,6 +540,13 @@
     <string name="keyboard_shortcuts_save">Save</string>
     <string name="keyboard_shortcuts_delete">Delete</string>
     <string name="keyboard_shortcuts_name">Button name</string>
+    <string name="macro_add">Add step</string>
+    <string name="macro_remove">Remove step</string>
+    <string name="macro_step">Step %1$d</string>
+    <string name="macro_hold">Hold (ms)</string>
+    <string name="macro_wait">Wait (ms)</string>
+    <string name="macro_limits">Use 1–16 steps, hold 10–5000 ms, wait 0–10000 ms, up to 30 s total.</string>
+    <string name="macro_hotkeys">Ctrl + Alt + Shift + 1–9 runs the first nine macros in list order. Use 0 instead to stop.</string>
     <string name="keyboard_shortcuts_chord">Keys, for example CTRL + C</string>
     <string name="keyboard_shortcuts_invalid">Enter a name and 1–8 supported keys without duplicates.</string>
     <string name="keyboard_shortcuts_import">Import shortcuts</string>
@@ -581,8 +592,7 @@
     <string name="game_info_length_very_long">Over 40 hours</string>
     <string name="game_info_credits">Artwork from SteamGridDB. Game facts from IGDB.com.</string>
     <!-- Home, after the first pairing: what the automatic settings will use for this device and that PC. -->
-    <string name="home_setup_title">Set up for this device and %1$s</string>
-    <string name="home_setup_codec_auto">codec chosen when the stream starts</string>
+    <string name="home_setup_title">Everything is ready</string>
     <string name="home_setup_dismiss">Dismiss</string>
     <string name="full_range_vulkan_switched">The decoder dropped full color range. Switched to Vulkan to keep black levels right.</string>
     <string name="full_range_vulkan_unavailable">This device can’t show the full color range, so dark areas may look different.</string>
@@ -598,6 +608,7 @@
     <string name="hdr_format_auto">Automatic</string>
     <string name="hdr_format_no_dolby_vision">No Dolby Vision</string>
     <string name="hdr_format_hdr10">HDR10 only</string>
+    <string name="hdr_format_hdr10_plus">HDR10+ (adds delay)</string>
     <string name="host_error_next_step">What to do: %1$s</string>
     <string name="host_error_technical_detail">Technical details: %1$s</string>
     <string name="stream_dvr_title">Instant Replay</string>
@@ -755,7 +766,6 @@
     <string name="widget_wake_sent">Wake packet sent to %1$s</string>
     <string name="widget_config_title">Configure PC widget</string>
     <string name="widget_config_empty">Pair a PC in Nightjar first before adding this widget.</string>
-    <string name="pc_list_not_seen_hint">Can’t see your PC? Check both devices are on the same network or choose Add PC.</string>
     <string name="widget_config_prompt">Choose a paired PC to pin on your home screen:</string>
     <string name="widget_quick_app_none">Resume running game or open library</string>
     <string name="widget_config_pick_app_title">Choose Quick Launch action</string>
@@ -1175,8 +1185,9 @@
     <string name="low_latency_release_host_timing">Follow PC frame timing</string>
     <string name="low_latency_release_fast_vsync">Fast V-Sync</string>
     <string name="low_latency_release_immediate">Immediate</string>
+    <string name="custom_decoder_flags_hint" translatable="false">low-latency=1, operating-rate=120</string>
     <string name="tag_unused_fast_vsync_rate">Needs matching stream and display rate</string>
-    <string name="stream_ended_by_pc_error">The PC stopped the stream.\n%1$s</string>
+    <string name="stream_ended_by_pc_error">The PC ended the stream unexpectedly.\nCheck the streaming app on the PC (%1$s).</string>
     <string name="library_unpaired">%1$s no longer knows this device. Pair with it again to see its games.</string>
     <string name="backup_restore_not_saved">Some settings could not be saved on this device, so the restore is incomplete. Free up storage, then restore the backup again.</string>
     <string name="applist_quit_other_device_confirm">Another device has this game open.\nQuit it on the PC? Unsaved progress is lost.</string>
@@ -1256,4 +1267,20 @@
     <string name="wake_relay_host_running">Running in the background.</string>
     <string name="wake_relay_host_paused">Paused while streaming.</string>
     <string name="wake_relay_host_turn_off">Turn off</string>
+    <string name="title_custom_decoder_flags">Custom decoder flags</string>
+    <string name="summary_custom_decoder_flags">Send extra Android MediaFormat keys to the hardware video decoder before setup, overriding built-in low-latency and vendor flags. Wrong values can add delay, break HDR, or prevent decoding; leave empty unless testing specific keys.</string>
+    <string name="custom_decoder_flags_dialog_help">Sends extra Android MediaFormat keys to the hardware video decoder before setup, overriding Nightjar’s low-latency and vendor flags. Wrong keys or values can add delay, break HDR, or prevent decoding; leave empty unless testing specific keys.\n\nOne entry per line (or comma/semicolon-separated):\n• key=value (integer, decimal, long with L, or text)\n• -key to remove a flag\n• # comment</string>
+    <string name="custom_decoder_flags_none">Off</string>
+    <string name="custom_decoder_flags_count">%1$d flags</string>
+    <string name="custom_decoder_flags_with_invalid">%1$s (%2$d skipped)</string>
+    <string name="custom_decoder_flags_clear">Clear</string>
+    <string name="custom_decoder_flags_invalid">Invalid entry: %1$s</string>
+    <string name="custom_decoder_flags_dropped_notice">The decoder rejected your custom decoder flags, so Nightjar started without them.</string>
+    <string name="perf_overlay_custom_decoder_flags">Custom decoder flags: %1$s</string>
+    <string name="perf_overlay_custom_decoder_flags_dropped">Custom decoder flags: skipped (rejected by decoder)</string>
+    <string name="title_hdr_window_color_mode">HDR window color mode</string>
+    <string name="summary_hdr_window_color_mode">Ask Android 14+ to use an HDR window if the picture looks washed out or dim. This may increase GPU load or change overlay brightness.</string>
+    <string name="stream_video_safe_after_crash">Video stopped last time, so this stream uses a simpler picture. The next one uses your settings again.</string>
+    <string name="wake_relay_no_path">No direct path to your wake relay (%1$s) opens from this network. Turn on IPv6 at home if your provider offers it, or try again from another network.</string>
+    <string name="wake_relay_host_hard_to_reach">Devices on mobile data may not reach this relay through your router. Turning on IPv6 in the router can help.</string>
 </resources>

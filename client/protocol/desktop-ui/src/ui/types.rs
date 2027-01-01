@@ -39,6 +39,8 @@ pub enum Command {
         id: u32,
         fetch: bool,
     },
+    /// A press asks IGDB about this game and puts what it knows first.
+    IgdbFacts(nightjar_policy::game_info::job::Game),
     Launch {
         host: u64,
         app: i32,
@@ -68,6 +70,13 @@ pub enum Command {
     RememberHome {
         host: u64,
         work: bool,
+    },
+    /// Read which monitors of this PC a stream may start on: a game's page or menu opened.
+    ReadLaunchMonitors(u64),
+    /// Start this device's streams of the PC on this monitor; None is the PC's own choice.
+    PickMonitor {
+        host: u64,
+        monitor: Option<String>,
     },
     SetQuitOnLeave {
         host: u64,
@@ -167,8 +176,16 @@ pub enum Command {
     InstallUpdate {
         host: u64,
     },
+    /// Press Set up for USB devices on the PC and wait until it is ready.
+    SetUpUsb {
+        host: u64,
+    },
     /// Give back the USB devices Nightjar left shared in usbipd-win when it stopped (Windows).
     GiveUsbDevicesBack,
+    /// Restore saved webOS TV Game Mode settings after an interruption (explicit user choice).
+    RestoreWebosGameMode,
+    /// Discard a stale webOS TV Game Mode restore snapshot without writing TV settings.
+    DiscardWebosGameModeRestore,
     /// Name a PC on this device only; empty brings back the PC's own name.
     Rename {
         host: u64,
@@ -243,6 +260,16 @@ pub enum Command {
     /// Settings → Display & image → Restart now (macOS): Nightjar quits and opens again, so a
     /// change to or from Own Space takes effect.
     RestartNightjar,
+    /// Settings → Controller → Steam Controller access (macOS): the app answers with
+    /// [`Dialog::InputMonitoring`] for the access it has now. It asks macOS for nothing by itself.
+    #[cfg(target_os = "macos")]
+    ShowInputMonitoringHelp,
+    #[cfg(target_os = "macos")]
+    RequestInputMonitoring,
+    #[cfg(target_os = "macos")]
+    OpenInputMonitoring,
+    #[cfg(target_os = "macos")]
+    RevealNightjar,
     /// Settings → App → Report a problem: the redacted logs saved as one report in the logs folder,
     /// which then opens (Android's `ProblemReport`, which shares it instead).
     ReportProblem,
@@ -295,7 +322,7 @@ pub enum Command {
     OpenWebUi(String),
     /// Open one of Nightjar's guides (a page under [`GUIDES`]) in the default browser.
     OpenGuide(&'static str),
-    /// Open the system's settings page of this app (`crate::device::HAS_APP_SETTINGS`).
+    /// Open the system's settings at this app's permissions (`crate::device::HAS_APP_SETTINGS`).
     OpenAppSettings,
     /// Open the details page's browser of the folders a PC shares with this device.
     SharedFolders(u64),
@@ -361,15 +388,28 @@ pub enum Command {
         app: u32,
     },
     SaveSettings,
+    /// Look at the USB devices plugged in here again.
+    LookAtUsb,
+    /// macOS: have the system allow the device at this port now, before it is needed in a stream.
+    PrepareUsb {
+        at: String,
+    },
     CancelConnect,
     /// The first run: start looking for PCs on the network again, after it could not start.
     SearchAgain,
     /// The failed start's card: the same start again.
     RetryLaunch,
+    /// The card of a start refused for want of HDR: the same start, this once in SDR.
+    RetryLaunchInSdr,
     /// The failed start's card: test whether this network lets a stream's ports out.
     TestConnection,
     /// Star the game, or take its star off.
     ToggleFavourite(crate::config::Favourite),
+    /// Save a local visibility choice without changing the host registry.
+    SetDeviceHidden {
+        key: String,
+        hidden: bool,
+    },
     /// Hides these games on this device, or shows them again.
     SetHidden {
         games: Vec<crate::config::Favourite>,
@@ -440,6 +480,8 @@ pub enum Screen {
     HostDetails(u64),
     /// A PC's transfer folder: send, list, download (Experimental).
     Files(u64),
+    /// The USB devices plugged in here, for a PC (`usb_devices`).
+    UsbDevices(u64),
     Settings,
     HostSettings(u64),
     AppSettings(u64),
@@ -454,6 +496,8 @@ pub enum Screen {
     Help,
     /// Settings → App → About: the version, the licence and the credits (`about`).
     About,
+    Plugins,
+    Plugin(usize),
     /// Settings → Advanced → Latency benchmark: this device's display, input, timer and decoder
     /// timing without a PC (`latency_bench`).
     LatencyBenchmark,
@@ -472,6 +516,7 @@ impl Screen {
             | Self::Apps(_)
             | Self::HostDetails(_)
             | Self::Files(_)
+            | Self::UsbDevices(_)
             | Self::HostSettings(_)
             | Self::AppSettings(_) => Self::Hosts,
             Self::Settings
@@ -481,6 +526,8 @@ impl Screen {
             | Self::Shortcuts
             | Self::StreamHotkeys
             | Self::WheelPlaces
+            | Self::Plugins
+            | Self::Plugin(_)
             | Self::About
             | Self::LatencyBenchmark
             | Self::HdrCalibration => Self::Settings,
@@ -502,6 +549,7 @@ impl Screen {
             | Self::Apps(_)
             | Self::HostDetails(_)
             | Self::Files(_)
+            | Self::UsbDevices(_)
             | Self::Settings
             | Self::AppSettings(_)
             | Self::ProfileSettings(_)
@@ -510,6 +558,8 @@ impl Screen {
             | Self::StreamHotkeys
             | Self::WheelPlaces
             | Self::Help
+            | Self::Plugins
+            | Self::Plugin(_)
             | Self::About
             | Self::LatencyBenchmark
             | Self::HdrCalibration => crate::network::Pace::Idle,
@@ -526,6 +576,18 @@ impl Screen {
             _ => None,
         }
     }
+}
+
+/// What [`Dialog::InputMonitoring`] offers, by the access macOS reports.
+#[cfg(target_os = "macos")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputMonitoringHelp {
+    /// macOS has not been asked yet and can still show its own prompt.
+    Request,
+    /// Only System Settings can grant or restore access.
+    Settings,
+    /// Access is on; reached by asking for the help in Settings.
+    Granted,
 }
 
 pub enum Dialog {
@@ -609,6 +671,8 @@ pub enum Dialog {
         passphrase: String,
         error: Option<String>,
     },
+    /// A USB device was plugged in, or needs an answer (`usb_devices`).
+    UsbQuestion(super::usb_devices::Question),
     Message {
         title: String,
         body: String,
@@ -693,6 +757,7 @@ pub enum Dialog {
         id: Option<String>,
         name: String,
         chord: String,
+        steps: super::macro_editor::MacroEditor,
         combo: Option<nightjar_policy::controller::pad_shortcut::Combo>,
         error: Option<String>,
     },
@@ -718,6 +783,13 @@ pub enum Dialog {
     GameMenu {
         host: u64,
         game: GameTarget,
+    },
+    /// The monitors of the PC a stream can start on, from the button beside Play or, with `play`,
+    /// from the game's menu: choosing one then starts it.
+    MonitorMenu {
+        host: u64,
+        game: GameTarget,
+        play: bool,
     },
     Rename {
         host: u64,
@@ -760,6 +832,11 @@ pub enum Dialog {
         name: String,
         version: String,
     },
+    /// Set up USB devices on the PC.
+    ConfirmUsbSetup {
+        host: u64,
+        name: String,
+    },
     /// Devices waiting to pair: on one PC from its menu, on all from Home's banner.
     PairRequests {
         only: Option<u64>,
@@ -780,11 +857,19 @@ pub enum Dialog {
         body: String,
         one_time: bool,
     },
+    /// What to do about the Steam Controller's Input Monitoring access (macOS).
+    #[cfg(target_os = "macos")]
+    InputMonitoring {
+        help: InputMonitoringHelp,
+    },
     /// After a crash: Nightjar left `count` USB devices shared in usbipd-win. Give back asks
     /// Windows for administrator rights; Not now leaves them to the stream menu's USB section.
     ConfirmUsbGiveBack {
         count: usize,
     },
+    /// Rooted LG webOS TVs: a saved TV Game Mode snapshot needs explicit confirmation before
+    /// restoring (for example when TV game mode is off or recovery is uncertain).
+    ConfirmWebosGameModeRestore,
     /// Once after an update: frame pacing was Low latency when Balanced became the default.
     BalancedPacing,
     /// How to pair, for a PC that is not paired yet.
@@ -876,7 +961,7 @@ pub struct WakeRelayView {
     pub devices: usize,
     pub refused: usize,
     pub last_wake: Option<String>,
-    pub symmetric_nat: bool,
+    pub hard_to_reach: bool,
     pub error: Option<String>,
     pub has_saved: bool,
     pub busy: bool,

@@ -3,6 +3,18 @@
 use super::hdr_tests::check_decoded_hdr_metadata;
 use super::*;
 
+// libaom can decode AV1 while omitting both static HDR fields from
+// AVFrame side data. dav1d exposes them, including changes at later IDRs.
+fn probe_decoder(av1: bool) -> &'static [&'static str] {
+    if av1 { &["-codec:v", "libdav1d"] } else { &[] }
+}
+
+#[test]
+fn av1_probe_uses_a_decoder_that_reports_static_hdr() {
+    assert_eq!(probe_decoder(true), ["-codec:v", "libdav1d"]);
+    assert!(probe_decoder(false).is_empty());
+}
+
 #[test]
 #[ignore = "requires explicitly selected NVIDIA hardware and independent FFmpeg decoding"]
 fn native_nvenc_loss_recovery_and_444_hdr_decode() -> Result<()> {
@@ -141,6 +153,7 @@ fn native_nvenc_loss_recovery_and_444_hdr_decode() -> Result<()> {
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|| std::path::PathBuf::from(&decoder).with_file_name("ffprobe.exe"));
         let probe = std::process::Command::new(ffprobe)
+            .args(probe_decoder(codec == 2))
             .args([
                 "-v",
                 "error",
@@ -155,7 +168,11 @@ fn native_nvenc_loss_recovery_and_444_hdr_decode() -> Result<()> {
             .arg(&path)
             .creation_flags(0x08000000)
             .output()?;
-        assert!(probe.status.success() && probe.stderr.is_empty());
+        assert!(
+            probe.status.success() && probe.stderr.is_empty(),
+            "{name}: ffprobe failed (AV1 requires libdav1d): {}",
+            String::from_utf8_lossy(&probe.stderr)
+        );
         let info: serde_json::Value = serde_json::from_slice(&probe.stdout)?;
         let stream = &info["streams"][0];
         assert_eq!(stream["width"], 640);
@@ -442,7 +459,7 @@ fn native_444_keeps_a_one_pixel_chroma_checkerboard() -> Result<()> {
 }
 
 /// Hardware-gated Windows NVIDIA matrix exercising H.264, HEVC 10-bit, AV1
-/// (including hardware 8->10-bit SDR NV12 upconversion), D3D11 async vs D3D12
+/// (including ten-bit SDR with P010 input), D3D11 async vs D3D12
 /// compute fences (`max_in_flight = 1` and `2`), split-frame encode, weighted
 /// prediction, in-place bitrate step, RFI, and `probe_focus()` using synthetic
 /// shared GPU textures only.
@@ -765,11 +782,11 @@ fn native_nvenc_d3d12_fences_split_weighted_and_timing() -> Result<()> {
             .unwrap_or(1);
         let split_mode = encoder.session.initialize.splitEncodeMode();
         let weighted = encoder.session.initialize.enableWeightedPrediction() != 0;
-        let av1_nv12 = encoder.session.av1_nv12.is_some();
-        if case.name == "av1-10bit-sdr-1080p-d3d12" && encoder.session.api.modern_depth() {
-            assert!(
-                av1_nv12,
-                "AV1 10-bit SDR on API 12.2+ should use NV12 HW 8->10 upconversion"
+        let input_format = encoder.session.input_buffer_format();
+        if case.name == "av1-10bit-sdr-1080p-d3d12" {
+            assert_eq!(
+                input_format,
+                _NV_ENC_BUFFER_FORMAT_NV_ENC_BUFFER_FORMAT_YUV420_10BIT
             );
         }
         if case.name == "hevc-1080p-d3d11-weighted"
@@ -877,7 +894,7 @@ fn native_nvenc_d3d12_fences_split_weighted_and_timing() -> Result<()> {
             "d3d12_registrations": ring.map(|r| r.registrations),
             "split_mode": split_mode,
             "weighted_prediction": weighted,
-            "av1_hw_8_to_10_nv12": av1_nv12,
+            "input_buffer_format": input_format,
             "rfi_supported": rfi_supported,
             "rfi_applied": rfi_applied,
             "p50_ms": pct(50),

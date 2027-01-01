@@ -201,7 +201,8 @@ fn hosts_and_queries() {
         Host::parse("[fe80::1%3]").unwrap(),
         Host {
             name: "fe80::1".into(),
-            scope_id: 3
+            scope_id: 3,
+            route: Arc::default(),
         }
     );
     assert_eq!(Host::parse("fe80::1").unwrap().url_host(), "[fe80::1]");
@@ -1042,5 +1043,190 @@ fn a_completed_launch_read_or_expired_timeout_never_waits() {
             |_| panic!("unexpected wait"),
         );
         assert_eq!(result.map_err(|e| e.kind()), reply);
+    }
+}
+
+fn tailnet_candidate() -> Destination {
+    Destination::parse(&serde_json::json!([{
+        "id":"1234567890abcdef1234567890abcdef","address":"100.64.1.1:47998"
+    }]))
+    .pop()
+    .unwrap()
+}
+
+#[test]
+fn pooled_client_retries_a_failed_or_slow_probe_and_rechecks_lost_peers() {
+    use crate::hosts::client_pool::HostClientPool;
+    let pool = HostClientPool::new(Arc::new(crate::http::identity::tests::fixture()));
+    let name = "100.64.1.1";
+    let budget = Duration::from_secs(2);
+    let (client, generation) = pool.take(name, 47989, 0, None).unwrap();
+    let (peer, _) = client
+        .host
+        .select_route_with(budget, |_| Err(ErrorKind::ConnectionRefused.into()));
+    assert!(peer.is_none());
+    pool.give_back(name, 47989, None, generation, client);
+
+    let (client, generation) = pool.take(name, 47989, 0, None).unwrap();
+    let (port, slow) = host(|mut socket| {
+        let mut buf = [0];
+        // Wait until the client's read timeout closes the probe socket.
+        socket.read_exact(&mut buf).unwrap();
+        assert_eq!(socket.read(&mut buf).unwrap(), 0);
+    });
+    let (peer, _) = client
+        .host
+        .select_route_with(Duration::from_millis(100), |_| {
+            Ok((
+                tailnet_candidate(),
+                TcpStream::connect(("127.0.0.1", port))?,
+            ))
+        });
+    assert!(peer.is_none());
+    slow.join().unwrap();
+    pool.give_back(name, 47989, None, generation, client);
+
+    let (client, _) = pool.take(name, 47989, 0, None).unwrap();
+    let (port, awake) = host(|mut socket| {
+        let mut probe = [1];
+        socket.read_exact(&mut probe).unwrap();
+        assert_eq!(probe, [0]);
+        socket.write_all(b"RLTS1").unwrap();
+    });
+    let (peer, first) = client.host.select_route_with(budget, |_| {
+        Ok((
+            tailnet_candidate(),
+            TcpStream::connect(("127.0.0.1", port))?,
+        ))
+    });
+    assert_eq!(peer, Some(tailnet_candidate()));
+    assert!(first.is_some());
+    awake.join().unwrap();
+
+    // A mapped peer vanishes before the next dial. Do not send the rest
+    // of an active exchange over a different path, even on a detached client.
+    let pin = client.host.pin_route();
+    let detached = client.detached();
+    assert!(
+        matches!(connect(&detached.host, 47989, budget, None), Err(Error::Io(e)) if e.kind() == ErrorKind::NotConnected)
+    );
+    assert_eq!(client.host.launch_peer(47989), peer);
+    drop(pin);
+    let (peer, _) = client
+        .host
+        .select_route_with(budget, |_| Err(ErrorKind::NotConnected.into()));
+    assert!(peer.is_none());
+}
+
+#[test]
+fn pairing_keeps_a_transient_native_fallback_only_until_the_exchange_ends() {
+    let host = Host::parse("pc").unwrap();
+    let budget = Duration::from_secs(2);
+    let pin = host.pin_route();
+    let (peer, _) = host.select_route_with(budget, |_| Err(ErrorKind::TimedOut.into()));
+    assert!(peer.is_none());
+    host.select_route_with(budget, |_| panic!("changed paths during pairing"));
+    drop(pin);
+    let mut retried = false;
+    host.select_route_with(budget, |_| {
+        retried = true;
+        Err(ErrorKind::TimedOut.into())
+    });
+    assert!(retried);
+}
+
+#[test]
+fn a_system_tailnet_peer_leaves_the_entire_client_on_the_native_route() {
+    use crate::http::{HostCapabilities, LaunchRequest, serverinfo, tests::https_host};
+    let (mut client, server) = https_host(2, |head| {
+        if head.starts_with("GET /serverinfo?") {
+            ("200 OK", serverinfo::tests::RUBYLIGHT.to_owned())
+        } else {
+            assert!(head.starts_with("GET /launch?"));
+            (
+                "200 OK",
+                r#"<root status_code="200"><gamesession>1</gamesession></root>"#.into(),
+            )
+        }
+    });
+    client.host = Host::parse("dual-stack.test").unwrap();
+    let candidate = tailnet_candidate();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let system = std::thread::spawn(move || {
+        let (mut tcp, _) = listener.accept().unwrap();
+        let mut probe = [1];
+        tcp.read_exact(&mut probe).unwrap();
+        assert_eq!(probe, [0]);
+        tcp.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n").unwrap();
+    });
+    let (peer, bridge) = client.host.select_route_with(Duration::from_secs(2), |_| {
+        Ok((candidate, TcpStream::connect(address)?))
+    });
+    assert!(peer.is_none() && bridge.is_none());
+    system.join().unwrap();
+    client.host.select_route_with(Duration::from_secs(2), |_| {
+        panic!("definite native reply was not cached")
+    });
+    client.server_info_https().unwrap();
+    let launch = client
+        .launch_with_capabilities(
+            "launch",
+            &LaunchRequest::default(),
+            &HostCapabilities::UNKNOWN,
+            false,
+            Duration::from_secs(5),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(launch.stream_address.as_deref(), Some("127.0.0.1"));
+    server.join().unwrap();
+}
+
+/// Slow pieces of a picture, once with its length stated and once chunked.
+#[test]
+fn clipboard_download_keeps_receiving_past_the_normal_request_deadline() {
+    let host_name = Host::parse("127.0.0.1").unwrap();
+    let body = [
+        b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR".as_slice(),
+        &1u32.to_be_bytes(),
+        &1u32.to_be_bytes(),
+    ]
+    .concat();
+    for chunked in [false, true] {
+        let pieces = body.clone();
+        let (port, server) = host(move |mut socket| {
+            read_head_of(&mut socket);
+            let length = if chunked {
+                "Transfer-Encoding: chunked"
+            } else {
+                "Content-Length: 24"
+            };
+            write!(
+                socket,
+                "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\n{length}\r\n\r\n"
+            )
+            .unwrap();
+            for piece in pieces.chunks(2) {
+                std::thread::sleep(Duration::from_millis(100));
+                let piece = if chunked {
+                    [b"2\r\n", piece, b"\r\n"].concat()
+                } else {
+                    piece.to_vec()
+                };
+                if socket.write_all(&piece).is_err() {
+                    return;
+                }
+            }
+            if chunked {
+                let _ = socket.write_all(b"0\r\n\r\n");
+            }
+        });
+        let mut request = transfer(&host_name, port, "api/v1/clipboard/blob/id");
+        request.timeouts.connect = Duration::from_millis(250);
+        request.timeouts.read = Some(Duration::from_millis(650));
+        let image = get_while_moving(&request, &Cancel::default(), &Cancel::default()).unwrap();
+        assert_eq!(image.body, body, "chunked: {chunked}");
+        server.join().unwrap();
     }
 }

@@ -32,10 +32,14 @@ pub fn plan<T: PartialEq>(
     (compositor.or(reader), share)
 }
 const LINEAR: u64 = 0;
-/// Of the layouts the compositor draws, those to choose from. Empty: the driver chooses.
+/// Of the layouts the compositor draws, those to choose from. Empty: the driver chooses. `None`:
+/// the reader reads none of them.
 pub(crate) fn layouts(share: Share, offered: &[u64]) -> Option<Vec<u64>> {
     match share {
-        Share::SameGpu => Some(offered.to_vec()),
+        Share::SameGpu => {
+            let layouts: Vec<u64> = offered.iter().copied().filter(|l| readable(*l)).collect();
+            (offered.is_empty() || !layouts.is_empty()).then_some(layouts)
+        }
         Share::Linear if offered.is_empty() || offered.contains(&LINEAR) => Some(vec![LINEAR]),
         Share::Linear => None,
     }
@@ -104,11 +108,7 @@ pub fn shared_layouts(
 ) -> Option<(Vec<u64>, Share)> {
     let (_, share) = place_buffers(compositor, reader).ok()?;
     layouts(share, offered)
-        .map(|mut layouts| {
-            layouts.retain(|layout| readable(*layout));
-            layouts
-        })
-        .filter(|layouts| !offered.is_empty() && !layouts.is_empty())
+        .filter(|_| !offered.is_empty())
         .map(|layouts| (layouts, share))
 }
 
@@ -123,6 +123,13 @@ mod tests {
         assert!(readable(LINEAR));
         // AMD, with the same low bits.
         assert!(readable(0x0200_0000_00e0_8014));
+        // A compositor lists both kinds, and its buffers are made from what is left of the list.
+        let (compressed, plain) = (0x0300_0000_00e0_8014, 0x0300_0000_0060_6014);
+        assert_eq!(
+            layouts(Share::SameGpu, &[compressed, plain, LINEAR]),
+            Some(vec![plain, LINEAR])
+        );
+        assert_eq!(layouts(Share::SameGpu, &[compressed]), None);
     }
     #[test]
     fn buffers_live_on_the_compositors_gpu_and_only_two_gpus_need_linear_ones() {

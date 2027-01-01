@@ -495,12 +495,25 @@ fn held_control_datagrams_go_out_in_order_once_released() {
 /// source. Skipped without two such addresses of one family.
 #[test]
 fn enet_control_answers_from_the_address_the_client_reached() {
+    if !crate::state::test_support::may_listen_everywhere() {
+        println!("not listening on every address: Windows Firewall would ask");
+        return;
+    }
     let settings = || HostSettings {
         peer_limit: 1,
         channel_limit: 1,
         ..Default::default()
     };
     let addresses = butterpollo_win_io::net::unicast_addresses().unwrap();
+    // Include loopback so a Mac with one LAN address can exercise source pinning too.
+    #[cfg(target_os = "macos")]
+    let addresses = [
+        std::net::Ipv4Addr::LOCALHOST.into(),
+        std::net::Ipv6Addr::LOCALHOST.into(),
+    ]
+    .into_iter()
+    .chain(addresses)
+    .collect::<Vec<std::net::IpAddr>>();
     // A client address that reaches another address of this PC.
     let pair = addresses.iter().find_map(|&client_ip| {
         addresses.iter().find_map(|&reached| {
@@ -511,6 +524,17 @@ fn enet_control_answers_from_the_address_the_client_reached() {
             (client_ip != reached && client_ip.is_ipv6() == reached.is_ipv6()).then_some(())?;
             client.send_to(b"ping", host.local_addr().ok()?).ok()?;
             host.recv_from(&mut [0u8; 16]).ok()?;
+            // A tunnel can deliver the ping yet drop even an explicitly bound reply.
+            // Require a working round trip before testing the wildcard host's pin.
+            #[cfg(target_os = "macos")]
+            {
+                client
+                    .set_read_timeout(Some(Duration::from_millis(300)))
+                    .ok()?;
+                host.send_to(b"pong", client.local_addr().ok()?).ok()?;
+                let (_, from) = client.recv_from(&mut [0u8; 16]).ok()?;
+                (from == host.local_addr().ok()?).then_some(())?;
+            }
             Some((client_ip, reached))
         })
     });
@@ -703,4 +727,33 @@ fn early_audio_ping_while_launch_is_pending_records_peer_before_play() {
     // Bare "PING" must NOT match a pending launch (preserves CGNAT isolation before PLAY).
     let bare = super::super::ping_session(&sessions.lock().unwrap(), &peers, b"PING", peer, true);
     assert!(bare.is_none());
+}
+
+/// On a host that listens on one address, the devices of the built-in Tailscale all send from it.
+#[test]
+fn a_bare_ping_counts_only_from_the_tailnet_device_that_launched() {
+    use rubylight_traverse::host::media_source;
+    let f = crate::state::test_support::Fixture::new();
+    let mut launch = f.launch(f.client(u32::MAX), Role::Stream);
+    launch.peer = "127.78.4.5".parse().unwrap();
+    launch.ping = "0123456789abcdef".into();
+    let s = Session::new(launch, Default::default());
+    let mut sessions = f.host.sessions.lock().unwrap();
+    sessions.active.insert(s.launch.id.clone(), s.clone());
+    let peers = Mutex::new(Peers::default());
+    let bind = std::net::Ipv4Addr::new(192, 0, 2, 62);
+    let finds = |ping: &[u8], port: u16| {
+        super::super::ping_session(&sessions, &peers, ping, (bind, port).into(), false).is_some()
+    };
+    media_source(bind.into(), 0x7f4e_0405, 50001);
+    media_source(bind.into(), 0x7f4e_0406, 50002);
+    for ping in [&b"PING"[..], b"0123456789abcdef"] {
+        assert!(finds(ping, 50001));
+        assert!(!finds(ping, 50002));
+        assert!(!finds(ping, 50003));
+    }
+    assert!(sessions.expects_media("127.78.4.5".parse().unwrap()));
+    assert!(!sessions.expects_media("127.78.4.6".parse().unwrap()));
+    media_source(bind.into(), 0, 50001);
+    media_source(bind.into(), 0, 50002);
 }

@@ -14,7 +14,7 @@ pub(super) const REFUSED_PASSES: u32 = 6;
 
 /// Failed passes before a difference counts as a person's. Windows itself still moves
 /// displays in the seconds after the first.
-const SETTLED_PASSES: u32 = 2;
+pub(super) const SETTLED_PASSES: u32 = 2;
 
 /// The displays as a pass that failed left them.
 #[derive(Clone, Default, Serialize, Deserialize)]

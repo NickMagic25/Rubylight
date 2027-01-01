@@ -273,6 +273,63 @@ impl AmdLowLatencyDecode {
     }
 }
 
+/// How much sound the output takes at a time ("Sound output delay"): `Short` is about 5 ms, `Normal`
+/// the system's own 10 ms. `Automatic` is what each output has proven to keep up with: short for
+/// PipeWire and Windows' own surround output, normal for standard Windows playback.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SoundPeriod {
+    #[default]
+    Automatic,
+    Short,
+    Normal,
+}
+
+impl SoundPeriod {
+    pub const ALL: [Self; 3] = [Self::Automatic, Self::Short, Self::Normal];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Automatic => labels::AUTOMATIC,
+            Self::Short => labels::SHORT,
+            Self::Normal => labels::NORMAL,
+        }
+    }
+
+    /// Whether to ask for the short period: the environment's `1` or `0`, else this choice, where
+    /// `automatic` is what the output gets by itself.
+    pub fn is_short(self, env_value: Option<&str>, automatic: bool) -> bool {
+        match (env_value.map(str::trim), self) {
+            (Some("1"), _) => true,
+            (Some("0"), _) => false,
+            (_, Self::Short) => true,
+            (_, Self::Normal) => false,
+            (_, Self::Automatic) => automatic,
+        }
+    }
+}
+
+/// Whether Nightjar reads a Steam Controller (2026) itself. `Automatic` leaves it to Steam Input
+/// under Steam or Gamescope and reads it everywhere else; `On` and `Off` override that choice.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SteamControllerDirect {
+    #[default]
+    Automatic,
+    On,
+    Off,
+}
+
+impl SteamControllerDirect {
+    pub const ALL: [Self; 3] = [Self::Automatic, Self::On, Self::Off];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Automatic => labels::AUTOMATIC,
+            Self::On => labels::ON,
+            Self::Off => labels::OFF,
+        }
+    }
+}
+
 /// What draws the window on Linux (Windows always draws with Direct3D 11). `Auto` starts on OpenGL,
 /// where VAAPI pictures arrive zero-copy (`dmabuf`), unless a saved setting needs SDL's "gpu"
 /// renderer, and moves to it when a stream needs it (`handheld::renderer_switch`); `OpenGl` never
@@ -347,10 +404,30 @@ impl GraphicsCard {
 }
 
 /// How Tear-free VRR (`vrr_tear_free`, Windows) waits for a scan under way, "Whole frames under
+/// The name of a radial wheel hold button in the settings.
+pub fn radial_wheel_button_label(button: nightjar_policy::radial_wheel::HoldButton) -> &'static str {
+    use nightjar_policy::radial_wheel::HoldButton;
+    match button {
+        HoldButton::Start => crate::strings::en("Start"),
+        HoldButton::Guide => crate::strings::en("Guide"),
+    }
+}
+
+/// The name of a use of the Siri Remote in the settings.
+pub fn siri_remote_use_label(kind: nightjar_policy::siri_remote::Use) -> &'static str {
+    use nightjar_policy::siri_remote::Use;
+    match kind {
+        Use::Default => labels::DEFAULT,
+        Use::Mouse => labels::MOUSE,
+        Use::TvRemote => labels::TV_REMOTE_MODE,
+    }
+}
+
 /// The name of a rumble feel in the settings.
 pub fn rumble_feel_label(feel: nightjar_policy::rumble::RumbleFeel) -> &'static str {
     use nightjar_policy::rumble::RumbleFeel;
     match feel {
+        RumbleFeel::Off => labels::OFF,
         RumbleFeel::Standard => labels::STANDARD,
         RumbleFeel::Strong => labels::STRONG,
         RumbleFeel::Subtle => labels::SUBTLE,

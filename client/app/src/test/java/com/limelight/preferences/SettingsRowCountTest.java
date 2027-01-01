@@ -45,8 +45,8 @@ public class SettingsRowCountTest {
         context().getSharedPreferences("SettingsScreenState", Context.MODE_PRIVATE).edit().clear().commit();
     }
 
-    /** Count a shared quick control once. SteamGridDB setup and the IGDB ID no longer show on a first visit. */
-    static final int ROWS_AT_DEFAULTS = 136;
+    /** Count a shared quick control once. The default HUD editor leaves with the rest of the overlay appearance controls. */
+    static final int ROWS_AT_DEFAULTS = 138;
 
     @Test
     @Config(qualifiers = "en-television")
@@ -55,6 +55,23 @@ public class SettingsRowCountTest {
             PreferenceScreen screen = open(controller.get(), "streaming").getPreferenceScreen();
             org.junit.Assert.assertEquals(com.limelight.BuildConfig.WAKE_RELAY_HOST,
                     screen.findPreference(SettingsCatalogGen.WAKE_RELAY_PREF_STRING) != null);
+        }
+    }
+
+    /** Google Play updates its own copy: neither update switch shows there. */
+    @Test
+    public void betaReleasesShowsOnlyWhereNightjarUpdatesItself() {
+        for (String installer : new String[]{null, "com.android.vending"}) {
+            context().getPackageManager().setInstallerPackageName(context().getPackageName(), installer);
+            boolean shown = com.limelight.update.UpdateFlow.isAvailable(context());
+            org.junit.Assert.assertEquals(installer == null && com.limelight.BuildConfig.GITHUB_UPDATES, shown);
+            try (ActivityController<StreamSettings> controller = Robolectric.buildActivity(StreamSettings.class).setup()) {
+                PreferenceScreen screen = open(controller.get(), "app").getPreferenceScreen();
+                for (String key : new String[]{com.limelight.update.UpdatePrefs.AUTO_CHECK_PREF_STRING,
+                        com.limelight.update.UpdatePrefs.BETA_PREF_STRING}) {
+                    org.junit.Assert.assertEquals(key + " from " + installer, shown, screen.findPreference(key) != null);
+                }
+            }
         }
     }
 
@@ -84,6 +101,7 @@ public class SettingsRowCountTest {
                 if (print) System.out.println("ROWS " + section + " " + rows.size() + " " + rows);
             }
             org.junit.Assert.assertFalse(unique.contains(SettingsCatalogGen.WAKE_RELAY_PREF_STRING));
+            org.junit.Assert.assertFalse(unique.contains(SettingRules.HUD_CUSTOMIZE));
             org.junit.Assert.assertFalse(unique.contains(SettingRules.STEAMGRIDDB));
             org.junit.Assert.assertFalse(unique.contains(SettingRules.IGDB_ID));
             org.junit.Assert.assertFalse(unique.contains(SettingRules.IGDB_SECRET));

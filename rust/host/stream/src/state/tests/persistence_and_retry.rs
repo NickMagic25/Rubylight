@@ -683,6 +683,50 @@ fn a_profile_with_earlier_setting_names_loads_under_the_current_ones() {
     std::fs::remove_dir_all(&directory).ok();
 }
 
+/// A Vibepollo profile imported before the fix stored its copied covers as
+/// `\\?\C:\...\covers\<sha256>.png`: the host refused them as device paths,
+/// showed the default cover and warned. It now shows them, without a warning,
+/// also from a library it may not write, and leaves the file as it is.
+#[cfg(windows)]
+#[test]
+fn covers_an_earlier_import_stored_as_device_paths_show_again() {
+    let directory = super::super::test_support::Fixture::profile();
+    let cover = directory
+        .join("covers")
+        .join(format!("{}.png", "0123456789abcdef".repeat(4)));
+    std::fs::create_dir_all(cover.parent().unwrap()).unwrap();
+    std::fs::write(&cover, b"\x89PNG\r\n\x1a\ncover").unwrap();
+    let cover = cover.display().to_string();
+    let apps = directory.join("apps.json");
+    let stored = json!({"env": {}, "apps": [{
+        "name": "Game",
+        "uuid": "6F0F3E0C-6C0B-4B0E-9B57-1D2B9F0C5A11",
+        "image-path": format!(r"\\?\{cover}"),
+    }]})
+    .to_string();
+    std::fs::write(&apps, &stored).unwrap();
+    let writable = std::fs::metadata(&apps).unwrap().permissions();
+    let mut locked = writable.clone();
+    locked.set_readonly(true);
+    std::fs::set_permissions(&apps, locked).unwrap();
+    let f = super::super::test_support::Fixture::load(directory.clone());
+    assert_eq!(
+        f.host.apps.read().unwrap()[0].extra["image-path"],
+        json!(cover)
+    );
+    let warnings = f.host.warnings.snapshot();
+    assert!(
+        !warnings
+            .iter()
+            .any(|warning| warning.code == crate::host_warnings::NETWORK_COVER),
+        "{warnings:?}"
+    );
+    assert_eq!(std::fs::read_to_string(&apps).unwrap(), stored);
+    std::fs::set_permissions(&apps, writable).unwrap();
+    drop(f);
+    std::fs::remove_dir_all(&directory).ok();
+}
+
 #[test]
 fn concurrent_web_session_refresh_uses_short_rotation_grace_until_revoked() {
     let f = super::super::test_support::Fixture::new();
@@ -796,4 +840,46 @@ fn save_apps_leaves_a_library_changed_since_the_last_reload() {
     })
     .unwrap();
     assert!(save().is_ok());
+}
+
+#[test]
+fn legacy_cleanup_workers_belong_to_one_host_and_release_it_while_sleeping() {
+    use crate::library::legacy_cleanup::{IMPORTED_PENDING, PENDING};
+    let first = test_support::Fixture::new();
+    let second = test_support::Fixture::new();
+    let weak = Arc::downgrade(&first.host);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        for host in [&first.host, &second.host] {
+            host.app_document.write().unwrap()[PENDING] =
+                json!([{ (IMPORTED_PENDING): { "exe": host.directory.join("offline/game.exe") } }]);
+            assert!(host.ensure_legacy_cleanup_retry_with(Duration::from_secs(60), 1));
+            assert!(!host.ensure_legacy_cleanup_retry());
+        }
+        tokio::task::yield_now().await;
+        drop(first);
+        assert!(weak.upgrade().is_none());
+        assert!(second.host.legacy_cleanup_retry_running());
+    });
+    // Cancelling a sleeping worker must release the remaining host's retry slot.
+    drop(runtime);
+    assert!(!second.host.legacy_cleanup_retry_running());
+}
+
+#[test]
+fn partial_codec_failure_retries_three_times_while_other_codecs_work() {
+    let warnings = Warnings::default();
+    let mut now = Instant::now();
+    let mut retry = CodecRetry::new(now);
+    for delay in [5, 10, 20] {
+        assert!(retry.completed(0x201, Some("no packets"), &warnings, now));
+        now += Duration::from_secs(delay);
+        assert!(!retry.due(now - Duration::from_millis(1), false));
+        assert!(retry.due(now, false));
+    }
+    assert!(!retry.completed(0x201, Some("no packets"), &warnings, now));
+    assert!(warnings.snapshot().is_empty());
 }

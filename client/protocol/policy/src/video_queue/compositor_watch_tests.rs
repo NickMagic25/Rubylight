@@ -7,6 +7,9 @@ const FRAME_60_NS: u64 = 16_666_667;
 const FRAME_120_NS: u64 = 8_333_333;
 const SEC_NS: u64 = 1_000_000_000;
 
+/// The refresh interval of a 60 Hz mode.
+const HZ_60: u64 = SEC_NS / 60;
+
 fn feed_second(
     watch: &mut CompositorWatch,
     start_ns: u64,
@@ -205,8 +208,185 @@ fn remembered_probe_stops_once_on_suppression_or_reset() {
         }
         assert_eq!(w.poll(2 * SEC_NS, overlay, manual), CompositorAction::Stop);
         assert!(!w.is_callback_recovery_locked());
+        assert!(!w.remembered_probe_failed(), "cut short, not failed");
         assert!(!w.start_remembered_probe(2 * SEC_NS));
         assert_eq!(w.poll(3 * SEC_NS, false, false), CompositorAction::None);
+    }
+}
+
+#[test]
+fn above_refresh_real_callbacks_with_skips_do_not_start_a_repair() {
+    // One second of Android tablet callback arrivals (120 fps, Ultra, frames 601–720).
+    // Replay every other callback to model 60 Hz, with one missing and one late.
+    const ARRIVALS_US: [u64; 60] = [
+        0, 19183, 33899, 56196, 70805, 87777, 104511, 121798, 142422, 153190, 172968, 189133,
+        204153, 221069, 238930, 255605, 271213, 288962, 302700, 321193, 340698, 353251, 372738,
+        387936, 408726, 422520, 440329, 454515, 496112, 503242, 512589, 528784, 548480, 563021,
+        579929, 603648, 622226, 628752, 645732, 663433, 681314, 697574, 714005, 730238, 744747,
+        762671, 780867, 797755, 813969, 829499, 847833, 864187, 880231, 897186, 910413, 927389,
+        948520, 961289, 982586, 997840,
+    ];
+    let mut watch = CompositorWatch::new();
+    watch.poll_for_refresh(SEC_NS, false, false, Some(HZ_60));
+    for second in 1..=30 {
+        let start = second * SEC_NS;
+        for i in 0..120 {
+            watch.on_released(start + i * FRAME_120_NS, true);
+        }
+        for (i, us) in ARRIVALS_US.iter().enumerate() {
+            if i != 20 {
+                let t = start + us * 1000 + if i == 30 { 12_000_000 } else { 0 };
+                watch.on_rendered(t, t, t);
+            }
+        }
+        assert_eq!(
+            watch.poll_for_refresh(start + SEC_NS, false, false, Some(HZ_60)),
+            CompositorAction::None
+        );
+    }
+    assert!(watch.take_event().is_none());
+}
+
+#[test]
+fn above_refresh_only_missing_reports_trigger_two_bounded_attempts() {
+    const FRAME: u64 = SEC_NS / 90;
+    let mut watch = CompositorWatch::new();
+    let mut now = SEC_NS;
+    watch.poll_for_refresh(now, false, false, Some(HZ_60));
+    let mut actions = Vec::new();
+    for second in 1..=60 {
+        // Even extreme judder or one report a second is different from silence.
+        feed_second(
+            &mut watch,
+            now,
+            90,
+            |_| FRAME,
+            |i| {
+                (second <= 6 || (second <= 12 && i == 0)).then_some(if i % 2 == 0 {
+                    100_000
+                } else {
+                    2 * FRAME
+                })
+            },
+        );
+        now += SEC_NS;
+        let action = watch.poll_for_refresh(now, false, false, Some(HZ_60));
+        if action != CompositorAction::None {
+            actions.push((second, action));
+        }
+    }
+    use CompositorAction::{KeepOn, Stop};
+    assert_eq!(
+        actions,
+        [(15, KeepOn), (20, Stop), (23, KeepOn), (28, Stop)]
+    );
+    assert!(!watch.is_locked_on());
+
+    // Back in range the same uneven callbacks can still trigger the ordinary pulse.
+    for i in 1..=4 {
+        feed_second(
+            &mut watch,
+            now,
+            90,
+            |_| FRAME,
+            |n| Some(if n % 2 == 0 { 100_000 } else { 2 * FRAME }),
+        );
+        now += SEC_NS;
+        assert_eq!(
+            watch.poll(now, false, false),
+            if i == 4 {
+                CompositorAction::Pulse
+            } else {
+                CompositorAction::None
+            }
+        );
+    }
+}
+
+/// Runs a remembered or an ordinary probe above the refresh rate to its end, polled every
+/// `bucket_secs`: whether the callbacks count as recovered, and whether a remembered one failed.
+fn probe_above_refresh(
+    remembered: bool,
+    hz: u64,
+    fps: u32,
+    shown: u32,
+    bucket_secs: u64,
+) -> (bool, bool) {
+    let interval = Some(SEC_NS / hz);
+    let mut w = CompositorWatch::new();
+    let mut now = 10 * SEC_NS;
+    if remembered {
+        assert!(w.start_remembered_probe(now));
+    } else {
+        for _ in 0..7 {
+            feed_second(&mut w, now, fps, |_| SEC_NS / u64::from(fps), |_| None);
+            now += SEC_NS;
+            if w.poll_for_refresh(now, false, false, interval) == CompositorAction::KeepOn {
+                break;
+            }
+        }
+        assert!(matches!(w.state, State::ProbingTrigger1 { .. }));
+    }
+    let mut stopped = false;
+    while matches!(w.state, State::ProbingTrigger1 { .. }) {
+        for i in 0..fps * bucket_secs as u32 {
+            let t = now + u64::from(i) * SEC_NS / u64::from(fps);
+            w.on_released(t, true);
+            if i * shown / fps != (i + 1) * shown / fps {
+                w.on_rendered(t, t, t);
+            }
+        }
+        now += bucket_secs * SEC_NS;
+        stopped = w.poll_for_refresh(now, false, false, interval) == CompositorAction::Stop;
+    }
+    let kept = w.is_callback_recovery_locked();
+    assert_eq!(
+        stopped, !kept,
+        "{shown} of {fps} at {hz} Hz, every {bucket_secs} s"
+    );
+    (kept, w.remembered_probe_failed())
+}
+
+/// nightjar#379: a display that leaves out what it has no refresh for is healthy, so the layer
+/// stays; one that shows a fraction of its refreshes is not, and the next attempt may follow. A
+/// late poll gathers more pictures, and they must not pass for a higher rate.
+#[test]
+fn a_probe_above_refresh_asks_for_what_the_screen_can_show() {
+    // The mode's refresh rate, streamed fps, callbacks a second, kept.
+    for (hz, fps, shown, kept) in [
+        (60u64, 90u32, 90u32, true),
+        (60, 90, 52, true),
+        (60, 120, 59, true),
+        (60, 240, 60, true),
+        (60, 90, 31, false),
+        (60, 90, 12, false),
+        (60, 240, 40, false),
+        (60, 90, 0, false),
+        (30, 90, 30, true),
+        (30, 120, 29, true),
+        (30, 120, 12, false),
+        (25, 60, 25, true),
+        (24, 60, 24, true),
+        (24, 60, 10, false),
+        (120, 240, 60, true),
+    ] {
+        for bucket_secs in [1, 3] {
+            for remembered in [false, true] {
+                assert_eq!(
+                    probe_above_refresh(remembered, hz, fps, shown, bucket_secs),
+                    (kept, remembered && !kept),
+                    "{shown} of {fps} at {hz} Hz, every {bucket_secs} s, remembered: {remembered}"
+                );
+            }
+        }
+    }
+}
+
+/// A PC that shows a still picture sends too little to judge the display by.
+#[test]
+fn a_quiet_start_is_no_failure_of_the_remembered_probe() {
+    for shown in [0, 10] {
+        assert_eq!(probe_above_refresh(true, 60, 10, shown, 1), (false, false));
     }
 }
 
@@ -476,6 +656,46 @@ fn upstream_jitter_and_overlay_suppress_triggers() {
         feed_second(&mut w, now, 30, |_| 33_333_333, |_| None);
         now += SEC_NS;
         assert_eq!(w.poll(now, true, false), CompositorAction::None);
+    }
+}
+
+/// A TV that has the layer from the start (nightjar#379): the watch says what it saw, once, goes on
+/// looking after a decoder restart, and never asks for the layer to go or to come.
+#[test]
+fn a_layer_from_the_start_is_reported_and_never_changed() {
+    for above_refresh in [None, Some(HZ_60)] {
+        for alive in [true, false] {
+            let mut w = CompositorWatch::new();
+            w.keep_from_start();
+            let mut now = 10 * SEC_NS;
+            let mut events = Vec::new();
+            for second in 0..20 {
+                if second == 10 {
+                    w.reset_window();
+                }
+                feed_second(
+                    &mut w,
+                    now,
+                    60,
+                    |_| FRAME_60_NS,
+                    |_| alive.then_some(FRAME_60_NS),
+                );
+                now += SEC_NS;
+                assert_eq!(
+                    w.poll_for_refresh(now, false, false, above_refresh),
+                    CompositorAction::None
+                );
+                events.extend(std::iter::from_fn(|| w.take_event()));
+            }
+            assert!(w.is_locked_on());
+            assert!(!w.is_callback_recovery_locked());
+            let first = if alive { "60/60" } else { "0/60" };
+            assert!(
+                events[0].contains(&format!("on from the start (rendered={first}")),
+                "{events:?}"
+            );
+            assert_eq!(events.len(), if alive { 1 } else { 2 }, "{events:?}");
+        }
     }
 }
 

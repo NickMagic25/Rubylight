@@ -7,8 +7,8 @@ sound and controls, see [Gamescope](#gamescope). Both work with Moonlight and Ni
 ## First start
 
 Open **Rubylight** in the applications menu or run `rubylight-start` as the signed-in user.
-Set a password in the console, normally at <https://localhost:47990>, then open **Devices**
-and pair the client with its four-digit PIN. Keep the administration console on the host.
+Set a password at <https://localhost:47990> on the PC and choose **Devices → Pair a device**.
+Scan the code with Nightjar or enter the PIN shown in Moonlight.
 
 On a standalone compositor, run these commands from its startup hook after the display is ready.
 Import only the variables the session sets. The service needs the compositor's socket to find
@@ -20,13 +20,13 @@ systemctl --user restart rubylight.service
 ```
 
 Open **Desktop** first. Confirm the right screen, sound and pointer, then disconnect and
-reconnect. For discovery and connection problems, see [Troubleshooting](troubleshooting.md#moonlight-cannot-find-or-pair-with-the-pc).
+reconnect. See [first connection help](linux-install.md#if-the-first-connection-fails) if that fails.
 
 ## Choose what the client sees
 
 | Source | How it works |
 | --- | --- |
-| Wayland desktop | Rubylight uses image copy or screencopy where available, Mutter on GNOME and KWin on Plasma. Plasma 6.6.3 or newer gives the smoothest picture; before, KWin paces pictures by a clock of its own, so a display above 60 Hz may be less even. The screen-sharing portal may ask you to select a screen locally. |
+| Wayland desktop | Rubylight uses image copy or screencopy where available, Mutter on GNOME and KWin on Plasma. Plasma 6.6.3 or newer gives the smoothest picture; before, KWin paces pictures by a clock of its own, so a display above 60 Hz may be less even. The screen-sharing portal may ask you to select a screen locally. If KWin supplies the pictures, Rubylight uses the same timing through the portal as on a direct connection. |
 | X11 desktop | A local X server supplies changed pictures through shared memory. Select a RandR output to limit capture to one monitor. |
 | App window | Select **App window** in the game's capture settings. Rubylight follows a window belonging to the game. A launcher that exits early may need the executable name of the actual game. |
 | Virtual display | Use a compositor's supported virtual output or the [optional display driver](linux-vdisplay-install.md). The driver is unnecessary for ordinary desktop capture and Gamescope. KDE Plasma before 6.6 makes virtual displays at 60 Hz only; for more, install the driver or stream a monitor of the PC. |
@@ -44,9 +44,61 @@ close action that shows the desktop only if the client may also see other apps. 
 coordinates follow the captured window when it moves. **Privacy curtain** can cover the
 other monitors during a stream on X11 and on compositors with layer shell.
 
+### A moving pointer on KDE Plasma
+
+Plasma has only a few buffers for the pictures it shares, and a pointer that moves takes one like
+a picture does. A game's picture that finds none free is lost. While the pointer moves, Rubylight
+therefore copies each picture on the graphics card and gives Plasma its buffer back at once. While
+the pointer rests or is hidden, as in a game that takes the mouse, it makes no copies.
+
+Rubylight keeps Plasma's own buffers, and a game can lose pictures while the pointer moves:
+
+- with NVIDIA's driver,
+- when the encoder uses another graphics card than the desktop,
+- with software encoding,
+- when the graphics driver does not allow such a copy.
+
+The host's log says which way a stream takes, and why, when the first pictures arrive.
+
+### Stream a monitor that starts off
+
+In **Settings → Picture → Streamed display**, pick the connector under **Physical display**.
+A connector forced on with an EDID counts as physical here. Plasma, GNOME and desktops with
+wlroots output management can list connected monitors even when they are off. Under
+**Physical monitor action**, choose **Turn monitor on** or **Turn on and disable others**.
+The host puts the layout back when the stream ends. Choose a physical display on the device
+too if it normally requests a virtual one.
+
+For a custom Plasma layout, run `kscreen-doctor -o` in the same login to get the connector
+names and supported modes. Here the PC normally uses only DP-1. HDMI-A-1 is connected but off
+and lists 2560×1440 at 120 Hz. Pick **HDMI-A-1** as the physical display, set **Physical monitor
+action** to **Do nothing**, and add this pair to the game's preparation commands or to
+**Settings → Games → Global prep commands**.
+
+**Do** — run this in the foreground. With the default settings, Rubylight waits for the
+named connector and its mode before it covers the desktop or starts the game.
+
+```sh
+kscreen-doctor output.HDMI-A-1.enable output.HDMI-A-1.mode.2560x1440@120 output.HDMI-A-1.primary output.DP-1.disable
+```
+
+**Undo**
+
+```sh
+kscreen-doctor output.DP-1.enable output.DP-1.primary output.HDMI-A-1.disable
+```
+
+Adapt both commands to your normal layout before saving. Name the EDID connector explicitly.
+Automatic waits briefly for the layout to stop changing and can still see the old primary if
+a script returns too soon. Rubylight waits up to ten seconds for a named display and starts
+as soon as it settles. If the desktop confirms it is missing, the error lists the displays
+it found. If the layout cannot be verified, the device gets a warning and capture tries the
+requested screen at stream start. Completed commands are undone in reverse order on failure or when the app
+ends. Disconnecting while the game stays open leaves its layout in place for resume.
+
 ## Gamescope
 
-Install Gamescope, libei and XWayland. In **Settings → Games**, choose **Run games in a private
+Install Gamescope or the Rubylight Gamescope package below, libei and XWayland. In **Settings → Games**, choose **Run games in a private
 Gamescope display** to include future imports, or set it for one device. Choose **Always** or
 **Never** under a game's **Display** settings to override that default. Desktop still streams the
 desktop. For a custom entry, use
@@ -60,19 +112,24 @@ openSUSE Tumbleweed and Arch. Its packages appear in the downloads of each
 [release](https://github.com/RamazanKara/Rubylight/releases/latest) once the
 separate Gamescope job attaches them; `SHA256SUMS-gamescope` lists them. If a
 package is not there yet, the release is still valid and that job can be
-re-run. HDR and frame pacing need Vulkan loader 1.3.296 or newer; Ubuntu
+re-run. Install it once by hand: from then on it is
+[updated together with Rubylight](linux-install.md#update). HDR and frame pacing need Vulkan loader 1.3.296 or newer; Ubuntu
 24.04's 1.3.275 loader is older, so Vulkan games that use the system's loader
 get neither. Steam games in a current Steam Runtime Sniper container
 (2026-08-11 / pressure-vessel 0.20260326.0 or newer) bring their own. It can
 follow the game's frame timing and keep fractional rates such as 59.94 Hz.
+It also puts the mouse pointer into the picture, which the system's Gamescope leaves out of a
+stream, and opens Steam Big Picture in full size.
 [Build and package details](../packaging/gamescope/README.md). Rubylight uses
 it automatically when installed. Keep system Gamescope installed for fallback
 where available.
 If the package is incomplete or does not get as far as opening its display
 within 6 seconds, Rubylight logs the reason and tries system Gamescope once if
 installed. To use
-system Gamescope directly, set `RUBYLIGHT_GAMESCOPE=0` in the host's environment
-and restart the host.
+system Gamescope directly, choose **Settings → Games → App behavior → Gamescope to use →
+The system’s Gamescope**. It counts from the next game start. `RUBYLIGHT_GAMESCOPE=0` in the
+host's environment still does the same and wins over the setting; any other value there means
+Automatic.
 For HDR, enable HDR on the client before starting
 the game. The game needs a compatible Vulkan layer and the capture path must
 negotiate 10-bit BT.2020 PQ buffers.
@@ -119,9 +176,23 @@ refresh rate, and Rubylight scales it for your device.
 - Game Mode only brings what Steam starts to the front. Add another program to Steam first, or
   stream it from Desktop Mode.
 - Touch and a stylus act as a mouse. Desktop Mode takes them as they are.
+- From 8.2.0, an optional Decky Loader plugin [manages the host from Quick Access](#manage-the-host-from-quick-access).
 
 Switching between Game Mode and Desktop Mode ends the login, and the stream with it. Connect again when
 the other mode is up.
+
+### Manage the host from Quick Access
+
+The optional Rubylight plugin for [Decky Loader](https://decky.xyz/) puts this PC's host into the Quick Access menu:
+
+- See whether Rubylight runs, who is streaming and in which format. **Disconnect viewer** ends that device's
+  streams. It stays paired, and the game keeps running.
+- Pair a device by its PIN or with a QR code for Nightjar.
+- Start, stop or restart the host's user service. Stopping or restarting ends every stream.
+
+The plugin belongs on the PC that runs the games and starts no streams itself. To play from a Steam Deck,
+use [Nightjar's own plugin](../client/docs/steam-deck.md#decky-loader-plugin) there.
+[Install the plugin](linux-install.md#decky-loader-plugin) from the release's `rubylight-decky.zip`.
 
 ## Work
 
@@ -203,20 +274,35 @@ Work opens all the same, and Rubylight's start page says why:
 
 ## Picture and latency
 
+- To lock the stream to the device’s requested fps, choose **Settings → Picture → Frame pacing
+  → Constant frame rate → Constant**. The host repeats pictures on a still desktop and in
+  slower games, using more bandwidth and power. **Automatic** saves both when nothing moves.
+  When the picture, pointer, menus and colours stay the same, the encoder can use the
+  previous conversion again as soon as the codec releases it.
+
 - PyroWave keeps up when a game fills the card: the system package encodes it in
   a small worker of its own, whose GPU work goes before the game's. The game then
   draws fewer frames, because the stream really gets its pictures. Only that worker
   gets `CAP_SYS_NICE`, and it drops the capability once the GPU is open. It takes
   the pictures the desktop hands over on the graphics card (DMA-BUF). Where it
-  cannot start or the pictures come another way, the host encodes as before. Start the host with
-  `RUBYLIGHT_GPU_PRIORITY=normal` to switch it off. `high` also asks for the
-  higher priority inside the host itself, for drivers that give it to everybody.
-  VA-API and NVENC keep their own priorities.
+  cannot start or the pictures come another way, the host encodes as before. To give the game
+  those frames back, choose **Settings → Expert → Encoder → GPU priority of the stream → Normal**.
+  **High** also asks for the higher priority inside the host itself, for drivers that give it to
+  everybody. VA-API and NVENC keep their own priorities. A change counts from the next stream.
+  `RUBYLIGHT_GPU_PRIORITY=normal` or `high` in the host's environment still works and wins over
+  the setting.
 
 - Choose a GPU with VA-API on AMD or Intel, or NVENC on NVIDIA. For CPU encoding,
   choose **Software** explicitly. Automatic reports an unavailable hardware encoder.
   **Static area sharpening** works with 8-bit H.264 in software. It checks the encoder's
   treatment of static and moving regions before applying the setting.
+- When the bitrate changes during a VA-API stream, the packages' own FFmpeg gives the graphics card the new
+  rate with the next ordinary picture, in H.264, HEVC and AV1. No keyframe is needed, so a slower link gets no
+  extra burst of data and small changes apply too. With a distribution's FFmpeg, as in a package you
+  [built on Arch](linux-install.md#build-it-yourself), and with NVENC, a new rate starts the encoder over with a
+  keyframe. Changes of less than a tenth wait there for the next keyframe.
+- To keep older decoders playing during long HEVC streams, the host sends a keyframe
+  at least every 30,000 pictures. It prefers a repeated picture in the last 600.
 - For software HEVC, Balanced gives rate control two frames’ worth of bits to
   keep motion closer to the target bitrate. This can make keyframes larger.
   The encoder still processes one frame at a time.
@@ -227,11 +313,38 @@ Work opens all the same, and Rubylight's start page says why:
 - The capture log names the protocol and whether pictures pass directly to the GPU or
   through shared memory. For high refresh rates leave some GPU time for capture and encoding.
   On Sway and other wlroots desktops, a turned or mirrored monitor goes through shared memory.
+- On AMD the host checks that the driver supports the requested codec and size.
+  If the first direct encode fails cleanly, the host can try shared memory during the
+  same launch. Each affected stream shows a notice and keeps using the selected
+  GPU. If the driver was only busy, the next stream tries direct capture again.
+- After two seconds of continuous polling without a picture, Rubylight stops streams
+  on the affected AMD card. Check the system log for a graphics driver reset. On a
+  Radeon 780M the kernel can report `vcn_unified_0 timeout`. A driver that crashed
+  during a stream can leave the card paused on the next launch too. A codec
+  check that crashes or hangs also pauses that card. You can still select
+  another card or use software encoding. If the pause prevented the startup
+  check, Rubylight checks your new choice once the host is idle.
+- If Linux gives a replacement graphics card the same device number as a
+  paused card, restart Rubylight and choose **Try again** if Home still shows
+  the pause.
+- Close any other copy of Rubylight using the same profile. When the driver responds
+  again, choose **Try again** on Home. If the card stays paused, restart the PC.
+  Without the console, the same retry is available through the
+  [host API](api.md#authentication). Use your administrator name and a trusted
+  host certificate. The command asks for your password.
+
+  ```sh
+  curl --fail-with-body --user YOUR_ADMIN_NAME --cacert /path/to/host-certificate.pem \
+    --json '{"code":"encoder_crash_amd","retry":true}' https://localhost:47990/api/warnings/dismiss
+  ```
+
 - AV1 is unavailable on **AMD Radeon 8050S/8060S (PCI 1002:1586)**. The current Mesa driver can
   reset the GPU there. Use HEVC or H.264.
 - For a 64-bit Vulkan game, including compatible Proton and Wine games, the host can
-  pass a frame cap to its Vulkan layer. When Steam is already open, use
-  `RUBYLIGHT_LIMITER=1 %command%` in the game's launch options. Set
+  pass a frame cap to its Vulkan layer. A Steam that is already open
+  starts games without it, even when the client launches them. Use
+  `RUBYLIGHT_LIMITER=1 %command%` in the game's launch options then; **Settings → Picture →
+  Frame limiter** has it ready to copy. Set
   `DISABLE_RUBYLIGHT_LIMITER=1` for games with their own limiter. Use the game's controls
   with OpenGL, 32-bit games and containers that cannot see the layer.
 
@@ -247,9 +360,12 @@ an unlocked desktop and a local request while idle. The console works without SD
 A desktop with a system tray can also open the console from the Rubylight icon.
 
 For kernel input, the active local graphical session on the primary seat needs access to
-`/dev/uinput` and `/dev/uhid`. The package provides udev rules. Sign in again after
-installing them. Switching users revokes virtual input and ends the session. A compositor
-can also handle input scoped to its own display.
+`/dev/uinput` and `/dev/uhid`. The package installs and reapplies udev rules. See
+[input access](linux-install.md#first-launch) if a controller is missing, and
+[private games before sign-in](linux-install.md#private-games-before-sign-in) for controllers without a login. Switching users revokes virtual input and ends the session. A compositor
+can also handle input scoped to its own display. While Plasma assigns a touch screen or
+pen to the streamed display, Rubylight maps contacts across the desktop and keeps
+processing other input.
 
 Desktop automation has separate [computer-use permissions](linux-mcp.md).
 

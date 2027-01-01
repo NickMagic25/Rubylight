@@ -12,10 +12,10 @@ use std::collections::BTreeMap;
 use anyhow::{Result, bail};
 use rubylight_protocol::{
     audio_ext, clipboard_sync, controller_identity, cursor_shape, fec_gf16, fec_report, frame_warp,
-    frame_warp_v2, gamepad_override, hdr, hdr_calibration, input_repeat, keyboard_layout,
-    launch_curtain, motion_cover, packed444, party_audio, pen, pipeline_rates, quick_suspend,
-    rate_change, screen_change, session_cipher, stream_dvr, text_input, transport_feedback, usb,
-    video_packet, wifi_keepawake,
+    frame_warp_v2, gamepad_override, guests_changed, hdr, hdr_calibration, input_repeat,
+    keyboard_layout, launch_curtain, motion_cover, packed444, party_audio, pen, pipeline_rates,
+    quick_suspend, rate_change, running_game, screen_change, session_cipher, stream_dvr,
+    text_input, transport_feedback, usb, video_packet, wifi_keepawake,
 };
 
 pub use rubylight_protocol::fec_report::FecChoice;
@@ -26,6 +26,9 @@ const VERSION: u8 = 1;
 /// Away wake relay (`rubylight_traverse::wake_relay`): a paired device on the PC's network wakes
 /// it for a device that is away. Proven together with the native `wake.relay` feature.
 pub const AWAY_WAKE_RELAY_SERVERINFO_FIELD: &str = "AwayWakeRelayVersion";
+
+/// See [`Offered::scroll_points`].
+pub const SCROLL_POINTS_SERVERINFO_FIELD: &str = "ScrollPointsPerNotch";
 
 /// The `ServerCodecModeSupport` bit of HEVC Main10, which Dolby Vision
 /// profile 8 needs.
@@ -96,6 +99,10 @@ pub struct Offered {
     pub pipeline_rates: bool,
     /// `DisplayScaleVersion` and the `rlDisplayScale` launch option.
     pub display_scale: bool,
+    /// `ScrollPointsPerNotch`: how many points of its screen the host scrolls for one wheel notch
+    /// (120 units), so a device can scroll the page as far as the fingers go; 0 where the host
+    /// does not know, as on Windows, where each program decides.
+    pub scroll_points: u16,
     /// `SecondScreenVersion` and the `rlSecondScreen` launch option.
     pub second_screen: bool,
     /// `FrameWarpProtocol` 2 and Frame Warp 2's messages (0x5543-0x5546 and 0x5549). The
@@ -189,6 +196,11 @@ pub struct Offered {
     /// Screen changes (0x555E), in the DESCRIBE of a stream whose launch named both screens
     /// (`rlScreenChange=1`, `rlOtherScreen`) and got a display of its own that lists them.
     pub screen_change_stream: bool,
+    /// The host can report guest changes. Only a stream that asked gets the ID.
+    pub guests_changed: bool,
+    pub guests_changed_stream: bool,
+    /// The Steam game the stream shows (0x555D), in the DESCRIBE of a stream whose launch asked.
+    pub running_game_stream: bool,
 }
 
 impl Offered {
@@ -206,6 +218,7 @@ impl Offered {
         cursor_shape: false,
         pipeline_rates: false,
         display_scale: false,
+        scroll_points: 0,
         second_screen: false,
         frame_warp: false,
         motion_cover: false,
@@ -237,6 +250,9 @@ impl Offered {
         wifi_keepawake: false,
         screen_change: false,
         screen_change_stream: false,
+        guests_changed: false,
+        guests_changed_stream: false,
+        running_game_stream: false,
     };
 
     /// The serverinfo elements of what is offered, in a fixed order; none for
@@ -297,6 +313,12 @@ impl Offered {
             fields.push((
                 crate::display_policy::DISPLAY_SCALE_SERVERINFO_FIELD,
                 version(),
+            ));
+        }
+        if self.scroll_points != 0 {
+            fields.push((
+                SCROLL_POINTS_SERVERINFO_FIELD,
+                self.scroll_points.to_string(),
             ));
         }
         if self.second_screen {
@@ -410,6 +432,12 @@ impl Offered {
             fields.push((
                 screen_change::SERVERINFO_FIELD,
                 screen_change::SERVERINFO_VERSION.to_string(),
+            ));
+        }
+        if self.guests_changed {
+            fields.push((
+                guests_changed::SERVERINFO_FIELD,
+                guests_changed::SERVERINFO_VERSION.to_string(),
             ));
         }
         fields
@@ -549,6 +577,14 @@ impl Offered {
             (
                 self.screen_change_stream,
                 screen_change::SCREEN_CHANGE_MESSAGE_TYPE,
+            ),
+            (
+                self.guests_changed_stream,
+                guests_changed::GUESTS_CHANGED_MESSAGE_TYPE,
+            ),
+            (
+                self.running_game_stream,
+                running_game::RUNNING_GAME_MESSAGE_TYPE,
             ),
         ]
         .into_iter()

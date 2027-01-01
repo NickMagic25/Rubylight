@@ -14,9 +14,12 @@ on:
     # it itself. The host builds Nightjar's shared
     # protocol crates (core, wire, native-api, traverse, client, policy,
     # vendor/rusty_enet) from client/protocol by path, not desktop/android/ffi/cli.
-    paths: ['rust/**', '!rust/**/*.md', 'client/protocol/**', '!client/protocol/**/*.md', '!client/protocol/build-android.sh', '!client/protocol/desktop/**', '!client/protocol/desktop-config/**', '!client/protocol/desktop-media/**', '!client/protocol/desktop-ui/**', '!client/protocol/android/**', '!client/protocol/cli/**', '!client/protocol/ffi/**', '!client/protocol/vendor/sdl3-src/**', '!client/protocol/vendor/rav1d/**', '!client/protocol/vendor/egui_glow/**', 'tests/**', '!tests/**/*.md', 'packaging/linux/**', 'packaging/debian/**', 'client/app/src/main/jni/pyrowave-renderer/prebuilt/include/**', 'Cargo.*', 'rust-toolchain.toml', '.cargo/**', '.signpath/**', 'clippy.toml', 'third-party/**', '.github/workflows/rust-windows.yml', '.github/workflows/driver-update.yml', '.github/actions/setup-windows-rust/**', 'tools/wincheck*.py']
+    paths: ['rust/**', '!rust/**/*.md', 'client/protocol/**', '!client/protocol/**/*.md', '!client/protocol/build-android.sh', '!client/protocol/desktop/**', '!client/protocol/desktop-config/**', '!client/protocol/desktop-media/**', '!client/protocol/desktop-ui/**', '!client/protocol/android/**', '!client/protocol/cli/**', '!client/protocol/ffi/**', '!client/protocol/vendor/sdl3-src/**', '!client/protocol/vendor/rav1d/**', '!client/protocol/vendor/egui_glow/**', 'tests/**', '!tests/**/*.md', 'packaging/linux/**', 'packaging/debian/**', 'packaging/dkms/**', 'kernel/rubylight-vdisplay/**', 'client/app/src/main/jni/pyrowave-renderer/prebuilt/include/**', 'Cargo.*', 'rust-toolchain.toml', '.cargo/**', '.signpath/**', 'clippy.toml', 'third-party/**', '.github/workflows/rust-windows.yml', '.github/workflows/driver-update.yml', '.github/actions/setup-windows-rust/**', 'tools/wincheck*.py']
+  # Only the Linux jobs, unless the maintainer asks for all with the label `full checks`, for the commit the pull
+  # request is at then (docs/building.md, "What a pull request runs").
   pull_request:
-    paths: ['rust/**', '!rust/**/*.md', 'client/protocol/**', '!client/protocol/**/*.md', '!client/protocol/build-android.sh', '!client/protocol/desktop/**', '!client/protocol/desktop-config/**', '!client/protocol/desktop-media/**', '!client/protocol/desktop-ui/**', '!client/protocol/android/**', '!client/protocol/cli/**', '!client/protocol/ffi/**', '!client/protocol/vendor/sdl3-src/**', '!client/protocol/vendor/rav1d/**', '!client/protocol/vendor/egui_glow/**', 'tests/**', '!tests/**/*.md', 'packaging/linux/**', 'packaging/debian/**', 'client/app/src/main/jni/pyrowave-renderer/prebuilt/include/**', 'Cargo.*', 'rust-toolchain.toml', '.cargo/**', '.signpath/**', 'clippy.toml', 'third-party/**', '.github/workflows/rust-windows.yml', '.github/workflows/driver-update.yml', '.github/actions/setup-windows-rust/**', 'tools/wincheck*.py']
+    types: [opened, reopened, synchronize, labeled]
+    paths: ['rust/**', '!rust/**/*.md', 'client/protocol/**', '!client/protocol/**/*.md', '!client/protocol/build-android.sh', '!client/protocol/desktop/**', '!client/protocol/desktop-config/**', '!client/protocol/desktop-media/**', '!client/protocol/desktop-ui/**', '!client/protocol/android/**', '!client/protocol/cli/**', '!client/protocol/ffi/**', '!client/protocol/vendor/sdl3-src/**', '!client/protocol/vendor/rav1d/**', '!client/protocol/vendor/egui_glow/**', 'tests/**', '!tests/**/*.md', 'packaging/linux/**', 'packaging/debian/**', 'packaging/dkms/**', 'kernel/rubylight-vdisplay/**', 'client/app/src/main/jni/pyrowave-renderer/prebuilt/include/**', 'Cargo.*', 'rust-toolchain.toml', '.cargo/**', '.signpath/**', 'clippy.toml', 'third-party/**', '.github/workflows/rust-windows.yml', '.github/workflows/driver-update.yml', '.github/actions/setup-windows-rust/**', 'tools/wincheck*.py']
   # Weekly, so that main's caches stay fresh when its pushes were tested before (gate below).
   schedule:
     - cron: '47 2 * * 1'
@@ -30,13 +33,21 @@ on:
         description: Only rewrite the published release's text from rust/RELEASE_NOTES.md on main; no build
         type: boolean
         default: false
+  # The daily beta (beta.yml): only the packages, of a commit that sets the beta's version on top of a commit
+  # whose tests main has passed. They stay in the caller's run, so nothing takes them for a build of main.
+  workflow_call:
+    inputs:
+      beta:
+        description: The beta's version commit (rust/release/beta.py)
+        type: string
+        required: true
 env:
   # Ordinary builds exercise SDKs off. Both host package jobs override this for every ref.
   RUBYLIGHT_NETWORK_SDKS: '0'
 
 concurrency:
   # A release run is never cancelled by a later push to main.
-  group: butterpollo-rust-${{ github.ref }}-${{ inputs.publish && 'publish' || inputs.notes && 'notes' || github.event_name == 'schedule' && 'weekly' || 'ci' }}
+  group: butterpollo-rust-${{ github.ref }}-${{ inputs.beta && 'beta' || inputs.publish && 'publish' || inputs.notes && 'notes' || github.event_name == 'schedule' && 'weekly' || 'ci' }}${{ github.event.action == 'labeled' && github.event.label.name != 'full checks' && github.run_id || '' }}
   cancel-in-progress: true
 jobs:
   # Skip the full LTO + WDK + installer package on ordinary PR / wip/** pushes
@@ -46,7 +57,8 @@ jobs:
   # the runners. Both package jobs build when this classifier is skipped.
   changes:
     if: >-
-      ${{ !inputs.notes && (github.event_name == 'pull_request' ||
+      ${{ !inputs.notes && (github.event.action != 'labeled' || github.event.label.name == 'full checks') &&
+      (github.event_name == 'pull_request' ||
       (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/wip/') &&
       !(startsWith(github.ref, 'refs/heads/wip/release-') &&
       startsWith(github.event.head_commit.message, 'release(')))) }}
@@ -87,6 +99,8 @@ jobs:
               'rust/codec-patches/**',
               'packaging/linux/**',
               'packaging/debian/**',
+              'packaging/dkms/**',
+              'kernel/rubylight-vdisplay/**',
               'rust/compatibility/**',
               'third-party/**',
               '.cargo/**',
@@ -201,7 +215,7 @@ jobs:
                   emit(False, f'{len(files)} non-packaging file(s) changed; skipping full windows package job')
           PY
   # Whether the tests, clippy and console checks already passed on this very commit, on a wip/** branch.
-  # Then main only builds the package, which every main push needs for its release candidate. Tags,
+  # Then main only builds the package, which a release takes from that run (rust/release/signed_files.py). Tags,
   # releases by hand, pull requests and the weekly run never take a result over.
   gate:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
@@ -297,7 +311,7 @@ jobs:
   # ask for it. tools/ci.py stops at the first red job.
   wincheck:
     needs: [tag, gate]
-    if: ${{ !cancelled() && needs.tag.result != 'failure' && !needs.tag.outputs.run && needs.gate.outputs.green != 'true' && !inputs.notes }}
+    if: ${{ !cancelled() && needs.tag.result != 'failure' && !needs.tag.outputs.run && needs.gate.outputs.green != 'true' && !inputs.notes && !inputs.beta && (github.event.action != 'labeled' || github.event.label.name == 'full checks') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
@@ -329,8 +343,12 @@ jobs:
         run: python3 tools/dev.py wincheck
   linux:
     needs: [tag, gate]
-    if: ${{ !cancelled() && needs.tag.result != 'failure' && !needs.tag.outputs.run && needs.gate.outputs.green != 'true' && !inputs.notes }}
+    if: ${{ !cancelled() && needs.tag.result != 'failure' && !needs.tag.outputs.run && needs.gate.outputs.green != 'true' && !inputs.notes && !inputs.beta && (github.event.action != 'labeled' || github.event.label.name == 'full checks') }}
     runs-on: ubuntu-24.04
+    # All pull requests together get one runner for this and for linux-package, so that a release finds the others free.
+    concurrency:
+      group: ${{ github.event_name == 'pull_request' && 'pull-request-host' || format('{0}-linux', github.run_id) }}
+      queue: max
     timeout-minutes: 45
     permissions:
       contents: read
@@ -361,7 +379,7 @@ jobs:
   # package.
   test:
     needs: [tag, gate]
-    if: ${{ !cancelled() && needs.tag.result != 'failure' && !needs.tag.outputs.run && needs.gate.outputs.green != 'true' && !inputs.notes }}
+    if: ${{ !cancelled() && needs.tag.result != 'failure' && !needs.tag.outputs.run && needs.gate.outputs.green != 'true' && !inputs.notes && !inputs.beta && (github.event_name != 'pull_request' || github.event.label.name == 'full checks') }}
     runs-on: windows-2022
     timeout-minutes: 60
     permissions:
@@ -442,7 +460,7 @@ jobs:
   # Clippy and the release tooling tests (web console runs in web-lint).
   lint:
     needs: [tag, gate]
-    if: ${{ !cancelled() && needs.tag.result != 'failure' && !needs.tag.outputs.run && needs.gate.outputs.green != 'true' && !inputs.notes }}
+    if: ${{ !cancelled() && needs.tag.result != 'failure' && !needs.tag.outputs.run && needs.gate.outputs.green != 'true' && !inputs.notes && !inputs.beta && (github.event_name != 'pull_request' || github.event.label.name == 'full checks') }}
     runs-on: windows-2022
     timeout-minutes: 45
     permissions:
@@ -503,7 +521,7 @@ jobs:
   # Web console typecheck, build check and unit tests (parallel with Windows lint).
   web-lint:
     needs: [tag, gate]
-    if: ${{ !cancelled() && needs.tag.result != 'failure' && !needs.tag.outputs.run && needs.gate.outputs.green != 'true' && !inputs.notes }}
+    if: ${{ !cancelled() && needs.tag.result != 'failure' && !needs.tag.outputs.run && needs.gate.outputs.green != 'true' && !inputs.notes && !inputs.beta && (github.event.action != 'labeled' || github.event.label.name == 'full checks') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -524,11 +542,11 @@ jobs:
           node --test "*.test.mjs"
           npm run build
           RUBYLIGHT_TARGET=linux npm run build
-  # What a release candidate and a release rest on: this commit's tests, clippy and console checks, each
+  # What a release rests on: this commit's tests, clippy and console checks, each
   # passed in this run or, on main, in the earlier run gate found. Skipped without one, the run ends red.
   checks:
     needs: [tag, gate, test, lint, web-lint, linux]
-    if: ${{ !cancelled() && !needs.tag.outputs.run && !inputs.notes }}
+    if: ${{ !cancelled() && !needs.tag.outputs.run && !inputs.notes && !inputs.beta && (github.event_name != 'pull_request' || github.event.label.name == 'full checks') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions: {}
@@ -551,8 +569,12 @@ jobs:
   # removed on clean systems. Those are the newest images on purpose: people install on them.
   linux-package:
     needs: [tag, changes]
-    if: ${{ !cancelled() && needs.tag.result != 'failure' && !needs.tag.outputs.run && !inputs.notes && github.event_name != 'schedule' && (needs.changes.result != 'success' || needs.changes.outputs.package == 'true') }}
+    if: ${{ !cancelled() && needs.tag.result != 'failure' && !needs.tag.outputs.run && !inputs.notes && (github.event_name != 'schedule' || inputs.beta) && (needs.changes.result != 'success' || needs.changes.outputs.package == 'true') && (github.event.action != 'labeled' || github.event.label.name == 'full checks') }}
     runs-on: ubuntu-24.04
+    # As linux.
+    concurrency:
+      group: ${{ github.event_name == 'pull_request' && 'pull-request-host' || format('{0}-linux-package', github.run_id) }}
+      queue: max
     timeout-minutes: 60
     permissions:
       contents: read
@@ -562,6 +584,7 @@ jobs:
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
+          ref: ${{ inputs.beta }}
           persist-credentials: false
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
         with:
@@ -603,20 +626,29 @@ jobs:
               docker pull -q "$1" && break
               sleep 20
             done
-            docker run --rm -e RUBYLIGHT_NETWORK_SDKS -v "$PWD:/check:ro" "$1" bash /check/packaging/linux/check-package.sh /check/dist > "$2.log" 2>&1
+            docker run --rm -e RUBYLIGHT_NETWORK_SDKS -v "$PWD:/check:ro" "$1" bash "/check/packaging/$2" /check/dist > "$3.log" 2>&1
           }
-          images=(ubuntu:24.04 debian:13 fedora:latest opensuse/tumbleweed:latest archlinux:latest)
+          # The virtual display driver's .deb beside them: DKMS builds it for the distributions' own kernels.
+          checks=({ubuntu:24.04,debian:13,fedora:latest,opensuse/tumbleweed:latest,archlinux:latest}' linux/check-package.sh'
+            {ubuntu:24.04,debian:13}' dkms/check-deb.sh')
           jobs=()
-          for i in "${!images[@]}"; do check "${images[i]}" "$i" & jobs+=($!); done
+          for i in "${!checks[@]}"; do check "${checks[i]% *}" "${checks[i]#* }" "$i" & jobs+=($!); done
           failed=0
-          for i in "${!images[@]}"; do
-            if wait "${jobs[i]}"; then tail -n 1 "$i.log"; else failed=1; echo "::error::${images[i]}"; tail -n 60 "$i.log"; fi
+          for i in "${!checks[@]}"; do
+            if wait "${jobs[i]}"; then tail -n 1 "$i.log"; else failed=1; echo "::error::${checks[i]}"; tail -n 60 "$i.log"; fi
           done
           exit $failed
       - name: Collect matching SDK sources for Windows and Linux hosts
         run: |
           python3 client/protocol/traverse/network_sources.py dist/rubylight-network-sdk-sources.tar.gz
           python3 client/protocol/traverse/test_network_sources.py dist/rubylight-network-sdk-sources.tar.gz
+      - name: Build the Quick Access plugin for the Linux host
+        working-directory: rust/decky
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          npm test
+          python3 package_plugin.py
+          cp out/rubylight-decky.zip ../../dist/
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
           name: rubylight-linux-x86_64
@@ -630,7 +662,7 @@ jobs:
   # The release build and package, and a release's signing.
   windows:
     needs: [tag, changes]
-    if: ${{ !cancelled() && needs.tag.result != 'failure' && !needs.tag.outputs.run && !inputs.notes && github.event_name != 'schedule' && (needs.changes.result != 'success' || needs.changes.outputs.package == 'true') }}
+    if: ${{ !cancelled() && needs.tag.result != 'failure' && !needs.tag.outputs.run && !inputs.notes && (github.event_name != 'schedule' || inputs.beta) && (needs.changes.result != 'success' || needs.changes.outputs.package == 'true') && (github.event_name != 'pull_request' || github.event.label.name == 'full checks') }}
     runs-on: windows-2022
     # A signed release builds without the cache and waits for a SignPath
     # approver once per request (up to three requests, an hour each). A
@@ -653,6 +685,8 @@ jobs:
         shell: pwsh
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ inputs.beta }}
       - uses: ./.github/actions/setup-windows-rust
         id: msys
         with:
@@ -942,7 +976,7 @@ jobs:
   # On a push it runs when setup, the service or a driver changed since the branch last passed it.
   driver-update:
     needs: windows
-    if: ${{ !cancelled() && needs.windows.result == 'success' && ((github.event_name == 'push' && startsWith(github.ref, 'refs/heads/wip/')) || (github.event_name == 'workflow_dispatch' && !inputs.publish && !inputs.notes)) }}
+    if: ${{ !cancelled() && needs.windows.result == 'success' && ((github.event_name == 'push' && startsWith(github.ref, 'refs/heads/wip/')) || (github.event_name == 'workflow_dispatch' && !inputs.publish && !inputs.notes && !inputs.beta)) }}
     permissions:
       contents: read
       actions: read
@@ -967,6 +1001,7 @@ jobs:
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
+          ref: ${{ inputs.beta }}
           persist-credentials: false
       - name: Get the package and 8.0.1
         env:
@@ -989,7 +1024,7 @@ jobs:
   # release; publish never waits on it.
   nvidia:
     needs: tag
-    if: ${{ !cancelled() && needs.tag.result != 'failure' && !needs.tag.outputs.run && !inputs.notes && github.event_name != 'schedule' }}
+    if: ${{ !cancelled() && needs.tag.result != 'failure' && !needs.tag.outputs.run && !inputs.notes && (github.event_name != 'schedule' || inputs.beta) && (github.event_name != 'pull_request' || github.event.label.name == 'full checks') }}
     runs-on: windows-2022
     timeout-minutes: 45
     permissions:
@@ -999,6 +1034,8 @@ jobs:
         shell: pwsh
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ inputs.beta }}
       - name: Rust toolchain
         run: |
           rustup toolchain install 1.98.1-x86_64-pc-windows-gnu --profile minimal --component rustfmt --component clippy
@@ -1036,88 +1073,6 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
           key: ${{ steps.nvidia-cache.outputs.cache-primary-key }}
-  # Every green main run becomes a release candidate: a prerelease vX.Y.Z-rc.N
-  # with this run's unsigned Windows build, its Linux packages and the host commits since the
-  # previous release as its text (.github/scripts/rc.mjs). X.Y.Z is Cargo.toml's
-  # version, or the patch after it once that is released. The files are named
-  # rubylight-rc-*, which in-app updates and rust/release/previous_service.py
-  # don't take, so no host is ever offered an RC. When commits land close
-  # together only the newest run's RC is published. RCs stay until the next full
-  # release, which removes them. Full releases stay manual (tag and publish).
-  rc:
-    needs: [checks, windows, linux-package]
-    if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.checks.result == 'success' && needs.windows.result == 'success' && needs.linux-package.result == 'success' }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    concurrency:
-      group: rubylight-rc
-      cancel-in-progress: false
-    permissions:
-      contents: write
-      actions: read
-    env:
-      GH_TOKEN: ${{ github.token }}
-      GITHUB_TOKEN: ${{ github.token }}
-    steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
-        with:
-          fetch-depth: 0
-          filter: blob:none
-          persist-credentials: false
-      # A newer push to main has its own run, which publishes the RC instead.
-      - id: newest
-        run: |
-          newest=$(gh run list -R "$GITHUB_REPOSITORY" --workflow rust-windows.yml --branch main --event push --limit 1 --json headSha --jq '.[0].headSha')
-          if [ "$newest" != "$GITHUB_SHA" ]; then
-            echo "::notice::main moved on to $newest; its run publishes the RC"
-            echo "skip=true" >> "$GITHUB_OUTPUT"
-          fi
-      - id: plan
-        if: steps.newest.outputs.skip != 'true'
-        run: |
-          built=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
-          echo "built=$built" >> "$GITHUB_OUTPUT"
-          node .github/scripts/rc.mjs plan "$built" "$GITHUB_SHA"
-      # The commits in what the host is built from (this workflow's paths filter);
-      # without any, there is no RC.
-      - id: notes
-        if: steps.newest.outputs.skip != 'true'
-        env:
-          TAG: ${{ steps.plan.outputs.tag }}
-          RC_PATHSPEC: rust client/protocol tests packaging Cargo.toml Cargo.lock rust-toolchain.toml .cargo clippy.toml third-party
-          RC_INTRO: >-
-            Release candidate: a build of main for testing, not a full release. Its Windows
-            files are unsigned and report version ${{ steps.plan.outputs.built }}. In-app
-            updates don't offer it; install it with the setup by hand.
-        run: node .github/scripts/rc.mjs notes "$TAG" "$GITHUB_SHA" body.md
-      - name: Publish the release candidate
-        if: steps.newest.outputs.skip != 'true' && steps.plan.outputs.exists != 'true' && steps.notes.outputs.commits != '0'
-        env:
-          TAG: ${{ steps.plan.outputs.tag }}
-          VERSION: ${{ steps.plan.outputs.version }}
-        run: |
-          gh run download "$GITHUB_RUN_ID" -n butterpollo-rust-windows-x64 -D build
-          mkdir out
-          mv build/butterpollo-setup-*.exe "out/rubylight-rc-setup-$VERSION.exe"
-          mv build/butterpollo-rust-release.zip "out/rubylight-rc-$VERSION-x64.zip"
-          gh run download "$GITHUB_RUN_ID" -n rubylight-linux-x86_64 -D linux
-          if ! command -v bsdtar >/dev/null; then
-            apt="-o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o DPkg::Lock::Timeout=300"
-            sudo apt-get $apt update -q
-            sudo apt-get $apt -y --no-install-recommends install libarchive-tools
-          fi
-          packaging/linux/check-networks.sh linux
-          mv linux/rubylight-network-sdk-sources.tar.gz out/
-          python3 client/protocol/traverse/test_network_sources.py out/rubylight-network-sdk-sources.tar.gz
-          python3 client/protocol/traverse/verify_networks.py host "out/rubylight-rc-$VERSION-x64.zip"
-          for file in linux/*; do mv "$file" "out/rubylight-rc-$VERSION-linux-x86_64.${file#*-linux-x86_64.}"; done
-          (cd out && sha256sum * > SHA256SUMS)
-          gh release create "$TAG" --target "$GITHUB_SHA" --title "Rubylight $VERSION" --notes-file body.md \
-            --prerelease --latest=false out/*
-          echo "::notice::published $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/tag/$TAG"
-      - name: Remove the RCs a full release replaced
-        if: steps.newest.outputs.skip != 'true'
-        run: node .github/scripts/rc.mjs prune
   # The signed files of the release when the repository variable CERTUM_SIGNING is 'true'
   # (SignPath, when configured, signs instead). They were signed before the tag, by the
   # Signing check with `keep`, and went through the Driver update test. This job takes them
@@ -1209,7 +1164,9 @@ jobs:
           fi
           # The Linux packages with a list of their own: SHA256SUMS is what the signed Windows files were tested with.
           gh run download "$BUILD" -n rubylight-linux-x86_64 -D linux
+          test -s linux/rubylight-decky.zip
           for format in deb rpm pkg.tar.zst; do test -f "linux/rubylight-$VERSION-linux-x86_64.$format"; done
+          test -s linux/rubylight-vdisplay-dkms_*_all.deb
           if ! command -v bsdtar >/dev/null; then
             apt="-o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o DPkg::Lock::Timeout=300"
             sudo apt-get $apt update -q

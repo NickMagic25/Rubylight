@@ -169,6 +169,16 @@ pub(super) fn after_who_plays(host: &UiHost, spec: LaunchSpec, read: &StreamMove
 }
 
 impl<'a> App<'a> {
+    /// Puts a new PIN on the screen, which the player types into the PC.
+    pub(super) fn show_pin(&mut self, host: u64) -> String {
+        let pin = nightjar_core::hosts::pairing::random_pin();
+        self.launcher.dialog = Dialog::Pairing {
+            host,
+            pin: pin.clone(),
+        };
+        pin
+    }
+
     pub(super) fn toast(&mut self, text: String) {
         if self.streaming() {
             self.overlay.toast = Some((text, Instant::now()));
@@ -323,7 +333,8 @@ impl<'a> App<'a> {
                     self.launch(spec.host, spec.app, spec.intent);
                 }
             }
-            Command::RetryLaunch => {
+            // A TV shows HDR or streams in SDR by itself: its cards never offer the second.
+            Command::RetryLaunch | Command::RetryLaunchInSdr => {
                 if let Some(spec) = self.failed.take() {
                     self.launch(spec.host, spec.app, spec.intent);
                 }
@@ -366,12 +377,14 @@ impl<'a> App<'a> {
             }
             Command::Pair(host) => {
                 if let Some(uuid) = self.uuid_of(host) {
-                    let pin = nightjar_core::hosts::pairing::random_pin();
-                    self.launcher.dialog = Dialog::Pairing {
-                        host,
-                        pin: pin.clone(),
-                    };
+                    let pin = self.show_pin(host);
                     self.hosts.pair(&uuid, PairSecret::Pin(pin));
+                }
+            }
+            // The PC's answer opens the pairing (`Event::PairAgain`).
+            Command::PairAgain(host) => {
+                if let Some(uuid) = self.uuid_of(host) {
+                    self.hosts.pair_again(&uuid);
                 }
             }
             Command::PairOtp {
@@ -449,8 +462,15 @@ impl<'a> App<'a> {
             }
             Command::Remove(host) => {
                 if let Some(uuid) = self.uuid_of(host) {
+                    if !uuid.is_empty() {
+                        self.forget_start(host, &uuid);
+                    }
                     self.hosts.remove(&uuid);
                     self.ids.remove(&uuid);
+                    // Added again it must be in sight, not only behind Show hidden.
+                    if self.launcher.hidden_devices.contains(&uuid) {
+                        self.set_device_hidden(uuid, false);
+                    }
                 }
                 self.sync_model();
             }
@@ -526,6 +546,7 @@ impl<'a> App<'a> {
             }
             Command::SaveSettings => {
                 self.save_settings();
+                self.rooted.settings_saved(&self.launcher.settings);
                 self.pads.configure(&self.launcher.settings);
                 self.pads_view = self.pads.view();
                 if self.launcher.settings.stream_tips {
@@ -667,9 +688,36 @@ impl<'a> App<'a> {
                     self.save_failed("hidden games", &e);
                 }
             }
+            Command::SetDeviceHidden { key, hidden } => self.set_device_hidden(key, hidden),
             Command::Shortcuts => self.launcher.open(Screen::Shortcuts),
             Command::SaveShortcuts => {
                 self.save_shortcuts();
+            }
+            Command::SaveHdrCalibration(volume) => {
+                self.launcher.hdr_calibration_store.set(
+                    &self.launcher.current_display_id,
+                    &self.launcher.current_display_name,
+                    volume,
+                );
+                match self
+                    .store
+                    .save_hdr_calibrations(&self.launcher.hdr_calibration_store)
+                {
+                    Ok(()) => self.launcher.toast(tr("HDR calibration saved.")),
+                    Err(e) => self.save_failed("the calibration", &e),
+                }
+            }
+            Command::ClearHdrCalibration => {
+                self.launcher
+                    .hdr_calibration_store
+                    .remove(&self.launcher.current_display_id);
+                match self
+                    .store
+                    .save_hdr_calibrations(&self.launcher.hdr_calibration_store)
+                {
+                    Ok(()) => self.launcher.toast(tr("HDR calibration cleared.")),
+                    Err(e) => self.save_failed("the calibration", &e),
+                }
             }
             Command::SearchAgain => {
                 if !self.hosts.search_again() {
@@ -678,12 +726,21 @@ impl<'a> App<'a> {
                 }
             }
             Command::Quit => self.quit = true,
-            // Game facts, sign-in and the start screen are the desktop's: nothing to do here.
-            Command::OpenOnStart(_)
-            | Command::SetSignIn(_)
+            Command::RestoreWebosGameMode => self.rooted.restore(),
+            Command::DiscardWebosGameModeRestore => self.rooted.discard(),
+            Command::OpenOnStart(game) => {
+                if let Err(error) =
+                    nightjar_desktop_ui::open_play::choose(&mut self.launcher, &self.store, game)
+                {
+                    self.save_failed("settings", &error);
+                }
+            }
+            // Game facts and sign-in are the desktop's.
+            Command::SetSignIn(_)
             | Command::SetGameInfoKeys(_)
             | Command::WantFacts(_)
             | Command::StoreFacts { .. }
+            | Command::IgdbFacts(_)
             | Command::PinPassed
             | Command::PinCancelled => {}
             // No browser to open a page in: its address, to open elsewhere.
@@ -695,6 +752,14 @@ impl<'a> App<'a> {
                 .launcher
                 .message(tr("Open on another device"), ABOUT_SOURCE),
             _ => self.unavailable(),
+        }
+    }
+
+    fn set_device_hidden(&mut self, key: String, hidden: bool) {
+        let keys = self.launcher.device_visibility(key, hidden);
+        match self.store.save_hidden_devices(&keys) {
+            Ok(()) => self.launcher.saved_device_visibility(keys),
+            Err(e) => self.save_failed("hidden devices", &e),
         }
     }
 
@@ -1052,8 +1117,8 @@ impl<'a> App<'a> {
         let hint =
             (!self.launcher.settings.control_center_opened && !intent.resume_only && !input_only)
                 .then(|| {
-                    stream_controls_hint(self.pads.start_back_count(), settings.capture_system_keys)
-                        .to_owned()
+                    let pads = self.pads.start_back_count();
+                    stream_controls_hint(self.input_source, pads, settings.capture_system_keys)
                 });
         let names_other_device = h.info.as_ref().is_some_and(|info| {
             info.capabilities
@@ -1102,12 +1167,21 @@ impl<'a> App<'a> {
             http_port: endpoint.port,
             app,
             options,
+            hdr_calibration: self
+                .launcher
+                .hdr_calibration_store
+                .get(&self.launcher.current_display_id),
             gamepad_mask: self.pads.launch_mask(),
             intent,
             pause,
             names_other_device,
             recovery: recovery.map(|r| r.backoff),
         };
+        self.hdr_cal.close();
+        if self.launcher.screen == Screen::HdrCalibration {
+            // It draws over the connecting screen.
+            self.launcher.leave_subpage();
+        }
         stream::start(
             self.hosts.selected_client(&uuid),
             request,

@@ -216,14 +216,8 @@ final class NvConnectionPreflight {
                     break;
                 case "packed_unavailable_from_host":
                 case "packed_unavailable_from_device":
-                    if (HostNotices.claim(appContext, details.uuid, HostNotices.Notice.PACKED_UNAVAILABLE)) {
-                        context.connListener.displayTransientMessage(appContext.getString(
-                                "packed_unavailable_from_host".equals(tag)
-                                        ? R.string.sharp_color_unavailable_pc : R.string.sharp_color_unavailable_device));
-                    }
-                    break;
-                case "packed_available":
-                    HostNotices.reset(appContext, details.uuid, HostNotices.Notice.PACKED_UNAVAILABLE);
+                    context.connListener.fullColorLost(appContext.getString("packed_unavailable_from_host".equals(tag)
+                            ? R.string.sharp_color_unavailable_pc : R.string.sharp_color_unavailable_device));
                     break;
                 case "pyrowave_hdr_lost":
                     int reason = renderer.pyroWaveHdrFailureReason();
@@ -465,6 +459,7 @@ final class NvConnectionPreflight {
         }
         NvApp app = context.streamConfig.getApp();
         NvApp currentApp = null;
+        context.launchByUuidOnly = false;
         boolean join = context.streamConfig.isJoinRunning();
         if (!join && context.streamConfig.isResumeOnly()
                 && (app.getControl() != NvApp.Control.NONE
@@ -505,6 +500,14 @@ final class NvConnectionPreflight {
             if (details.runningGameId != 0 && app.matchesRunningApp(details.runningGameId, details.runningGameUuid)
                     && (!shortcut || app.getAppUuid().equals(details.runningGameUuid))) {
                 app.setAppId(details.runningGameId);
+            } else if (!shortcut && app.isInitialized() && app.getControl() == NvApp.Control.NONE
+                    && context.streamConfig.getPauseAndPlay() == null
+                    && details.caps.has(HostCapabilities.Feature.LAUNCH_BY_UUID)
+                    && details.caps.has(HostCapabilities.Feature.GUEST_LAUNCH)) {
+                // A game from our own list already has its UUID. Leave out the old number:
+                // the PC might have assigned it to a different game since we opened the list.
+                // Pause and Play still needs a current numeric target.
+                context.launchByUuidOnly = true;
             } else {
                 currentApp = details.hasPermission(ComputerDetails.PERMISSION_LIST) ? h.getAppByUuid(app.getAppUuid()) : null;
                 if (currentApp != null) {
@@ -567,11 +570,7 @@ final class NvConnectionPreflight {
 
         context.linkHints = WiredLink.hintsToward(appContext, context.serverAddress.address);
         RecentStreams.noteLink(context.linkHints);
-        context.startBitrateKbps = NightjarSessionJni.pyroWaveStartKbps(
-                context.negotiatedVideoFormats, context.streamConfig.getBitrate(),
-                context.streamConfig.isAutomaticBitrate(), context.negotiatedWidth,
-                context.negotiatedHeight, context.streamConfig.getRefreshRate(), context.linkHints.mbps,
-                context.streamConfig.getBitrateLimitKbps());
+        context.startBitrateKbps = NvConnection.pyroWaveStartKbps(context, context.linkHints.mbps);
         if ((context.negotiatedVideoFormats & MoonBridge.VIDEO_FORMAT_MASK_PYROWAVE) != 0) {
             int[] notice = NightjarSessionJni.pyroWaveLinkNotice(
                     context.negotiatedVideoFormats, context.negotiatedWidth, context.negotiatedHeight,
@@ -644,6 +643,10 @@ final class NvConnectionPreflight {
                 context.linkHints.wireless ? 0 : context.linkHints.mbps, paceProbe);
         context.negotiatedPacketSize = pktRes != null && pktRes.length >= 1
                 ? pktRes[0] : context.streamConfig.getMaxPacketSize();
+        String networkMark = com.limelight.tips.TipBook.networkMark(appContext, context.serverAddress.address);
+        com.limelight.nvstream.jni.NightjarPolicyJni.packetPath(appContext.getNoBackupFilesDir().getPath(),
+                details.uuid, networkMark,
+                context.linkHints.mbps, !jumboFrames && !vpnOrTunnel);
         context.jumboFallback = pktRes != null && pktRes.length >= 2 && pktRes[1] != 0;
         context.jumboUntested = pktRes != null && pktRes.length >= 3 && pktRes[2] != 0;
 
@@ -733,7 +736,9 @@ final class NvConnectionPreflight {
                     MoonBridge.requestRoaming(hintPrefs.clientRoaming, hintPrefs.roamingMetered);
                     NvConnectionAudio.Passthrough passthrough = NvConnectionAudio.passthrough(
                             hintPrefs, context.streamConfig.getApp(), audioRenderer,
-                            context.streamConfig.getAudioConfiguration().channelCount, AudioPassthrough::playableCodecs);
+                            context.streamConfig.getAudioConfiguration().channelCount, hintPrefs.audioPassthroughSpdif
+                                    ? channels -> AudioPassthrough.takesSpdif() ? AudioPassthrough.CODEC_AC3 : 0
+                                    : AudioPassthrough::playableCodecs);
                     MoonBridge.requestAudioPassthrough(passthrough.codecs());
                     MoonBridge.requestFrameWarp(hintPrefs.frameWarp, frameWarp.isSupported(), frameWarpHostTooOld);
                     MoonBridge.requestMotionCover(context.streamConfig.getMotionCover() &&
@@ -743,9 +748,14 @@ final class NvConnectionPreflight {
                     MoonBridge.tellScreenRate(context.streamConfig.getScreenRateX100());
                     MoonBridge.requestWifiKeepAwake(hintPrefs.wifiKeepAwake && wifiRoute
                             && context.streamConfig.getApp().getRole() != NvApp.Role.INPUT_ONLY);
+                    MoonBridge.requestControllerSpeaker(hintPrefs.usbDualSenseHaptics && hintPrefs.sendControllers
+                            && context.streamConfig.getApp().getRole() != NvApp.Role.REMOTE_MONITOR);
                     // Before the handshake, whose DESCRIBE says whether the host keeps the curtain.
                     CurtainBridge.begin(NvHTTP.asksLaunchCurtain(context));
                     Network streamNetwork = RoamingNetworkWatch.defaultNetwork(appContext);
+                    int hostFeatures = conn.hostDetails.caps.nativeFeatures();
+                    // It has a time limit of its own, so it doesn't wait longer for what the PC may say.
+                    if (context.streamConfig.isAutomaticReconnect()) hostFeatures &= ~HostCapabilities.NATIVE_FAILURE_REASON;
                     int ret = MoonBridge.startConnection(
                             context.streamAddress != null ? context.streamAddress : context.serverAddress.address,
                             context.serverAppVersion, context.rtspSessionUrl,
@@ -755,7 +765,7 @@ final class NvConnectionPreflight {
                             context.streamConfig.getAudioConfiguration().toInt(), context.negotiatedVideoFormats,
                             context.streamConfig.getClientRefreshRateX100(), context.riKey.getEncoded(), ib.array(),
                             context.videoCapabilities, context.streamConfig.getColorSpace(), context.streamConfig.getColorRange(),
-                            true, true, conn.hostDetails.caps.nativeFeatures(),
+                            true, true, hostFeatures,
                             context.streamConfig.getApp().getRole() == NvApp.Role.INPUT_ONLY
                                     && !context.streamConfig.getApp().isSmallStreamInputOnly(),
                             context.streamConfig.getApp().getRole() == NvApp.Role.REMOTE_MONITOR,
@@ -776,7 +786,6 @@ final class NvConnectionPreflight {
                         return;
                     }
                     if (context.streamConfig.isPacked444()) {
-                        HostNotices.reset(appContext, conn.hostDetails.uuid, HostNotices.Notice.PACKED_UNAVAILABLE);
                         NvConnection.noticePackedAfterStart(appContext, conn.hostDetails.uuid, context.connListener,
                                 context.negotiatedHdr, conn.packedHdrDropAtLaunch, videoDecoderRenderer.packedHdrDropReason());
                     }

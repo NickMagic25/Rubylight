@@ -18,7 +18,6 @@ pub const SETTINGS_TOGETHER: &[&[&str]] = &[
     &["vrr", "vrr_tear_free"],
     &["host_display", "virtual_display"],
     &["controllers", "multi_controller"],
-    &["disable_rumble", "rumble_feel"],
     &["back_opens_menu", "back_as_guide"],
     &["native_touchpad", "exclusive_trackpad"],
     &["capture_system_keys", "system_keys_fullscreen_only"],
@@ -260,6 +259,24 @@ pub(super) static OSC_LANDSCAPE: Kind = Kind {
     check: None,
 };
 
+pub(super) static OSC_BELOW: Kind = Kind {
+    name: "osc_layout_below.json",
+    rule: OSC_LAYOUT,
+    tidy: None,
+    keep: None,
+    stored: None,
+    check: None,
+};
+
+pub(super) static OSC_BELOW_PORTRAIT: Kind = Kind {
+    name: "osc_layout_below_portrait.json",
+    rule: OSC_LAYOUT,
+    tidy: None,
+    keep: None,
+    stored: None,
+    check: None,
+};
+
 pub(super) static OSC_PORTRAIT: Kind = Kind {
     name: "osc_layout_portrait.json",
     rule: OSC_LAYOUT,
@@ -343,7 +360,7 @@ fn tidy_hosts(hosts: &mut Value) {
 }
 
 /// Every PC's and every game's own settings.
-fn each_hosts_settings(hosts: &mut Value, change: fn(&mut Value)) {
+pub(super) fn each_hosts_settings(hosts: &mut Value, change: fn(&mut Value)) {
     for host in hosts.as_array_mut().into_iter().flatten() {
         if let Some(settings) = host.get_mut("settings") {
             change(settings);

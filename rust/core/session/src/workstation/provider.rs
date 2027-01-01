@@ -1647,6 +1647,10 @@ impl<P: WorkstationProvider> Coordinator<P> {
             }
             return Err(CoordinatorError::Policy(refusal));
         }
+        if from == Phase::Blocked {
+            // The good check above is newer than anything the old watch may still report.
+            self.watch = None;
+        }
         self.last_evidence = Some(evidence);
         let attachment = match self.require_policy_mut()?.admit(
             &request.device.device,

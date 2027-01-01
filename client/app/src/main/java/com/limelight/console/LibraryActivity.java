@@ -8,15 +8,16 @@ import android.os.Looper;
 import com.limelight.computers.ComputerManagerService;
 import com.limelight.computers.HostActions;
 import com.limelight.nativeapi.ConsoleRepository;
+import com.limelight.nvstream.AutoRateCheck;
 import com.limelight.nvstream.http.ComputerDetails;
 import com.limelight.nvstream.http.HostCapabilities;
-import com.limelight.ui.NightjarActivity;
+import com.limelight.ui.RateCheckPage;
 
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 
-abstract class LibraryActivity extends NightjarActivity implements HostFeed.Listener {
+abstract class LibraryActivity extends RateCheckPage implements HostFeed.Listener {
     static final int COVER_WIDTH_DP = 140;
     private static final long DEBOUNCE_MS = 250;
 
@@ -31,6 +32,23 @@ abstract class LibraryActivity extends NightjarActivity implements HostFeed.List
     private boolean pausedOnce;
     private boolean loadStarted, firstLoadDue;
 
+    private boolean libraryQuiet(String uuid, boolean refreshing) {
+        return libraryQuiet(refreshing || (covers != null && covers.coversPending(uuid))
+                || com.limelight.nativeapi.HubSyncController.syncPending(uuid));
+    }
+
+    final boolean checkCard(AutoRateCheck candidate, HomeModel model, ShelfAdapter.Item item, boolean refreshing) {
+        if (item != null && item.game != null) {
+            HomeModel.GameCard card = item.game;
+            return !card.addable && card.hostCount <= 1 && libraryQuiet(card.hostUuid, refreshing)
+                    && candidate.start(this, feed.host(card.hostUuid),
+                    feed::uniqueId, CoverLoaders.appOf(card.title, card.appId, card.source));
+        }
+        return model.hosts.size() == 1 && !model.allGames.isEmpty()
+                && libraryQuiet(model.hosts.get(0).uuid, refreshing)
+                && candidate.start(this, feed.host(model.hosts.get(0).uuid), feed::uniqueId, null);
+    }
+
     private final Runnable reload = this::reloadNow;
     private final Runnable followUpRefresh = () -> {
         if (!shown || isFinishing() || isDestroyed()) return;
@@ -41,7 +59,7 @@ abstract class LibraryActivity extends NightjarActivity implements HostFeed.List
 
     /** The data behind the screen; the debug demo overrides this with canned hosts. */
     protected ConsoleRepository createRepository(String uniqueId) {
-        return ConsoleRepository.create(this, uniqueId);
+        return ConsoleRepository.forLibrary(this, uniqueId);
     }
 
     /** The screen a game opens; the debug demo returns its own. */
@@ -84,6 +102,12 @@ abstract class LibraryActivity extends NightjarActivity implements HostFeed.List
         @Override public void resumePolling() { if (shown) feed.resume(); }
     });
 
+    private final com.limelight.computers.UsbQuestions usbQuestions = com.limelight.computers.UsbQuestions.on(this,
+            new com.limelight.computers.UsbQuestions.Page() {
+                @Override public ComputerManagerService.ComputerManagerBinder binder() { return feed == null ? null : feed.binder(); }
+                @Override public String pc() { return ShellPc.uuid(LibraryActivity.this); }
+            }, this::followFormSoon);
+
     void onPairingChanged() { }
 
     /** Its chrome follows the form: a rotation into another form lays it out again. */
@@ -92,10 +116,10 @@ abstract class LibraryActivity extends NightjarActivity implements HostFeed.List
         return true;
     }
 
-    /** A pairing or a wake from the PC capsule keeps this screen until it is done; it then follows the form. */
+    /** A pairing or a wake from the PC capsule, or a question, keeps this screen until it is done; it then follows the form. */
     @Override
     protected boolean holdsForm() {
-        return hostActions.isPairing() || hostActions.isWaking() || hostActions.isShowingError();
+        return hostActions.isPairing() || hostActions.isWaking() || hostActions.isShowingError() || usbQuestions.isOpen();
     }
 
     /** Recheck after returning from another screen, once the host has had time to end a session. */

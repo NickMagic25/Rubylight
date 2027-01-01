@@ -273,8 +273,8 @@ async fn a_host_shutdown_detaches_usb_before_it_tells_the_client() -> Result<()>
     h.h.usb.on_message(
         &session.launch.id,
         &paired,
-        true,
-        8,
+        2,
+        butterpollo_stream::usb_forward::test_support::rules(8),
         rubylight_protocol::usb::UsbMessage::AttachRequest {
             request_id: 7,
             vid: 0x0781,

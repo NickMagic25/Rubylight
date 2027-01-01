@@ -1,4 +1,7 @@
-//! Steam Streaming Microphone routing, driver installation, format matching, and gain capping.
+//! Virtual microphone routing and gain capping, plus Steam installation and format matching.
+pub mod check;
+pub mod usb;
+
 use super::{
     ACTIVE, ReleaseOutcome, clear_pending_capture_before,
     format::{describe_format, sample_layout},
@@ -134,7 +137,7 @@ fn restore_microphone_with_logging(
     quiet_retry: bool,
 ) -> (Result<()>, bool) {
     use butterpollo_media_policy::audio_defaults::MicrophoneDefaults;
-    let journal = match microphone_pending(directory) {
+    let mut journal = match microphone_pending(directory) {
         Ok(Some(journal)) => journal,
         Ok(None) => return (Ok(()), false),
         Err(error) => return (Err(error), false),
@@ -146,7 +149,27 @@ fn restore_microphone_with_logging(
     let mut failed = None;
     let mut attempted = Vec::new();
     let mut called_set_default = false;
-    for (index, target) in journal.restore(&current) {
+    if journal.temporary && active.is_empty() {
+        // An enumeration failure isn't evidence that the USB input vanished.
+        return (Err(anyhow::anyhow!("waiting for recording devices")), false);
+    }
+    let usb = active.iter().find(|e| {
+        e.adapter
+            .eq_ignore_ascii_case(butterpollo_input_policy::usb_microphone::NAME)
+    });
+    if journal.temporary
+        && journal.applied.is_empty()
+        && let Some(endpoint) = usb
+    {
+        journal.applied.clone_from(&endpoint.id);
+    }
+    let removed = journal.temporary && usb.is_none();
+    let targets = journal.restore_after_removal(&current, removed);
+    // Keep only unfinished roles on a partial USB restore. On retry the USB
+    // endpoint may be gone, so its ID alone cannot identify completed roles.
+    let mut remaining = [None, None, None];
+    for (index, target) in targets {
+        remaining[index] = Some(target.clone());
         let role = butterpollo_media_policy::audio_defaults::ROLE_NAMES[index];
         // An empty enumeration is a failed one, not proof every device is
         // absent: only skip when active capture endpoints were listed.
@@ -179,7 +202,8 @@ fn restore_microphone_with_logging(
                 for (index, target) in attempted {
                     let role = butterpollo_media_policy::audio_defaults::ROLE_NAMES[index];
                     let actual = after[index].as_deref();
-                    if actual.is_none()
+                    if (removed && !actual.is_some_and(|id| id.eq_ignore_ascii_case(&target)))
+                        || actual.is_none()
                         || actual.is_some_and(|id| id.eq_ignore_ascii_case(&journal.applied))
                     {
                         if quiet_retry {
@@ -203,6 +227,7 @@ fn restore_microphone_with_logging(
                             )
                         });
                     } else {
+                        remaining[index] = None;
                         tracing::info!(role, device = ?actual, "microphone default restored");
                     }
                 }
@@ -212,9 +237,15 @@ fn restore_microphone_with_logging(
             }
         }
     }
-    // Keep the original journal on any failure. Successful roles no longer
-    // point to our endpoint and are therefore left alone on the next retry.
     if let Some(error) = failed {
+        if journal.temporary && remaining != journal.before {
+            journal.before = remaining;
+            if let Err(write_error) =
+                butterpollo_session::state::write_json(&microphone_path(directory), &Some(&journal))
+            {
+                return (Err(write_error), called_set_default);
+            }
+        }
         return (
             Err(error.context("restoring the previous microphone")),
             called_set_default,
@@ -236,6 +267,9 @@ pub struct MicrophoneRoute {
 }
 impl MicrophoneRoute {
     pub fn acquire(directory: &Path) -> Result<Self> {
+        Self::begin(directory, false)
+    }
+    fn begin(directory: &Path, temporary: bool) -> Result<Self> {
         use butterpollo_media_policy::audio_defaults::MicrophoneDefaults;
         let _com = crate::os_helpers::ComGuard::new()?;
         let active = ACTIVE.lock().unwrap();
@@ -249,13 +283,23 @@ impl MicrophoneRoute {
             bail!("audio is owned by another host configuration");
         }
         let available = endpoints_for(eCapture)?;
-        let selected = steam_microphone(&available)
-            .context("Steam Streaming Microphone recording endpoint is unavailable")?;
+        let selected = if temporary {
+            None
+        } else {
+            Some(
+                steam_microphone(&available)
+                    .context("Steam Streaming Microphone recording endpoint is unavailable")?,
+            )
+        };
         let policy = Policy::new()?;
         let current = defaults_for(eCapture)?;
         let pending_mic = microphone_pending(directory)?;
-        let journal =
-            MicrophoneDefaults::new(current.clone(), selected.id.clone(), pending_mic.as_ref());
+        let mut journal = MicrophoneDefaults::new(
+            current.clone(),
+            selected.map(|e| e.id.clone()).unwrap_or_default(),
+            pending_mic.as_ref(),
+        );
+        journal.temporary = temporary;
         // Persist and arm crash recovery before the first Windows mutation.
         butterpollo_session::state::write_json(&microphone_path(directory), &Some(&journal))?;
         hooks::mark_microphone(true)?;
@@ -263,8 +307,11 @@ impl MicrophoneRoute {
             // Once forwarding owns recording restoration, the older playback
             // snapshot must not undo the choices saved at microphone start.
             clear_pending_capture_before(directory)?;
-            for index in journal.apply(&current) {
-                policy.set_default(&selected.id, ROLES[index])?;
+            if let Some(selected) = selected {
+                for index in journal.apply(&current) {
+                    policy.set_default(&selected.id, ROLES[index])?;
+                }
+                tracing::info!(device = %selected.name, "client microphone selected as the Windows recording default");
             }
             Ok(())
         })();
@@ -279,7 +326,6 @@ impl MicrophoneRoute {
             );
         }
         MICROPHONE_ACTIVE.store(true, std::sync::atomic::Ordering::Release);
-        tracing::info!(device = %selected.name, "client microphone selected as the Windows recording default");
         Ok(Self {
             directory: directory.into(),
         })
@@ -599,7 +645,10 @@ impl SteamMicrophoneGain {
             .context("Microphone (Steam Streaming Microphone) is not present")?
             .id
             .clone();
-        let wide = crate::text::to_wide(&recording);
+        Self::for_endpoint(&recording)
+    }
+    pub fn for_endpoint(recording: &str) -> Result<Self> {
+        let wide = crate::text::to_wide(recording);
         // SAFETY: the caller initialised COM, and `wide` is NUL-terminated and outlives the call.
         unsafe {
             let device = enumerator()?.GetDevice(PCWSTR(wide.as_ptr()))?;

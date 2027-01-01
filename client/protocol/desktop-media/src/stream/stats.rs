@@ -155,22 +155,20 @@ pub(super) fn link_lowered_toast(notice: &LinkNotice, can_keep: bool) -> String 
 /// The notice for a PC's report that it holds the bitrate down, when it is to be told now. `kept`
 /// is the stream menu's Keep my bitrate (`None` on a PC that takes no rate changes, where Never
 /// alone keeps it quiet): a takeover the PC refused or never answered no longer counts.
-/// Suppressed when `hide_warnings` (`Settings::hide_connection_warnings`) is enabled.
+/// "Hide connection warnings" does not hide it: the player chose the bitrate the PC lowers.
 pub(super) fn link_notice_toast(
     notice: &LinkNotice,
     told: bool,
     overlay_visible: bool,
     keep_chosen: bool,
     kept: Option<bool>,
-    hide_warnings: bool,
 ) -> Option<String> {
-    (!hide_warnings
-        && tell_link_lowered(
-            notice.state,
-            told,
-            overlay_visible,
-            kept.unwrap_or(keep_chosen),
-        ))
+    tell_link_lowered(
+        notice.state,
+        told,
+        overlay_visible,
+        kept.unwrap_or(keep_chosen),
+    )
     .then(|| link_lowered_toast(notice, kept.is_some()))
 }
 
@@ -608,6 +606,10 @@ impl Streaming {
                 codec_name(f.format)
             ),
         );
+        #[cfg(target_os = "tvos")]
+        if let Some((width, height, hz)) = crate::sdl::tv_output() {
+            lines.plain("HDMI", format!("{width} × {height} @ {hz:.2} Hz"));
+        }
         // Packed 4:4:4 in HDR: whether the picture follows each scene (HDR10+), or why not.
         let hdr = self.texture.is_hdr();
         let peak = self.texture.packed_peak();
@@ -1054,9 +1056,7 @@ impl Streaming {
         }
         statistics.extend(extra(en("This device"), device));
         let now_ms = self.started.elapsed().as_millis() as u64;
-        let wanted = self.overlay_visible
-            && !self.overlay_mode.one_line()
-            && self.facts.role != AppRole::InputOnly;
+        let wanted = self.shows_hardware() && self.facts.role != AppRole::InputOnly;
         if let Some(generation) = self.hardware_poll.due(now_ms, wanted) {
             self.request_hardware(generation);
         }
@@ -1156,12 +1156,20 @@ impl Streaming {
         }
         // As on Android: no samples for input-only, or while a manual bitrate change or trial runs.
         if self.facts.role != AppRole::InputOnly && !(self.bitrate_busy && !self.adaptive_bitrate) {
-            // The doctor names heat; the bitrate and quality below don't act on it by themselves.
+            // The doctor and tips see even a brief peak.
             let warm = Stats {
                 thermal_level: heat.level(),
                 ..tick
             };
             self.doctor.add(&warm);
+            if self.session.packet_tick(
+                stats.video,
+                self.facts.bitrate_kbps.max(0) as u32,
+                tick.now_ms,
+            ) && self.exit.is_none()
+            {
+                self.exit = Some(Exit::Reconnect);
+            }
             if self.focused
                 && !self.menu_visible
                 && self.facts.format & VIDEO_FORMAT_MASK_PYROWAVE == 0
@@ -1194,6 +1202,9 @@ impl Streaming {
                 }
             }
         }
+        // Only active automatic controllers read this tick. Manual settings and the PC's
+        // own bitrate controller keep their usual behaviour.
+        tick.thermal_level = self.power.adaptive_heat(now_us / 1000).level();
         let host_link_room = self.quality_policy.is_some() && self.host_link_has_room();
         let quality_target = self.quality_policy.as_mut().and_then(|policy| {
             if self.menu_visible || !self.focused || self.pending_mode.is_some() {
@@ -1402,37 +1413,33 @@ mod link_lowered_tests {
             ceiling_kbps: 50_000,
             current_kbps: 18_400,
         };
-        // (told, overlay, Never chosen, the switch, hide_warnings)
+        // (told, overlay, Never chosen, the switch)
         assert!(
-            link_notice_toast(&notice, false, false, false, Some(false), true).is_none(),
-            "suppressed by default when hide_connection_warnings is on"
-        );
-        assert!(
-            link_notice_toast(&notice, false, false, false, Some(false), false)
+            link_notice_toast(&notice, false, false, false, Some(false))
                 .is_some_and(|t| t.contains("Keep my bitrate"))
         );
         assert!(
-            link_notice_toast(&notice, false, false, true, Some(true), false).is_none(),
+            link_notice_toast(&notice, false, false, true, Some(true)).is_none(),
             "the PC keeps it"
         );
         assert!(
-            link_notice_toast(&notice, false, false, true, Some(false), false).is_some(),
+            link_notice_toast(&notice, false, false, true, Some(false)).is_some(),
             "a refused takeover: Never alone does not keep it quiet"
         );
         assert!(
-            link_notice_toast(&notice, false, false, true, None, false).is_none(),
+            link_notice_toast(&notice, false, false, true, None).is_none(),
             "no rate changes: Never keeps it quiet"
         );
         assert!(
-            link_notice_toast(&notice, false, false, false, None, false)
+            link_notice_toast(&notice, false, false, false, None)
                 .is_some_and(|t| !t.contains("Keep"))
         );
         assert!(
-            link_notice_toast(&notice, false, true, false, Some(false), false).is_none(),
+            link_notice_toast(&notice, false, true, false, Some(false)).is_none(),
             "the overlay shows it"
         );
         assert!(
-            link_notice_toast(&notice, true, false, false, Some(false), false).is_none(),
+            link_notice_toast(&notice, true, false, false, Some(false)).is_none(),
             "once"
         );
     }
@@ -1710,12 +1717,14 @@ pub struct ClientDiagnostics<'a> {
 }
 
 /// Formats a copyable plain-text Stream & device diagnostics snapshot covering client hardware,
-/// optional host platform/GPU/driver metadata, and live stream/audio metrics.
+/// optional host platform/GPU/driver metadata, the picture check
+/// ([`nightjar_policy::picture_diagnostics::section`]) and live stream/audio metrics.
 pub fn format_diagnostics_report(
     client: &ClientDiagnostics<'_>,
     app_name: &str,
     host_name: &str,
     host: &HostDiagnostics,
+    picture_check: &str,
     overlay_lines: &[(String, String)],
 ) -> String {
     let mut out = String::new();
@@ -1754,6 +1763,7 @@ pub fn format_diagnostics_report(
     if let Some(driver) = host.gpu_driver.as_deref().filter(|s| !s.is_empty()) {
         out.push_str(&format!("  Driver: {driver}\n"));
     }
+    out.push_str(picture_check);
     out.push_str("\nStream\n");
     if !app_name.is_empty() {
         out.push_str(&format!("  App: {app_name}\n"));
@@ -1787,6 +1797,11 @@ impl Streaming {
                 self.plan.display.width, self.plan.display.height, hz
             )
         });
+        // A mode the app asked the TV for is not the screen's own, which `plan` keeps the size of.
+        #[cfg(target_os = "tvos")]
+        let display = crate::sdl::tv_output()
+            .map(|(width, height, hz)| format!("{width} × {height} @ {hz:.2} Hz"))
+            .or(display);
         let client = ClientDiagnostics {
             version: client_version,
             os: std::env::consts::OS,
@@ -1810,6 +1825,7 @@ impl Streaming {
             &self.facts.app_name,
             &self.facts.host_name,
             &self.facts.host_diagnostics,
+            &self.picture_check(),
             &lines,
         )
     }
@@ -1962,7 +1978,15 @@ mod audio_and_diagnostics_tests {
                 "Opus · 0.128 Mbps · stereo · 48 kHz · 32-bit float, 18 ms buffered".into(),
             ),
         ];
-        let full = format_diagnostics_report(&client, "Hades II", "Desk PC", &full_host, &lines);
+        let check = "\nPicture check\n  Scaling: none, 1:1\n";
+        let full =
+            format_diagnostics_report(&client, "Hades II", "Desk PC", &full_host, check, &lines);
+        assert!(
+            full.contains(
+                "Driver: 32.0.13031.3015\n\nPicture check\n  Scaling: none, 1:1\n\nStream\n"
+            ),
+            "{full}"
+        );
         for expected in [
             "Nightjar: 7.2.0 (windows x86_64)",
             "Renderer: direct3d11",
@@ -1983,8 +2007,11 @@ mod audio_and_diagnostics_tests {
             ..Default::default()
         };
         let legacy =
-            format_diagnostics_report(&client, "Desktop", "Legacy PC", &legacy_host, &lines);
-        assert!(legacy.contains("Version: 7.1.431.-1"), "{legacy}");
+            format_diagnostics_report(&client, "Desktop", "Legacy PC", &legacy_host, "", &lines);
+        assert!(
+            legacy.contains("Version: 7.1.431.-1\n\nStream\n"),
+            "{legacy}"
+        );
         assert!(!legacy.contains("OS:"), "{legacy}");
         assert!(!legacy.contains("GPU:"), "{legacy}");
         assert!(!legacy.contains("Driver:"), "{legacy}");

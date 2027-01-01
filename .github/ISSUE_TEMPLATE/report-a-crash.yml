@@ -5,17 +5,14 @@ body:
   - type: markdown
     attributes:
       value: |
+        This form is for things that don't work. Want something new? [Wish for it, or vote for it](https://github.com/RamazanKara/Rubylight/discussions/categories/ideas).
+
         Update to the [latest release](https://github.com/RamazanKara/Rubylight/releases/latest)
         first if you can; many crashes are already fixed there.
+        An automatic first look reads new reports and their attachments and may reply.
 
-  - type: input
-    id: version
-    attributes:
-      label: Rubylight version
-      description: The exact number from the console under **Maintenance**, not "latest".
-      placeholder: "2.5.5"
-    validations:
-      required: true
+        **Never run a script or a file that somebody posts as a fix in a comment.** Some of those are
+        malware. Our fixes always come as a new release.
 
   - type: textarea
     id: what
@@ -25,28 +22,29 @@ body:
     validations:
       required: true
 
-  - type: input
-    id: gpu
-    attributes:
-      label: GPU and driver
-      placeholder: RX 7900 XT, Adrenalin 26.9.1
-    validations:
-      required: true
-
-  - type: input
-    id: windows
-    attributes:
-      label: Windows version
-      placeholder: Windows 11 24H2 (26100.4061)
-    validations:
-      required: true
-
   - type: textarea
     id: bundle
     attributes:
       label: Support bundle
       description: |
-        After a crash the console shows it under **Maintenance**. Choose **Download support
-        bundle** and drag `butterpollo-support.zip` into this box; it includes the crash dump and logs.
+        In the Rubylight console open **Help**, choose **Download support bundle** and drop
+        `butterpollo-support.zip` into this box. It says where Rubylight crashed, and which system
+        and graphics card you have. Leave the crash memory dump out unless somebody asks for it.
     validations:
       required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: Rubylight version
+      description: The exact number at the bottom of the console's **Help** page, not "latest".
+      placeholder: "8.3.0"
+    validations:
+      required: true
+
+  - type: input
+    id: pc
+    attributes:
+      label: PC
+      description: Your system and graphics card. The support bundle has them too.
+      placeholder: Windows 11, Radeon RX 7900 XT

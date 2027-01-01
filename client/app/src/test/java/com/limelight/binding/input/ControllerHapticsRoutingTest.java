@@ -164,6 +164,41 @@ public class ControllerHapticsRoutingTest {
         }
     }
 
+    /** The menu, another app or picture-in-picture: rumble the game's own levels know nothing of stops too. */
+    @Test
+    public void rumbleMadeFromSoundOrWaveformsStopsWithThePause() {
+        try (ActivityController<Activity> activity = Robolectric.buildActivity(Activity.class).create()) {
+            NvConnection connection = new NvConnection(null,
+                    new ComputerDetails.AddressTuple("127.0.0.1", 47989), 47984, "test",
+                    new StreamConfiguration.Builder().build(), null, null);
+            ControllerHandler handler = new ControllerHandler(activity.get(), connection, null, new PreferenceConfiguration());
+            Pad pad = new Pad(false);
+            ControllerHandler.UsbDeviceContext ctx = register(handler, pad, (short) 0);
+            handler.usbDeviceContexts.put(pad.getControllerId(), ctx);
+            ShadowLooper background = Shadows.shadowOf(handler.backgroundThreadHandler.getLooper());
+            Runnable sound = () -> handler.submitAudioHapticsRumble((short) 0x4000, (short) 0x2000);
+            Runnable waveform = () -> handler.submitAuthoredFallbackRumble((short) 0, (short) 0x4000, (short) 0x2000);
+            try {
+                for (Runnable source : new Runnable[] {sound, waveform}) {
+                    source.run();
+                    assertTrue(pad.motors != 0);
+                    handler.setInputEnabled(false);
+                    background.idle();
+                    assertEquals(0, pad.motors);
+                    source.run();
+                    assertEquals("nothing starts it again meanwhile", 0, pad.motors);
+                    handler.setInputEnabled(true);
+                    background.idle();
+                    source.run();
+                    assertTrue("back in the game it goes on", pad.motors != 0);
+                }
+            } finally {
+                ctx.destroy();
+                handler.destroy();
+            }
+        }
+    }
+
     @Test
     public void rapidUsbStartDoubleTapClearsUsbStartTappingWhileHoldIsArmed() {
         try (ActivityController<Activity> activity = Robolectric.buildActivity(Activity.class).create()) {
@@ -365,6 +400,79 @@ public class ControllerHapticsRoutingTest {
                         (handler.defaultContext.inputMap & ControllerPacket.PLAY_FLAG) != 0);
                 assertTrue("Hat direction must also be applied",
                         (handler.defaultContext.inputMap & ControllerPacket.RIGHT_FLAG) != 0);
+            } finally {
+                handler.destroy();
+            }
+        }
+    }
+
+    @Test
+    public void radialWheelGuideButtonSuppressesGuideMenuHoldAndFreesStart() {
+        try (ActivityController<Activity> controller = Robolectric.buildActivity(Activity.class).create()) {
+            PreferenceConfiguration config = new PreferenceConfiguration();
+            config.gamepadRadialWheel = true;
+            config.gamepadRadialWheelButton = "guide";
+            config.guideMenuHoldMs = 1000;
+            NvConnection connection = new NvConnection(null,
+                    new ComputerDetails.AddressTuple("127.0.0.1", 47989), 47984, "test",
+                    new StreamConfiguration.Builder().build(), null, null);
+            ControllerHandler handler = new ControllerHandler(controller.get(), connection, null, config);
+            StartRadialWheelState wheelState = new StartRadialWheelState();
+            int[] downCalls = {0};
+            handler.setRadialWheelHost(wheelHost(wheelState, downCalls, null));
+            try {
+                // Controller has its own Select and Guide buttons so Start forwards directly without emulation.
+                handler.defaultContext.hasSelect = true;
+                handler.defaultContext.hasMode = true;
+
+                // Start passes straight through to the game without touching the radial wheel.
+                android.view.KeyEvent startDown = new android.view.KeyEvent(
+                        10, 10, android.view.KeyEvent.ACTION_DOWN, android.view.KeyEvent.KEYCODE_BUTTON_START,
+                        0, 0, 0, 0, 0, android.view.InputDevice.SOURCE_GAMEPAD);
+                assertTrue(handler.handleButtonDown(startDown));
+                assertEquals(0, downCalls[0]);
+                assertEquals(StartRadialWheelState.Phase.IDLE, wheelState.phase());
+                assertTrue((handler.defaultContext.inputMap & ControllerPacket.PLAY_FLAG) != 0);
+                handler.handleButtonUp(new android.view.KeyEvent(
+                        10, 200, android.view.KeyEvent.ACTION_UP, android.view.KeyEvent.KEYCODE_BUTTON_START,
+                        0, 0, 0, 0, 0, android.view.InputDevice.SOURCE_GAMEPAD));
+
+                // Guide enters radial wheel HOLD_PENDING and suppresses guideHold Control Center hold.
+                android.view.KeyEvent guideDown = new android.view.KeyEvent(
+                        300, 300, android.view.KeyEvent.ACTION_DOWN, android.view.KeyEvent.KEYCODE_BUTTON_MODE,
+                        0, 0, 0, 0, 0, android.view.InputDevice.SOURCE_GAMEPAD);
+                assertTrue(handler.handleButtonDown(guideDown));
+                assertEquals(1, downCalls[0]);
+                assertEquals(StartRadialWheelState.Phase.HOLD_PENDING, wheelState.phase());
+                assertFalse("guideHold must be suppressed when radial wheel owns Guide",
+                        handler.defaultContext.guideHold.active());
+                assertEquals(0, handler.defaultContext.inputMap & ControllerPacket.SPECIAL_BUTTON_FLAG);
+
+                // Short release replays Guide tap straight through to SPECIAL_BUTTON_FLAG.
+                android.view.KeyEvent guideUp = new android.view.KeyEvent(
+                        300, 360, android.view.KeyEvent.ACTION_UP, android.view.KeyEvent.KEYCODE_BUTTON_MODE,
+                        0, 0, 0, 0, 0, android.view.InputDevice.SOURCE_GAMEPAD);
+                assertTrue(handler.handleButtonUp(guideUp));
+                assertEquals(StartRadialWheelState.Phase.IDLE, wheelState.phase());
+                assertTrue("Short Guide tap must reach host SPECIAL_BUTTON_FLAG",
+                        (handler.defaultContext.inputMap & ControllerPacket.SPECIAL_BUTTON_FLAG) != 0);
+                assertFalse(handler.defaultContext.guideHold.active());
+
+                // Guide chord replays Guide down ahead of the second button.
+                handler.defaultContext.inputMap = 0;
+                handler.defaultContext.pressedButtons.clear();
+                android.view.KeyEvent guideChordStart = new android.view.KeyEvent(
+                        500, 500, android.view.KeyEvent.ACTION_DOWN, android.view.KeyEvent.KEYCODE_BUTTON_MODE,
+                        0, 0, 0, 0, 0, android.view.InputDevice.SOURCE_GAMEPAD);
+                assertTrue(handler.handleButtonDown(guideChordStart));
+                assertEquals(StartRadialWheelState.Phase.HOLD_PENDING, wheelState.phase());
+                android.view.KeyEvent aDown = new android.view.KeyEvent(
+                        520, 520, android.view.KeyEvent.ACTION_DOWN, android.view.KeyEvent.KEYCODE_BUTTON_A,
+                        0, 0, 0, 0, 0, android.view.InputDevice.SOURCE_GAMEPAD);
+                assertTrue(handler.handleButtonDown(aDown));
+                assertEquals(StartRadialWheelState.Phase.IDLE, wheelState.phase());
+                assertTrue((handler.defaultContext.inputMap & ControllerPacket.SPECIAL_BUTTON_FLAG) != 0);
+                assertTrue((handler.defaultContext.inputMap & ControllerPacket.A_FLAG) != 0);
             } finally {
                 handler.destroy();
             }

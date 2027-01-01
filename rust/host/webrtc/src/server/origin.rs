@@ -144,7 +144,7 @@ mod tests {
         for origin in [
             "http://localhost:8770",
             "http://127.0.0.1:8770",
-            "http://192.168.4.20:8080",
+            "http://192.168.6.20:8080",
             "http://[fd00::20]:8080",
             "http://[::1]",
             "https://openstreamco.github.io",
@@ -170,7 +170,7 @@ mod tests {
             "",
             "https://openstreamco.github.io.evil.example",
             "https://evil.github.io",
-            "http://192.168.4.20.evil.example",
+            "http://192.168.6.20.evil.example",
             "http://localhost.evil.example",
             "http://user@localhost",
             "http://localhost/path",

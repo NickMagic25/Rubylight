@@ -535,6 +535,7 @@ public class ComputerManagerService extends Service {
     public void removeComputer(ComputerDetails computer) {
         if (computer == null || computer.uuid == null) return;
         long handle = awaitHostManagerHandle();
+        HostSoundMemory.beforeRemoval(computer.uuid);
         if (handle != 0) NightjarHostsJni.hostManagerRemoveComputer(handle, computer.uuid);
         wakeTargets.forget(computer.uuid);
         com.limelight.nativeapi.HubSyncController.forget(this, computer.uuid);
@@ -545,6 +546,8 @@ public class ComputerManagerService extends Service {
         ConsoleRepository.forgetHost(this, computer.uuid);
         HostNotices.forget(this, computer.uuid);
         HostNames.forget(this, computer.uuid);
+        // Added again it must be in sight, not only behind Show hidden.
+        HiddenDevices.set(this, computer.uuid, false);
         PinnedAddresses.set(this, computer.uuid, null);
         AppQuitOnLeave.forget(this, computer.uuid);
         AppStreamSettings.forget(this, computer.uuid);
@@ -693,7 +696,8 @@ public class ComputerManagerService extends Service {
             if (destroyed) return;
             syncInternetPlay(PreferenceManager.getDefaultSharedPreferences(this));
             opened = NightjarHostsJni.hostManagerOpen(
-                    getFilesDir().getAbsolutePath(), ids.getUniqueId(), certPem, keyPem);
+                    getFilesDir().getAbsolutePath(), ids.getUniqueId(), certPem, keyPem,
+                    com.limelight.preferences.OwnPcSettings.keys(this));
             if (opened != 0) {
                 if (destroyed) {
                     NightjarHostsJni.hostManagerDestroy(opened);
@@ -1073,6 +1077,8 @@ public class ComputerManagerService extends Service {
             }
         }
         target.internetKey = snap.optBoolean("internet_key", false);
+        target.privateNetworkHint = snap.optBoolean("paired", false) && target.caps.internetPlayVersion() > 0
+                ? optNull(snap, "private_network_hint") : null;
         target.ownWay = snap.optBoolean("own_way", false);
         // As last polled: a snapshot is also read on the main thread, where the network interfaces are not.
         Away.Polled away = !applyReachState || target.uuid == null ? null : polledAway.get(target.uuid);
@@ -1147,7 +1153,12 @@ public class ComputerManagerService extends Service {
     public class ApplistPoller {
         private Thread thread;
         private final ComputerDetails computer;
-        private long pollerHandle;
+        private volatile long pollerHandle;
+
+        public boolean busy() {
+            long h = pollerHandle;
+            return h == 0 || NightjarHostsJni.applistPollerBusy(h);
+        }
         private boolean startFailedNoEndpoint;
 
         public ApplistPoller(ComputerDetails computer) { this.computer = computer; }
@@ -1157,7 +1168,10 @@ public class ComputerManagerService extends Service {
 
         public void pollNow() {
             long h = pollerHandle;
-            if (h != 0) NightjarHostsJni.applistPollerPollNow(h);
+            if (h != 0) {
+                com.limelight.nvstream.AutoRateCheck.libraryRequest(computer.uuid);
+                NightjarHostsJni.applistPollerPollNow(h);
+            }
         }
 
         private boolean isCurrentWorker() { return thread == Thread.currentThread() && !Thread.currentThread().isInterrupted(); }
@@ -1192,8 +1206,9 @@ public class ComputerManagerService extends Service {
                 return;
             }
             startFailedNoEndpoint = false;
+            com.limelight.nvstream.AutoRateCheck.libraryRequest(computer.uuid);
             final long h = NightjarHostsJni.applistPollerStart(
-                    handle, addr.address, addr.port, computer.httpsPort, cert);
+                    handle, computer.uuid, addr.address, addr.port, computer.httpsPort, cert);
             if (h == 0) {
                 startFailedNoEndpoint = true;
                 return;

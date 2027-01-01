@@ -10,6 +10,7 @@ use windows::{
 };
 
 pub mod account;
+pub mod interface;
 
 /// A string registry value; an empty `value` reads the key's default value.
 pub(crate) fn registry_string(root: HKEY, key: &str, value: &str) -> Option<String> {

@@ -36,6 +36,6 @@ export function pairingLead(facts: PairingFacts): string {
   }
   if (facts.off) return 'Pairing is off, so no new device can join. Devices already paired keep working.';
   return facts.qr
-    ? 'Scan the QR code with Nightjar.'
+    ? 'In Nightjar, choose Add PC, then Scan QR code.'
     : 'Choose this PC in Nightjar, Moonlight or Artemis to get a PIN.';
 }

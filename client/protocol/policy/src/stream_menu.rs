@@ -191,32 +191,28 @@ pub const TILES: &[Tile] = &[
     more("remote_pointer"),
     more("mouse_cursor"),
     more("keyboard_keys"),
+    more("controls_below"),
     more("controls_layout"),
+    more("cover_controls"),
     more("mic_button"),
     more("menu_button"),
     more("game_controls"),
     more("picture"),
     more("color_lut"),
     more("video_scaling"),
-    // Android's; desktop's stands in its Picture row.
-    more("device_frame_generation"),
     more("picture_position"),
     more("flip_screen"),
-    more("zoom_reset"),
     more("picture_in_picture"),
     more("automatic_quality"),
     more("automatic_bitrate"),
     more("stream_size"),
     more("frame_generation"),
-    more("stream_health"),
     more("monitor_switch"),
     more("stream_volume"),
     more("night_mode"),
     more("headphone_surround"),
     more("audio_haptics"),
     more("mic_input_device"),
-    more("image_clipboard_send"),
-    more("image_clipboard_receive"),
     more("host_menu"),
     more("privacy_curtain"),
     more("usb_devices"),
@@ -229,8 +225,9 @@ pub const TILES: &[Tile] = &[
     more("files"),
     more("host_web_ui"),
     more("host_status"),
-    more("export_statistics"),
     more("help"),
+    // iPhone's and iPad's: the stream stays, the device shows its Home Screen.
+    more("home_screen"),
     more("reconnect"),
     more("end_host_session"),
     footer("disconnect", Some(l("disconnect", "Leave"))),
@@ -332,13 +329,17 @@ pub fn assignable(tile: &Tile) -> bool {
         )
 }
 
-/// A saved choice as this version reads it: a settings file from before Quit game was one choice
-/// may name close_game, which is Quit game now.
+/// A saved choice as this version reads it: earlier button/wheel configs may name retired or
+/// folded tiles (`close_game`, `image_clipboard_send`/`_receive`, `zoom_reset`,
+/// `stream_health`/`export_statistics`), which map onto their unified entries here.
 pub fn saved_choice(saved: &str) -> &str {
-    if saved == "close_game" {
-        "quit_game"
-    } else {
-        saved
+    match saved {
+        "close_game" => "quit_game",
+        "image_clipboard_send" => "clipboard_send",
+        "image_clipboard_receive" => "clipboard_receive",
+        "zoom_reset" => "zoom",
+        "stream_health" | "export_statistics" => "overlay_page",
+        _ => saved,
     }
 }
 
@@ -459,6 +460,12 @@ pub mod json {
     #[derive(Deserialize)]
     #[serde(tag = "op", rename_all = "snake_case")]
     enum Request {
+        Favorites {
+            saved: String,
+            slot: Option<usize>,
+            id: Option<String>,
+            compact: Option<bool>,
+        },
         /// The built-ins not saved under a name of their own, given each saved shortcut's keys.
         BuiltIns {
             saved: Vec<Vec<String>>,
@@ -547,6 +554,7 @@ pub mod json {
                 let saved: Vec<_> = saved
                     .into_iter()
                     .map(|keys| shortcuts::Shortcut {
+                        steps: vec![],
                         id: String::new(),
                         name: String::new(),
                         keys,
@@ -589,6 +597,22 @@ pub mod json {
             } => {
                 let editor = BitrateEditor::new(can_auto, automatic, kept);
                 json!({"selected": editor.selected, "choices": editor.choices().collect::<Vec<_>>()})
+            }
+            Request::Favorites {
+                saved,
+                slot,
+                id,
+                compact,
+            } => {
+                use crate::control_center::favorites::{Favorites, MAX, choices};
+                let mut row = Favorites::parse(&saved);
+                if let Some(value) = compact {
+                    row.compact = value;
+                }
+                if let (Some(slot), Some(id)) = (slot, id) {
+                    row.set(slot, &id);
+                }
+                json!({"row":row,"saved":row.encode(),"max":MAX,"choices":choices().collect::<Vec<_>>()})
             }
             Request::Labels => {
                 let ids = [CLOSE, ADD].into_iter().chain(TILES.iter().map(|t| t.id));

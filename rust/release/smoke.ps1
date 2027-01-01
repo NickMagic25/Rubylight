@@ -33,7 +33,7 @@ pwsh rust/release/smoke.ps1 -Version v2.2.2
 #>
 param(
     [string] $Version = '',
-    [string] $Server = '192.168.4.69',
+    [string] $Server = '192.168.6.69',
     [string] $App = 'Desktop',
     [string] $Moonlight = "$env:ProgramFiles\Moonlight Game Streaming\Moonlight.exe",
     [string[]] $Codecs = @('AV1', 'HEVC'),

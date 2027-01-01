@@ -121,7 +121,7 @@ public final class NightjarJni {
             boolean pyrowaveEarly, boolean codecDirect,
             boolean receiveDecodePriority, boolean frameWarpRequested,
             boolean receiveCoalescing, int decodeQueueBound,
-            boolean wifiKeepAwakeRequested, int screenRateX100);
+            boolean wifiKeepAwakeRequested, int screenRateX100, boolean psSpeakerPcm);
 
     /** {@code list_gyro_button} for the streams started from now on. */
     public static native void setGyroButton(String button);
@@ -289,7 +289,7 @@ public final class NightjarJni {
 
     public static native void frameWarpNoteFrame(long ptsUs, int frame);
 
-    public static native int frameWarpForPts(long ptsUs, float[] out);
+    public static native long frameWarpForPts(long ptsUs, float[] out);
 
     public static native int frameWarpPeekForPts(long ptsUs, float[] out);
 
@@ -391,7 +391,13 @@ public final class NightjarJni {
     public static native int usbAttach(
             int fd, String path, String name, String address, int httpPort,
             int httpsPort, String serverCertificatePem, String uniqueId,
-            byte[] clientCertificateDer, byte[] clientPrivateKeyPkcs8);
+            byte[] clientCertificateDer, byte[] clientPrivateKeyPkcs8, long ahead);
+
+    public static native void usbStartAhead(long ahead);
+
+    public static native void usbEndAhead(long ahead);
+
+    public static native int usbResume(int requestId, int fd, String path);
 
     public static native boolean usbDetach(int requestId);
 
@@ -1013,6 +1019,7 @@ public final class NightjarJni {
     // Membership edits return an empty string on success or an error to show locally.
     public static native String privateNetworksInit(String root, String device, boolean tailscale, boolean zerotier);
     public static native void privateNetworksEnabled(boolean enabled);
+    public static native String privateNetworksSetRoutes(String id, boolean routes);
     public static native String privateNetworksConfigure(String provider, String network, boolean routes);
     public static native String privateNetworksRemove(String id);
     public static native String privateNetworksLogin(String id);

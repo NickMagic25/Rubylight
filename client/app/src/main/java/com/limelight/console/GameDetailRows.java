@@ -11,7 +11,6 @@ import androidx.core.view.ViewCompat;
 import com.google.android.material.button.MaterialButton;
 import com.limelight.R;
 import com.limelight.nvstream.http.ComputerDetails;
-import com.limelight.nvstream.http.NvApp;
 import com.limelight.preferences.AppQuitOnLeave;
 import com.limelight.preferences.HostStreamSettings;
 import com.limelight.preferences.RowPage;
@@ -45,6 +44,12 @@ final class GameDetailRows {
         RowPage page = new RowPage(column);
         group = page.surface();
         expand = column.findViewById(R.id.detail_stream_controls);
+        // Its words stand on the column's edge, as the heading beside it does; its touch and its ring reach past them.
+        if (com.limelight.ui.PluginContext.of(column.getContext()) != null) {
+            android.view.ViewGroup.MarginLayoutParams reach = (android.view.ViewGroup.MarginLayoutParams) expand.getLayoutParams();
+            reach.setMarginStart(-expand.getPaddingStart());
+            reach.setMarginEnd(-expand.getPaddingEnd());
+        }
         expand.setOnClickListener(v -> showControls(group.getVisibility() != View.VISIBLE));
         settings = name(page.action(group, text(R.string.console_detail_profile), "", page.open(group), () -> { }), R.id.detail_profile);
         controller = name(page.action(group, text(R.string.settings_section_controller), "", page.open(group), () -> { }), R.id.detail_controller);
@@ -128,13 +133,14 @@ final class GameDetailRows {
             line(profile, inUse);
             profile.setContentDescription(join(text(R.string.detail_active_profile), inUse));
         }
-        boolean quits = offersQuitOnLeave(m, computer);
+        // As the library's menu has it: the PC's desktop has no game to quit, but a choice made before can be turned off.
+        boolean quits = offersQuitOnLeave(m, computer) && (!activity.listedDesktop || quitsOnLeave(m));
         show(quitOnLeave, quits);
         if (quits) drawQuitOnLeave();
         pc = computer;
         show(link, offersLink(m, computer));
         show(shortcut, (m.source != null || activity.classicListCache)
-                && GameShortcut.offered(activity, computer, shortcutApp(), m.source));
+                && GameShortcut.offered(activity, computer, activity.shortcutApp(m), m.source, activity.listedApp));
         // A TV hides games from Options: its page is low.
         show(hide, offersHide(m) && GlassForm.of(activity) != GlassForm.TELEVISION);
         drawHidden(hidden);
@@ -171,19 +177,17 @@ final class GameDetailRows {
         else PlayLinks.copy(activity, pc, game.source, game.appId, game.title);
     }
 
-    private NvApp shortcutApp() {
-        NvApp app = CoverLoaders.appOf(game.title, game.appId, game.source);
-        if (game.source == null && !activity.stableId.isEmpty()) app.setAppUuid(activity.stableId);
-        return app;
-    }
-
     private void createShortcut() {
         if (game == null || !shortcut.isEnabled()) return;
-        GameShortcut.create(activity, pc, shortcutApp(), game.source);
+        activity.createShortcut(pc);
+    }
+
+    private boolean quitsOnLeave(GameDetailModel m) {
+        return AppQuitOnLeave.isEnabled(activity, activity.hostUuid, m.source.appUuid, activity.listedUuid, m.appId);
     }
 
     private void drawQuitOnLeave() {
-        boolean on = AppQuitOnLeave.isEnabled(activity, activity.hostUuid, game.source.appUuid, activity.listedUuid, game.appId);
+        boolean on = quitsOnLeave(game);
         control(quitOnLeave).setChecked(on);
         String line = text(on ? R.string.library_quit_on_leave_on : R.string.library_quit_on_leave_off);
         line(quitOnLeave, line);

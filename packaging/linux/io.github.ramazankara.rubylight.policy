@@ -2,8 +2,9 @@
 <!DOCTYPE policyconfig PUBLIC "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
  "http://www.freedesktop.org/software/polkit/policyconfig-1.dtd">
 <!-- Who is signed in at the PC updates without a password, also behind somebody else's desktop: the
-     program installs nothing but a newer Rubylight whose checksum it got from GitHub itself. That can
-     be any newer release published there, pre-releases included. -->
+     program installs nothing but a newer Rubylight, and its Gamescope where that is installed, whose
+     checksums it got from GitHub itself. That can be any newer release published there, pre-releases
+     included. -->
 <policyconfig>
   <vendor>Rubylight</vendor>
   <vendor_url>https://github.com/RamazanKara/Rubylight</vendor_url>

@@ -7,14 +7,14 @@
 use super::*;
 use rubylight_vdisplay_proto::control::{
     self as proto, ADD_FLAG_COPY_PRIORITY, ADD_FLAG_D3D12, ADD_FLAG_EXACT_ID, AddPairRequest,
-    AddReply, AddRequest, ClearFrameRingRequest, InfoReply, RenderAdapterRequest, SessionRequest,
-    UpdateModesRequest,
+    AddReply, AddRequest, AddSizesRequest, ClearFrameRingRequest, InfoReply, RenderAdapterRequest,
+    SessionRequest, UpdateModesRequest,
 };
 pub use rubylight_vdisplay_proto::control::{
     CAP_HARDWARE_CURSOR, ClearHardwareCursorRequest, MonitorStatus, SetDirectRingRequest,
     SetFenceRingRequest, SetFrameRingRequest, SetHardwareCursorRequest,
 };
-use rubylight_vdisplay_proto::modes;
+use rubylight_vdisplay_proto::{modes, own_sizes::OwnSize};
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -115,7 +115,7 @@ unsafe impl Sync for Control {}
 impl Control {
     /// Session operations may repair a confirmed failed driver. Status/availability
     /// queries keep using `open`, and never change device state.
-    pub fn open_recovering() -> Result<Self> {
+    pub(super) fn open_for_launch(repair: &std::sync::OnceLock<Instant>) -> Result<Self> {
         let mut error = match Self::open() {
             Ok(control) => {
                 super::driver_recovery::healthy();
@@ -132,6 +132,9 @@ impl Control {
         // recovery loop forever. Stop polling immediately if recovery confirmed
         // no restart occurred (e.g. driver absent or user-disabled).
         let deadline = Instant::now() + Duration::from_secs(3);
+        // Only InFlight and Restarted reach here. Share this exact deadline
+        // with launch callers without asking SetupAPI to start another repair.
+        let _ = repair.set(deadline);
         while Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(100));
             if !restarted {
@@ -283,6 +286,21 @@ impl Control {
                     );
                 }
                 if wait == WAIT_TIMEOUT {
+                    // A hint only. The service verifies the device independently.
+                    use windows::Win32::System::Threading::{
+                        EVENT_MODIFY_STATE, OpenEventW, SetEvent,
+                    };
+                    // SAFETY: static name and one owned handle, closed after signalling.
+                    unsafe {
+                        if let Ok(event) = OpenEventW(
+                            EVENT_MODIFY_STATE,
+                            false,
+                            windows::core::w!(r"Global\RubylightDisplayTimeout"),
+                        ) {
+                            let _ = SetEvent(event);
+                            let _ = CloseHandle(event);
+                        }
+                    }
                     return Err(windows::core::Error::from(ERROR_SEM_TIMEOUT).into());
                 }
                 return Err(windows::core::Error::from_thread().into());
@@ -297,10 +315,21 @@ impl Control {
         Ok(output)
     }
 
-    /// Create and plug in a monitor that also lists the size `other`, when the driver can
-    /// ([`create_request`]); the reply's raw bytes, for [`decode_add`].
-    pub fn add_bytes(&self, request: &AddRequest, other: Option<(u32, u32)>) -> Result<Vec<u8>> {
-        let (code, input) = create_request(self.info.caps, request, other);
+    /// Create and plug in a monitor that also lists the size `other` and the player's `own`
+    /// ones, when the driver can ([`create_request`]); the reply's raw bytes, for
+    /// [`decode_add`].
+    pub fn add_bytes(
+        &self,
+        request: &AddRequest,
+        other: Option<(u32, u32)>,
+        own: &[super::modes::Timing],
+    ) -> Result<Vec<u8>> {
+        if !own.is_empty() && self.info.caps & proto::CAP_OWN_SIZES == 0 {
+            tracing::warn!(
+                "the installed virtual display driver doesn't know the player's own sizes yet; update it"
+            );
+        }
+        let (code, input) = create_request(self.info.caps, request, other, own);
         self.ioctl(code, &input, AddReply::SIZE)
     }
 
@@ -499,15 +528,36 @@ fn refusing_target(line: &str) -> Option<u32> {
     digits[..end].parse().ok()
 }
 
-/// The verb and bytes that create a monitor on a driver with `caps`. Without a second size, or
-/// on a driver that cannot list one, it is the plain request every driver takes.
-fn create_request(caps: u32, add: &AddRequest, other: Option<(u32, u32)>) -> (u32, Vec<u8>) {
+/// The verb and bytes that create a monitor on a driver with `caps`. Without a second size and
+/// sizes of the player's own, or on a driver that cannot list them, it is the plain request
+/// every driver takes.
+fn create_request(
+    caps: u32,
+    add: &AddRequest,
+    other: Option<(u32, u32)>,
+    own: &[super::modes::Timing],
+) -> (u32, Vec<u8>) {
     let pair = other.map(|(other_width, other_height)| AddPairRequest {
         add: *add,
         other_width,
         other_height,
     });
-    match pair.filter(|pair| caps & proto::CAP_ADD_PAIR != 0 && pair.validate().is_ok()) {
+    let pair = pair.filter(|pair| caps & proto::CAP_ADD_PAIR != 0 && pair.validate().is_ok());
+    if caps & proto::CAP_OWN_SIZES != 0 {
+        let own: Vec<_> = own
+            .iter()
+            .map(|&(width, height, refresh_mhz)| OwnSize {
+                width,
+                height,
+                refresh_mhz,
+            })
+            .collect();
+        let request = AddSizesRequest::new(*add, pair.map(|pair| pair.other()), &own);
+        if !request.sizes().is_empty() && request.validate().is_ok() {
+            return (proto::IOCTL_ADD_SIZES, request.encode().to_vec());
+        }
+    }
+    match pair {
         Some(pair) => (proto::IOCTL_ADD_PAIR, pair.encode().to_vec()),
         None => (proto::IOCTL_ADD, add.encode().to_vec()),
     }
@@ -524,12 +574,21 @@ impl Drop for Control {
 
 /// Whether the installed Rubylight virtual display driver advertises `CAP_HARDWARE_CURSOR`.
 pub fn hardware_cursor_supported() -> bool {
-    Control::open().is_ok_and(|control| control.supports_hardware_cursor())
+    matches!(super::driver_probe::read(false), Some(Ok(info)) if info.caps & proto::CAP_HARDWARE_CURSOR != 0)
 }
 
 /// Whether the installed driver creates displays with a second size (`CAP_ADD_PAIR`).
 pub fn second_size_supported() -> bool {
-    Control::open().is_ok_and(|control| control.supports_second_size())
+    matches!(super::driver_probe::read(false), Some(Ok(info)) if info.caps & proto::CAP_ADD_PAIR != 0)
+}
+
+/// Whether the installed driver takes the player's own sizes (`CAP_OWN_SIZES`); None while no
+/// driver answers.
+pub fn own_sizes_supported() -> Option<bool> {
+    match super::driver_probe::read(false) {
+        Some(Ok(info)) => Some(info.caps & proto::CAP_OWN_SIZES != 0),
+        _ => None,
+    }
 }
 
 /// The ADD request for the display `id` (the host's per-client 64-bit display id) at `mode`
@@ -853,15 +912,41 @@ mod tests {
         let newer = older | proto::CAP_ADD_PAIR;
         let inner = Some((2448, 1848));
         // Without a foldable, or on an older driver, nothing changes on the wire.
-        assert_eq!(create_request(older, &add, None), plain);
-        assert_eq!(create_request(newer, &add, None), plain);
-        assert_eq!(create_request(older, &add, inner), plain);
+        assert_eq!(create_request(older, &add, None, &[]), plain);
+        assert_eq!(create_request(newer, &add, None, &[]), plain);
+        assert_eq!(create_request(older, &add, inner, &[]), plain);
         // A size the driver would refuse must not cost the stream its display.
-        assert_eq!(create_request(newer, &add, Some((1972, 1248))), plain);
-        assert_eq!(create_request(newer, &add, Some((0, 1848))), plain);
-        let (code, input) = create_request(newer, &add, inner);
+        assert_eq!(create_request(newer, &add, Some((1972, 1248)), &[]), plain);
+        assert_eq!(create_request(newer, &add, Some((0, 1848)), &[]), plain);
+        let (code, input) = create_request(newer, &add, inner, &[]);
         assert_eq!((code, input.len()), (proto::IOCTL_ADD_PAIR, 56));
         assert_eq!(input[..48], plain.1);
+    }
+
+    #[test]
+    fn only_a_capable_driver_is_told_the_players_own_sizes() {
+        let add = add_request(0x6000_0000_0000_002A, (1972, 1248, 480_000), 1000);
+        let older = proto::CAP_HDR | proto::CAP_ADD_PAIR;
+        let newer = older | proto::CAP_OWN_SIZES;
+        let own = [(1280, 1024, 60_000), (640, 480, 75_000)];
+        for other in [None, Some((2448, 1848))] {
+            // An older driver still makes the display, only without them.
+            let before = create_request(older, &add, other, &[]);
+            assert_eq!(create_request(older, &add, other, &own), before);
+            assert_eq!(create_request(newer, &add, other, &[]), before);
+            let (code, input) = create_request(newer, &add, other, &own);
+            assert_eq!(code, proto::IOCTL_ADD_SIZES);
+            let request = AddSizesRequest::decode(&input).unwrap();
+            assert_eq!((request.add, request.other), (add, other));
+            let sizes = request.sizes().iter();
+            let sizes: Vec<_> = sizes
+                .map(|size| (size.width, size.height, size.refresh_mhz))
+                .collect();
+            assert_eq!(sizes, own);
+        }
+        // An other screen the driver would refuse costs neither the display nor the sizes.
+        let (_, input) = create_request(newer, &add, Some((0, 1848)), &own);
+        assert_eq!(AddSizesRequest::decode(&input).unwrap().other, None);
     }
 
     #[test]

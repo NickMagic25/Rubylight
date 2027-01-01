@@ -21,7 +21,7 @@ fn search_keys(source: crate::input_source::InputSource) -> &'static str {
         // A pointer has a keyboard beside it; a finger, a pad or a remote has none.
         InputSource::Pad(_) | InputSource::Remote => "",
         InputSource::None if cfg!(target_os = "ios") => "",
-        InputSource::Keyboard | InputSource::None if cfg!(target_os = "macos") => "\u{2318}K",
+        InputSource::Keyboard | InputSource::None if cfg!(target_os = "macos") => "Cmd K",
         InputSource::Keyboard | InputSource::None => "Ctrl K",
     }
 }
@@ -90,7 +90,12 @@ impl Launcher {
         ui.painter().galley(pos2(room.left(), y), word, ink);
         let at = pos2(room.right() - keys.size().x, middle(keys.size().y));
         ui.painter().galley(at, keys, *OUTLINE);
-        focus_ring(ui, rect, &response, radius::CONTROL);
+        focus_ring(
+            ui,
+            rect,
+            &response,
+            crate::theme::plugin_metrics::control_u8(radius::CONTROL),
+        );
         response
     }
 
@@ -101,6 +106,7 @@ impl Launcher {
             Screen::Apps(id)
             | Screen::HostDetails(id)
             | Screen::Files(id)
+            | Screen::UsbDevices(id)
             | Screen::HostSettings(id) => Some(id),
             Screen::Game { host, .. } => Some(host),
             Screen::Home => self.work_host,
@@ -111,14 +117,15 @@ impl Launcher {
                 self.hero
                     .as_ref()
                     .and_then(|hero| view.hosts.get(hero.host))
+                    .filter(|host| self.in_library(host))
             })
             .or_else(|| {
                 view.hosts
                     .list
                     .iter()
-                    .find(|h| h.reach == Reach::Online && h.paired())
+                    .find(|h| self.in_library(h) && h.reach == Reach::Online && h.paired())
             })
-            .or_else(|| view.hosts.list.first())
+            .or_else(|| view.hosts.list.iter().find(|h| self.in_library(h)))
     }
 
     /// The picker's width with the whole of its PC's name.
@@ -134,7 +141,7 @@ impl Launcher {
             return;
         };
         let ctx = ui.ctx().clone();
-        let r = t::RADIUS_CONTROL;
+        let r = crate::theme::plugin::control(t::RADIUS_CONTROL, rect.height());
         let response = ui
             .interact(rect, Id::unique("top-pc"), Sense::click())
             .on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -177,7 +184,12 @@ impl Launcher {
             out.push(Shape::galley(at, name, *ON_SURFACE));
         }
         ui.painter().extend(out);
-        focus_ring(ui, rect, &response, radius::CONTROL);
+        focus_ring(
+            ui,
+            rect,
+            &response,
+            crate::theme::plugin_metrics::control_u8(radius::CONTROL),
+        );
         let response = if whole {
             response
         } else {
@@ -186,7 +198,13 @@ impl Launcher {
         let id = host.id;
         self.focus_chrome(&response, "top-pc");
         if response.clicked() {
-            let many = view.hosts.list.len() >= 2;
+            let many = view
+                .hosts
+                .list
+                .iter()
+                .filter(|h| self.in_library(h))
+                .nth(1)
+                .is_some();
             let dialog = if many {
                 Dialog::PcSheet { current: id }
             } else {
@@ -259,7 +277,7 @@ mod tests {
     #[test]
     fn the_search_names_its_keys_only_where_a_keyboard_is_at_hand() {
         let keys = if cfg!(target_os = "macos") {
-            "\u{2318}K"
+            "Cmd K"
         } else {
             "Ctrl K"
         };

@@ -104,26 +104,27 @@ impl Prepared {
     }
 
     /// Follows a stream that turned to `to` mid-stream when the device's
-    /// display follows it.
-    pub(super) fn follow_shape(&mut self, to: (u32, u32)) -> Result<()> {
+    /// display follows it. The size it shows now, if it turned.
+    pub(super) fn follow_shape(&mut self, to: (u32, u32)) -> Result<Option<(u32, u32)>> {
         let Some(follow) = self.follow else {
-            return Ok(());
+            return Ok(None);
         };
         let output = self.output.clone();
         let Some(display) = self.display.as_mut() else {
-            return Ok(());
+            return Ok(None);
         };
         let Some(size) = follow_turn(display, follow, to, || {
             display::stream_display_rotation(&output)
         })?
         else {
-            return Ok(());
+            return Ok(None);
         };
         tracing::info!(output = %self.output, width = size.0, height = size.1, "the stream's display turned with the stream");
         self.recovery_dimensions = size;
         self.mode_report.adopt(size);
         self.mode_report.publish(applied_mode(&self.output));
-        Ok(())
+        self.machine.own_display_change(std::time::Instant::now());
+        Ok(Some(size))
     }
 
     /// Whether the heartbeat worker has a virtual display, retained display, layout watch, or
@@ -136,6 +137,7 @@ impl Prepared {
     }
 
     pub(super) fn feed(&mut self, active: bool) -> Result<()> {
+        self.follow_drops();
         if !active {
             self.display.as_mut().map_or(Ok(()), Guard::keep_alive)?;
             return match self.machine.paused_tick() {
@@ -143,6 +145,9 @@ impl Prepared {
                 PausedTickAction::KeepAliveOnly => Ok(()),
             };
         }
+        #[cfg(windows)]
+        self.machine
+            .notice_resume(super::pc_resumes(), std::time::Instant::now());
         let fed = self.display.as_mut().map_or(Ok(false), Guard::feed);
         self.finish_feed(fed)
     }
@@ -158,8 +163,7 @@ impl Prepared {
             #[cfg(windows)]
             self.mode_report.swap_chain(display.swap_chain());
             self.revision = self.revision.wrapping_add(1);
-            self.machine.begin_recovery(std::time::Instant::now());
-            self.machine.recovery.live_layout = keep_layout;
+            self.begin_display_recovery(keep_layout);
         }
         if let Some(retained) = &self._retained {
             let (output, generation) = retained.capture_target();
@@ -191,7 +195,113 @@ impl Prepared {
             }
             self.machine.finish_recovery();
         }
+        if keep_layout {
+            self.place_after_drops();
+        } else {
+            let now = std::time::Instant::now();
+            self.machine.display_drops.excuse_return(now);
+        }
         Ok(())
+    }
+
+    /// Recover the stream's display: whether something switched it off, and so often that the
+    /// monitors are left alone from now on.
+    fn begin_display_recovery(&mut self, live: bool) {
+        let now = std::time::Instant::now();
+        #[cfg(windows)]
+        let drop = self.display.as_mut().and_then(Guard::take_drop);
+        #[cfg(not(windows))]
+        let drop = None;
+        if drop.is_some() && butterpollo_win_io::input::secure_desktop_shown() {
+            self.machine.display_drops.excuse(now, LayoutWatch::EXCUSE);
+        }
+        self.machine.begin_display_recovery(live, drop, now);
+    }
+
+    /// Something keeps switching the stream's display off. Every monitor that is on stays on for
+    /// the rest of the stream, as one that keeps coming back does.
+    pub(super) fn leave_monitors_on(&mut self) {
+        // A failed read is looked at again by the layout watch.
+        let on = self
+            ._arrangement
+            .as_ref()
+            .and_then(|arrangement| arrangement.switched_back_on().ok());
+        if let Some((on, _)) = on {
+            self.machine.layout_watch.keep_on(&on);
+            tracing::warn!(
+                monitors_left_on = on.len(),
+                "something keeps switching the stream's display off; leaving the monitors as they are and only switching the display on again"
+            );
+        }
+        let exclusive = self._arrangement.as_ref().is_some_and(|a| a.exclusive());
+        self.mode_report.switched_off(exclusive);
+    }
+
+    /// Tell the display how long to stay off the next time something switches it off, and take
+    /// the notice off the card once all is as usual again. Also while the stream is paused.
+    fn follow_drops(&mut self) {
+        #[cfg(windows)]
+        if let Some(display) = &self.display
+            && let Some(wait) = self
+                .machine
+                .display_drops
+                .new_delay(std::time::Instant::now())
+        {
+            display.wait_before_switch_on(wait);
+        }
+        if !self.machine.display_drops.holding() {
+            self.mode_report.stays_on();
+        }
+    }
+
+    /// Put the layout back once the display has stayed on for a while.
+    fn place_after_drops(&mut self) {
+        #[cfg(windows)]
+        {
+            let now = std::time::Instant::now();
+            let drops = &mut self.machine.display_drops;
+            let Some(display) = &self.display else {
+                return;
+            };
+            if !drops.placing() || self.machine.recovery.pending {
+                return;
+            }
+            let ready =
+                !display.switched_off() && !butterpollo_win_io::input::secure_desktop_shown();
+            if self._arrangement.is_some() && drops.place_due(now, ready) {
+                tracing::info!(output = %self.output, "the stream's display stayed on; laying the displays out again");
+                self.place_again(now, Self::lay_out_again, |prepared| {
+                    if let Some(display) = &prepared.display {
+                        display.apply_stream_mode("after the display stayed on");
+                    }
+                    prepared.mode_report.publish(applied_mode(&prepared.output));
+                });
+            }
+        }
+    }
+
+    /// One go at putting the layout back. Windows recalls a mode with a layout, so the stream's
+    /// comes after it; a layout it refused is tried again shortly. The capture opens again, as
+    /// after a recovery: Windows Graphics Capture can stay silent once its display was moved and
+    /// made the primary one, and the picture stood still until the next drop.
+    #[cfg(any(windows, test))]
+    pub(super) fn place_again(
+        &mut self,
+        now: std::time::Instant,
+        lay_out: impl FnOnce(&mut Self) -> Result<()>,
+        apply_mode: impl FnOnce(&mut Self),
+    ) {
+        match lay_out(self) {
+            Ok(()) => {
+                self.machine.recovery.leave_alone = false;
+                apply_mode(self);
+                self.revision = self.revision.wrapping_add(1);
+            }
+            Err(error) => {
+                let retry = self.machine.display_drops.refused(now);
+                tracing::warn!(error = %format!("{error:#}"), retry, "the displays could not be laid out again");
+            }
+        }
     }
 
     // Once layout succeeds, a missing HDR profile must not keep cycling
@@ -208,7 +318,9 @@ impl Prepared {
             self.recovery_dimensions,
             display::virtual_scale,
         )?;
-        if self._arrangement.is_some() {
+        if self.machine.recovery.leave_alone {
+            self.leave_monitors_on();
+        } else if self._arrangement.is_some() {
             // Recovery can switch physical monitors back off before keep_layout
             // sees them (#334). A failed layout will be retried, but an
             // HDR-only retry or a resume must never count another return.
@@ -366,6 +478,11 @@ impl Prepared {
 
     fn keep_layout(&mut self, active: bool) -> Result<()> {
         let now = std::time::Instant::now();
+        // Without the stream's display there is nothing to lay out; its return is a recovery.
+        #[cfg(windows)]
+        if self.display.as_ref().is_some_and(Guard::switched_off) {
+            return Ok(());
+        }
         if !self.machine.layout_check_due(now) {
             return Ok(());
         }
@@ -426,6 +543,10 @@ impl Prepared {
             }
         };
         let watch = &mut self.machine.layout_watch;
+        if self.machine.display_drops.holding() {
+            watch.keep_on(&switched_on);
+            return Ok(());
+        }
         let action = if save_device_failed {
             watch.observe_after_device_failure(&switched_on, now, secure)
         } else {
@@ -490,6 +611,10 @@ impl Prepared {
         let Some(arrangement) = &self._arrangement else {
             return;
         };
+        // The layout that comes once the display stays on makes it the primary one too.
+        if self.machine.display_drops.placing() {
+            return;
+        }
         let planned = arrangement.arrangement();
         let lease_primary = arrangement.makes_primary();
         if !self
@@ -581,6 +706,8 @@ impl Drop for Prepared {
     fn drop(&mut self) {
         self.machine.mark_restored();
         butterpollo_win_io::input::on_input_desktop(|| {
+            #[cfg(windows)]
+            let _ = super::game_windows::remember(self);
             self._profile.take();
             let remains = (self.display.take(), self._activation.take());
             match self._arrangement.take() {

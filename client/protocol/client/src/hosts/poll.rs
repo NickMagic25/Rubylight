@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, mpsc};
 
 use nightjar_policy::hosts::{
     CandidateSlot, PollErrorKind, ProbeCandidate, SharedHostFields, Whereabouts, is_overlay_ip,
-    is_site_local_ip, is_tunnel_address, should_clear_cert_on_unpair,
+    is_site_local_ip, is_tunnel_address, literal_ip, should_clear_cert_on_unpair,
 };
 
 use crate::http::{
@@ -168,6 +168,9 @@ pub fn is_site_local_host(host: &str) -> bool {
     if let Ok(ip) = without_scope.parse::<IpAddr>() {
         return is_site_local_ip(ip);
     }
+    if rubylight_traverse::overlay::tailscale_peer(unbracketed).is_some() {
+        return false;
+    }
     let Ok(addrs) = (trimmed, 0).to_socket_addrs() else {
         return false;
     };
@@ -198,7 +201,10 @@ fn is_at_home_with(host: &str, on_link: impl Fn(IpAddr) -> bool) -> bool {
 /// they are read only over HTTPS from the certificate this device paired with, and the PC gives
 /// them only to the certificate of a paired device.
 pub(super) fn gives_details_at(host: &str) -> bool {
-    is_at_home(host) || is_vpn_host(host)
+    let bare = host.trim().trim_start_matches('[').trim_end_matches(']');
+    rubylight_traverse::overlay::tailscale_peer(bare).is_some()
+        || is_at_home(host)
+        || is_vpn_host(host)
 }
 
 /// Whether `host` is an address of a VPN such as Tailscale, or a name for one.
@@ -893,13 +899,17 @@ pub fn compute_internet_path(
     manual: Option<&nightjar_policy::hosts::EndpointSlot>,
     reply: Option<&InternetPlay>,
 ) -> Option<String> {
-    let active_addr = active?.address.parse::<IpAddr>().ok()?;
+    let active_addr = literal_ip(&active?.address)?;
     let lan: Vec<IpAddr> = local
         .into_iter()
         .chain(manual)
-        .filter_map(|ep| ep.address.parse::<IpAddr>().ok())
+        .filter_map(|ep| literal_ip(&ep.address))
         .collect();
-    Some(internet::path_for_host(Some(host_id), active_addr, &lan, reply).key().to_owned())
+    Some(
+        internet::path_for_host(Some(host_id), active_addr, &lan, reply)
+            .key()
+            .to_owned(),
+    )
 }
 
 /// Fetches a fresh `/internet-play/v1` reply from the host over HTTPS.

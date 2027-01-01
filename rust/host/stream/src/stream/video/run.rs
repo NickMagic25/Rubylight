@@ -211,6 +211,7 @@ impl SessionThread<'_> {
             .as_ref()
             .is_some_and(|encoder| encoder.compute_fell_back())
         {
+            s.stats.compute_fallbacks.fetch_add(1, Ordering::Relaxed);
             compute_demotion.demote_sticky(Instant::now());
         }
         // The encoder failure events already counted towards
@@ -324,29 +325,37 @@ impl SessionThread<'_> {
             };
         }
 
+        // The session keeps the device while a mode change replaces its encoder.
+        #[cfg(target_os = "linux")]
+        let mut video_device = None;
         while !s.stopping() && !h.stop.load(Ordering::Acquire) {
+            #[cfg(target_os = "linux")]
+            if let Some(active) = encoder.as_ref() {
+                active.keep_device(&mut video_device);
+            }
             progress.mark(crate::stall_watch::Phase::Loop);
             if let Some(sender) = inline_sender.video_sender.get() {
                 sender.backlog()?;
             }
-            if let Some(loss) = recovery.take_device_loss() {
+            recover_device(encoder, &mut recovery, |loss, epoch| {
                 #[cfg(target_os = "linux")]
                 if loss.fatal() {
-                    let stopped = crate::win_bridge::GPU_STOPPED;
-                    h.warnings.set("video_encoder", stopped);
+                    let stopped =
+                        if loss == butterpollo_win_graphics::device_loss::DeviceLost::AMD_TIMEOUT {
+                            butterpollo_win_graphics::encoder::interrupted::messages::STOPPED
+                        } else {
+                            crate::win_bridge::GPU_STOPPED
+                        };
+                    h.refresh_card_warning();
                     return Err(anyhow::Error::new(loss).context(stopped));
                 }
                 // A GPU reset or device loss is not the compute path's
                 // fault, so its failure event never counts against it.
-                counted_failures.device_loss(recovery.failure_epoch);
+                counted_failures.device_loss(epoch);
                 latest
                     .latest
-                    .device_lost(loss, &latest.warnings, Instant::now())?;
-                if let Some(active) = encoder.as_ref() {
-                    recovery.compute_fell_back |= active.compute_fell_back();
-                }
-                *encoder = None;
-            }
+                    .device_lost(loss, &latest.warnings, Instant::now())
+            })?;
             #[cfg(target_os = "linux")]
             crate::stream::client_refresh::steer(s, &stream);
             if Instant::now() >= live_at {
@@ -361,10 +370,13 @@ impl SessionThread<'_> {
                 if version != config_version
                     || calibration_due.is_some_and(|due| Instant::now() >= due)
                 {
-                    let before =
-                        std::mem::replace(&mut base_config, effective_config(&h, &s.launch)?);
+                    let before = config::reload_video_config(h, s, &stream, &mut base_config)?;
                     rtx_hdr_display.follow(self, &before, &base_config, &prepared, &enhancer);
                     config_version = version;
+                    let minimum = config::minimum_fps_target(&base_config);
+                    if minimum != config::minimum_fps_target(&before) {
+                        still.retarget(Instant::now(), &stream, minimum, desktop);
+                    }
                     runtime_config = base_config.clone();
                     s.phase_sync
                         .lock()
@@ -389,7 +401,6 @@ impl SessionThread<'_> {
                     &mut last_cursor_policy,
                 );
                 sync_stream_output(s, &prepared, latest, &mut output);
-                #[cfg(target_os = "linux")]
                 crate::stream::client_refresh::follow(h, s, &runtime_config, &stream);
                 timings.live_tick(
                     &prepared,
@@ -522,7 +533,7 @@ impl SessionThread<'_> {
                 if s.media_wait_start(start).elapsed()
                     > crate::network::ping_timeout(&runtime_config)
                 {
-                    anyhow::bail!("client video ping timed out");
+                    anyhow::bail!(rubylight_protocol::control::VIDEO_PING_LOST);
                 }
                 timer.until(Instant::now() + Duration::from_millis(1));
                 continue;
@@ -540,6 +551,8 @@ impl SessionThread<'_> {
                     &mut inline_sender,
                     peer,
                     latest,
+                    #[cfg(windows)]
+                    last_image.as_ref(),
                     &mut admission_trace,
                 )?;
             }
@@ -788,6 +801,11 @@ impl SessionThread<'_> {
                 // retuned texture instead of reusing the previous frame.
                 last_image = None;
                 desktop_updated = true;
+                // NVENC also checks the texture's own pointer-only flag.
+                #[cfg(windows)]
+                if !image.desktop_updated {
+                    Arc::make_mut(&mut image).desktop_updated = true;
+                }
             }
             if m.sync_hdr_state(
                 &s,
@@ -1287,6 +1305,29 @@ fn wait_for_capture_or_recovery<T, E: EncoderOutput>(
     }
 }
 
+/// An empty guest room or a missing peer can leave the encoder parked for
+/// hours. Check for sleep before either wait, even without pending output.
+fn recover_device<E: EncoderOutput>(
+    encoder: &mut Option<E>,
+    recovery: &mut EncoderRecovery,
+    report: impl FnOnce(DeviceLost, u64) -> Result<()>,
+) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    if recovery.device_loss.is_none()
+        && encoder.as_ref().and_then(EncoderOutput::device_removed) == Some(DeviceLost::SLEEP)
+    {
+        recovery.device_loss = Some(DeviceLost::SLEEP);
+    }
+    if let Some(loss) = recovery.take_device_loss() {
+        report(loss, recovery.failure_epoch)?;
+        if let Some(active) = encoder.as_ref() {
+            recovery.compute_fell_back |= active.compute_fell_back();
+        }
+        *encoder = None;
+    }
+    Ok(())
+}
+
 /// Clears stale encoder stall timing and drains one batch of completed in-flight
 /// encoder outputs before parking a PC-owned guest room with zero viewers. The
 /// encoder's recovery budget goes too: nothing is asked of a parked encoder, and
@@ -1304,10 +1345,11 @@ fn drain_encoder_before_park<E: EncoderOutput>(
     if !encoder.as_ref().is_some_and(EncoderOutput::pending) {
         return Ok(false);
     }
-    let drained = recovery.collect(encoder, warnings, Instant::now)?;
-    for frame in drained {
+    let mut drained = recovery.collect(encoder, warnings, Instant::now)?;
+    for frame in drained.drain(..) {
         let _ = claims.borrow_mut().take(frame.presentation, frame.ready_at);
     }
+    OUTPUT_UNITS.set(drained);
     Ok(recovery.device_loss.is_some() || encoder.as_ref().is_some_and(EncoderOutput::pending))
 }
 
@@ -1323,10 +1365,14 @@ mod tests {
     }
 
     impl EncoderOutput for FakePendingEncoder {
-        fn poll(&mut self) -> Result<Vec<butterpollo_win_graphics::encoder::Encoded>> {
+        fn poll_into(
+            &mut self,
+            output: &mut Vec<butterpollo_win_graphics::encoder::Encoded>,
+        ) -> Result<()> {
             let batch = self.outputs.pop_front().unwrap_or_default();
             self.pending_count = self.pending_count.saturating_sub(batch.len());
-            Ok(batch)
+            output.extend(batch);
+            Ok(())
         }
         fn pending(&self) -> bool {
             self.pending_count > 0
@@ -1436,6 +1482,26 @@ mod tests {
             },
         )?;
         assert_eq!(sent, 1);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_parked_encoder_is_dropped_on_the_first_pass_after_sleep() -> Result<()> {
+        let mut encoder = Some(crate::stream::encoder_tests::MockEncoder::default());
+        let mut recovery = EncoderRecovery::default();
+        recover_device(&mut encoder, &mut recovery, |_, _| {
+            panic!("healthy encoder")
+        })?;
+        let parked = encoder.as_mut().unwrap();
+        assert!(!parked.pending());
+        parked.removed = Some(DeviceLost::SLEEP);
+        recover_device(&mut encoder, &mut recovery, |loss, _| {
+            assert_eq!(loss, DeviceLost::SLEEP);
+            Ok(())
+        })?;
+        assert!(encoder.is_none());
+        assert!(recovery.device_loss.is_none());
         Ok(())
     }
 

@@ -49,6 +49,7 @@ pub(super) fn catalog() -> Vec<auth::Scope> {
         ("/api/clients/disconnect", &["POST"][..]),
         ("/api/clients/reset-network-history", &["POST"][..]),
         ("/api/usb", &["GET"][..]),
+        ("/api/usb/setup", &["POST"][..]),
         ("/api/usb/doctor", &["GET"][..]),
         ("/api/usb/doctor/repair", &["POST"][..]),
         ("/api/usb/detach", &["POST"][..]),

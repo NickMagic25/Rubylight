@@ -8,11 +8,17 @@ export function duration(seconds: number): string {
   return `${hours} h ${minutes % 60} min`;
 }
 
+/** Whether a request came through the Tailscale built into the host, which gives each device a 127.78.x.y. */
+export function fromTailscale(address?: string): boolean {
+  return !!address?.startsWith('127.78.');
+}
+
 /** Where a pairing request came from, as the host's tray says it: loopback is this PC, which for a
  * device elsewhere means a tunnel or proxy on it; an internet play tunnel's range is the internet. */
 export function pairingSource(address: string): string {
-  // Play over the internet connects each device from its own 127.77.x.y or 127.78.x.y.
-  if (address.startsWith('127.77.') || address.startsWith('127.78.')) return 'a device over the internet';
+  if (fromTailscale(address)) return 'a device on Tailscale';
+  // Play over the internet connects each device from its own 127.77.x.y.
+  if (address.startsWith('127.77.')) return 'a device over the internet';
   return address === '::1' || address.startsWith('127.') ? 'this PC (a tunnel or proxy)' : address;
 }
 

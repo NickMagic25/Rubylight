@@ -27,7 +27,7 @@ test('the step follows the host: a code, a PIN request that waits, a device that
 });
 
 test('one sentence says what to do now, and never shows an address', () => {
-  assert.equal(steps.pairingLead({ qr: true }), 'Scan the QR code with Nightjar.');
+  assert.equal(steps.pairingLead({ qr: true }), 'In Nightjar, choose Add PC, then Scan QR code.');
   assert.match(steps.pairingLead({ qr: false }), /Nightjar, Moonlight or Artemis to get a PIN/);
   assert.match(steps.pairingLead({ off: true, qr: true }), /^Pairing is off/);
   assert.match(steps.pairingLead({ pending: ['Steam Deck'] }), /PIN only if you recognize the device/);
@@ -41,14 +41,14 @@ test('one sentence says what to do now, and never shows an address', () => {
 
 test('one live instruction replaces the step rail and keeps names beside the request', () => {
   const out = render(Cinema, { props: { facts: { pending: ['Steam Deck'], qr: true }, children: () => {} } }).body;
-  assert.doesNotMatch(out, /<ol|aria-current="step"|Scan the QR code/);
+  assert.doesNotMatch(out, /<ol|aria-current="step"|Scan QR code/);
   assert.match(out, /role="status"/);
   assert.match(out, /Enter the four-digit PIN/);
   assert.doesNotMatch(out, /Steam Deck/, 'device names stay with their source addresses');
   const ready = render(Cinema, { props: { facts: { welcome: 'Pixel 9' }, children: () => {} } }).body;
   assert.match(ready, /Pixel 9 is paired\./);
   assert.doesNotMatch(ready, /aria-current="step"/);
-  assert.doesNotMatch(ready, /Enter the four-digit PIN|Scan the QR code/);
+  assert.doesNotMatch(ready, /Enter the four-digit PIN|Scan QR code/);
 });
 
 test('the one-time QR code keeps its contrast and countdown', () => {

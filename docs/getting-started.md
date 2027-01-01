@@ -2,7 +2,7 @@
 
 [Rubylight docs](README.md) › [Get started](README.md#get-started) · [Configuration](configuration.md) · [Troubleshooting](troubleshooting.md)
 
-Install Rubylight on the Windows PC that runs your games. Install a Moonlight-compatible client on the device you play from. Start with **Desktop** to check the picture, sound and controls before opening a game.
+Install Rubylight on the PC that runs your games. This guide covers Windows; for Linux, see [Install Rubylight on Linux](linux-install.md). Install a Moonlight-compatible client on the device you play from. Start with **Desktop** to check the picture, sound and controls before opening a game.
 
 [Before you start](#before-you-start) · [Install](#install-or-run-portable) · [Coming from another host](#coming-from-another-host) · [Open the console](#open-the-console) · [Pair a device](#pair-a-device-and-start-desktop) · [Stream formats](#choose-your-stream-format) · [Displays and updates](#virtual-displays-and-updates) · [Import a profile](#bring-an-existing-profile) · [Upgrading](#upgrading)
 
@@ -19,14 +19,14 @@ Upgrading an existing host: see [Upgrading](#upgrading). Moving a portable Apoll
 
 ## Install or run portable
 
-Choose the installer or ZIP from the [latest stable download](https://github.com/RamazanKara/Rubylight/releases/latest). Match the version number to your download. The examples below use the [release](https://github.com/RamazanKara/Rubylight/releases/tag/v8.1.7) that matches this source tree.
+Choose the installer or ZIP from the [latest stable download](https://github.com/RamazanKara/Rubylight/releases/latest). Match the version number to your download. The examples below use the [release](https://github.com/RamazanKara/Rubylight/releases/tag/v8.3.1) that matches this source tree.
 
 | Package | How to start | Use |
 | --- | --- | --- |
-| `rubylight-setup-8.1.7.exe` | Run the installer, then open **Rubylight** from the Start menu. | Normal use: the Windows service, start with Windows, virtual displays and virtual controllers. |
-| `rubylight-8.1.7-windows-x64.zip` | Extract the whole archive and open **Start Rubylight.exe**. | Trying the host on a physical display without installing anything. |
+| `rubylight-setup-8.3.1.exe` | Run the installer, then open **Rubylight** from the Start menu. | Normal use: the Windows service, start with Windows, virtual displays and virtual controllers. |
+| `rubylight-8.3.1-windows-x64.zip` | Extract the whole archive and open **Start Rubylight.exe**. | Trying the host on a physical display without installing anything. |
 
-The installer sets up the host, the Windows service, Rubylight's virtual display driver and, unless you clear its box, the virtual gamepad driver for controllers. Two optional pages follow: **Install USB audio and haptics support** adds DualSense and Steam Deck USB audio and haptics through usbip-win2 (it can reconnect USB devices and may need a restart; see [DualSense USB audio and haptics](dualsense-haptics.md)), and **Turn on Wake-on-LAN** sets up the wired network adapters so a client can wake the PC. Both are off by default. Running a newer installer keeps your choices and doesn't ask again; **Change options…** on its first page brings both pages back. If setup finds Vibepollo, Apollo or Sunshine, it asks: **replace** it, which imports its settings and paired devices and uninstalls it (the default), or [**keep it and install alongside**](#keep-another-host-and-install-alongside).
+The installer sets up the host, the Windows service, Rubylight's virtual display driver and the virtual gamepad driver for controllers. It is one page: choose **Install Rubylight**, then **Open Rubylight Console**. **Options…** on that page is for the rest: leave the gamepad driver out; **Install USB audio and haptics support**, which adds DualSense and Steam Deck USB audio and haptics through usbip-win2 (it can reconnect USB devices and may need a restart; see [DualSense USB audio and haptics](dualsense-haptics.md)); and **Turn on Wake-on-LAN**, which sets up the wired network adapters so a client can wake the PC. The last two are off by default, and the console offers Wake-on-LAN once a device is paired. Running a newer installer keeps your choices. If setup finds Vibepollo, Apollo or Sunshine, it asks: **replace** it, which imports its settings and paired devices and uninstalls it (the default), or [**keep it and install alongside**](#keep-another-host-and-install-alongside).
 
 **The virtual display driver.** Rubylight's driver replaces libvirtualdisplay (SudoVDA), which setup removes once Rubylight's driver is running, unless you install alongside another host. Releases after 4.7.1 carry the driver signed with the maintainer's certificate ([Code signing policy](code-signing-policy.md)). For an unsigned driver (releases up to 4.7.1, or a build of your own), setup signs it on this PC with a key it deletes immediately afterwards; Windows needs neither test mode nor a restart. Smart App Control, Windows in S mode and App Control policies refuse such a locally signed driver. Setup and the console then say so, nothing is left half-installed, and streams use a physical display.
 
@@ -52,11 +52,12 @@ The portable package installs no service. Virtual displays and virtual controlle
 
 ### Install commands and updates
 
-What can be installed today, with one command where there is one. Rubylight (the host) is Windows only; every other row is Nightjar, the app you play with. Files are on the release pages of [Rubylight](https://github.com/RamazanKara/Rubylight/releases/latest) and [Nightjar](https://github.com/RamazanKara/nightjar/releases/latest); `<version>` stands for the version in their names.
+What can be installed today, with one command where there is one. The first two rows are Rubylight, the host. The others are Nightjar, the app you play with. Files are on the release pages of [Rubylight](https://github.com/RamazanKara/Rubylight/releases/latest) and [Nightjar](https://github.com/RamazanKara/nightjar/releases/latest); `<version>` stands for the version in their names.
 
 | System | Command or source | Maintained by | How updates come |
 | --- | --- | --- | --- |
 | Windows, Rubylight | `.\rubylight-setup-<version>.exe --quiet` in the download folder, or run it without `--quiet` to be asked. Without the questions it replaces another streaming host; add `--side-by-side` to keep that one | Rubylight | Rubylight offers them under **Settings → This PC → Updates** |
+| Linux, Rubylight | `curl -fsSL https://rubylight.de/install.sh \| sh` ([guide](linux-install.md)) | Rubylight | Rubylight offers them under **Settings → This PC → Updates**, or run the command again |
 | Windows, Nightjar | `.\nightjar-desktop-<version>-windows-x86_64-setup.exe /VERYSILENT` in the download folder (`arm64` for Windows on Arm) | Nightjar | Nightjar offers them with **Update now** |
 | macOS 13 and later | `brew install --cask ramazankara/tap/nightjar`, then [allow it once](../client/protocol/desktop/README.md#install) | Nightjar | **Update now** in Nightjar, or `brew upgrade --cask nightjar` |
 | Linux and Steam Deck, Flatpak | `flatpak install --user --from https://ramazankara.github.io/nightjar/flatpak/nightjar.flatpakref` (needs Flathub for the runtime) | Nightjar | Discover, GNOME Software or `flatpak update` |
@@ -69,7 +70,7 @@ What can be installed today, with one command where there is one. Rubylight (the
 | LG TV, webOS 4 and later | Add `https://ramazankara.github.io/nightjar/webos/repo.json` in Homebrew Channel ([guide](../client/docs/webos.md)) | Nightjar | Homebrew Channel |
 | iPhone, iPad | Sideload the `.ipa` ([guide](../client/docs/ios.md)) | Nightjar | By hand |
 
-On ARM Linux, use the files with `aarch64` in place of `x86_64`; the Flatpak and AUR commands pick the right one. Rubylight and Nightjar are not in winget, Scoop, Chocolatey, nixpkgs, Flathub or F-Droid. A package with their name there does not come from us.
+On ARM Linux, use Nightjar's files with `aarch64` in place of `x86_64`; the Flatpak and AUR commands pick the right one. Rubylight and Nightjar are not in winget, Scoop, Chocolatey, nixpkgs, Flathub or F-Droid. A package with their name there does not come from us.
 
 ### Install with a package manager
 
@@ -122,7 +123,7 @@ Leave **Settings → Expert → Capture → Capture method** on **Automatic**. I
 
 ## Pair a device and start Desktop
 
-1. On the PC, choose **Devices → Pair a device**. Before your first device pairs you can also start on **Home**. Keep the PC and device on the same network.
+1. On the PC, choose **Devices → Pair a device**. Before your first device pairs you can also start on **Home**. Keep the PC and device on the same network. The same page says where to get Nightjar, with a QR code for the device's camera.
 2. If you have paired a device before, expand **Pairing access** to check what the next one may do. **Play games** suits most devices.
 3. Start pairing in Nightjar or Moonlight.
    - **Nightjar:** tap **Add PC**, then **Scan QR code**, and scan the code. Nightjar on Windows, Linux and macOS pastes the pairing link instead (**Copy pairing link** in the console), and a phone that shows the console can use **Open in Nightjar**.
@@ -161,7 +162,7 @@ PyroWave's recommended rates, from desktop and game test scenes on AMD, are **27
 
 **Settings → Picture → Streamed display → Virtual display** chooses **Automatic (per device)**, **One per device**, **Shared across devices** or **Off (use physical monitor)**. **Monitor layout while streaming**, below it, can also keep your monitors on, make the virtual display primary or isolate it from the other monitors. Settings for one app or one device can override the choice ([Displays and RTSS](configuration.md#displays-and-rtss)).
 
-Updates are offered, never forced. **Settings → This PC → Updates** has **Check now** and, once a new version is found on an installed service, **Install when idle** and **Install now**; the tray menu has **Check for updates**, which opens that page, and names a new version once a check has found one. **Automatic updates** is on **Notify only** by default; **Install automatically** installs them by itself. **Update check frequency** can check once a day at a time you choose, and **Include pre-releases** also offers release candidates ([Updates](configuration.md#updates)).
+Updates are offered, never forced. **Settings → This PC → Updates** has **Check now** and, once a new version is found on an installed service, **Install when idle** and **Install now**; the tray menu has **Check for updates**, which opens that page, and names a new version once a check has found one. **Automatic updates** is on **Notify only** by default; **Install automatically** installs them by itself. **Update check frequency** can check once a day at a time you choose, and **Beta releases** also offers the daily beta releases ([Updates](configuration.md#updates)).
 
 **Install when idle** and automatic updates wait until no stream, pending connection, remote monitor or host-launched app is running, then for one further minute of idle time. A disconnected Desktop session can still hold an app open; close it from the client or the console if an update stays queued. **Install now** installs immediately: the stream ends, games started from a client close while Rubylight restarts, and you reconnect once it is back. A device with **Host control** can install a pending update from Nightjar. Portable users download the new archive from the release page.
 

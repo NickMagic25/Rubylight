@@ -288,11 +288,11 @@ pub(in crate::display) fn joined_monitor(
     }
     Ok(monitor)
 }
-/// Record `mode` as offered on the driver, pruning any previously offered higher
-/// rates at the same resolution to mirror `rubylight_vdisplay_proto::modes::union_history`.
+/// Record `mode` as offered on the driver, which keeps the sizes it listed before, but the
+/// rates only for the display that runs at one of them: one that comes back is offered again.
 pub(super) fn record_offered(display: &mut impl SharedDisplay, mode: Timing) {
     let offered = display.offered();
-    offered.retain(|&(w, h, r)| (w, h) != (mode.0, mode.1) || r <= mode.2);
+    offered.retain(|&(_, _, rate)| rate == mode.2);
     if !offered.contains(&mode) {
         offered.push(mode);
     }

@@ -377,7 +377,7 @@ fn covers_shown_in(
     let (store, dir) = art_store(name);
     let mut hosts = Hosts::without_discovery(vec![paired_record("uid")], Arc::new(|| {}));
     let id = hosts.list[0].id;
-    for app in 1..=4 {
+    for &app in shown[0] {
         Arc::make_mut(&mut hosts.list[0].art_versions).insert(app, "v1".into());
         let (image, prepared, sized) = cover_from(Some(png([20, 200, 20])), 1.0);
         hosts
@@ -1103,6 +1103,7 @@ fn every_page_asks_for_a_cover_at_one_version() {
         uuid: String::new(),
         host_index: None,
         art_version: art_version.into(),
+        desktop: false,
         control: AppControl::None,
         monitor_resume: false,
     };
@@ -1220,6 +1221,7 @@ fn corrupt_cached_cover_is_removed_instead_of_staying_stuck() {
         uuid: String::new(),
         host_index: None,
         art_version: "v1".into(),
+        desktop: false,
         control: AppControl::None,
         monitor_resume: false,
     }]));
@@ -1258,6 +1260,7 @@ fn hero_art_textures_are_bounded_by_lru_cap() {
                 app,
                 version: "v1".into(),
                 image: Some(img),
+                cut: false,
                 prepared: None,
             })
             .expect("hero channel");
@@ -1282,6 +1285,65 @@ fn hero_art_textures_are_bounded_by_lru_cap() {
             "oldest hero {evicted} should be LRU-evicted"
         );
     }
+    hosts.trim_for_stream(&ctx, id, total);
+    for app in 1..total {
+        assert!(matches!(
+            hosts.list[0].hero_art.get(&app),
+            Some(Art::Dropped)
+        ));
+    }
+    assert!(matches!(
+        hosts.list[0].hero_art.get(&total),
+        Some(Art::Ready(_))
+    ));
+    end_pass(&ctx);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A 4K window gets Steam's large picture as it is, a small one no more of it than it can show. Made larger, the window
+/// has it read again, and the picture stays until then.
+#[test]
+fn wide_art_is_as_wide_as_the_window_can_show() {
+    let ctx = egui::Context::default();
+    let (store, dir) = art_store("hero-window");
+    let (waker, woken) = telling_waker();
+    let mut hosts = Hosts::without_discovery(vec![paired_record("uid")], waker);
+    hosts.set_identity(test_client_identity());
+    let id = hosts.list[0].id;
+    hosts.list[0].reach = Reach::Offline;
+    let path = store.art_path("uid", 9, "hero-v1");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, png_of([3840, 1240], [80, 120, 200])).unwrap();
+    let shown = |hosts: &mut Hosts, [width, height]: [f32; 2]| {
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, height));
+        let input = egui::RawInput {
+            screen_rect: Some(screen),
+            max_texture_side: Some(8192),
+            ..Default::default()
+        };
+        ctx.run_ui(input, |_| {}).textures_delta.clear();
+        hosts.covers_shown(&ctx, &store);
+    };
+    let width = |hosts: &Hosts| match hosts.list[0].hero_art.get(&9) {
+        Some(Art::Ready(texture)) => texture.size()[0],
+        _ => 0,
+    };
+    let landed = |hosts: &mut Hosts| {
+        woken.recv_timeout(Duration::from_secs(20)).expect("read");
+        hosts.drain(&ctx);
+    };
+    shown(&mut hosts, [1280.0, 800.0]);
+    hosts.request_hero_art(id, 9, "v1", &store);
+    landed(&mut hosts);
+    assert_eq!(width(&hosts), 1920, "a small window");
+    shown(&mut hosts, [3840.0, 2160.0]);
+    assert_eq!(width(&hosts), 1920, "it stays until the larger one is here");
+    landed(&mut hosts);
+    assert_eq!(width(&hosts), 3840, "a 4K window");
+    shown(&mut hosts, [3840.0, 2160.0]);
+    shown(&mut hosts, [1280.0, 800.0]);
+    shown(&mut hosts, [3840.0, 2160.0]);
+    assert!(woken.try_recv().is_err(), "read once");
     end_pass(&ctx);
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -1396,6 +1458,52 @@ fn a_banner_the_pc_has_since_is_asked_for_before_the_one_found_earlier() {
         let asked = asked.load(Ordering::SeqCst);
         assert_eq!(asked > 0, reach == Reach::Online, "{reach:?}: {asked}");
     }
+    end_pass(&ctx);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn cover_conversion_preserves_rgb_and_premultiplies_alpha() {
+    for image in [
+        image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(2, 1, image::Rgb([7, 85, 203]))),
+        image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            2,
+            1,
+            image::Rgba([7, 85, 203, 91]),
+        )),
+    ] {
+        let expected = egui::ColorImage::from_rgba_unmultiplied([2, 1], image.to_rgba8().as_raw());
+        assert_eq!(color_image(image), expected);
+    }
+}
+
+#[test]
+fn small_memory_desktops_release_offscreen_art_for_playback() {
+    assert!(!trim_stream_art(0));
+    assert!(!trim_stream_art(-1));
+    assert!(!trim_stream_art(8192));
+    assert!(trim_stream_art(4096));
+    assert!(trim_stream_art(1950));
+}
+
+#[test]
+fn stream_keeps_the_curtain_and_last_page_but_releases_other_posters_and_soft_copies() {
+    let (mut hosts, ctx, _store, dir) = covers_shown_in("stream", &[&[1, 2, 3, 4, 5], &[4, 5]]);
+    let pc = &hosts.list[0];
+    let Art::Ready(other) = &pc.art[&2] else {
+        unreachable!()
+    };
+    let other = other.id();
+    let soft = crate::ambient::soft_texture(&ctx, other).unwrap().id();
+    hosts.trim_for_stream(&ctx, pc.id, 1);
+    let pc = &mut hosts.list[0];
+    assert!(matches!(pc.art[&1], Art::Ready(_)));
+    assert!(matches!(pc.art[&4], Art::Ready(_)));
+    assert!(matches!(pc.art[&5], Art::Ready(_)));
+    assert!(pc.art_dropped(2) && pc.art_dropped(3));
+    assert!(ctx.tex_manager().read().meta(other).is_none());
+    assert!(ctx.tex_manager().read().meta(soft).is_none());
+    assert_eq!(pc.begin_art(2, "").as_deref(), Some("v1"));
     end_pass(&ctx);
     let _ = std::fs::remove_dir_all(dir);
 }

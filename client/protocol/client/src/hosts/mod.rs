@@ -6,6 +6,7 @@ pub mod beside;
 pub mod client_pool;
 pub mod identity;
 pub mod io;
+pub mod library;
 pub mod manager;
 mod manager_ops;
 mod manager_poll;
@@ -34,7 +35,7 @@ pub use meta::{HostMetaEntry, HostMetaStore};
 pub use nightjar_policy::hosts::{
     ALIAS_MAX_CHARS, ALL_PACKED_MODES, EndpointSlot, HostCapabilitiesSnapshot, HostNames,
     HostNotice, HostNoticesState, HostPackedEntry, HostPackedModesState, IdentityFile,
-    NOTICE_FRAME_WARP_UNAVAILABLE, NOTICE_PACKED_UNAVAILABLE, NOTICE_PYROWAVE_FALLBACK,
-    PinnedAddress, SharedHostFields, keep_readable_hosts,
+    NOTICE_FRAME_WARP_UNAVAILABLE, NOTICE_PYROWAVE_FALLBACK, PinnedAddress, SharedHostFields,
+    keep_readable_hosts,
 };
 pub use store::{HostEntry, HostStore};

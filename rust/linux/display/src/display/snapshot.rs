@@ -14,6 +14,9 @@ pub struct Snapshot {
     pub version: u32,
     pub nodes: Vec<Node>,
     pub hdr: BTreeMap<String, bool>,
+    /// The displays that showed SDR in their own colours.
+    #[serde(default)]
+    pub native_sdr: BTreeSet<String>,
     #[serde(default)]
     pub clone_groups: Vec<Vec<String>>,
     /// In percent.
@@ -50,6 +53,7 @@ impl Snapshot {
             version: 1,
             nodes: monitors.iter().map(super::node_of).collect(),
             hdr: BTreeMap::new(),
+            native_sdr: BTreeSet::new(),
             clone_groups: vec![],
             scale: BTreeMap::new(),
             rotation: BTreeMap::new(),
@@ -60,6 +64,9 @@ impl Snapshot {
             let (id, head) = (&monitor.device_id, &monitor.head);
             if let Some(hdr) = head.hdr {
                 snapshot.hdr.insert(id.clone(), hdr);
+            }
+            if head.native_sdr {
+                snapshot.native_sdr.insert(id.clone());
             }
             let scale = super::modes::percent(head.scale);
             snapshot.scale.insert(id.clone(), scale);
@@ -149,6 +156,7 @@ impl Snapshot {
                     scale: self.scale.get(id).map(|percent| f64::from(*percent) / 100.),
                     transform: self.rotation.get(id).copied(),
                     hdr: self.hdr.get(id).copied(),
+                    native_sdr: self.native_sdr.contains(id),
                     ..Default::default()
                 };
                 (id.clone(), change)

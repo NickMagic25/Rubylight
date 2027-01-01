@@ -24,6 +24,11 @@ use crate::slab::Slab;
 pub(crate) static CLIENTS: Slab<HostClient> = Slab::new();
 pub(crate) static CANCELS: Slab<TransferCancel> = Slab::new();
 
+/// The app's cancel handle, or one nobody cancels.
+pub(crate) fn transfer_cancel(handle: jlong) -> Arc<TransferCancel> {
+    CANCELS.get(handle).unwrap_or_default()
+}
+
 pub(crate) fn jbool(v: bool) -> jboolean {
     if v { JNI_TRUE } else { JNI_FALSE }
 }
@@ -417,6 +422,7 @@ fn app_json(app: &App) -> Value {
         "uuid": app.uuid,
         "host_index": app.host_index,
         "art_version": app.art_version,
+        "desktop": app.desktop,
         "control": control,
         "monitor_resume": app.monitor_resume,
     })

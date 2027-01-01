@@ -3,15 +3,15 @@ use super::lifecycle::{Ready, StreamPreparation};
 use super::mode_report::ModeReport;
 use super::policy::{
     client_display, display_ask, display_changes, display_is_fixed, frame_policy, inherited_layout,
-    joined_hdr_mismatch, joined_report, joining_physical_game, layout_owner, layout_reason,
-    profile_choice, stream_mode,
+    joined_hdr_mismatch, joined_hdr_request, joined_report, joining_physical_game, layout_owner,
+    layout_reason, physical_output, profile_choice, stream_mode,
 };
 use super::scale::{
     holds_layout_while_paused, kept_scale, physical_calibration, physical_scale, render_scales,
     scale_setup, set_up_scale, stream_profile, virtual_display_size,
 };
-use super::screen_change::admitted;
-use super::turn::{Follow, PhysicalTurn, adjust_physical, plan_physical_turn};
+use super::screen_change::{admitted, free_size};
+use super::turn::{PhysicalTurn, adjust_physical, plan_follow, plan_physical_turn};
 use super::virtual_dd::{
     VirtualSelection, acquire_and_verify_layout, display_output_override, remembered_resolution,
     resolve_virtual_identity, select_virtual_mode, should_skip_hotplug_settle,
@@ -68,7 +68,25 @@ pub fn displays_settling() -> bool {
     if super::test_support::DISPLAYS_SETTLING.with(std::cell::Cell::get) {
         return true;
     }
+    // The monitors' scales go back on a thread of their own.
+    #[cfg(windows)]
+    if butterpollo_win_display::display_recovery::restore_settling() {
+        return true;
+    }
     display_arrangement::wake_watch_settling()
+}
+
+/// Whether something of the displays that a stream's end could not put back is still on its way,
+/// for a host at rest. What waits for a monitor that is off is not.
+pub(crate) fn displays_going_back() -> bool {
+    #[cfg(any(test, feature = "test-support"))]
+    if super::test_support::DISPLAYS_GOING_BACK.with(std::cell::Cell::get) {
+        return true;
+    }
+    #[cfg(windows)]
+    return butterpollo_win_display::display_recovery::going_back();
+    #[cfg(not(windows))]
+    butterpollo_win_display::display_recovery::has_pending()
 }
 
 /// Every launch and re-prepare holds this: the end of the stream before it waits for
@@ -90,6 +108,17 @@ pub fn prepare_stream(
     stream: &Negotiated,
     config: &Config,
     stop: &Stop,
+) -> Result<StreamPreparation> {
+    prepare_for_launch(h, launch, stream, config, stop, &|| {})
+}
+
+pub(crate) fn prepare_for_launch(
+    h: &Shared,
+    launch: &Launch,
+    stream: &Negotiated,
+    config: &Config,
+    stop: &Stop,
+    before_display_change: &(dyn Fn() + Sync),
 ) -> Result<StreamPreparation> {
     let _wake_watch = hold_off_wake_watch();
     // No GPU device may be older than the display this makes, not even an earlier launch's.
@@ -128,6 +157,7 @@ pub fn prepare_stream(
                 config,
                 physical_only,
                 stop,
+                before_display_change,
             )?)
         })
     };
@@ -217,26 +247,26 @@ impl Prepared {
         config: &Config,
         physical_only: bool,
         stop: &Stop,
+        before_display_change: &dyn Fn(),
     ) -> Result<(Self, limiter::Lease)> {
         butterpollo_win_io::wake::wake_console_if_idle("launch");
         let guest_room = launch.is_guest_room();
         let app = crate::stream::launch_app(h, launch);
         let output_override = display_output_override(launch, app.as_ref());
-        let output = output_override
-            .unwrap_or(config.get("output_name", ""))
-            .trim();
+        let output = physical_output(h, launch, config, output_override);
         let client_display = client_display(launch);
         let background = butterpollo_session::background::enabled(config);
         let joining_physical =
             guest_room || joining_physical_game(h, launch, app.as_ref(), background);
         let selection = select_virtual_mode(
+            h,
             launch,
             app.as_ref(),
             config,
             client_display,
             background,
             output_override,
-            output,
+            &output,
             physical_only,
             joining_physical || display_is_fixed(background),
         )?;
@@ -252,11 +282,23 @@ impl Prepared {
             crate::host_warnings::games_uncapped(&h.warnings, &framegen);
         }
         // The limiter and the display need nothing from each other, and either can take most of a
-        // second. Both are done when this returns, so games start under the cap.
+        // second. Windows can hand off the lease while RTSS finishes. Game commands
+        // wait for it after GPU and sound preparation, and any early return drops it.
         let policy = framegen.clone();
         let ((prepared, mut remote_rollback), limiter) = beside(
             "frame-limiter",
             || {
+                #[cfg(windows)]
+                if launch.role == Role::Stream
+                    && launch.preparing.load(std::sync::atomic::Ordering::Acquire)
+                {
+                    return limiter::Lease::begin(
+                        &h.directory,
+                        config,
+                        &policy,
+                        Some(launch.timeline.clone()),
+                    );
+                }
                 launch.timeline.step("frame limiter", || {
                     limiter::Lease::acquire(&h.directory, config, &policy)
                 })
@@ -271,6 +313,7 @@ impl Prepared {
                     &selection,
                     joining_physical,
                     (framegen, device_mode),
+                    before_display_change,
                     stop,
                 )
             },
@@ -294,6 +337,7 @@ impl Prepared {
         selection: &VirtualSelection<'_>,
         joining_physical: bool,
         (framegen, device_mode): (Policy, Option<super::DeviceMode>),
+        before_display_change: &dyn Fn(),
         stop: &Stop,
     ) -> Result<(Self, RemoteMonitorRollback<'a>)> {
         let output_override = display_output_override(launch, app.as_ref());
@@ -327,7 +371,10 @@ impl Prepared {
                 app_scale,
             );
         let joined_any = joined_mode.is_some() || joining_physical;
-        let keeps_physical = joining_physical || display_is_fixed(background);
+        // A Mac's own screen keeps its mode, and every capture of it chooses HDR for itself.
+        let keeps_physical = joining_physical
+            || display_is_fixed(background)
+            || (cfg!(target_os = "macos") && !virtual_mode);
         let mut request = butterpollo_media_policy::display_policy::display_request_rate(
             config,
             render_width,
@@ -353,6 +400,25 @@ impl Prepared {
         if let Some(resolution) = saved_res {
             request.resolution = Some(resolution);
         }
+        // A mode or HDR change can briefly remove the same HDMI endpoint
+        // as an exclusive layout. Use the final request, including overrides.
+        if !display_is_fixed(background)
+            && super::virtual_dd::may_disconnect_audio(
+                launch,
+                app.as_ref(),
+                config,
+                client_display,
+                virtual_mode,
+                &request,
+            )
+        {
+            before_display_change();
+        }
+        // Device enumeration may have taken a while. Honour a cancellation
+        // before any remote, virtual or physical screen can change.
+        if stop() {
+            anyhow::bail!(crate::process::LAUNCH_STOPPED);
+        }
         let (width, height) = if virtual_mode {
             virtual_display_size(
                 config,
@@ -369,6 +435,10 @@ impl Prepared {
         };
         let ((width, height), rate, display_hdr) =
             display_ask(joined_mode, (width, height), own_rate, request.hdr);
+        #[cfg(target_os = "macos")]
+        if virtual_mode && joined_mode.is_none() && launch.role == Role::Stream {
+            super::mac_release::before_create(h, &shared_id, (width, height), stop)?;
+        }
         let activates = !virtual_mode
             && !keeps_physical
             && launch.role != Role::RemoteMonitor
@@ -423,16 +493,14 @@ impl Prepared {
             None
         };
         let physical = !virtual_mode && retained.is_none();
-        let follow = (config.dd_rotation_option()
-            == butterpollo_config::config::DisplayAdjust::Auto
-            && retained.is_none()
-            && !joined_any
-            && !keeps_physical)
-            .then_some(if virtual_mode {
-                Follow::Virtual
-            } else {
-                Follow::Physical
-            });
+        let alone = retained.is_none() && !joined_any && !keeps_physical;
+        let follow = plan_follow(config.dd_rotation_option(), alone, virtual_mode, || {
+            // A foldable's two screens have a path of their own.
+            height > width
+                && !shares
+                && screens.is_none()
+                && free_size(launch, app.as_ref(), config, (width, height))
+        });
         let turn = if physical && !keeps_physical {
             plan_physical_turn(
                 config,
@@ -451,6 +519,11 @@ impl Prepared {
             request.refresh = Some(display::highest_refresh(output, turn.before)?.0);
         }
         let hdr_volume = crate::stream::effective_hdr_calibration(launch, config);
+        #[cfg(target_os = "macos")]
+        let mac_scale = |virtual_layout| {
+            scale_setup(config, &launch.options, virtual_layout, false, || Ok(500))?
+                .on_a_mac((width, height))
+        };
         let virtual_options = display::VirtualOptions {
             peak_nits: hdr_volume.map_or_else(
                 || config.integer("hdr_peak_brightness", 1000).clamp(400, 2000) as u32,
@@ -466,6 +539,15 @@ impl Prepared {
                 .then(|| crate::win_bridge::render_resolver(config, Some(launch.warnings.clone()))),
             joins: joined_mode.is_some(),
             mode_list_mhz: stream.fps_millihz(),
+            #[cfg(target_os = "macos")]
+            dense: mac_scale(virtual_mode)?.scale == 200,
+            #[cfg(target_os = "macos")]
+            relaunch_client: (virtual_mode
+                && launch.role == Role::Stream
+                && !joined_any
+                && !background
+                && !super::mac_release::game_keeps(h, &shared_id))
+            .then(|| launch.client.uuid.clone()),
             skip_hotplug_settle: should_skip_hotplug_settle(
                 virtual_mode,
                 retained.is_some(),
@@ -478,6 +560,8 @@ impl Prepared {
             ),
             #[cfg(windows)]
             swap_chain: crate::win_bridge::swap_chain_options(config),
+            #[cfg(windows)]
+            own_sizes: crate::win_bridge::own_sizes(config),
             screens,
         };
         let original = if virtual_mode && retained.is_none() && launch.role == Role::Stream {
@@ -551,6 +635,9 @@ impl Prepared {
             .or_else(|| display.as_ref().map(|d| d.output.clone()))
             .context("display lease unavailable")?;
         let virtual_layout = virtual_mode || retained.is_some();
+        #[cfg(target_os = "macos")]
+        let setup = mac_scale(changes.scale)?;
+        #[cfg(not(target_os = "macos"))]
         let setup = scale_setup(
             config,
             &launch.options,
@@ -615,7 +702,10 @@ impl Prepared {
             "stream display selection"
         );
         let requested = if leaves_display {
-            joined_report(own_rate, request.hdr)
+            joined_report(
+                own_rate,
+                joined_hdr_request(config, virtual_mode, stream.hdr, request.hdr),
+            )
         } else if virtual_mode {
             (
                 Some((width, height)),
@@ -649,7 +739,7 @@ impl Prepared {
         let applied = applied_mode(&output);
         if let Some(wanted) = joined_hdr_mismatch(
             leaves_display,
-            request.hdr,
+            requested.2,
             applied.as_ref().ok().map(|actual| actual.3),
         ) {
             tracing::warn!(
@@ -700,6 +790,7 @@ impl Prepared {
                 in_force,
             ),
             client_display,
+            launch_options: super::lifecycle::display_options(launch),
             virtual_layout: virtual_layout.then(|| layout.selection.to_owned()),
             inherited_layout: virtual_layout
                 .then(|| inherited_layout(config, app.as_ref()).to_owned()),
@@ -709,6 +800,7 @@ impl Prepared {
             screens,
             identity: (virtual_mode && owns_display).then(|| shared_id.clone()),
             joined: joined_any,
+            launch_monitor: selection.launch_monitor.clone(),
             #[cfg(any(test, feature = "test-support"))]
             layout_snapshot: None,
             #[cfg(test)]
@@ -755,6 +847,69 @@ mod tests {
         assert!(display_arrives(false, false, false, off));
         assert!(!display_arrives(false, false, false, on));
         assert!(!display_arrives(true, false, true, off));
+    }
+
+    #[test]
+    fn hdmi_snapshot_runs_before_display_changes_on_the_launch_path() {
+        use super::*;
+        use std::cell::Cell;
+
+        let fixture = crate::state::test_support::Fixture::new();
+        let launch = fixture.launch(fixture.client(u32::MAX), Role::Stream);
+        let stream = Negotiated {
+            width: 3840,
+            height: 2160,
+            fps: 120,
+            hdr: true,
+            ..Default::default()
+        };
+        for (physical, layout, virtual_mode, expected) in [
+            // A Mac leaves its own screen as it is.
+            (
+                "verify_only",
+                "extended",
+                false,
+                i32::from(!cfg!(target_os = "macos")),
+            ),
+            ("disabled", "extended", false, 0),
+            ("disabled", "exclusive", true, 1),
+            ("disabled", "extended", true, 0),
+        ] {
+            let config = Config::parse(&format!(
+                "dd_configuration_option={physical}\nvirtual_display_layout={layout}\nvulkan_hdr_layer=false"
+            )).unwrap();
+            let selection = VirtualSelection {
+                mode: "per_client",
+                client_virtual: None,
+                virtual_mode,
+                headless_fallback: false,
+                output: String::new(),
+                launch_monitor: Default::default(),
+            };
+            let snapshots = Cell::new(0);
+            let result = Prepared::create_display(
+                &fixture.host,
+                &launch,
+                &stream,
+                &config,
+                &None,
+                &selection,
+                false,
+                frame_policy(None, &launch, &stream, &config, virtual_mode).unwrap(),
+                &|| snapshots.set(snapshots.get() + 1),
+                // Stop at the boundary, before any OS display call.
+                &|| true,
+            );
+            assert_eq!(
+                result.err().unwrap().to_string(),
+                crate::process::LAUNCH_STOPPED
+            );
+            assert_eq!(
+                snapshots.get(),
+                expected,
+                "{physical} / {layout} / virtual={virtual_mode}"
+            );
+        }
     }
 
     #[test]

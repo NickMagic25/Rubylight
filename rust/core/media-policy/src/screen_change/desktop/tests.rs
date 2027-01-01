@@ -14,6 +14,8 @@ struct Fake {
     /// What a set really does, instead of taking the size.
     on_set: Option<fn(&mut Shown, Size)>,
     configured_scale: Option<u32>,
+    /// A Mac's display with two pixels a point.
+    halves: bool,
     /// (requested, size) as last written to disk.
     journal: Option<(bool, Size)>,
 }
@@ -82,6 +84,10 @@ impl Desktop for Fake {
         self.call("scale")?;
         self.shown().scale = Some(percent);
         Ok(())
+    }
+    fn room(&mut self, (width, height): Size) -> Size {
+        let dots = if self.halves { 2 } else { 1 };
+        (width / dots, height / dots)
     }
 }
 
@@ -357,4 +363,15 @@ fn other_displays_keep_their_place() {
     // It touches neither edge of this display: not its concern.
     let away = placed("tv", 9000, 9000, (1920, 1080));
     assert_eq!(beside(away, COVER, INNER), Ok(()));
+}
+
+#[test]
+fn the_room_beside_a_mac_display_counts_in_points() {
+    let mut fake = windows();
+    fake.halves = true;
+    // The larger screen ends at 1224 points, with 2448 pixels.
+    fake.shown().others = vec![placed("tv", 1300, 0, (1920, 1080))];
+    ready(&mut fake);
+    fake.shown().others[0].position.x = 1200;
+    assert_eq!(prepare(&mut fake, INNER), Err(Reason::Drift));
 }

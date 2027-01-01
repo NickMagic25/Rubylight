@@ -192,7 +192,8 @@ class ReleaseVersions(unittest.TestCase):
         fragments = self.root / 'rust/release/notes.d'
         (fragments / 'b-usb.md').write_text('# USB\n<!-- host side -->\n- USB forwarding.\n  Experimental.\n',
                                             encoding='utf-8')
-        (fragments / 'a-hdr.md').write_text('- Dolby Vision.\n- HLG.\n', encoding='utf-8')
+        (fragments / 'a-hdr.md').write_text('## en\n\n- Dolby Vision.\n- HLG.\n', encoding='utf-8')
+        (fragments / 'headline.md').write_text("**Only for a beta's page.**\n", encoding='utf-8')
         major, minor, patch = map(int, self.version.split('-')[0].split('.'))
         new = f'{major}.{minor}.{patch + 1}'
         result = self.run_tool('bump.py', new)
@@ -639,12 +640,13 @@ class PreviousService(unittest.TestCase):
         tag = lambda current: (self.tool.previous_release(releases, current) or {}).get('tag_name')
         self.assertEqual(tag('3.3.0'), 'v3.3.0-rc.1')
         self.assertEqual(tag('3.3.0-rc.2'), 'v3.3.0-rc.1')
-        self.assertEqual(tag('3.3.0-rc.1'), 'v3.3.0-beta.2')
+        # Never a beta, which may be deleted during the download.
+        self.assertEqual(tag('3.3.0-rc.1'), 'v3.2.1')
         # A run again for a release already out takes the one before it.
         self.assertEqual(tag('3.2.1'), 'v3.2.0')
         self.assertEqual(tag('2.6.10'), 'v2.6.9')
         self.assertIsNone(tag('2.0.0'))
-        # A release candidate from main's CI ships no windows-x64 zip and is passed over.
+        # An old release candidate ships no windows-x64 zip and is passed over.
         releases.append({'tag_name': 'v3.3.0-rc.2', 'draft': False, 'prerelease': True,
                          'assets': [{'name': 'rubylight-rc-3.3.0-rc.2-x64.zip'}, {'name': 'SHA256SUMS'}]})
         self.assertEqual(tag('3.3.0'), 'v3.3.0-rc.1')
@@ -895,9 +897,11 @@ class Signing(unittest.TestCase):
         self.assertIn('type: boolean\n        default: false\n', check)
         self.assertNotIn('gh release', check)
         self.assertNotIn('contents: write', check)
-        # Everything that can refuse comes before the login, and right before it the look at Nightjar's runs.
+        # Everything that can refuse comes before the login, and right before it the looks at Nightjar's runs and at failed logins.
         order = ['signed_files.py before-signing @asked\n', 'is released already',
-                 'run: python rust/release/signed_files.py others\n      - name: Log in to SimplySign\n']
+                 'run: python rust/release/signed_files.py others\n      # A beta',
+                 "run: python client/scripts/signing_logins.py @(if ($env:KEEP -ne 'true') { '--run', $env:GITHUB_RUN_ID })\n"
+                 '      - name: Log in to SimplySign\n']
         self.assertEqual(sorted(order, key=check.index), order)
         self.assertIn("if ($env:KEEP -eq 'true') { '--keep' }", check)
         self.assertIn('concurrency:\n  group: signing-check\n  cancel-in-progress: false\n  queue: max\n', check)
@@ -926,7 +930,11 @@ class Signing(unittest.TestCase):
         # The same from Nightjar's side: its own logins wait in line, none pushes another out, and Rubylight's stops them.
         signing = re.search(r'(?ms)^  sign-windows:\n(.*?)(?=^  \S)', nightjar)[1]
         self.assertIn('    concurrency:\n      group: simplysign-login\n      cancel-in-progress: false\n      queue: max\n', signing)
-        self.assertRegex(signing, r"signing-check\.yml/runs(?s:.*)if \(\$LASTEXITCODE\) \{ throw(?s:.*)if \(\$busy\) \{ throw .*\n      - name: Log in to SimplySign\n")
+        self.assertRegex(signing, r"signing-check\.yml/runs(?s:.*)if \(\$LASTEXITCODE\) \{ throw(?s:.*)if \(\$busy\) \{ throw .*\n"
+                                  r"      - name: The beta can still be published\n        if: github.ref_type == 'tag' && contains\(github.ref_name, '-beta.'\)\n        env:\n"
+                                  r"          GH_TOKEN: .*\n        run: python scripts/beta_ready.py \$env:GITHUB_REF_NAME \$env:GITHUB_SHA\n"
+                                  r"      - name: No failed login that nobody cleared\n        if: \$\{\{ env.SIGN == 'true' \}\}\n        env:\n"
+                                  r"          GH_TOKEN: .*\n        run: python scripts/signing_logins.py\n      - name: Log in to SimplySign\n")
         for text in (login, self.workflow, check, nightjar):
             self.assertNotRegex(text, r'\$?Attempts\b')
         # Both call it without a parameter: another time server or another installer is for the tests only.
@@ -1083,8 +1091,12 @@ class Signing(unittest.TestCase):
                                                   'sha256sum * > SHA256SUMS-linux)', 'mv linux/* out/', 'gh release create')]
         self.assertEqual(steps, sorted(steps))
         self.assertIn('/releases/download/$tag/SHA256SUMS-linux"', install)
-        # A host takes no release candidate for a release: its files have other names.
-        self.assertIn('"out/rubylight-rc-$VERSION-linux-x86_64.${file#*-linux-x86_64.}"', jobs['rc'])
+        # The virtual display driver's package has a version of its own, which the release and the beta keep.
+        driver = 'rubylight-vdisplay-dkms_'
+        self.assertIn(f'-t "$out/{driver}$version-${{release}}_all.deb"', read('packaging/dkms/package-deb.sh'))
+        self.assertIn('packaging/dkms/package-deb.sh "$work/nfpm" "$out"\n', package)
+        for text in (publish, read('.github/workflows/beta.yml')):
+            self.assertLess(text.index(f'test -s linux/{driver}*_all.deb'), text.index('sha256sum * > SHA256SUMS-linux)'))
 
     def test_the_release_attaches_gamescope_packages_after_publishing(self):
         gamescope = (ROOT / '.github/workflows/linux-gamescope.yml').read_text(encoding='utf-8')
@@ -1126,6 +1138,109 @@ class Signing(unittest.TestCase):
             'Start **Optional Linux Gamescope** by hand on the release commit and require all five builds to pass',
             release,
         )
+
+    @unittest.skipUnless(sys.platform == 'linux', 'a shell script for Linux')
+    def test_the_installer_brings_the_gamescope_package_along_where_it_is_installed(self):
+        built = {'deb': ('debian13', 'ubuntu24.04'), 'rpm': ('fedora45', 'opensuse-tumbleweed20261229'),
+                 'pkg.tar.zst': ('arch20261227.0.654923',)}
+        names = {system: f'rubylight-gamescope-9.1.0-{system}-x86_64.{kind}' for kind, systems in built.items() for system in systems}
+        self.assertIn('name=rubylight-gamescope-$version-$ID${VERSION_ID:-}-x86_64.$ext\n',
+                      (ROOT / 'packaging/gamescope/package.sh').read_text(encoding='utf-8'))
+        with tempfile.TemporaryDirectory() as folder:
+            folder = pathlib.Path(folder)
+            release, commands, calls = folder / 'release', folder / 'bin', folder / 'calls'
+            release.mkdir()
+            commands.mkdir()
+            script = (ROOT / 'packaging/linux/install.sh').read_text(encoding='utf-8')
+            for path in ('/etc/os-release', '/run/ostree-booted', '/usr/lib/rubylight/package'):
+                self.assertIn(path, script)
+                script = script.replace(path, str(folder / path.rsplit('/', 1)[1]))
+            stubs = {
+                'getconf': 'echo glibc 2.39', 'uname': 'case $1 in -s) echo Linux ;; *) echo x86_64 ;; esac',
+                'id': 'echo 0', 'systemctl': 'exit 1',
+                'curl': f'for last; do :; done; case $last in */latest) printf %s https://github.com/x/releases/tag/v9.1.0 ;;'
+                        f' *) cp "{release}/${{last##*/}}" . ;; esac',
+                # They answer for the installed package and note what they are to install.
+                'dpkg-query': '[ -n "$OLD" ] && printf %s "$OLD"', 'rpm': '[ -n "$OLD" ] && printf %s "$OLD"',
+                'pacman': f'if [ "$1" = -Q ]; then [ -n "$OLD" ] && echo "$OLD"; exit; fi; echo "$@" >>"{calls}"; ! echo "$@" | grep -q "$REFUSE"',
+            }
+            for name in ('apt-get', 'dnf', 'zypper', 'rpm-ostree'):
+                stubs[name] = f'[ "$1" = update ] || echo "$@" >>"{calls}"; ! echo "$@" | grep -q "$REFUSE"'
+            for name, text in stubs.items():
+                (commands / name).write_text(f'#!/bin/sh\n{text}\n')
+                (commands / name).chmod(0o755)
+
+            def listed(name, files):
+                (release / name).write_text(''.join(f'{hashlib.sha256((release / file).read_bytes()).hexdigest()}  {file}\n' for file in files))
+
+            def run(system, old, refuse='nothing at all'):
+                (folder / 'os-release').write_text(system + '\n')
+                calls.write_text('')
+                done = subprocess.run(['sh'], input=script, capture_output=True, text=True,
+                                      env={'PATH': f'{commands}:/usr/bin:/bin', 'HOME': str(folder), 'OLD': old, 'REFUSE': refuse})
+                self.assertEqual(done.returncode, 0, done.stderr)
+                # The names of the packages in each call, without their folder.
+                return [[part.rsplit('/', 1)[1] for part in call.split() if part.startswith('/')] for call in calls.read_text().splitlines()], done.stdout
+
+            for kind in built:
+                (release / f'rubylight-9.1.0-linux-x86_64.{kind}').write_text(kind)
+            listed('SHA256SUMS-linux', [f'rubylight-9.1.0-linux-x86_64.{kind}' for kind in built])
+            for name in names.values():
+                (release / name).write_text(name)
+            systems = {
+                'ID=debian\nVERSION_ID="13"': ('deb', 'debian13'),
+                'ID=ubuntu\nID_LIKE=debian\nVERSION_ID="24.04"\nUBUNTU_CODENAME=noble': ('deb', 'ubuntu24.04'),
+                'ID=linuxmint\nID_LIKE="ubuntu debian"\nVERSION_ID="22.1"\nUBUNTU_CODENAME=noble': ('deb', 'ubuntu24.04'),
+                'ID=ubuntu\nID_LIKE=debian\nVERSION_ID="26.04"': ('deb', None),
+                'ID=fedora\nVERSION_ID=45': ('rpm', 'fedora45'),
+                'ID=nobara\nID_LIKE="rhel centos fedora"\nVERSION_ID="45"': ('rpm', 'fedora45'),
+                'ID=fedora\nVERSION_ID=44': ('rpm', None),
+                'ID="opensuse-tumbleweed"\nID_LIKE="opensuse suse"\nVERSION_ID="20270102"': ('rpm', 'opensuse-tumbleweed20261229'),
+                'ID=arch': ('pkg.tar.zst', 'arch20261227.0.654923'),
+                'ID=cachyos\nID_LIKE=arch': ('pkg.tar.zst', 'arch20261227.0.654923'),
+            }
+            for system, (kind, fits) in systems.items():
+                with self.subTest(system):
+                    host = f'rubylight-9.1.0-linux-x86_64.{kind}'
+                    old = lambda version: f'rubylight-gamescope {version}-1' if kind == 'pkg.tar.zst' else f'installed {version}'
+                    listed('SHA256SUMS-gamescope', names.values())
+                    told = 'Rubylight Gamescope stays at 9.0.0'
+                    calls_made, said = run(system, old('9.0.0'))
+                    self.assertEqual(calls_made, [[host, names[fits]] if fits else [host]])
+                    self.assertEqual(told in said, not fits)
+                    # Not installed, removed but remembered, or already as new: nothing changes.
+                    for other in ('', 'config-files 9.0.0', old('9.1.0'), old('9.2.0')):
+                        self.assertEqual(run(system, other)[0], [[host]], other)
+                        self.assertNotIn('Gamescope', run(system, other)[1])
+                    if not fits:
+                        self.assertIn('has no package of it for this distribution. See', said)
+                        continue
+                    # It doesn't go in: Rubylight does.
+                    calls_made, said = run(system, old('9.0.0'), refuse=names[fits])
+                    self.assertEqual(calls_made, [[host, names[fits]], [host]])
+                    self.assertIn(told, said)
+                    # Damaged, or not there yet.
+                    sums = (release / 'SHA256SUMS-gamescope').read_text()
+                    (release / 'SHA256SUMS-gamescope').write_text(re.sub('(?m)^.{64}', '0' * 64, sums))
+                    self.assertEqual(run(system, old('9.0.0'))[0], [[host]])
+                    (release / 'SHA256SUMS-gamescope').unlink()
+                    calls_made, said = run(system, old('9.0.0'))
+                    self.assertEqual(calls_made, [[host]])
+                    self.assertIn('To get it, run this again later.', said)
+            # An image-based system takes both in one step too, and names what they replace.
+            (folder / 'ostree-booted').touch()
+            listed('SHA256SUMS-gamescope', names.values())
+            system, old = 'ID=bazzite\nID_LIKE=fedora\nVERSION_ID=45', 'installed 9.0.0'
+            host, gamescope = 'rubylight-9.1.0-linux-x86_64.rpm', names['fedora45']
+            calls_made, said = run(system, old)
+            self.assertEqual(calls_made, [[host, gamescope]])
+            self.assertIn('uninstall rubylight rubylight-gamescope --install ', calls.read_text())
+            self.assertNotIn('Gamescope', said)
+            self.assertIn('Restart the PC', said)
+            calls_made, said = run(system, old, refuse=gamescope)
+            self.assertEqual(calls_made, [[host, gamescope], [host]])
+            self.assertIn(told, said)
+            self.assertEqual(run(system, '')[0], [[host]])
 
     @unittest.skipUnless(sys.platform == 'linux', 'a shell script for Linux')
     def test_a_copy_in_the_home_folder_is_replaced_given_back_and_removed(self):
@@ -1854,7 +1969,7 @@ class HostThirdPartyNotices(unittest.TestCase):
     def test_the_nayuki_notice_is_complete_and_covers_the_console(self):
         third_party = (ROOT / 'rust/THIRD_PARTY.md').read_text(encoding='utf-8')
         contributors = (ROOT / 'client/CONTRIBUTORS.md').read_text(encoding='utf-8')
-        notice = contributors[contributors.index('QR Code generator library (Rust)'):].strip()
+        notice = contributors[contributors.index('QR Code generator library (Rust)'):].split('\n## ')[0].strip()
         self.assertIn(notice, third_party)
         self.assertIn('host console', third_party)
         self.assertIn('rust/host/web/Cargo.toml', third_party)
@@ -2288,7 +2403,7 @@ if (Test-Path -LiteralPath (Join-Path $Locks 'PRIORITY')) { 'left' } else { 'gon
 """
 
 
-@unittest.skipUnless(shutil.which('pwsh'), 'PowerShell 7')
+@unittest.skipUnless(os.name == 'nt' and shutil.which('pwsh'), 'PowerShell 7 on Windows, whose processes the locks ask for')
 class CheckStreams(unittest.TestCase):
     """check.ps1's per-stream locks, quiet-CPU budget, retry and hang exit (check_streams.ps1)."""
 
@@ -2624,12 +2739,8 @@ try { throw 'synthetic check failure' } finally { Lock-Release $CheckRunLock $wr
         enter_stream = streams_ps1[streams_ps1.index('function Enter-StreamLocks'):streams_ps1.index('function Exit-CheckLocks')]
         self.assertIn('Wait-CheckStages', enter_stream)
 
-    def test_elevated_rc_installer_and_validation_accept_plain_rc_version_only(self):
-        task = (ROOT / 'rust/release/elevated-task.ps1').read_text(encoding='utf-8')
-        elev = (ROOT / 'rust/release/elevated.ps1').read_text(encoding='utf-8')
-        self.assertIn('rubylight-rc-setup-$version.exe', task)
-        self.assertIn("rubylight-rc-setup-*", elev)
-        work = self.root / 'rc-val'
+    def test_validation_wants_the_beta_to_report_its_own_version(self):
+        work = self.root / 'beta-val'
         pkg = work / 'pkg'
         pkg.mkdir(parents=True)
         (pkg / 'butterpollo.exe').write_bytes(b'host')
@@ -2660,23 +2771,23 @@ try { throw 'synthetic check failure' } finally { Lock-Release $CheckRunLock $wr
         }}), encoding='utf-8')
         (work / 'elevated').mkdir()
         (work / 'elevated' / 'installed.json').write_text(json.dumps({
-            'setup': 'rubylight-rc-setup-6.4.1-rc.5.exe --quiet over the running host',
-            'setup_exit': 0, 'reported_version': '6.4.1', 'host_sha256': host_sha,
+            'setup': 'rubylight-setup-6.4.1-beta.5.exe --quiet over the running host',
+            'setup_exit': 0, 'reported_version': '6.4.1-beta.5', 'host_sha256': host_sha,
         }), encoding='utf-8')
         out = work / 'out.json'
         ok = subprocess.run([sys.executable, str(ROOT / 'rust/release/validation.py'),
-                             '--version', '6.4.1-rc.5', '--package', str(pkg), '--work', str(work),
+                             '--version', '6.4.1-beta.5', '--package', str(pkg), '--work', str(work),
                              '--out', str(out), '--installed'], capture_output=True, text=True)
         self.assertEqual(ok.returncode, 0, ok.stderr)
         scope = json.loads(out.read_text(encoding='utf-8'))['end_to_end']['scope']
         self.assertIn('virtual display for pyrowave-hdr-444', scope)
         self.assertIn('physical desktop', scope)
         (work / 'elevated' / 'installed.json').write_text(json.dumps({
-            'setup': 'rubylight-setup-6.4.1-rc.5.exe --quiet over the running host',
+            'setup': 'rubylight-setup-6.4.1-beta.5.exe --quiet over the running host',
             'setup_exit': 0, 'reported_version': '6.4.1', 'host_sha256': host_sha,
         }), encoding='utf-8')
         bad = subprocess.run([sys.executable, str(ROOT / 'rust/release/validation.py'),
-                              '--version', '6.4.1-rc.5', '--package', str(pkg), '--work', str(work),
+                              '--version', '6.4.1-beta.5', '--package', str(pkg), '--work', str(work),
                               '--out', str(out), '--installed'], capture_output=True, text=True)
         self.assertNotEqual(bad.returncode, 0)
 
@@ -2961,7 +3072,7 @@ class SmokeDefaults(unittest.TestCase):
         params = re.search(r'(?ms)^param\((.*?)^\)', script)[1]
         default = lambda name: re.search(r'\$%s = (\S+?),?$' % name, params, re.M)[1]
         self.assertGreaterEqual(int(default('Seconds')), 60)
-        self.assertEqual(default('Server'), "'192.168.4.69'")
+        self.assertEqual(default('Server'), "'192.168.6.69'")
         readme = (ROOT / 'rust/release/README.md').read_text(encoding='utf-8')
         self.assertIn('for %s seconds per codec' % default('Seconds'), readme)
 

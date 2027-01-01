@@ -63,6 +63,8 @@ pub fn handle(h: &Shared, method: &str, path: &str, data: &Value) -> anyhow::Res
                     {
                         webrtc.remove("secret");
                     }
+                    // Without an answer of the owner's, USB devices follow its Keyboard and Mouse.
+                    v["own_device"] = json!(c.is_own_device());
                     v["connected"] = json!(connected.contains(&c.uuid));
                     v["network_loss_routes"] = loss_routes
                         .get(&c.uuid)

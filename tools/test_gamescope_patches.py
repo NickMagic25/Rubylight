@@ -22,7 +22,7 @@ def chain(patches):
 
 class GamescopePatches(unittest.TestCase):
     def test_each_patch_starts_where_the_one_before_ended(self):
-        order = sorted(ROOT.glob('patches/*.patch')) + sorted(ROOT.glob('patches/session/*.patch'))
+        order = [p for folder in ('', 'session/', 'window/') for p in sorted(ROOT.glob(f'patches/{folder}*.patch'))]
         links = list(chain([(p.name, p.read_text(encoding='utf-8')) for p in order]))
         self.assertGreater(len(links), 5)
         for name, file, before, left in links:
@@ -30,7 +30,7 @@ class GamescopePatches(unittest.TestCase):
 
     def test_the_build_applies_them_in_this_order(self):
         build = (ROOT / 'build.sh').read_text(encoding='utf-8')
-        self.assertIn('for patch in "$here"/patches/*.patch "$here"/patches/session/*.patch; do', build)
+        self.assertIn('for patch in "$here"/patches/*.patch "$here"/patches/{session,window}/*.patch; do', build)
 
 
 if __name__ == '__main__':

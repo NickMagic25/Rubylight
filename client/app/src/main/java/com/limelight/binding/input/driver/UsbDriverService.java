@@ -72,6 +72,7 @@ public class UsbDriverService extends Service implements UsbDriverListener {
     private boolean rumblePaused;
     private int nextDeviceId;
     private final Set<Integer> pendingPermissions = new HashSet<>();
+    private final EightBitDoReceiver receivers = new EightBitDoReceiver();
     private final Handler handler = new Handler(android.os.Looper.getMainLooper());
 
     @Override
@@ -235,6 +236,57 @@ public class UsbDriverService extends Service implements UsbDriverListener {
         }
     }
 
+    // A keyboard can appear before the kernel registers the gamepad. End the grace period
+    // early only once Android sees the pad, or when the user explicitly chose the USB driver.
+    static boolean waitForGamepad(UsbDevice device, PreferenceConfiguration prefs) {
+        return !(prefs.usbDriver && prefs.bindAllUsb) && !isRecognizedInputDevice(device);
+    }
+
+    private void checkReceiver(UsbDevice device, long deadline) {
+        if (!started) return;
+        long left = deadline - android.os.SystemClock.uptimeMillis();
+        if (left > 0 && waitForGamepad(device, prefConfig)
+                && !(left <= 1000 - EightBitDoReceiver.ANDROID_FIRST_MS && isLeftToUs(device))) {
+            handler.postDelayed(() -> checkReceiver(device, deadline), Math.min(left, 100));
+        } else {
+            handleUsbDeviceState(device);
+        }
+    }
+
+    /**
+     * Takes {@code device} as soon as Nightjar may, so Android stops talking to it too. Android can give access a
+     * moment after the attach broadcast, so without it the usual second passes before Nightjar asks.
+     */
+    private void takeOncePermitted(UsbDevice device, long deadline) {
+        if (!started) return;
+        long left = deadline - android.os.SystemClock.uptimeMillis();
+        if (left > 0 && !usbManager.hasPermission(device)) {
+            handler.postDelayed(() -> takeOncePermitted(device, deadline), Math.min(left, 100));
+        } else {
+            handleUsbDeviceState(device);
+        }
+    }
+
+    /**
+     * Whether no driver of Android's runs this 8BitDo pad in Xbox mode. Its receiver changes mode after about a
+     * second without the Xbox lights command, so Nightjar takes it before the usual wait for Android is over. A pad
+     * Android drives refuses this claim, which takes nothing away from it.
+     */
+    private boolean isLeftToUs(UsbDevice device) {
+        if (!EightBitDoReceiver.isXboxMode(device) || !shouldClaimDevice(this, device, prefConfig)
+                || !usbManager.getDeviceList().containsKey(device.getDeviceName())
+                || !usbManager.hasPermission(device)) {
+            return false;
+        }
+        UsbDeviceConnection connection = openDevice(device);
+        if (connection == null) return false;
+        UsbInterface pad = device.getInterface(0);
+        boolean free = connection.claimInterface(pad, false);
+        if (free) connection.releaseInterface(pad);
+        connection.close();
+        return free;
+    }
+
     public class UsbEventReceiver extends BroadcastReceiver {
         @Override
         public void onReceive(Context context, Intent intent) {
@@ -248,23 +300,20 @@ public class UsbDriverService extends Service implements UsbDriverListener {
             if (UsbManager.ACTION_USB_DEVICE_ATTACHED.equals(action)) {
                 rememberSteamDevice(device);
 
-                // shouldClaimDevice() looks at the kernel's enumerated input
-                // devices to make its decision about whether to prompt to take
-                // control of the device. The kernel bringing up the input stack
-                // may race with this callback and cause us to prompt when the
-                // kernel is capable of running the device. Let's post a delayed
-                // message to process this state change to allow the kernel
-                // some time to bring up the stack.
-                handler.postDelayed(new Runnable() {
-                    @Override
-                    public void run() {
-                        // Continue the state machine
-                        handleUsbDeviceState(device);
-                    }
-                }, 1000);
+                long now = android.os.SystemClock.uptimeMillis();
+                boolean returned = receivers.attached(device, android.os.SystemClock.elapsedRealtime());
+                if (prefConfig.usbDriver && (AbstractXboxController.hasSeparateHid(device)
+                        || EightBitDoReceiver.isXboxMode(device))) {
+                    checkReceiver(device, now + 1000);
+                } else if (returned && prefConfig.usbDriver && prefConfig.usbSwitchPro) {
+                    takeOncePermitted(device, now + 1000);
+                } else {
+                    handler.postDelayed(() -> handleUsbDeviceState(device), 1000);
+                }
             }
             else if (UsbManager.ACTION_USB_DEVICE_DETACHED.equals(action)) {
                 steamDevices.remove(device);
+                receivers.detached(device, android.os.SystemClock.elapsedRealtime());
                 String key = deviceKey(device);
                 forwardedDevices.remove(key);
                 waveformPermittedDevices.remove(key);
@@ -700,7 +749,9 @@ public class UsbDriverService extends Service implements UsbDriverListener {
                         enableWaveform ? usbManager : null);
             }
             else if (SwitchProController.canClaimDevice(device)) {
-                controller = new SwitchProController(device, connection, nextDeviceId++, this);
+                // Without the Xbox driver nothing here would answer the mode it is waited for.
+                controller = new SwitchProController(device, connection, nextDeviceId++, this,
+                        prefConfig.usbDriver ? receivers.quietMs(device, android.os.SystemClock.elapsedRealtime()) : 0);
             }
             else if (XboxOneController.canClaimDevice(device)) {
                 controller = new XboxOneController(device, connection, nextDeviceId++, this);
@@ -821,7 +872,7 @@ public class UsbDriverService extends Service implements UsbDriverListener {
     static boolean matchesController(UsbDevice device, InputDevice input) {
         if (input == null || input.getVendorId() != device.getVendorId() ||
                 input.getProductId() != device.getProductId()) return false;
-        if (!Xbox360Controller.hasSeparate8BitDoHid(device)) return true;
+        if (!AbstractXboxController.hasSeparateHid(device)) return true;
         if (input.supportsSource(InputDevice.SOURCE_GAMEPAD) || input.supportsSource(InputDevice.SOURCE_JOYSTICK)) {
             return true;
         }
@@ -878,6 +929,14 @@ public class UsbDriverService extends Service implements UsbDriverListener {
         // relatively modern device. We will assume that CONFIG_JOYSTICK_XPAD_LEDS=y on these
         // kernels and users can override by using the settings option to claim all devices.
         return true;
+    }
+
+    /** Whether it is a controller Nightjar has a driver of its own for, whatever the settings say. */
+    public static boolean drives(UsbDevice device) {
+        return SteamController2026Driver.canClaimDevice(device) || GameSirHidController.canClaimDevice(device)
+                || DualSenseController.canClaimDevice(device) || SwitchProController.canClaimDevice(device)
+                || XboxOneController.canClaimDevice(device) || Xbox360Controller.canClaimDevice(device)
+                || Xbox360WirelessDongle.canClaimDevice(device);
     }
 
     public static boolean shouldClaimDevice(Context context, UsbDevice device, PreferenceConfiguration config) {

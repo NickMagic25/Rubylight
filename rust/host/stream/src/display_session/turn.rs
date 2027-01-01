@@ -96,13 +96,37 @@ pub(super) fn adjust_physical(
 }
 
 /// How a stream's own display follows a stream that turns between portrait
-/// and landscape (`dd_rotation_option = auto`).
+/// and landscape.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Follow {
-    /// Its virtual display changes shape.
+    /// Its virtual display changes shape (`dd_rotation_option = auto`).
     Virtual,
-    /// Its physical display turns.
+    /// Its virtual display started upright and changes shape with every turn. One that started
+    /// in landscape stays: a new shape can throw a running game out of full screen.
+    VirtualFromUpright,
+    /// Its physical display turns (`dd_rotation_option = auto`).
     Physical,
+}
+
+/// How a stream's display follows its turns under `option`: not at all where the stream is not
+/// `alone` on it. `free_upright` tells whether a virtual display starts upright and only the
+/// device decides its size.
+pub(super) fn plan_follow(
+    option: butterpollo_config::config::DisplayAdjust,
+    alone: bool,
+    virtual_mode: bool,
+    free_upright: impl FnOnce() -> bool,
+) -> Option<Follow> {
+    use butterpollo_config::config::DisplayAdjust;
+    match option {
+        _ if !alone => None,
+        DisplayAdjust::Auto if virtual_mode => Some(Follow::Virtual),
+        DisplayAdjust::Auto => Some(Follow::Physical),
+        DisplayAdjust::Disabled if virtual_mode && free_upright() => {
+            Some(Follow::VirtualFromUpright)
+        }
+        DisplayAdjust::Disabled | DisplayAdjust::Manual => None,
+    }
 }
 
 /// What following a turned stream needs of the display lease, so tests can
@@ -133,10 +157,15 @@ pub(super) fn follow_turn(
 ) -> Result<Option<(u32, u32)>> {
     use butterpollo_config::config::DisplayAdjust;
     match follow {
-        Follow::Virtual => {
-            let size = lease.virtual_size().context(
-                "the virtual display is shared or not at the stream's size, so it keeps its shape",
-            )?;
+        Follow::Virtual | Follow::VirtualFromUpright => {
+            let size = match lease.virtual_size() {
+                Some(size) => size,
+                // Nobody asked for it to follow, so there is nothing to warn of.
+                None if follow == Follow::VirtualFromUpright => return Ok(None),
+                None => anyhow::bail!(
+                    "the virtual display is shared or not at the stream's size, so it keeps its shape"
+                ),
+            };
             let shaped = butterpollo_media_policy::display_policy::virtual_shape(
                 DisplayAdjust::Auto,
                 0,

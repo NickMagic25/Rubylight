@@ -73,6 +73,7 @@ public final class HostCapabilities {
         HLG(0),
         CLIENT_FEC(0),
         BANDWIDTH_PROBE(0),
+        AUTO_RATE_CHECK(0),
         USB_FORWARDING(0),
         AUDIO_PASSTHROUGH(0),
         SURROUND_714(0),
@@ -128,8 +129,11 @@ public final class HostCapabilities {
         GAME_UPDATES(0),
         /** ScreenChangeVersion 1: the PC's virtual display takes a foldable's other screen's size too. */
         SCREEN_CHANGE(0),
+        GUESTS_CHANGED(0),
         /** Native audio.headphone_surround: the PC renders surround for headphones and takes a launch's choice of it. */
-        HEADPHONE_SURROUND(0);
+        HEADPHONE_SURROUND(0),
+        /** GuestLaunchVersion 1 applies guest approval to a launch by UUID alone. */
+        GUEST_LAUNCH(0);
 
         @StringRes public final int label;
 
@@ -154,6 +158,7 @@ public final class HostCapabilities {
         PAIRING_APPROVE_PERMISSION(R.string.host_feature_reason_pairing_approve_permission),
         FILE_PERMISSION(R.string.host_feature_reason_file_permission),
         USB_PERMISSION(R.string.host_feature_reason_usb_permission),
+        USB_SETUP(R.string.host_feature_reason_usb_setup),
         FOLDER_PERMISSION(R.string.host_feature_reason_folder_permission);
 
         @StringRes public final int text;
@@ -211,6 +216,8 @@ public final class HostCapabilities {
     public static final int NATIVE_CURSOR_STATE = 8;
     /** Not from serverinfo: MoonBridge adds it to the engine's bits for a stream that asks for motion cover. */
     public static final int NATIVE_MOTION_COVER = 32;
+    /** The host keeps why this device's latest stream failed: NvConnection.hostFailureReason also means something empty. */
+    public static final int NATIVE_FAILURE_REASON = 64;
     public static final String NVIDIA_ENHANCEMENTS_FIELD = "NvidiaEnhancements";
     public static final String MAX_VIDEO_PACKET_FIELD = "MaxVideoPacket";
     public static final int MAX_VIDEO_PACKET = 8192;
@@ -232,6 +239,7 @@ public final class HostCapabilities {
     private final int nativeFeatures;
     private final boolean oneByteServerCommands;
     private final boolean supportsClientWirelessHint;
+    private final boolean virtualDisplayDefault;
     private final boolean mayProbeFoundationAbr;
     private final Map<Feature, Availability> availabilities;
 
@@ -248,6 +256,7 @@ public final class HostCapabilities {
         this.nativeFeatures = 0;
         this.oneByteServerCommands = false;
         this.supportsClientWirelessHint = false;
+        this.virtualDisplayDefault = false;
         this.mayProbeFoundationAbr = true;
         EnumMap<Feature, Availability> map = new EnumMap<>(Feature.class);
         for (Feature f : Feature.values()) {
@@ -269,6 +278,7 @@ public final class HostCapabilities {
         this.nativeFeatures = snap.getInt("native_features");
         this.oneByteServerCommands = snap.optBoolean("one_byte_server_commands", false);
         this.supportsClientWirelessHint = snap.optBoolean("supports_client_wireless_hint", false);
+        this.virtualDisplayDefault = snap.optBoolean("virtual_display_default", false);
         this.mayProbeFoundationAbr = snap.optBoolean("may_probe_foundation_abr", true);
         Json.Obj features = snap.getObject("features");
         EnumMap<Feature, Availability> map = new EnumMap<>(Feature.class);
@@ -358,6 +368,7 @@ public final class HostCapabilities {
     public int nativeFeatures() { return nativeFeatures; }
     public boolean oneByteServerCommands() { return oneByteServerCommands; }
     public boolean supportsClientWirelessHint() { return supportsClientWirelessHint; }
+    public boolean virtualDisplayDefault() { return virtualDisplayDefault; }
     public boolean mayProbeFoundationAbr() { return mayProbeFoundationAbr; }
     public int trustedCodecModeSupport(int serverCodecModeSupport) {
         return has(Feature.PYROWAVE) ? serverCodecModeSupport : serverCodecModeSupport & ~PYROWAVE_CODEC_BITS;

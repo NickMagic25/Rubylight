@@ -14,8 +14,8 @@ use butterpollo_media_policy::virtual_output::{DisplayProvider, Mode};
 use driver::problem_text_for;
 pub use driver::{
     RenderAdapter, RenderResolver, VirtualOptions, configured_render_adapter_with,
-    ensure_virtual_display_available, virtual_display_available, virtual_display_installed,
-    virtual_display_os, virtual_display_status, windows_build,
+    ensure_virtual_display_available, installation_check, virtual_display_available,
+    virtual_display_installed, virtual_display_os, virtual_display_status, windows_build,
 };
 use driver::{apply_render_adapter, reresolve_render_adapter};
 pub use lease::joinable_mode;
@@ -37,9 +37,12 @@ pub use swap_chain::{
 };
 
 mod driver;
+pub(super) mod drops;
 mod lease;
 mod own_desktop;
 mod presence;
+mod renewal;
+pub use renewal::Renewal;
 mod resize;
 mod swap_chain;
 
@@ -49,8 +52,11 @@ const CREATE_RETRY: Duration = Duration::from_secs(10);
 const DEPARTURE_WAIT: Duration = Duration::from_secs(3);
 /// How long Windows has to list a mode the driver was asked to offer on a live display.
 const MODE_LIST_WAIT: Duration = Duration::from_secs(2);
+/// `DISPLAYCONFIG_ROTATION_IDENTITY`.
+const UPRIGHT: u32 = 1;
 pub struct VirtualDisplay {
-    driver: Control,
+    driver: std::sync::Arc<Control>,
+    renewals: renewal::Slot,
     pub name: String,
     id: u64,
     registration: u64,
@@ -68,6 +74,9 @@ pub struct VirtualDisplay {
     /// Windows showed `mode`'s resolution after it was last set, at that or a
     /// slower refresh it accepted.
     size_applied: std::sync::atomic::AtomicBool,
+    /// How the display stood at the last heartbeat (`DISPLAYCONFIG_ROTATION`): a turn a
+    /// stream runs with is the player's.
+    rotation: std::sync::atomic::AtomicU32,
     /// A change of the display's size is under way ([`resize`]): what Windows shows
     /// meanwhile is neither the stream's mode nor the user's choice.
     changing: Option<std::sync::Arc<resize::Reservation>>,
@@ -79,6 +88,8 @@ pub struct VirtualDisplay {
     /// The adapter and target the driver reported. Windows lists the display
     /// there while it is off, and may list it elsewhere while it is on.
     driver_route: Option<Route>,
+    /// Windows switched it off while it was leased.
+    pub(super) drops: drops::Drops,
     /// Windows left this display off and the host switched it on.
     pub switched_on: bool,
     /// Dropped after [`Drop`] removed the display: the last virtual display
@@ -119,7 +130,7 @@ impl VirtualDisplay {
             options.mode_list_mhz,
         )
         .min(1_000_000);
-        let driver = Control::open_recovering()?;
+        let driver = super::driver_probe::open_for_create()?;
         // Before the display joins the desktop and Windows rescales the others.
         let mut dpi_baseline = crate::display_recovery::DpiBaseline::acquire();
         let id = butterpollo_media_policy::display_policy::virtual_display_id(stable_id);
@@ -148,6 +159,7 @@ impl VirtualDisplay {
                         swap_chain.asks(),
                     ),
                     options.other_screen((width, height)),
+                    &options.own_sizes,
                 )?;
                 Ok((result, protection))
             },
@@ -158,7 +170,8 @@ impl VirtualDisplay {
         Topology::layout_written();
         dpi_baseline.added();
         let mut display = Self {
-            driver,
+            driver: std::sync::Arc::new(driver),
+            renewals: Default::default(),
             name: String::new(),
             id,
             registration: 0,
@@ -168,6 +181,7 @@ impl VirtualDisplay {
             created: (width, height, listed),
             offered: vec![(width, height, listed)],
             size_applied: std::sync::atomic::AtomicBool::new(false),
+            rotation: std::sync::atomic::AtomicU32::new(UPRIGHT),
             changing: None,
             options,
             swap_chain,
@@ -175,6 +189,7 @@ impl VirtualDisplay {
             startup_protection: Some(startup_protection),
             resolved_target: None,
             driver_route: None,
+            drops: Default::default(),
             switched_on: false,
             dpi_baseline,
         };
@@ -397,6 +412,7 @@ impl VirtualDisplay {
     /// Finish only after virtual HDR settings have settled. Afterwards the
     /// user is free to change displays without a stream overriding them.
     pub(super) fn finish_hotplug(&mut self, stage: &str) -> Result<()> {
+        self.stand_upright(stage);
         if self.startup_protection.is_some() {
             // Refresh the owned display's name first: on a recovery retry it
             // may be stale, and applying the mode under it could retime
@@ -427,7 +443,7 @@ impl VirtualDisplay {
             // clobbering its outcome with an unknown-mode retry.
             let after_settle = current_timing(&self.name).ok();
             if after_settle.is_some() && timing_drifted(before_settle, after_settle) {
-                self.apply_mode(stage);
+                self.apply_mode_after_layout(stage);
             }
         } else {
             self.apply_mode(stage);
@@ -448,6 +464,36 @@ impl VirtualDisplay {
     /// switching between fractional and integer rates or rolling back a retime).
     pub(super) fn apply_mode_exact(&self, stage: &str) -> bool {
         self.apply_mode_with(stage, true)
+    }
+    /// [`Self::apply_mode`] once a layout was applied, which can bring a turn back.
+    pub(super) fn apply_mode_after_layout(&self, stage: &str) {
+        self.stand_upright(stage);
+        self.apply_mode(stage);
+    }
+    /// Windows keeps a rotation for each set of displays, so one turn of this display (in
+    /// Windows' settings, by a driver's hotkey or a game) comes back with every later stream.
+    /// The display is made in the stream's shape: turned, it cannot show the stream's mode.
+    /// Only where Windows can have recalled one: when a display arrives and after a layout, not
+    /// when a live display's refresh or HDR changes, which may find the player's own fresh turn.
+    fn stand_upright(&self, stage: &str) {
+        let held = self.rotation.load(std::sync::atomic::Ordering::Relaxed);
+        let Ok(id) = self.hotplug_monitor().map(|owned| &owned.device_id) else {
+            return;
+        };
+        let Ok(now) = super::rotation(id) else {
+            return;
+        };
+        if !recalled_turn(held, now) {
+            return;
+        }
+        match Topology::turn_alone(id, UPRIGHT) {
+            Ok(()) => {
+                tracing::info!(output = %self.name, stage, rotation = now, "Windows brought the virtual display back turned; it stands upright again")
+            }
+            Err(error) => {
+                tracing::warn!(output = %self.name, stage, rotation = now, error = %format!("{error:#}"), "Windows brought the virtual display back turned, and it could not be set upright")
+            }
+        }
     }
     fn apply_mode_with(&self, stage: &str, exact: bool) -> bool {
         let (width, height, rate) = self.mode;
@@ -587,25 +633,28 @@ impl VirtualDisplay {
     }
     fn renew(&mut self) -> Result<()> {
         self.last_renew = Instant::now();
-        self.driver.renew(self.id)
-    }
-    /// Renew a warm virtual display lease whose active Windows state was already
-    /// verified, advancing `last_feed` so the heartbeat does not re-probe right away.
-    pub(super) fn renew_warm(&mut self) -> Result<()> {
-        self.renew()?;
-        self.last_feed = Instant::now();
+        let renew = self.renew_control();
+        anyhow::ensure!(renew()??, "virtual display lease expired");
         Ok(())
+    }
+    pub(super) fn renewal_due(&self, active: bool) -> bool {
+        let last = if active {
+            self.last_feed
+        } else {
+            self.last_renew
+        };
+        last.elapsed() >= Duration::from_secs(1)
     }
     /// Keep a paused game's driver lease alive without changing the desktop.
     pub(super) fn keep_alive(&mut self) -> Result<()> {
-        if self.last_renew.elapsed() >= Duration::from_secs(1) {
-            self.maintain(false)?;
+        if self.renewal_due(false) {
+            self.maintain(false, None)?;
         }
         Ok(())
     }
     pub fn feed(&mut self) -> Result<()> {
-        if self.last_feed.elapsed() >= Duration::from_secs(1) {
-            self.recover_now()?;
+        if self.renewal_due(true) {
+            self.maintain(true, None)?;
         }
         Ok(())
     }
@@ -629,12 +678,8 @@ impl VirtualDisplay {
     pub fn drain_log(&self) {
         self.driver.drain_log();
     }
-    /// Resume must activate a paused display before looking up its GDI name,
-    /// even if its last renewal or active heartbeat was less than a second ago.
-    pub(super) fn recover_now(&mut self) -> Result<()> {
-        self.maintain(true)
-    }
-    fn maintain(&mut self, recover: bool) -> Result<()> {
+    pub(super) fn maintain(&mut self, recover: bool, checked: Option<Renewal>) -> Result<()> {
+        let checked = checked.map(|check| self.accept(check)).transpose()?;
         let capture = || crate::display_arrangement::virtual_arrival(None);
         let fallback = if recover {
             self.last_feed = Instant::now();
@@ -642,14 +687,13 @@ impl VirtualDisplay {
         } else {
             None
         };
-        let renewed = lease_exists(self.renew());
-        if renewed.is_err() {
-            // Reopen a stale transport for the next heartbeat, without
-            // mistaking its error for permission to create another monitor.
-            if let Ok(driver) = Control::open_recovering() {
-                self.driver = driver;
-            }
-        }
+        let renewed = if let (Some(exists), None) = (checked, &fallback) {
+            Ok(exists)
+        } else {
+            // A D3D12 fallback removed the monitor after the preflight.
+            let check = self.check_lease(recover)()?;
+            self.accept(check)
+        };
         // SAFETY: Topology::shows supplies a live source- or target-name structure with a matching header type and size.
         let device_info = |header: &mut DISPLAYCONFIG_DEVICE_INFO_HEADER| unsafe {
             DisplayConfigGetDeviceInfo(header)
@@ -659,14 +703,26 @@ impl VirtualDisplay {
         match heartbeat(
             renewed,
             recover,
-            || Topology::query()?.shows(&routes, self.hotplug_monitor()?, device_info),
+            || {
+                let topology = Topology::query()?;
+                let shown = topology.shows(&routes, self.hotplug_monitor()?, device_info)?;
+                if let Some(rotation) = topology.rotation_at(&routes).filter(|_| shown) {
+                    self.rotation
+                        .store(rotation, std::sync::atomic::Ordering::Relaxed);
+                }
+                Ok(shown)
+            },
             || {
                 let path = &self.hotplug_monitor()?.monitor_device_path;
                 Ok(listed_by_path(basic_monitors()?, path).is_some())
             },
             || Topology::query_all()?.shows(&routes, self.hotplug_monitor()?, device_info),
         )? {
-            Heartbeat::Keep | Heartbeat::Present => return Ok(()),
+            Heartbeat::Keep => return Ok(()),
+            Heartbeat::Present => {
+                self.drops.present();
+                return Ok(());
+            }
             Heartbeat::Relisted => {
                 // Windows moved the active display to another adapter and
                 // target, so its desktop name changed too. The name lookup
@@ -677,6 +733,7 @@ impl VirtualDisplay {
                 if self.refresh_render_adapter() {
                     apply_render_adapter(&self.driver, &self.options);
                 }
+                self.drops.present();
                 self.generation = self.generation.wrapping_add(1);
                 self.refresh_name()?;
                 tracing::info!(output=%self.name, "owned virtual display moved to another adapter or target");
@@ -689,6 +746,11 @@ impl VirtualDisplay {
                 // #334: the displays Windows has connected and shows while
                 // this one is off. One query, and a failed one only logs None.
                 let listed = Topology::query_all().map(|t| t.available_basic_monitors());
+                let connected_now = listed.as_ref().ok().map(Vec::as_slice);
+                if !self.drops.due(Instant::now(), connected_now) {
+                    return Ok(());
+                }
+                let shown = connected_now.map(drops::shown_kinds);
                 let connected: Option<Vec<_>> = listed
                     .as_ref()
                     .ok()
@@ -706,6 +768,10 @@ impl VirtualDisplay {
                 // unaware: it reapplies the stream's layout and HDR and
                 // takes the display's new desktop name itself.
                 self.generation = self.generation.wrapping_add(1);
+                self.drops.switched_on();
+                let physical_on = shown.map(|(physical, _)| physical);
+                let virtual_on = shown.map(|(_, other)| other);
+                tracing::info!(drop = self.drops.count, ?physical_on, ?virtual_on, waited = ?self.drops.wait(), monitor_arrived = self.drops.arrived, "the stream's display was switched off");
                 self.refresh_name()?;
                 tracing::info!(output=%self.name, ?active, ?connected, "owned virtual display reactivated");
                 return Ok(());
@@ -714,7 +780,6 @@ impl VirtualDisplay {
         }
         // Only a confirmed missing lease permits creation. Retain the
         // stream's descriptor and identity, never a recalled desktop mode.
-        self.driver = Control::open_recovering()?;
         // A restarted driver has forgotten the render adapter, and the GPU
         // may be back under another LUID.
         self.refresh_render_adapter();
@@ -752,6 +817,7 @@ impl VirtualDisplay {
                         swap_chain.asks(),
                     ),
                     self.options.other_screen((recreated.0, recreated.1)),
+                    &self.options.own_sizes,
                 )
             },
             DEPARTURE_WAIT,
@@ -764,7 +830,7 @@ impl VirtualDisplay {
         let previous_owned = rubylight_vdd::registered(self.registration);
         let previous_switched_on = self.switched_on;
         if let Err(error) = self.resolve(&response) {
-            DisplayProvider::remove(&self.driver, self.id);
+            DisplayProvider::remove(&*self.driver, self.id);
             self.offered = previous_offered;
             self.startup_protection = previous_protection;
             self.driver_route = previous_route;
@@ -778,6 +844,7 @@ impl VirtualDisplay {
         // Retain a resolved recovery even if protection needs a retry, so
         // Guard::feed still completes HDR/startup validation next time.
         ensure_applied_mode_offered(self);
+        self.drops.present();
         self.generation = self.generation.wrapping_add(1);
         self.check_hotplug("recreated")?;
         tracing::info!(output=%self.name, "owned virtual display recovered");
@@ -798,13 +865,20 @@ impl VirtualDisplay {
 }
 impl Drop for VirtualDisplay {
     fn drop(&mut self) {
+        self.renewals = Default::default();
         Topology::with_removal(
             || crate::display_arrangement::virtual_arrival(None),
-            || DisplayProvider::remove(&self.driver, self.id),
+            || DisplayProvider::remove(&*self.driver, self.id),
         );
         rubylight_vdd::unregister_registration(self.registration);
         swap_chain::removed(self.registration);
     }
+}
+
+/// Whether the display was turned while no stream ran on it: it stood upright then (`held`), or
+/// is new, and is turned `now`.
+fn recalled_turn(held: u32, now: u32) -> bool {
+    held == UPRIGHT && now != UPRIGHT
 }
 
 /// Decodes an `AddReply` from `result` and registers `session_id` in `rubylight_vdd`.

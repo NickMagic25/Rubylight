@@ -15,7 +15,26 @@ fn only_rl_second_screen_1_marks_a_request_of_the_second_screen() {
         assert_eq!(super::second_screen_query(query), second, "{query:?}");
     }
 }
+/// A running game of `owner`.
 fn running_app(f: &crate::state::test_support::Fixture, owner: &str) {
+    running_desktop(f, owner);
+    f.host
+        .current_app
+        .lock()
+        .unwrap()
+        .as_mut()
+        .unwrap()
+        .mark_launching();
+}
+
+/// What an ordinary launch does to the app that runs: it asks, then closes it.
+fn replace_app(h: &crate::state::Shared, launch: &crate::state::Launch) -> anyhow::Result<()> {
+    super::ask_before_replacing(h, launch, false, butterpollo_session::remote::Owner::None)?;
+    super::replace_launch_app(h, launch, false)
+}
+
+/// The Desktop entry, streamed or left by `owner`.
+fn running_desktop(f: &crate::state::test_support::Fixture, owner: &str) {
     let app = f.host.apps.read().unwrap()[0].clone();
     let mut running =
         crate::process::RunningApp::with_environment(&app, Default::default()).unwrap();
@@ -253,7 +272,7 @@ async fn a_quit_target_is_private_and_tracks_the_accepted_launch() {
 #[test]
 fn a_launch_that_replaces_the_game_logs_the_stop_and_who_launched() {
     use crate::state::test_support::Fixture;
-    use butterpollo_session::{remote::Owner, session::Role};
+    use butterpollo_session::session::Role;
     let f = Fixture::new();
     running_app(&f, "owner");
     let mut launch = f.launch(f.client(u32::MAX), Role::Stream);
@@ -268,10 +287,10 @@ fn a_launch_that_replaces_the_game_logs_the_stop_and_who_launched() {
         .finish();
     crate::test_log::capture_during(subscriber, || {
         // The host asks first: nothing stops yet.
-        assert!(super::replace_launch_app(&f.host, &launch, false, Owner::None).is_err());
+        assert!(replace_app(&f.host, &launch).is_err());
         assert!(f.host.current_app.lock().unwrap().is_some());
         // The same launch again confirms it.
-        super::replace_launch_app(&f.host, &launch, false, Owner::None).unwrap();
+        replace_app(&f.host, &launch).unwrap();
     });
     assert!(f.host.current_app.lock().unwrap().is_none());
     let log = std::fs::read_to_string(path).unwrap();
@@ -327,7 +346,7 @@ fn a_running_game_whose_app_got_a_new_id_is_not_another_game() {
         assert!(app.is_some());
         let mut launch = f.launch(client.clone(), Role::Stream);
         launch.app_id = app_id;
-        super::replace_launch_app(&f.host, &launch, false, Owner::None).unwrap();
+        replace_app(&f.host, &launch).unwrap();
         // The game goes on, as the one it was.
         assert_eq!(running(), (old, generation.clone()));
         assert_eq!(app_id, old);
@@ -389,10 +408,136 @@ fn a_running_game_is_resumed_after_its_app_was_removed_from_the_library() {
         super::NOTHING_TO_RESUME
     );
 }
+/// Nothing closes when a game replaces a desktop that its device has left, so nobody is asked. A
+/// device that still shows it would lose its stream: that is asked for, as for a game.
+#[test]
+fn a_left_desktop_is_replaced_without_asking() {
+    use crate::state::test_support::Fixture;
+    use butterpollo_session::session::Role;
+    for (owner, streaming, asks) in [
+        ("parity-device", None, false),
+        ("another", None, false),
+        ("parity-device", Some("parity-device"), false),
+        ("another", Some("another"), true),
+    ] {
+        let f = Fixture::new();
+        running_desktop(&f, owner);
+        let client = f.client(u32::MAX);
+        assert_eq!(client.uuid, "parity-device");
+        if let Some(uuid) = streaming {
+            let mut shows = client.clone();
+            shows.uuid = uuid.into();
+            f.session(shows, Role::Stream);
+        }
+        let mut launch = f.launch(client, Role::Stream);
+        launch.app_id = f.host.current_app.lock().unwrap().as_ref().unwrap().id + 1;
+        launch.options.insert("rlConfirmReplace".into(), "0".into());
+        assert_eq!(
+            super::streams_elsewhere(&f.host, &launch.client),
+            asks,
+            "{owner} {streaming:?}"
+        );
+        if asks {
+            let error = replace_app(&f.host, &launch).unwrap_err().to_string();
+            assert!(error.contains("already running"), "{error}");
+            assert!(f.host.current_app.lock().unwrap().is_some());
+        } else if streaming.is_none() {
+            replace_app(&f.host, &launch).unwrap();
+            assert!(f.host.current_app.lock().unwrap().is_none());
+        }
+    }
+}
+/// A device that has its launch reply but not its stream yet would lose the connection it is making.
+/// A launch its client never took is no such device, nor is one that starts no stream of the app.
+#[test]
+fn a_desktop_another_device_is_connecting_to_is_asked_for() {
+    use crate::state::test_support::Fixture;
+    use butterpollo_session::session::{LAUNCH_WAIT, Role};
+    for (uuid, role, gave_up, asks) in [
+        ("another", Role::Stream, false, true),
+        ("another", Role::Stream, true, false),
+        ("another", Role::RemoteMonitor, false, false),
+        ("parity-device", Role::Stream, false, false),
+    ] {
+        let f = Fixture::new();
+        running_desktop(&f, uuid);
+        let client = f.client(u32::MAX);
+        let mut connects = client.clone();
+        connects.uuid = uuid.into();
+        let mut pending = f.launch(connects, role);
+        if gave_up {
+            pending.created -= LAUNCH_WAIT;
+        }
+        let id = pending.id.clone();
+        let sessions = &f.host.sessions;
+        sessions.lock().unwrap().pending.insert(id.clone(), pending);
+        let mut launch = f.launch(client, Role::Stream);
+        launch.app_id = f.host.current_app.lock().unwrap().as_ref().unwrap().id + 1;
+        launch.options.insert("rlConfirmReplace".into(), "0".into());
+        assert_eq!(
+            super::streams_elsewhere(&f.host, &launch.client),
+            asks,
+            "{uuid} {role:?}, gave up: {gave_up}"
+        );
+        if asks {
+            let error = replace_app(&f.host, &launch).unwrap_err().to_string();
+            assert!(error.contains("already running"), "{error}");
+            assert!(f.host.current_app.lock().unwrap().is_some());
+            assert!(sessions.lock().unwrap().pending.contains_key(&id));
+        }
+    }
+}
+/// Only what is a desktop now is named as one: to the device it runs for, in the launch reply of
+/// its stream, and never for a game, also one that waits for somebody to sign in on the PC.
+#[tokio::test]
+async fn the_desktop_is_named_apart_from_a_game() {
+    use crate::state::test_support::Fixture;
+    use butterpollo_session::session::Role;
+    const FIELD: &str = "<GameIsDesktop>1</GameIsDesktop>";
+    let f = Fixture::new();
+    let h = &f.host;
+    let client = f.client(u32::MAX);
+    let mut other = client.clone();
+    other.uuid = "another".into();
+    let reply = async |role| {
+        let launch = f.launch(client.clone(), role);
+        let started =
+            super::launch_steps::started(h, &launch, None, "gamesession", "rtsp://h:1".into());
+        let response =
+            super::launch_response(Ok(started), launch.app_id, "gamesession", false, false);
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        String::from_utf8(body.to_vec()).unwrap()
+    };
+    assert!(
+        !super::serverinfo_xml(h, Some(&client))
+            .await
+            .contains(FIELD)
+    );
+    running_desktop(&f, &client.uuid);
+    assert!(
+        super::serverinfo_xml(h, Some(&client))
+            .await
+            .contains(FIELD)
+    );
+    assert!(!super::serverinfo_xml(h, Some(&other)).await.contains(FIELD));
+    assert!(!super::serverinfo_xml(h, None).await.contains(FIELD));
+    assert!(reply(Role::Stream).await.contains(FIELD));
+    assert!(!reply(Role::RemoteMonitor).await.contains(FIELD));
+
+    running_app(&f, &client.uuid);
+    assert!(
+        !super::serverinfo_xml(h, Some(&client))
+            .await
+            .contains(FIELD)
+    );
+    assert!(!reply(Role::Stream).await.contains(FIELD));
+}
 #[test]
 fn a_client_that_sends_the_confirmation_replaces_only_on_that_request() {
     use crate::state::test_support::Fixture;
-    use butterpollo_session::{remote::Owner, session::Role};
+    use butterpollo_session::session::Role;
     let f = Fixture::new();
     running_app(&f, "owner");
     let mut launch = f.launch(f.client(u32::MAX), Role::Stream);
@@ -416,32 +561,28 @@ fn a_client_that_sends_the_confirmation_replaces_only_on_that_request() {
     // A remembered launch or a retry after a cancelled prompt never
     // redeems the prompt, however often it repeats within 60 seconds.
     for _ in 0..3 {
-        let error = super::replace_launch_app(&f.host, &launch, false, Owner::None)
-            .unwrap_err()
-            .to_string();
+        let error = replace_app(&f.host, &launch).unwrap_err().to_string();
         assert!(error.contains("already running"), "{error}");
         assert!(f.host.current_app.lock().unwrap().is_some());
         // Serverinfo still shows the game while the client asks.
         assert!(asking());
     }
     launch.options.insert("rlConfirmReplace".into(), "1".into());
-    super::replace_launch_app(&f.host, &launch, false, Owner::None).unwrap();
+    replace_app(&f.host, &launch).unwrap();
     assert!(f.host.current_app.lock().unwrap().is_none());
     assert!(!asking());
 }
 #[test]
 fn a_confirmation_closes_only_the_game_its_prompt_named() {
     use crate::state::test_support::Fixture;
-    use butterpollo_session::{remote::Owner, session::Role};
+    use butterpollo_session::session::Role;
     let f = Fixture::new();
     running_app(&f, "owner");
     let mut launch = f.launch(f.client(u32::MAX), Role::Stream);
     launch.app_id = f.host.current_app.lock().unwrap().as_ref().unwrap().id + 1;
     launch.options.insert("rlConfirmReplace".into(), "1".into());
     let refused = |launch: &crate::state::Launch| {
-        let error = super::replace_launch_app(&f.host, launch, false, Owner::None)
-            .unwrap_err()
-            .to_string();
+        let error = replace_app(&f.host, launch).unwrap_err().to_string();
         assert!(error.contains("already running"), "{error}");
         assert!(f.host.current_app.lock().unwrap().is_some());
     };
@@ -458,7 +599,7 @@ fn a_confirmation_closes_only_the_game_its_prompt_named() {
         .generation = "started-after-the-prompt".into();
     refused(&launch);
     // The answer to the prompt for the game running now closes it.
-    super::replace_launch_app(&f.host, &launch, false, Owner::None).unwrap();
+    replace_app(&f.host, &launch).unwrap();
     assert!(f.host.current_app.lock().unwrap().is_none());
 }
 #[test]
@@ -921,7 +1062,17 @@ fn a_launch_stops_the_watch_before_it_looks_at_a_display() {
     let args = super::Args::from([("mode".to_owned(), "not a mode".to_owned())]);
     WAKE_WATCH_HOLDS.with(|holds| holds.set(0));
     // Refused before any display: what a launch does first is all this reaches.
-    assert!(super::prepare_launch_display(&f.host, &args, &launch).is_err());
+    assert!(
+        super::prepare_launch_display(
+            &f.host,
+            &args,
+            &launch,
+            &Default::default(),
+            &|| false,
+            &mut || {}
+        )
+        .is_err()
+    );
     assert_eq!(WAKE_WATCH_HOLDS.with(std::cell::Cell::get), 1);
 }
 #[test]
@@ -1449,4 +1600,208 @@ fn a_browser_quit_only_stops_the_stream_that_confirmed_it() {
     );
     worker.join().unwrap();
     assert!(f.host.current_app.lock().unwrap().is_none());
+}
+
+/// Started on the TV, ended from the phone: Moonlight's Quit names no game, and Launch apps is all
+/// it takes. Only the named Quit of Nightjar asks for the game's own device.
+#[tokio::test]
+async fn an_unnamed_quit_from_another_paired_device_ends_the_game() {
+    use butterpollo_session::{session::Role, state::LAUNCH_APPS};
+    for allowed in [false, true] {
+        let f = crate::state::test_support::Fixture::new();
+        let h = &f.host;
+        let phone = f.client(if allowed { u32::MAX } else { !LAUNCH_APPS });
+        let mut tv = phone.clone();
+        tv.uuid = "tv".into();
+        running_app(&f, &tv.uuid);
+        let playing = f.session(tv, Role::Stream);
+        let target = super::QuitTarget::capture(h);
+        let answer = super::quit::cancel_app(h.clone(), f.connection(true), target);
+        if allowed {
+            assert_cancel(answer, 200).await;
+        }
+        assert_eq!(playing.stopping(), allowed);
+        assert_eq!(h.current_app.lock().unwrap().is_none(), allowed);
+    }
+}
+
+#[tokio::test]
+async fn guest_rights_block_quit_after_leaving_only_for_the_game_joined() {
+    use crate::{
+        multiclient::{Gate, Join},
+        state::test_support::Fixture,
+    };
+    use butterpollo_session::{
+        multiclient::{JOIN_SETTING, LAUNCH_OPTION},
+        session::Role,
+    };
+
+    let f = Fixture::new();
+    let h = &f.host;
+    let client = f.client(u32::MAX);
+    let mut owner = client.clone();
+    owner.uuid = "owner".into();
+    running_app(&f, &owner.uuid);
+    let playing = f.session(owner, Role::Stream);
+    h.config
+        .write()
+        .unwrap()
+        .values
+        .insert(JOIN_SETTING.into(), "allow".into());
+    let Gate::Guest { id, .. } = h
+        .device_guests
+        .gate(
+            h,
+            &Join {
+                client: &client,
+                joins_game: true,
+                plain: true,
+            },
+        )
+        .unwrap()
+    else {
+        panic!("expected a guest")
+    };
+    let mut launch = f.launch(client.clone(), Role::Stream);
+    launch.options.insert(LAUNCH_OPTION.into(), id.to_string());
+    assert!(h.device_guests.joined(id, &launch));
+    let guest = crate::state::Session::new(launch, Default::default());
+    h.sessions
+        .lock()
+        .unwrap()
+        .active
+        .insert(guest.launch.id.clone(), guest.clone());
+    guest.stop();
+    crate::multiclient::sweep(h);
+    assert!(super::terminate_refused(h, &client.uuid));
+    assert!(super::terminate_refused(
+        h,
+        &client.clone().second_screen().uuid
+    ));
+    assert_cancel(
+        super::quit::cancel_app(h.clone(), f.connection(true), super::QuitTarget::capture(h)),
+        403,
+    )
+    .await;
+    assert!(!playing.stopping());
+    assert_eq!(
+        h.current_app.lock().unwrap().as_ref().unwrap().owner,
+        "owner"
+    );
+
+    h.device_guests.kick(h, id).unwrap();
+    assert_cancel(
+        super::quit::cancel_app(h.clone(), f.connection(true), super::QuitTarget::capture(h)),
+        403,
+    )
+    .await;
+    assert!(!playing.stopping());
+
+    // A replacement has another generation, even before the guest sweeper runs.
+    running_app(&f, "someone else");
+    assert!(!super::terminate_refused(h, &client.uuid));
+    running_app(&f, &client.uuid);
+    assert!(!super::terminate_refused(h, &client.uuid));
+    assert!(!super::terminate_refused(h, &client.second_screen().uuid));
+}
+
+#[test]
+fn guest_rights_keep_the_disconnect_monitor_and_input_tiles_available() {
+    use butterpollo_session::session::Role;
+    let f = crate::state::test_support::Fixture::new();
+    let client = f.client(u32::MAX);
+    running_app(&f, "owner");
+    let other = f.guest_stream(client.clone().second_screen());
+    for (appid, role) in [
+        ("2147483502", Role::RemoteMonitor),
+        ("2147483503", Role::InputOnly),
+    ] {
+        let local = f.session(client.clone(), role);
+        let args = super::Args::from([("appid".into(), appid.into())]);
+        let _ = super::launch::start(f.host.clone(), f.connection(true), args, false);
+        assert!(local.stopping());
+        assert!(!other.stopping());
+        assert!(f.host.current_app.lock().unwrap().is_some());
+    }
+}
+
+#[test]
+fn the_resolved_game_goes_through_guest_approval_by_number_uuid_or_shortcut() {
+    use butterpollo_session::state::VIEW_STREAMS;
+    use std::time::{Duration, Instant};
+
+    for policy in ["ask", "allow"] {
+        for (number, uuid) in [(true, false), (false, true), (true, true)] {
+            for permission in [VIEW_STREAMS, u32::MAX] {
+                let f = crate::state::test_support::Fixture::new();
+                let client = f.client(permission);
+                let h = &f.host;
+                h.config
+                    .write()
+                    .unwrap()
+                    .values
+                    .insert("guest_join".into(), policy.into());
+                let id = {
+                    let mut apps = h.apps.write().unwrap();
+                    apps[0]
+                        .extra
+                        .insert("uuid".into(), serde_json::json!("game-uuid"));
+                    apps[0].id()
+                };
+                running_app(&f, "owner");
+                let mut args = super::Args::new();
+                args.insert("appid".into(), if number { id } else { 0 }.to_string());
+                if uuid {
+                    args.insert("appuuid".into(), "game-uuid".into());
+                }
+                // Omit the stream key. The real launch goes through admission,
+                // then ends without starting a stream or touching a display.
+                std::thread::scope(|scope| {
+                    let start = scope
+                        .spawn(|| super::launch::start(h.clone(), f.connection(true), args, false));
+                    if policy == "ask" {
+                        let until = Instant::now() + Duration::from_secs(5);
+                        loop {
+                            if let Some(wait) = h.device_guests.view(h).waiting.first() {
+                                assert_eq!(wait.device, client.uuid);
+                                h.device_guests.deny(wait.id).unwrap();
+                                break;
+                            }
+                            assert!(
+                                !start.is_finished() && Instant::now() < until,
+                                "no question for number={number} uuid={uuid} permission={permission}"
+                            );
+                            std::thread::yield_now();
+                        }
+                    }
+                    let _ = start.join().unwrap();
+                });
+                let view = h.device_guests.view(h);
+                assert!(view.waiting.is_empty());
+                if policy == "allow" {
+                    assert_eq!(view.guests.len(), 1);
+                    assert_eq!(view.guests[0].device, client.uuid);
+                    assert_eq!(view.guests[0].permission, view.default_permission);
+                } else {
+                    assert!(view.guests.is_empty());
+                }
+            }
+        }
+        let f = crate::state::test_support::Fixture::new();
+        let client = f.client(u32::MAX);
+        running_app(&f, &client.uuid);
+        let h = &f.host;
+        h.config
+            .write()
+            .unwrap()
+            .values
+            .insert("guest_join".into(), policy.into());
+        let args =
+            super::Args::from([("appid".into(), h.apps.read().unwrap()[0].id().to_string())]);
+        let mut connection = f.connection(true);
+        connection.second_screen = true;
+        let _ = super::launch::start(h.clone(), connection, args, false);
+        let view = h.device_guests.view(h);
+        assert!(view.guests.is_empty() && view.waiting.is_empty());
+    }
 }

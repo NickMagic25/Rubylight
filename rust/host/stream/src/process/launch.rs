@@ -8,7 +8,10 @@ use butterpollo_session::{
     session::session_return::Owner,
     state::{App, PrepCommand},
 };
-use std::collections::{BTreeMap, HashMap};
+use std::{
+    collections::{BTreeMap, HashMap},
+    time::Duration,
+};
 
 /// Sanitizes an application display name before placing it in `SUNSHINE_APP_NAME` /
 /// `APOLLO_APP_NAME`, which `expand()` substitutes into `cmd.exe` command templates.
@@ -36,7 +39,7 @@ fn command_app_uuid(uuid: &str) -> String {
 
 /// Whether the app runs any command, at its start or while it is streamed,
 /// which needs the user's environment and token.
-fn runs_commands(h: &crate::state::Shared, app: &App) -> bool {
+pub(crate) fn runs_commands(h: &crate::state::Shared, app: &App) -> bool {
     let own = |key| {
         app.extra
             .get(key)
@@ -115,6 +118,20 @@ pub fn launch(
     app: &App,
     args: &HashMap<String, String>,
 ) -> Result<RunningApp> {
+    launch_after_prep(
+        h,
+        app,
+        args,
+        #[cfg(target_os = "linux")]
+        || Ok(()),
+    )
+}
+pub(crate) fn launch_after_prep(
+    h: &crate::state::Shared,
+    app: &App,
+    args: &HashMap<String, String>,
+    #[cfg(target_os = "linux")] after_prep: impl FnOnce() -> Result<()>,
+) -> Result<RunningApp> {
     // Reading the signed-in user's environment opens their token: a launch stage of its own.
     let environment = crate::nvhttp::launch::timed("app environment", || {
         // "I forgot my PIN" signs in an account of Windows' own for a moment. The game waits for
@@ -125,13 +142,37 @@ pub fn launch(
         );
         butterpollo_win_io::process::user_environment()
     });
-    launch_with_environment(h, app, args, environment)
+    launch_in(
+        h,
+        app,
+        args,
+        environment,
+        #[cfg(target_os = "linux")]
+        after_prep,
+    )
 }
+#[cfg(test)]
 pub(super) fn launch_with_environment(
     h: &crate::state::Shared,
     app: &App,
     args: &HashMap<String, String>,
     environment: Result<BTreeMap<String, String>>,
+) -> Result<RunningApp> {
+    launch_in(
+        h,
+        app,
+        args,
+        environment,
+        #[cfg(target_os = "linux")]
+        || Ok(()),
+    )
+}
+fn launch_in(
+    h: &crate::state::Shared,
+    app: &App,
+    args: &HashMap<String, String>,
+    environment: Result<BTreeMap<String, String>>,
+    #[cfg(target_os = "linux")] after_prep: impl FnOnce() -> Result<()>,
 ) -> Result<RunningApp> {
     let background = args.get(BACKGROUND_ARG).is_some_and(|v| v == "1");
     let pair = super::split_games::check_app(app)?.is_some();
@@ -154,6 +195,8 @@ pub(super) fn launch_with_environment(
             .unwrap()
             .boolean("terminate_on_pause", false),
     );
+    let close_delay =
+        Duration::from_secs(h.config.read().unwrap().terminate_on_pause_delay_minutes() * 60);
     let exit_timeout = exit_timeout(app, &h.config.read().unwrap());
     let scale_factor = args
         .get("scaleFactor")
@@ -227,7 +270,9 @@ pub(super) fn launch_with_environment(
             let mut running = RunningApp::with_environment(&placeholder, system)?;
             running.background = background;
             running.terminate_on_pause = terminate_on_pause;
+            running.close_delay = close_delay;
             running.exit_timeout = exit_timeout;
+            running.opens_desktop = opens_desktop(app);
             if runs_commands(h, app) {
                 tracing::info!(app = %app.name, %error, "no signed-in user; the application starts after sign-in");
                 running.deferred = Some((app.clone(), args.clone()));
@@ -235,6 +280,8 @@ pub(super) fn launch_with_environment(
             return Ok(running);
         }
     };
+    // Before the host's preparation commands for every app join the entry's own.
+    let desktop = opens_desktop(app);
     let mut app = app.clone();
     let document = h.app_document.read().unwrap();
     if let Some(values) = document.get("env").and_then(serde_json::Value::as_object) {
@@ -337,10 +384,6 @@ pub(super) fn launch_with_environment(
     if let Some(rate) = mode.get(2) {
         let rate = crate::nvhttp::launch_steps::parse_launch_mode_rate(rate)?;
         environment.insert("SUNSHINE_CLIENT_FPS".into(), rate.to_string());
-    }
-    #[cfg(target_os = "linux")]
-    for (name, value) in butterpollo_win_io::limiter::game_environment(environment.keys()) {
-        environment.insert(name.into(), value);
     }
     for (key, value) in args {
         let name = match key.as_str() {
@@ -472,8 +515,7 @@ pub(super) fn launch_with_environment(
     crate::nvhttp::launch::timed("Steam account", || {
         crate::steam_account::before_launch(h, &app, args, &config, background)
     })?;
-    let sdl_gamepad = !fullscreen
-        && playnite_id.is_none()
+    let sdl_gamepad = playnite_id.is_none()
         && match args.get(SDL_GAMEPAD_ARG) {
             Some(value) => value == "1",
             None => crate::stream::console_sdl_gamepad(&config, &app)?,
@@ -509,12 +551,15 @@ pub(super) fn launch_with_environment(
     let swapped = settings_swap
         .as_ref()
         .map_or_else(Vec::new, |swap| swap.files().to_vec());
-    if let Err(error) = crate::nvhttp::launch::timed("game files", || {
+    let _targets = match crate::nvhttp::launch::timed("game files", || {
         crate::game_files::launching_beside(h, &app, args, &swapped)
     }) {
-        cancel(settings_swap);
-        return Err(error);
-    }
+        Ok(targets) => targets,
+        Err(error) => {
+            cancel(settings_swap);
+            return Err(error);
+        }
+    };
     let exit_grace = std::time::Duration::from_secs(config.game_exit_grace_secs());
     let steam_big_picture = !pair && resolve_steam_big_picture(background, args, &app, &config);
     let cancellation = h.launch_cancellation();
@@ -525,6 +570,16 @@ pub(super) fn launch_with_environment(
         exit_grace,
         steam_big_picture.then(|| h.directory.clone()),
         sdl_gamepad,
+        #[cfg(target_os = "linux")]
+        || {
+            after_prep()?;
+            if !_targets.is_empty()
+                && let Some(rate) = butterpollo_win_io::limiter::active_rate()
+            {
+                crate::game_files::warn_frame_limit(&_targets, rate.rounded());
+            }
+            Ok(())
+        },
         #[cfg(windows)]
         args.get(super::split_games::OUTPUT)
             .map_or("", String::as_str),
@@ -548,7 +603,9 @@ pub(super) fn launch_with_environment(
     running.watch_game();
     running.background = background;
     running.terminate_on_pause = terminate_on_pause;
+    running.close_delay = close_delay;
     running.exit_timeout = exit_timeout;
+    running.opens_desktop = desktop;
     if fullscreen || playnite_id.is_some() {
         let launch = crate::playnite::Launch::start(
             h,
@@ -557,7 +614,7 @@ pub(super) fn launch_with_environment(
             } else {
                 playnite_id.as_deref()
             },
-            &running.environment,
+            &game_environment(&running.environment, fullscreen && sdl_gamepad),
             background,
             running.settings_swap.is_some(),
         );
@@ -592,6 +649,59 @@ fn resolve_steam_big_picture(
             || app_bool(app, "steam-big-picture", config.steam_big_picture()),
             |v| v == "1",
         )
+}
+
+/// Whether starting `app` runs a command that is the app itself. A detached command of the
+/// Desktop entry is a helper beside it.
+pub(super) fn starts_command(app: &App) -> bool {
+    !app.cmd.trim().is_empty()
+        || (!app.name.eq_ignore_ascii_case("Desktop")
+            && app
+                .extra
+                .get("detached")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|commands| {
+                    commands
+                        .iter()
+                        .filter_map(serde_json::Value::as_str)
+                        .any(|command| !command.trim().is_empty())
+                }))
+}
+
+/// Whether a stream of `app` shows the PC's desktop: the entry starts no command and names no game
+/// of Steam, a launcher or Playnite, so there is nothing to quit. Its own preparation commands, or
+/// a menu command with an undo, are something: closing the entry undoes them, and they may be what
+/// starts and closes the game.
+pub fn opens_desktop(app: &App) -> bool {
+    let named = |key: &str| match app.extra.get(key) {
+        None | Some(serde_json::Value::Null) => false,
+        Some(serde_json::Value::String(text)) => !text.trim().is_empty(),
+        Some(_) => true,
+    };
+    let undone = || {
+        app.extra
+            .get(butterpollo_input_policy::menu_commands::APP_KEY)
+            .is_some_and(|list| {
+                butterpollo_input_policy::menu_commands::entries(list, true)
+                    .iter()
+                    .any(|command| !command.undo.trim().is_empty())
+            })
+    };
+    let prepares =
+        |prep: &PrepCommand| !prep.r#do.trim().is_empty() || !prep.undo.trim().is_empty();
+    !starts_command(app)
+        && !app.prep.iter().any(prepares)
+        && !undone()
+        && !playnite_fullscreen(app)
+        && ![
+            "launcher-launch",
+            "steam-id",
+            "steam-install-dir",
+            "playnite-id",
+            butterpollo_session::split_games::KEY,
+        ]
+        .into_iter()
+        .any(named)
 }
 
 fn playnite_fullscreen(app: &App) -> bool {

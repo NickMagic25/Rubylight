@@ -9,7 +9,9 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <linux/dma-buf.h>
 #include <sys/eventfd.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <unistd.h>
 
@@ -19,11 +21,11 @@
 #include <spa/buffer/meta.h>
 #include <spa/param/video/format-utils.h>
 #include <spa/utils/result.h>
+#include "picture.h"
 #include "timeline.h"
 #include "cursor.h"
 #include <drm_fourcc.h>
 
-#define PLANES 4
 #define MODIFIERS 256
 /* SPA_VIDEO_TRANSFER_SMPTE2084 in the wire ABI. Older development headers omit its name. */
 #define TRANSFER_PQ 14
@@ -39,26 +41,16 @@ struct memory {
 	size_t length;
 	uint64_t id;
 };
-struct rl_cast_picture {
-	uint32_t width, height, fourcc, dmabuf, planes, bytes_length;
-	int32_t fds[PLANES];
-	uint32_t offsets[PLANES], strides[PLANES];
-	uint64_t modifier, id, presented_ns;
-	const uint8_t *bytes;
-	struct pw_buffer *buffer;
-	struct memory *memory;
-};
 struct rl_cast {
 	struct pw_thread_loop *loop;
 	struct pw_context *context;
 	struct pw_core *core;
 	struct pw_stream *stream;
 	struct spa_hook listener, core_listener;
-	// Only a private game uses this registry. Follow the producer and its actual
-	// link on the same connection that receives the pictures.
+	// Follow a private game and its link, or identify a portal producer once.
 	struct pw_registry *registry;
 	struct spa_hook registry_listener;
-	uint64_t serial;
+	uint64_t serial, portal_serial;
 	uint32_t cookie, node, link;
 	bool server_seen, node_seen;
 	int sync;
@@ -77,6 +69,7 @@ struct rl_cast {
 	struct early early;
 	struct spa_source *patience, *release;
 	bool ran;
+	void (*on_streaming)(void);
 	int event, error, drm;
 	char message[256];
 };
@@ -284,9 +277,18 @@ static void hold_until(struct rl_cast *c, uint64_t ns)
 	struct timespec at = { (time_t)(ns / SPA_NSEC_PER_SEC), (long)(ns % SPA_NSEC_PER_SEC) };
 	pw_loop_update_timer(pw_thread_loop_get_loop(c->loop), c->release, &at, NULL, true);
 }
+// Gives the buffer of a picture back. One that came with only a pointer has nothing to release.
+static void give_back(struct rl_cast *c, struct pw_buffer *buffer)
+{
+#ifdef RL_TIMELINE
+	struct memory *m = buffer->user_data;
+	if (!release_timeline(&m->sync, buffer->buffer)) fail(c, -EIO, "could not return a GPU buffer to the compositor");
+#endif
+	pw_stream_queue_buffer(c->stream, buffer);
+}
 static void show(struct rl_cast *c, struct pw_buffer *buffer)
 {
-	if (c->newest) pw_stream_queue_buffer(c->stream, c->newest);
+	if (c->newest) give_back(c, c->newest);
 	c->newest = buffer;
 }
 static void nothing_followed(void *data, uint64_t expirations)
@@ -312,12 +314,16 @@ static void process(void *data)
 			c->moved = true;
 			if (c->sent) got = true;
 		}
-		if (!shows(buffer) || (c->skip_unchanged && c->complete && unchanged(buffer))) {
+		if (!shows(buffer)) {
 			pw_stream_queue_buffer(c->stream, buffer);
 			continue;
 		}
+		if (c->skip_unchanged && c->complete && unchanged(buffer)) {
+			give_back(c, buffer);
+			continue;
+		}
 		c->complete = true;
-		if (c->held) pw_stream_queue_buffer(c->stream, c->held);
+		if (c->held) give_back(c, c->held);
 		c->held = NULL;
 		uint64_t at = drawn_at(buffer), until;
 		if (c->skip_unchanged && at && all_drawn(c, buffer) && rl_early(&c->early, at, &until)) {
@@ -349,6 +355,7 @@ static void state_changed(void *data, enum pw_stream_state old, enum pw_stream_s
 	if (state == PW_STREAM_STATE_ERROR) fail(c, -EIO, error ? error : "the desktop ended the screen cast");
 	else if (state == PW_STREAM_STATE_UNCONNECTED && old > PW_STREAM_STATE_CONNECTING) fail(c, -EPIPE, "the desktop ended the screen cast");
 	else if (state == PW_STREAM_STATE_STREAMING) {
+		if (!c->ran && c->on_streaming) c->on_streaming();
 		c->ran = true;
 		wait_paused(c, 0);
 	} else if (state == PW_STREAM_STATE_PAUSED && c->ran) wait_paused(c, PAUSE_NS);
@@ -376,13 +383,38 @@ static void core_info(void *data, const struct pw_core_info *info)
 static void core_done(void *data, uint32_t id, int seq)
 {
 	struct rl_cast *c = data;
-	if (c->serial && id == PW_ID_CORE && seq == c->sync) {
+	if (c->sync && id == PW_ID_CORE && seq == c->sync) {
 		c->sync = 0;
 		pw_thread_loop_signal(c->loop, false);
 	}
 }
 static const struct pw_core_events CORE = {
 	PW_VERSION_CORE_EVENTS, .info = core_info, .done = core_done, .error = core_error,
+};
+
+// Identify the source on the restricted socket, even with multiple desktops
+// on the same session bus. Unknown producers keep ordinary portal pacing.
+bool rl_cast_is_kwin(const char *name, const char *kind)
+{
+	return name && !strcmp(name, "kwin_wayland") && kind && !strcmp(kind, "Stream/Output/Video");
+}
+
+static void portal_global(void *data, uint32_t id, uint32_t permissions, const char *type,
+			  uint32_t version, const struct spa_dict *props)
+{
+	struct rl_cast *c = data;
+	(void)permissions;
+	(void)version;
+	if (id != c->node || !props || strcmp(type, PW_TYPE_INTERFACE_Node)) return;
+	const char *serial = spa_dict_lookup(props, PW_KEY_OBJECT_SERIAL);
+	if (c->portal_serial && (!serial || strtoull(serial, NULL, 10) != c->portal_serial)) return;
+	if (rl_cast_is_kwin(spa_dict_lookup(props, PW_KEY_NODE_NAME), spa_dict_lookup(props, PW_KEY_MEDIA_CLASS))) {
+		c->refresh = 0;
+		c->skip_unchanged = true;
+	}
+}
+static const struct pw_registry_events PORTAL = {
+	PW_VERSION_REGISTRY_EVENTS, .global = portal_global,
 };
 
 static void game_global(void *data, uint32_t id, uint32_t permissions, const char *type,
@@ -436,7 +468,7 @@ void rl_cast_close(struct rl_cast *c)
 struct rl_cast *rl_cast_open(int remote, uint32_t node, uint32_t cookie, uint64_t serial,
 			     uint32_t refresh, uint32_t width,
 			     uint32_t height, const uint64_t *modifiers,
-			     uint32_t modifier_count, uint32_t patience_ms, bool skip_unchanged, int render_node, bool hdr, bool metadata,
+			     uint32_t modifier_count, uint32_t patience_ms, bool skip_unchanged, int render_node, bool hdr, bool metadata, void (*on_streaming)(void),
 			     char *message, size_t room)
 {
 	pw_init(NULL, NULL);
@@ -453,12 +485,15 @@ struct rl_cast *rl_cast_open(int remote, uint32_t node, uint32_t cookie, uint64_
 	c->node = node;
 	// A portal restricts its supplied socket to the selected source. Only Gamescope
 	// connects through the default server and can inspect the complete link graph.
-	c->serial = remote < 0 ? serial : 0;
+	const bool portal = remote >= 0;
+	c->serial = portal ? 0 : serial;
+	c->portal_serial = portal ? serial : 0;
 	c->cookie = cookie;
 	c->link = PW_ID_ANY;
 	c->refresh = SPA_MIN(refresh, 1000u);
 	c->skip_unchanged = skip_unchanged;
 	c->metadata = metadata;
+	c->on_streaming = on_streaming;
 	c->width = width;
 	c->height = height;
 	c->modifier_count = SPA_MIN(modifier_count, (uint32_t)MODIFIERS);
@@ -481,14 +516,21 @@ struct rl_cast *rl_cast_open(int remote, uint32_t node, uint32_t cookie, uint64_
 	pw_core_add_listener(c->core, &c->core_listener, &CORE, c);
 	struct timespec until;
 	pw_thread_loop_get_time(c->loop, &until, (int64_t)patience_ms * SPA_NSEC_PER_MSEC);
-	if (c->serial) {
+	if (portal || c->serial) {
 		c->registry = pw_core_get_registry(c->core, PW_VERSION_REGISTRY, 0);
 		if (!c->registry) goto locked;
-		pw_registry_add_listener(c->registry, &c->registry_listener, &GAME, c);
+		pw_registry_add_listener(c->registry, &c->registry_listener, portal ? &PORTAL : &GAME, c);
 		c->sync = pw_core_sync(c->core, PW_ID_CORE, 0);
 		while (c->sync > 0 && !c->error)
 			if (pw_thread_loop_timed_wait_full(c->loop, &until) < 0) break;
-		if (c->sync || c->error || !c->server_seen || !c->node_seen) {
+		if (portal) {
+			pw_proxy_destroy((struct pw_proxy *)c->registry);
+			c->registry = NULL;
+			if (c->sync || c->error) {
+				why = c->error ? c->message : "the portal connection to PipeWire did not answer";
+				goto locked;
+			}
+		} else if (c->sync || c->error || !c->server_seen || !c->node_seen) {
 			why = c->error ? c->message : "The game's PipeWire stream is gone. Relaunch the game.";
 			goto locked;
 		}
@@ -615,7 +657,7 @@ int rl_cast_take(struct rl_cast *c, struct rl_cast_picture *out, struct rl_curso
 		out->bytes_length = usable ? stride * out->height : 0;
 	}
 	if (!usable) {
-		pw_stream_queue_buffer(c->stream, buffer);
+		give_back(c, buffer);
 		pw_thread_loop_unlock(c->loop);
 		return 0;
 	}
@@ -630,25 +672,56 @@ int rl_cast_take(struct rl_cast *c, struct rl_cast_picture *out, struct rl_curso
 int rl_cast_acquire(const struct rl_cast_picture *p)
 {
 #ifdef RL_TIMELINE
-	return wait_timeline(&p->memory->sync);
+	return p->memory ? wait_timeline(&p->memory->sync) : 0;
 #else
 	(void)p;
 	return 0;
 #endif
 }
+// Whether this producer drops a picture when a pointer that moved took its last buffer.
+bool rl_cast_drops(const struct rl_cast *c) { return c->skip_unchanged && c->metadata; }
+int rl_cast_implicit_fence(const struct rl_cast_picture *p)
+{
+	struct dma_buf_export_sync_file out = { .flags = DMA_BUF_SYNC_READ, .fd = -1 };
+	return ioctl(p->fds[0], DMA_BUF_IOCTL_EXPORT_SYNC_FILE, &out) ? -errno : out.fd;
+}
+// A fence of its own for the picture's drawing, or a negative error.
+int rl_cast_fence(const struct rl_cast_picture *p)
+{
+#ifdef RL_TIMELINE
+	if (p->memory->sync.drm >= 0) return drawn_fence(&p->memory->sync);
+#endif
+	return rl_cast_implicit_fence(p);
+}
+// Gives the picture's buffer back already, for the time after `read` has signalled. False when the
+// producer cannot be told: then the picture has to stay until it has.
+bool rl_cast_read_until(struct rl_cast *c, struct rl_cast_picture *p, int read)
+{
+	bool told = true;
+	if (!c) return true;
+	pw_thread_loop_lock(c->loop);
+	if (atomic_load(&p->memory->owners) > 1) {
+#ifdef RL_TIMELINE
+		if (p->memory->sync.drm >= 0) told = release_after(&p->memory->sync, p->buffer->buffer, read);
+		else
+#endif
+		told = !ioctl(p->fds[0], DMA_BUF_IOCTL_IMPORT_SYNC_FILE,
+			&(struct dma_buf_import_sync_file){ .flags = DMA_BUF_SYNC_READ, .fd = read });
+		if (told) {
+			pw_stream_queue_buffer(c->stream, p->buffer);
+			p->buffer = NULL;
+		}
+	}
+	pw_thread_loop_unlock(c->loop);
+	return told;
+}
 // Gives a picture back. `c` is NULL once the cast is closed.
 void rl_cast_release(struct rl_cast *c, struct rl_cast_picture *p)
 {
-	if (c) {
+	if (c && p->buffer) {
 		pw_thread_loop_lock(c->loop);
 		// The stream may have dropped the buffer meanwhile; then only this picture owns the memory.
-		if (atomic_load(&p->memory->owners) > 1) {
-#ifdef RL_TIMELINE
-			if (!release_timeline(&p->memory->sync, p->buffer->buffer))
-				fail(c, -EIO, "could not return a GPU buffer to the compositor");
-#endif
-			pw_stream_queue_buffer(c->stream, p->buffer);
-		}
+		if (atomic_load(&p->memory->owners) > 1) give_back(c, p->buffer);
 		pw_thread_loop_unlock(c->loop);
 	}
 	disown(p->memory);

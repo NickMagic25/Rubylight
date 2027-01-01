@@ -66,6 +66,10 @@ class Plan(unittest.TestCase):
                     planned, unchecked = dev.plan([path], ROOT, platform=platform, local=True)
                     self.assertEqual(unchecked, [])
                     self.assertIn(crate, next(c.items for c in planned if c.name == 'host'))
+            with self.subTest(path=path, platform='darwin'):
+                planned, _ = dev.plan([path], ROOT, platform='darwin', local=True)
+                crates = [item for c in planned if c.name == 'host' for item in c.items]
+                self.assertEqual('rubylight-mac-io' in crates, 'opus' in path)
 
     def test_core_change_checks_its_dependants(self):
         planned, _ = checks('rust/core/config/src/lib.rs')
@@ -136,6 +140,18 @@ class Plan(unittest.TestCase):
         planned, _ = checks('client/protocol/desktop/src/main.rs')
         self.assertEqual(planned['client-protocol'].items, ['nightjar-desktop'])
         self.assertNotIn('host', planned)
+
+    def test_plugin_payload_checks_all_launchers(self):
+        for path in ('client/plugins/showcase/plugin.json', 'client/plugins/showcase/shots/tv-day-home.webp',
+                     'client/app/src/main/res/font/plugin_mono_400.ttf',
+                     'client/app/src/main/assets/PluginFonts-OFL.txt'):
+            with self.subTest(path=path):
+                planned, unchecked = checks(path)
+                self.assertFalse(unchecked)
+                self.assertIn('nightjar-policy', planned['client-protocol'].items)
+                expected = ci.expected('main', [path])
+                for platform in ['android', 'windows', 'windows-arm64', 'macos', 'ios', 'webos']:
+                    self.assertIn(platform, expected)
 
     def test_client_lock_file_checks_the_default_members(self):
         planned, _ = checks('client/protocol/Cargo.lock')
@@ -382,7 +398,7 @@ class WarmTargets(unittest.TestCase):
         self.assertEqual(dev.claim_target(empty, ROOT), 0)
         self.assertTrue((empty / dev.STAMP).exists())
 
-    def test_own_slots_first_then_others_oldest_then_new(self):
+    def test_own_slots_first_then_stale_idle_then_unused_within_cap_then_hot_lru(self):
         pool = self.target.parent / 'pool'
         pool.mkdir()
         slots = [dev.build_lock.HandleSlot(pool / f'{n}.lock') for n in (1, 2, 3, 4)]
@@ -390,8 +406,52 @@ class WarmTargets(unittest.TestCase):
         (pool / '2.owner').write_text(r'C:\src\old')
         os.utime(pool / '2.owner', (1, 1))
         (pool / '4.owner').write_text(str(ROOT) + '\r\n')  # as Set-Content writes it
-        order = [s.path.stem for s in dev.by_affinity(slots, ROOT)]
-        self.assertEqual(order, ['4', '2', '1', '3'])
+        with mock.patch.dict(os.environ, {'RUBYLIGHT_WARM_SLOTS': '4'}):
+            order = [s.path.stem for s in dev.by_affinity(slots, ROOT)]
+        # Own slot (4), then stale idle slot (2), then unused slot (3) before stealing hot sibling (1).
+        self.assertEqual(order, ['4', '2', '3', '1'])
+        # Once warm cap is met (3 owned >= cap 2), reuse hot LRU (1) before expanding into unused (3).
+        with mock.patch.dict(os.environ, {'RUBYLIGHT_WARM_SLOTS': '2'}):
+            capped = [s.path.stem for s in dev.by_affinity(slots, ROOT)]
+        self.assertEqual(capped, ['4', '2', '1', '3'])
+
+    def test_claim_target_preserves_unchanged_clean_vendor_packages_across_checkouts(self):
+        base = self.target.parent / 'vendor-preserve'
+        target = base / 'target'
+        (target / 'debug/.fingerprint/rav1d-0123456789abcdef').mkdir(parents=True)
+        (target / 'debug/.fingerprint/nightjar-core-0123456789abcdef').mkdir(parents=True)
+
+        def make_repo(name, vendor_text, core_text):
+            repo = base / name
+            for rel, text in (
+                ('Cargo.lock', '# lock v1\n'),
+                ('client/protocol/Cargo.lock', '# client lock v1\n'),
+                ('client/protocol/vendor/rav1d/Cargo.toml', '[package]\nname = "rav1d"\nversion = "0.1.0"\n'),
+                ('client/protocol/vendor/rav1d/src/lib.rs', vendor_text),
+                ('client/protocol/core/Cargo.toml', '[package]\nname = "nightjar-core"\nversion = "0.1.0"\n'),
+                ('client/protocol/core/src/lib.rs', core_text),
+            ):
+                (repo / rel).parent.mkdir(parents=True, exist_ok=True)
+                (repo / rel).write_text(text, encoding='utf-8')
+            for cmd in (['init', '-q'], ['config', 'user.name', 't'], ['config', 'user.email', 't@t'],
+                        ['config', 'commit.gpgSign', 'false'], ['add', '-A'], ['commit', '-qm', 'init']):
+                dev.subprocess.run(['git', '-C', str(repo), *cmd], check=True, capture_output=True)
+            return repo
+
+        a = make_repo('a', 'pub fn v() {}\n', 'pub fn c() -> u32 { 1 }\n')
+        b = make_repo('b', 'pub fn v() {}\n', 'pub fn c() -> u32 { 2 }\n')
+        # First claim records vendor trees; then recreate fingerprints as if a built them.
+        dev.claim_target(target, a)
+        (target / 'debug/.fingerprint/rav1d-0123456789abcdef').mkdir(parents=True, exist_ok=True)
+        (target / 'debug/.fingerprint/nightjar-core-0123456789abcdef').mkdir(parents=True, exist_ok=True)
+        # Switching to b invalidates nightjar-core but preserves unchanged clean vendor rav1d.
+        self.assertEqual(dev.claim_target(target, b), 1)
+        self.assertTrue((target / 'debug/.fingerprint/rav1d-0123456789abcdef').exists())
+        self.assertFalse((target / 'debug/.fingerprint/nightjar-core-0123456789abcdef').exists())
+        # Dirtying vendor rav1d in a forces invalidation on switch back.
+        (a / 'client/protocol/vendor/rav1d/src/lib.rs').write_text('pub fn v() { /* dirty */ }\n', encoding='utf-8')
+        self.assertEqual(dev.claim_target(target, a), 1)
+        self.assertFalse((target / 'debug/.fingerprint/rav1d-0123456789abcdef').exists())
 
     def test_each_stage_takes_its_own_lanes(self):
         args = dev.argparse.Namespace(lock_directory=self.target.parent, pool=None, target_dir=None)
@@ -634,7 +694,12 @@ class EnvironmentAndNextest(unittest.TestCase):
             self.skipTest('POSIX sccache daemon startup only')
         with mock.patch.object(dev.sys, 'platform', 'linux'), \
                 mock.patch.object(dev.subprocess, 'run') as run_mock:
-            dev._ensure_sccache_server('/usr/bin/sccache', {'PATH': '/usr/bin'})
+            dev._ensure_sccache_server('/usr/bin/sccache', {
+                'PATH': '/usr/bin',
+                'CARGO_TARGET_DIR': '/tmp/should-not-leak',
+                'ANTIGRAVITY_SOURCE_METADATA': '{"step":1}',
+                'RUBYLIGHT_LANES_HELD': '/tmp/lane.lock',
+            })
         self.assertEqual(run_mock.call_count, 1)
         args, kwargs = run_mock.call_args
         self.assertEqual(args[0], ['/usr/bin/sccache', '--start-server'])
@@ -643,12 +708,14 @@ class EnvironmentAndNextest(unittest.TestCase):
         self.assertEqual(kwargs['stdout'], dev.subprocess.DEVNULL)
         self.assertEqual(kwargs['stderr'], dev.subprocess.DEVNULL)
         self.assertEqual(kwargs['env']['SCCACHE_IDLE_TIMEOUT'], '3600')
-        self.assertEqual(kwargs['env']['SCCACHE_CACHE_SIZE'], '40G')
+        self.assertEqual(kwargs['env']['SCCACHE_CACHE_SIZE'], '80G')
+        for leaked in ('CARGO_TARGET_DIR', 'ANTIGRAVITY_SOURCE_METADATA', 'RUBYLIGHT_LANES_HELD'):
+            self.assertNotIn(leaked, kwargs['env'])
 
         with mock.patch.object(dev.sys, 'platform', 'linux'), \
                 mock.patch.object(dev.subprocess, 'run') as run_mock:
-            dev._ensure_sccache_server('/usr/bin/sccache', {'SCCACHE_CACHE_SIZE': '80G', 'SCCACHE_IDLE_TIMEOUT': '600'})
-        self.assertEqual(run_mock.call_args.kwargs['env']['SCCACHE_CACHE_SIZE'], '80G')
+            dev._ensure_sccache_server('/usr/bin/sccache', {'SCCACHE_CACHE_SIZE': '120G', 'SCCACHE_IDLE_TIMEOUT': '600'})
+        self.assertEqual(run_mock.call_args.kwargs['env']['SCCACHE_CACHE_SIZE'], '120G')
         self.assertEqual(run_mock.call_args.kwargs['env']['SCCACHE_IDLE_TIMEOUT'], '600')
 
         with mock.patch.object(dev.sys, 'platform', 'darwin'), \
@@ -1430,6 +1497,13 @@ class Execution(unittest.TestCase):
             self.assertTrue(dev.execute(dev.Check('app', 'gradle', ['example.GameTest']), ROOT,
                                         base / 'gradle.log', base / 'target'))
             self.assertIn(f'-Djava.io.tmpdir={scratch}', run.call_args.args[0])
+            with mock.patch.dict(os.environ, {'LANG': 'de_DE.UTF-8', 'LC_ALL': 'de_DE.UTF-8',
+                                              'ANTIGRAVITY_SOURCE_METADATA': '{}', 'CODEX_THREAD_ID': 'x'}):
+                genv = dev.gradle_env(lock_directory=base / 'locks', target=base / 'target')
+                self.assertEqual(genv['LANG'], 'C.UTF-8')
+                self.assertNotIn('LC_ALL', genv)
+                self.assertNotIn('ANTIGRAVITY_SOURCE_METADATA', genv)
+                self.assertNotIn('CODEX_THREAD_ID', genv)
 
     def test_gradle_lane_normalizes_long_windows_temp_and_passes_java_io_tmpdir(self):
         if os.name != 'nt':
@@ -2095,7 +2169,8 @@ class LinuxTier0(unittest.TestCase):
             planned['host'].items,
             ['butterpollo', 'butterpollo-config', 'butterpollo-input-policy', 'butterpollo-media-policy',
              'butterpollo-session', 'butterpollo-stream', 'butterpollo-web', 'butterpollo-webrtc',
-             'rubylight-linux-display', 'rubylight-linux-graphics', 'rubylight-linux-io', 'rubylight-mcp',
+             'rubylight-linux-display', 'rubylight-linux-graphics', 'rubylight-linux-io',
+             'rubylight-mac-display', 'rubylight-mac-graphics', 'rubylight-mac-io', 'rubylight-mcp',
              'rubylight-transport'],
         )
         self.assertEqual(planned['host'].skip, '')
@@ -2114,7 +2189,8 @@ class LinuxTier0(unittest.TestCase):
             planned['host'].check_only,
             ['butterpollo', 'butterpollo-input-policy', 'butterpollo-media-policy', 'butterpollo-session',
              'butterpollo-stream', 'butterpollo-web', 'butterpollo-webrtc',
-             'rubylight-linux-display', 'rubylight-linux-graphics', 'rubylight-linux-io', 'rubylight-mcp',
+             'rubylight-linux-display', 'rubylight-linux-graphics', 'rubylight-linux-io',
+             'rubylight-mac-display', 'rubylight-mac-graphics', 'rubylight-mac-io', 'rubylight-mcp',
              'rubylight-transport'],
         )
         self.assertTrue(planned['host-windows'].skip.startswith('windows-only:'))
@@ -2234,7 +2310,7 @@ class LinuxTier0(unittest.TestCase):
         for wf_path in (
             '.github/workflows/developer-tools.yml',
             'client/.github/workflows/release.yml',
-            'client/.github/scripts/rc.mjs',
+            'client/.github/scripts/device-results-issue.mjs',
             '.github/actions/setup-windows-rust/cache_keys.py',
         ):
             planned_wf, unchecked = dev.plan([wf_path], ROOT, platform='linux', local=True)
@@ -2258,6 +2334,14 @@ class LinuxTier0(unittest.TestCase):
             self.assertIn('client-scripts', cs, path)
         dk, _ = checks('client/decky/main.py', platform='linux')
         self.assertIn('decky', dk)
+        for fast in (True, False):
+            planned, unchecked = dev.plan(['rust/decky/src/index.tsx', 'client/decky/main.py'],
+                                          ROOT, platform='linux', fast=fast)
+            self.assertEqual(unchecked, [])
+            lanes = {c.name: c for c in planned}
+            self.assertIn('decky', lanes)
+            self.assertEqual(lanes['host-decky'].kind, 'web')
+            self.assertEqual(dev.NPM_CHECKS['host-decky'], ('rust/decky', 'npm test'))
 
         # Token sources trigger generated-docs.
         tok, _ = checks('client/design/tokens.json', platform='linux')

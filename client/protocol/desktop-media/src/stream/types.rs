@@ -5,9 +5,7 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use nightjar_core::http::{
-    App, AppRole, Availability, ClientIdentity, NativeCapabilities, ServerInfo,
-};
+use nightjar_core::http::{App, AppRole, ClientIdentity, NativeCapabilities, ServerInfo};
 use nightjar_core::session::Session;
 use rubylight_protocol::control::Reconfigure;
 
@@ -42,6 +40,9 @@ pub struct LaunchPlan {
     /// Whether `app` is an entry of the PC's list; a resume of a game it does not list is not.
     pub listed: bool,
     pub resume: bool,
+    /// The monitor of the PC the stream starts on (`nightjar_policy::launch_monitor::sent`), None
+    /// for the PC's own choice. A reconnect names it again.
+    pub launch_monitor: Option<String>,
     /// Starts the game or resumes it, as the PC says at the start: `resume` is only what was known
     /// before. A split screen side's start, which asks for the game and not for a running one.
     pub start_or_resume: bool,
@@ -50,6 +51,8 @@ pub struct LaunchPlan {
     pub reconnecting: bool,
     /// Reconnects clone this plan. A new launch starts with its own notice.
     pub pyrowave_fallback_shown: bool,
+    /// As above, for the 4:4:4 the player chose and this stream goes without.
+    pub full_color_lost_shown: bool,
     /// The whole video packet size the session being resumed asked the PC for, encryption header
     /// included (0 when none is known): a reconnect carries it into the resume, which probes
     /// nothing while the old session may run. It is the launch's request, never the ANNOUNCE's
@@ -67,6 +70,10 @@ pub struct LaunchPlan {
     /// A one-way audio session carries neither a picture nor input.
     pub audio_only: Option<AudioOnly>,
     pub settings: Settings,
+    /// iPhone and iPad: the automatic resolution is the space above the on-screen controls, and a
+    /// turn or fold scales the picture instead of asking for another size. Once the controls leave,
+    /// the stream asks for the whole screen (`Streaming::follow_controls`).
+    pub above_pad: bool,
     pub identity: Arc<ClientIdentity>,
     pub display: Display,
     pub hardware: Hardware,
@@ -145,6 +152,8 @@ pub struct LaunchPlan {
     /// automatic retries of the same start, and across split screen sides with the same layer
     /// and text.
     pub client_commands: Arc<crate::client_commands::ClientCommandSide>,
+    /// The USB devices plugged in here that come along, brought to the PC before the launch.
+    pub usb: crate::usb::Along,
 }
 
 /// What the Control Center says under a bitrate the player set ([`Streaming::start_bitrate`]).
@@ -252,6 +261,13 @@ impl LaunchPlan {
         Some(text)
     }
 
+    /// The 4:4:4 the player chose is not in this stream: once per stream, reconnects included.
+    pub fn full_color_lost_notice(&mut self, lost: Option<String>) -> Option<String> {
+        let text = lost.filter(|_| !self.full_color_lost_shown)?;
+        self.full_color_lost_shown = true;
+        Some(text)
+    }
+
     /// Resolve only the game now identified by the PC. A Resume may learn it on the connecting
     /// thread, and a controller plugged in later still needs this game's remaps.
     pub fn controller_layers(&self) -> crate::controller_layers::MappingLayers {
@@ -259,6 +275,14 @@ impl LaunchPlan {
             return Default::default();
         }
         self.record.stream_layers(&self.app, Some(&self.info))
+    }
+
+    /// How long the engine waits for the PC's first video
+    /// ([`nightjar_policy::launch::first_video_wait_ms`]).
+    pub fn first_video_wait(&self) -> Duration {
+        let keeps_why = self.info.capabilities.keeps_failure_reason();
+        let ms = nightjar_policy::launch::first_video_wait_ms(keeps_why, self.recovery.is_some());
+        Duration::from_millis(ms.into())
     }
 
     /// The HTTP port the PC names itself, which its stream's ports are counted from: a router may
@@ -327,6 +351,9 @@ pub struct Facts {
     pub quick_suspend: bool,
     /// The host follows the game's start for a launch curtain (0x5548), as this launch asked.
     pub launch_curtain: bool,
+    pub guests_changed: bool,
+    /// The host says which of Steam's games runs (0x555D), as this launch asked.
+    pub running_game: bool,
     pub clock_sync: bool,
     /// Negotiated capture-start video header extension (`x-ss-video.captureTiming:1` /
     /// `x-ml-video.captureTiming:1`) for Vibepollo & Rubylight capture-to-display latency.
@@ -361,9 +388,8 @@ pub struct Facts {
     pub party_audio_control: bool,
     /// Who places this stream's sound around the player (Spatial sound).
     pub spatial_sound: super::spatial_sound::Start,
-    /// Whether the PC forwards USB devices and lets this device attach them; asked only while
-    /// the setting is on.
-    pub usb: Availability,
+    /// Whether the PC takes USB devices from this device, and what it is waiting for if not.
+    pub usb: crate::usb::Offer,
     pub touch: bool,
     pub phase_lock: bool,
     /// PyroWave decodes blocks while a frame arrives (`Settings::early_decode`, or the
@@ -783,6 +809,7 @@ pub(super) fn overlay_change(
 pub struct MenuSettings {
     touch_mode: nightjar_policy::touch_modes::TouchMode,
     onscreen_controls: bool,
+    controls_below: bool,
     audio_haptics: bool,
     video_scaling: VideoScaling,
     pc_keyboard_function_keys: bool,
@@ -799,6 +826,7 @@ impl MenuSettings {
         Self {
             touch_mode: settings.touch_mode,
             onscreen_controls: settings.show_onscreen_controls,
+            controls_below: settings.osc_below,
             audio_haptics: settings.audio_haptics,
             video_scaling: settings.video_scaling,
             pc_keyboard_function_keys: settings.pc_keyboard_function_keys,
@@ -814,6 +842,7 @@ impl MenuSettings {
     pub fn apply(self, settings: &mut Settings) {
         settings.touch_mode = self.touch_mode;
         settings.show_onscreen_controls = self.onscreen_controls;
+        settings.osc_below = self.controls_below;
         settings.audio_haptics = self.audio_haptics;
         settings.video_scaling = self.video_scaling;
         settings.pc_keyboard_function_keys = self.pc_keyboard_function_keys;
@@ -833,6 +862,9 @@ impl MenuSettings {
         }
         if self.onscreen_controls != kept.onscreen_controls {
             settings.show_onscreen_controls = self.onscreen_controls;
+        }
+        if self.controls_below != kept.controls_below {
+            settings.osc_below = self.controls_below;
         }
         if self.audio_haptics != kept.audio_haptics {
             settings.audio_haptics = self.audio_haptics;

@@ -54,7 +54,7 @@ async fn a_name_that_resolves_to_this_pc_is_refused_at_delivery() {
         "[fe80::1]:80",
         "0.0.0.0:80",
         "[::ffff:127.0.0.1]:80",
-        "192.168.4.20:80",
+        "192.168.6.20:80",
         "[fd00::20]:80",
     ]
     .map(|a| a.parse::<std::net::SocketAddr>().unwrap());

@@ -21,7 +21,7 @@ use std::{
 };
 
 /// The host's control extensions Nightjar must know, in the order the host announces them.
-const CONTROL_EXTENSIONS: [u16; 20] = [
+const CONTROL_EXTENSIONS: [u16; 21] = [
     ptype::PHASE_LOCK_REPORT,
     ptype::DISPLAY_CAPS,
     ptype::RECONFIGURE,
@@ -44,6 +44,7 @@ const CONTROL_EXTENSIONS: [u16; 20] = [
     rubylight_protocol::stream_dvr::DVR_STATE_MESSAGE_TYPE,
     // For Nightjar's launch, which asks for it.
     ptype::INPUT_REPEAT,
+    ptype::GUESTS_CHANGED,
 ];
 
 /// Launch, the RTSP handshake and the control stream both ways: Nightjar's keyframe request
@@ -633,6 +634,7 @@ async fn nightjar_changes_the_bitrate_mid_stream() -> Result<()> {
             fps_millihz: 60_000,
             bitrate: Outcome::clamped(Reason::HostLimit),
             fps: Outcome::UNCHANGED,
+            own_kbps: 0,
         })
     );
     assert_ne!(session.config.configured_bitrate_kbps, 0);
@@ -701,5 +703,40 @@ async fn nightjar_roams_to_a_new_address_and_keeps_its_stream() -> Result<()> {
     // ML_ERROR_GRACEFUL_TERMINATION.
     assert_eq!(recorder.seen(|s| s.terminated), Some(0));
     stream.stop();
+    h.finish().await
+}
+
+/// Nightjar hears which Steam game its stream shows, once it asked, and an app of that game says
+/// which one before Steam does. A launch that didn't ask gets neither the offer nor the message.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nightjar_hears_the_running_steam_game_only_after_asking() -> Result<()> {
+    let h = Harness::new(10_000, 1).await?;
+    h.h.apps.write().unwrap()[0]
+        .extra
+        .insert("steam-id".into(), 620.into());
+    let client = device(&h, u32::MAX, &[])?;
+    for running_game in [false, true] {
+        let asked = LaunchRequest {
+            running_game,
+            ..Default::default()
+        };
+        let (_launch, _session, stream, recorder) = stream_asking(&h, &client, asked).await?;
+        let offered = &stream.outcome().host_control_messages;
+        assert_eq!(offered.contains(&ptype::RUNNING_GAME), running_game);
+        let heard = || recorder.saw(|e| matches!(e, ControlEvent::RunningGame(_)));
+        if running_game {
+            // Another one than 620 while somebody plays on the very PC that runs this test.
+            until("the running game", LOADED, || {
+                recorder.saw(|e| matches!(e, ControlEvent::RunningGame(Some(_))))
+            })
+            .await;
+        }
+        stream.stop();
+        until("sessions released", LOADED, || {
+            h.h.sessions.lock().unwrap().idle()
+        })
+        .await;
+        assert_eq!(heard(), running_game);
+    }
     h.finish().await
 }

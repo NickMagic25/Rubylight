@@ -63,7 +63,7 @@ impl std::fmt::Display for Error {
             }
             Self::Buffer(why) => write!(f, "no capture buffer: {why}"),
             Self::Refused => f.write_str("the compositor refused to copy the output"),
-            Self::Lost(why) => write!(f, "the compositor closed the connection: {why}"),
+            Self::Lost(why) => write!(f, "the connection to the compositor was lost: {why}"),
         }
     }
 }
@@ -194,7 +194,7 @@ pub struct Capture {
 impl Capture {
     /// The outputs of the compositor this process is in.
     pub fn list() -> Result<Vec<Output>, Error> {
-        let (_, _, state) = connect(&Options::default(), None)?;
+        let (.., state) = connect(&Options::default(), None)?;
         Ok(state.outputs())
     }
 
@@ -212,7 +212,7 @@ impl Capture {
     }
 
     fn open_target(options: &Options, id: Option<&str>) -> Result<Self, Error> {
-        let (connection, mut queue, mut state) = connect(options, id)?;
+        let (connection, events, mut queue, mut state) = connect(options, id)?;
         let handle = queue.handle();
         if id.is_none() {
             state.choose_output(options.output.as_deref().unwrap_or(""))?;
@@ -223,8 +223,6 @@ impl Capture {
             }
         }
         state.start(&handle)?;
-        let events = watch(&[connection.as_fd(), state.returns.fd().as_fd()])
-            .map_err(|e| Error::Buffer(e.to_string()))?;
         let end = Instant::now() + PATIENCE;
         while !state.described() {
             state.check()?;
@@ -235,8 +233,7 @@ impl Capture {
         state.make_buffers(&handle, options)?;
         if options.dmabuf.is_some() {
             // A compositor ends the connection over a buffer its GPU refuses; memory still works.
-            queue
-                .roundtrip(&mut state)
+            roundtrip(&connection, &events, &mut queue, &mut state)
                 .map_err(|e| Error::Buffer(format!("the compositor refused a GPU buffer: {e}")))?;
         }
         let mut capture = Self {
@@ -314,16 +311,38 @@ impl Capture {
 fn connect(
     options: &Options,
     id: Option<&str>,
-) -> Result<(Connection, EventQueue<State>, State), Error> {
-    let connection = Connection::connect_to_env().map_err(|e| Error::Connect(e.to_string()))?;
+) -> Result<(Connection, OwnedFd, EventQueue<State>, State), Error> {
+    let connection =
+        rubylight_linux_desktop::connect().map_err(|e| Error::Connect(format!("{e:#}")))?;
     let mut queue = connection.new_event_queue();
     let handle = queue.handle();
     let mut state = State::new(options.cursor, id).map_err(|e| Error::Connect(e.to_string()))?;
+    let events = watch(&[connection.as_fd(), state.returns.fd().as_fd()])
+        .map_err(|e| Error::Connect(e.to_string()))?;
     connection.display().get_registry(&handle, ());
     // The globals, then what the outputs say about themselves.
-    queue.roundtrip(&mut state)?;
-    queue.roundtrip(&mut state)?;
-    Ok((connection, queue, state))
+    for _ in 0..2 {
+        roundtrip(&connection, &events, &mut queue, &mut state)?;
+    }
+    Ok((connection, events, queue, state))
+}
+
+/// Until the compositor has handled every request so far. One that hangs still takes connections.
+fn roundtrip(
+    connection: &Connection,
+    events: &OwnedFd,
+    queue: &mut EventQueue<State>,
+    state: &mut State,
+) -> Result<(), Error> {
+    let end = Instant::now() + PATIENCE;
+    state.answered = false;
+    connection.display().sync(&queue.handle(), ());
+    while !state.answered {
+        if !wait(connection, events, queue, state, Some(end))? {
+            return Err(Error::Lost("it does not answer".into()));
+        }
+    }
+    Ok(())
 }
 
 /// A descriptor that is readable while one of `fds` is.
@@ -411,4 +430,70 @@ fn wait(
     }
     queue.dispatch_pending(state)?;
     Ok(true)
+}
+
+#[test]
+fn a_compositor_that_hangs_is_given_up() {
+    use std::os::unix::net::UnixListener;
+    const CHILD: &str = "RUBYLIGHT_TEST_HUNG_COMPOSITOR";
+    if std::env::var_os(CHILD).is_some() {
+        let error = Capture::open(&Options::default()).err().unwrap();
+        assert!(matches!(error, Error::Lost(_)), "{error}");
+        return;
+    }
+    let runtime = std::env::temp_dir().join(format!("rl-hung-{}", std::process::id()));
+    std::fs::create_dir(&runtime).unwrap();
+    // It takes the connection and never reads from it.
+    let _hung = UnixListener::bind(runtime.join("wayland-0")).unwrap();
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .arg("a_compositor_that_hangs_is_given_up")
+        .env(CHILD, "1")
+        .env("XDG_RUNTIME_DIR", &runtime)
+        .env("XDG_SESSION_TYPE", "wayland")
+        .env("XDG_CURRENT_DESKTOP", "sway")
+        .env("WAYLAND_DISPLAY", "wayland-0")
+        .spawn()
+        .unwrap();
+    let end = Instant::now() + PATIENCE * 2;
+    let status = loop {
+        match child.try_wait().unwrap() {
+            Some(status) => break Some(status),
+            None if Instant::now() > end => break None,
+            None => std::thread::sleep(Duration::from_millis(50)),
+        }
+    };
+    let _ = child.kill();
+    let _ = child.wait();
+    std::fs::remove_dir_all(&runtime).unwrap();
+    assert!(status.expect("it still waits").success());
+}
+
+#[test]
+fn a_compositor_that_was_started_again_is_captured() {
+    use std::os::unix::net::UnixListener;
+    const CHILD: &str = "RUBYLIGHT_TEST_NEXT_COMPOSITOR";
+    if std::env::var_os(CHILD).is_some() {
+        // It answers nobody here: it has hung up, which only a compositor that was found can do.
+        let error = Capture::open(&Options::default()).err().unwrap();
+        assert!(matches!(error, Error::Lost(_)), "{error}");
+        return;
+    }
+    let runtime = std::env::temp_dir().join(format!("rl-capture-{}", std::process::id()));
+    std::fs::create_dir(&runtime).unwrap();
+    // The host was started with the first; its socket outlives it.
+    drop(UnixListener::bind(runtime.join("wayland-0")).unwrap());
+    let next = UnixListener::bind(runtime.join("wayland-1")).unwrap();
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .arg("a_compositor_that_was_started_again_is_captured")
+        .env(CHILD, "1")
+        .env("XDG_RUNTIME_DIR", &runtime)
+        .env("XDG_SESSION_TYPE", "wayland")
+        .env("XDG_CURRENT_DESKTOP", "sway")
+        .env("WAYLAND_DISPLAY", "wayland-0")
+        .spawn()
+        .unwrap();
+    std::thread::spawn(move || next.incoming().for_each(drop));
+    let status = child.wait().unwrap();
+    std::fs::remove_dir_all(&runtime).unwrap();
+    assert!(status.success());
 }

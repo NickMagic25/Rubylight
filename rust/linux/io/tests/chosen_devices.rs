@@ -4,7 +4,9 @@
 #![cfg(target_os = "linux")]
 mod pipewire;
 use butterpollo_config::config::Config;
-use pipewire::{choose, chosen, play, plug_in, unplug, wait_for};
+use pipewire::{
+    choose, choose_microphone, chosen, chosen_microphone, play, plug_in, unplug, wait_for,
+};
 use rubylight_linux_io::{
     audio::Loopback,
     audio_route::{MicrophoneRoute, PendingRestoreWatch, Route, endpoints},
@@ -34,8 +36,9 @@ fn heard(capture: &mut Loopback, channels: usize) -> Vec<f32> {
     wait_for("sound", || {
         capture.wait(Duration::from_millis(20));
         while capture.read_into(4_800, &mut packet).unwrap() {
-            // A whole packet of it, not the moment it starts.
-            if packet[..channels].iter().any(|v| v.abs() > 0.01) {
+            // A whole packet of it, not the moment it starts or, on a busy PC, a gap in the player.
+            let loud = |frame: &[f32]| frame.iter().any(|v| v.abs() > 0.01);
+            if loud(&packet[..channels]) && loud(&packet[packet.len() - channels..]) {
                 return Some(());
             }
         }
@@ -60,6 +63,7 @@ fn a_chosen_device_is_waited_for_and_never_replaced() {
     wait_for("the choice", || chosen(DESK).then_some(()));
     let desk = play(directory, DESK, "FL,FR", &[0.5, 0.5]);
 
+    shared_desktop_sound(directory);
     away_at_the_start(directory);
     captured_on_its_own(directory);
     drop(desk);
@@ -189,10 +193,7 @@ fn other_channel_orders(directory: &Path) {
     }
 }
 
-fn the_choice_survives_the_session_manager(directory: &Path, server: &mut pipewire::Server) {
-    let config = config("");
-    // Without a recording device the new session manager may never publish a
-    // source default. Recovery must wait for one before touching its journal.
+fn plug_in_microphone() {
     pipewire::ask(
         "pw-cli",
         &[
@@ -201,6 +202,13 @@ fn the_choice_survives_the_session_manager(directory: &Path, server: &mut pipewi
             "{ factory.name=support.null-audio-sink node.name=test-mic media.class=Audio/Source/Virtual object.linger=true audio.position=[MONO] }",
         ],
     );
+}
+
+fn the_choice_survives_the_session_manager(directory: &Path, server: &mut pipewire::Server) {
+    let config = config("");
+    // Without a recording device the new session manager may never publish a
+    // source default. Recovery must wait for one before touching its journal.
+    plug_in_microphone();
     wait_for("the recording device", || {
         pipewire::ask("pw-metadata", &["0", "default.audio.source"])
             .contains("test-mic")
@@ -230,11 +238,107 @@ fn the_choice_survives_the_session_manager(directory: &Path, server: &mut pipewi
     let _listening = Route::acquire(&listens, directory, false, 2).unwrap();
     assert_eq!(saved(), [true, true]);
 
-    let _watch = PendingRestoreWatch::start(directory.into());
+    let watch = PendingRestoreWatch::start(directory.into());
     server.start("wireplumber");
     wait_for("the restored devices", || {
         (saved() == [false, false]).then_some(())
     });
     assert!(chosen(DESK));
     wait_for("the user's default", || is_default(DESK));
+
+    drop((_listening, watch));
+
+    // While a restore is pending the user chooses other devices. The next stream goes back to those.
+    let acquire = || {
+        let route = Route::acquire(&config, directory, false, 2).unwrap();
+        let microphone = MicrophoneRoute::acquire(directory).unwrap();
+        wait_for("the stream's default", || is_default(&route.sink));
+        (route, microphone)
+    };
+    let both = acquire();
+    server.stop("wireplumber");
+    drop(both);
+    assert_eq!(saved(), [true, true]);
+    server.start("wireplumber");
+    plug_in(HEADSET, "FL,FR");
+    wait_for("the defaults again", || {
+        let all = endpoints().ok()?;
+        (all.iter().any(|e| e.default) && all.iter().any(|e| e.id == HEADSET)).then_some(())
+    });
+    choose(HEADSET);
+    choose_microphone("test-mic");
+    wait_for("the new choice", || is_default(HEADSET));
+    drop(acquire());
+    assert_eq!(saved(), [false, false]);
+    assert!(chosen(HEADSET) && chosen_microphone("test-mic"));
+    choose(DESK);
+    wait_for("the old default", || is_default(DESK));
+
+    // PipeWire itself goes during a stream, and is still away when the stream ends.
+    let watch = PendingRestoreWatch::start(directory.into());
+    for (at, microphone) in [(1, true), (0, false)] {
+        let held: Box<dyn std::any::Any> = if microphone {
+            Box::new(MicrophoneRoute::acquire(directory).unwrap())
+        } else {
+            Box::new(Route::acquire(&config, directory, false, 2).unwrap())
+        };
+        // The session manager stores the choices only after a moment.
+        let (sink, source) = if microphone {
+            (DESK, "rubylight-microphone")
+        } else {
+            ("rubylight-speakers", "test-mic")
+        };
+        wait_for("the stored devices", || {
+            let stored =
+                std::fs::read_to_string(directory.join("wireplumber/default-nodes")).ok()?;
+            (stored.contains(&format!("audio.sink={sink}\n"))
+                && stored.contains(&format!("audio.source={source}\n")))
+            .then_some(())
+        });
+        server.stop("wireplumber");
+        server.stop("pipewire");
+        // The watch has looked by then, and could do nothing.
+        std::thread::sleep(Duration::from_millis(600));
+        drop(held);
+        std::thread::sleep(Duration::from_millis(600));
+        assert!(saved()[at]);
+        server.start("pipewire");
+        std::thread::sleep(Duration::from_millis(500));
+        server.start("wireplumber");
+        // A device each, or there is no default to wait for.
+        plug_in(DESK, "FL,FR");
+        plug_in_microphone();
+        // Nothing here asks the host for anything: it is idle.
+        wait_for("the devices restored without a stream", || {
+            (!saved()[at]).then_some(())
+        });
+    }
+    assert!(chosen(DESK) && chosen_microphone("test-mic"));
+    drop(watch);
+}
+
+fn shared_desktop_sound(directory: &Path) {
+    let config = Config::default();
+    let owner = Route::acquire(&config, directory, true, 2).unwrap();
+    let viewer = Route::acquire(&config, directory, false, 2).unwrap();
+    assert_eq!(viewer.capture_sink(&config).unwrap(), DESK);
+    let mut capture = viewer.open_capture(2, 48_000, DESK, false).unwrap();
+    assert!(heard(&mut capture, 2)[0] > 0.1);
+    drop((capture, viewer, owner));
+
+    let owner = Route::acquire(&config, directory, false, 2).unwrap();
+    assert_eq!(owner.set_channels(2).unwrap(), 2);
+    let mut capture = owner.open_capture(2, 48_000, &owner.sink, false).unwrap();
+    let _sound = play(directory, &owner.sink, "FL,FR", &[0.4, 0.4]);
+    assert!(heard(&mut capture, 2)[0] > 0.1);
+    let guest = Route::acquire(&config, directory, true, 6).unwrap();
+    assert_eq!(guest.capture_sink(&config).unwrap(), owner.sink);
+    assert_eq!(guest.set_channels(6).unwrap(), 2);
+    let mut surround = guest.open_capture(6, 48_000, &owner.sink, false).unwrap();
+    assert!(heard(&mut surround, 6)[0] > 0.1);
+    assert!(heard(&mut capture, 2)[0] > 0.1);
+    drop((guest, surround));
+    assert!(heard(&mut capture, 2)[0] > 0.1);
+    drop((_sound, capture, owner));
+    wait_for("desktop sound restored after sharing", || is_default(DESK));
 }

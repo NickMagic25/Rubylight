@@ -72,6 +72,14 @@ impl LayoutWatch {
     pub fn departure_handled(&mut self) {
         self.departure = None;
     }
+    /// Leave these on for the rest of the stream, without waiting for them to come back
+    /// [`Self::RETURNS`] times. The ones that were not left on before.
+    pub fn keep_on(&mut self, switched_on: &[String]) -> Vec<String> {
+        self.since = None;
+        let kept_now = self.returning(switched_on);
+        self.kept.extend(kept_now.iter().cloned());
+        kept_now
+    }
     /// The displays left on for the rest of the stream.
     pub fn kept(&self) -> &[String] {
         &self.kept

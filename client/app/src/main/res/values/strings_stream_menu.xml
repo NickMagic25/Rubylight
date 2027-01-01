@@ -1,5 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <string name="title_control_center_favorites">Edit Control Center</string>
+    <string name="summary_control_center_favorites">Choose up to seven actions and a compact layout. Unavailable actions stay saved for your next stream.</string>
     <!-- Compact performance overlay: "● 119.9 FPS · 8 ms RTT · 0.1% loss" -->
     <string name="overlay_compact">Compact</string>
     <string name="overlay_compact_fps">%1$s fps</string>
@@ -18,8 +20,8 @@
     <string name="stream_keep_bitrate">Keep my bitrate</string>
     <string name="stream_keep_bitrate_off">The PC decides from the next stream; this stream keeps its bitrate.</string>
     <string name="overlay_health_good">Stream good</string>
-    <string name="overlay_health_fair">Stream struggling</string>
-    <string name="overlay_health_poor">Stream poor</string>
+    <string name="overlay_health_fair">Stream fair</string>
+    <string name="overlay_health_poor">Stream struggling</string>
     <string name="overlay_health_unknown">Stream starting</string>
 
     <!-- Stream menu: a quick row, then sections; the page opens in the same sheet. -->
@@ -45,11 +47,11 @@
     <string name="stream_choice_not_selected">Not selected</string>
     <string name="stream_web_ui_leaves">Opening the browser leaves the stream; the game keeps running on the PC.</string>
 
-    <!-- First-stream hint: "To open the Control Center, swipe back from the screen edge or press …"; the controller's
+    <!-- First-stream hint: "To open the Control Center, swipe back twice from the screen edge or press …"; the controller's
          %1$s is the chosen "Buttons to show/hide the Control Center", as its list names it. -->
     <string name="stream_menu_hint">To open the Control Center, %1$s.</string>
-    <string name="stream_menu_hint_swipe">swipe back from the screen edge</string>
-    <string name="stream_menu_hint_buttons">swipe up from the bottom and tap Back</string>
+    <string name="stream_menu_hint_swipe">swipe back twice from the screen edge</string>
+    <string name="stream_menu_hint_buttons">swipe down from the top and tap Back</string>
     <string name="stream_menu_hint_back">press Back</string>
     <string name="stream_menu_hint_controller">press %1$s on the controller</string>
     <string name="stream_menu_hint_keyboard">press %1$s</string>
@@ -72,8 +74,8 @@
     <string name="stream_menu_button_show">Show menu button</string>
     <string name="stream_menu_button_hide">Hide menu button</string>
     <string name="stream_menu_settings">Control Center</string>
-    <string name="title_floating_menu_button">Floating menu button</string>
-    <string name="summary_floating_menu_button">Show a draggable on-screen button that opens the Control Center with one tap.</string>
+    <string name="title_floating_menu_button">On-screen menu button</string>
+    <string name="summary_floating_menu_button">Puts a round button over the stream. Tap it to open the Control Center; drag it to move it.</string>
     <!-- A stream menu tile's short name, the same on desktop Nightjar (nightjar-policy's stream_menu::label); two lines at most in a compact tile. -->
     <string name="stream_tile_keyboard">Keyboard</string>
     <string name="stream_tile_pc_keyboard">PC keyboard</string>
@@ -191,4 +193,13 @@
     <string name="stream_tile_system_keys">System keys</string>
     <string name="stream_system_keys_to_pc">System keys such as Alt+Tab now go to the PC.</string>
     <string name="stream_system_keys_here">System keys such as Alt+Tab now stay on this device.</string>
+    <string name="frame_generation_menu_title">Frame generation</string>
+    <string name="frame_generation_source_device">This device</string>
+    <string name="frame_generation_source_pc">The PC</string>
+    <string name="stream_privacy_curtain_count">Monitors covered %1$d/%2$d</string>
+    <string name="stream_privacy_curtain_dismissed">Dismissed on the PC.</string>
+    <string name="stream_privacy_curtain_unconfirmed">Coverage unconfirmed</string>
+    <string name="stream_programs_keep_running">Your open programs keep running on the PC.</string>
+    <string name="stream_end_session_desktop_confirm">Leave and restore the PC?\nThe PC gets its screen and sound back. Your open programs keep running there.</string>
+    <string name="stream_menu_hint_first">For the menu or to leave, %1$s.</string>
 </resources>

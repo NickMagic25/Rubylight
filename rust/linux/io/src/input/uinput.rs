@@ -124,6 +124,7 @@ pub(super) struct Description<'a> {
     pub(super) name: &'a str,
     /// Bus, vendor, product, version; `None` for a plain virtual device.
     pub(super) id: Option<(u16, u16, u16, u16)>,
+    /// Only controllers name one.
     pub(super) phys: Option<&'a str>,
     pub(super) keys: &'a mut dyn Iterator<Item = u16>,
     pub(super) relative: &'a [u16],
@@ -135,14 +136,22 @@ pub(super) struct Description<'a> {
 
 /// Whether this process may make virtual devices.
 pub(super) fn available() -> bool {
-    if !crate::process::is_console_session_for_virtual_hid_quiet() {
-        return false;
-    }
+    crate::process::is_console_session_for_virtual_hid_quiet() && writable()
+}
+/// Controllers may also belong to a private game before anybody signs in.
+pub(super) fn controllers_available() -> bool {
+    crate::process::may_make_controllers() && writable()
+}
+fn writable() -> bool {
     // SAFETY: the path is terminated. A capability query never plugs or opens a device.
     unsafe { libc::access(c"/dev/uinput".as_ptr(), libc::R_OK | libc::W_OK) == 0 }
 }
-fn open() -> std::io::Result<File> {
-    crate::process::require_kernel_input()?;
+fn open(controller: bool) -> std::io::Result<File> {
+    if controller {
+        crate::process::require_controllers()?;
+    } else {
+        crate::process::require_kernel_input()?;
+    }
     OpenOptions::new()
         .read(true)
         .write(true)
@@ -185,7 +194,7 @@ impl Device {
         (Self::test_file(file.try_clone().unwrap()), Recorded(file))
     }
     pub(super) fn create(description: Description<'_>) -> Result<Self> {
-        let file = open().context(
+        let file = open(description.phys.is_some()).context(
             "/dev/uinput cannot be opened; load the uinput module and let this user write to it (the package's udev rule does)",
         )?;
         let device = Self { file };

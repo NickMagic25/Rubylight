@@ -44,6 +44,10 @@ impl Driver for Gamepads {
         gamepad_backend::unavailable(error)
     }
     #[cfg(windows)]
+    fn open_warning(error: &anyhow::Error) -> (&'static str, String) {
+        gamepad_backend::open_warning(error)
+    }
+    #[cfg(windows)]
     fn refusal(gone: &str, next: &str) -> String {
         format!(
             "The virtual gamepad driver (Rubylight Virtual Gamepad) keeps refusing the host's connection (0x80070006){gone}. {next}. If controllers stay unavailable, disable and re-enable Rubylight Virtual Gamepad under System devices in Device Manager, or run Rubylight setup again."
@@ -71,6 +75,10 @@ impl Pads<WaitSource> for Gamepads {
     fn refresh(&mut self) -> Result<()> {
         let refreshed = Gamepads::refresh(self);
         self.note(refreshed)
+    }
+    #[cfg(windows)]
+    fn look_at_pads(&mut self) {
+        Gamepads::look_at_pads(self)
     }
     fn motion_requests(&mut self) -> Vec<(u8, u16)> {
         Gamepads::motion_requests(self)

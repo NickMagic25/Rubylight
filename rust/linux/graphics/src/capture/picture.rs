@@ -6,10 +6,16 @@ use rayon::prelude::*;
 use rubylight_linux_convert as convert;
 use rubylight_linux_encode as encode;
 use rubylight_linux_vdisplay as vdisplay;
-use std::{os::fd::AsRawFd, sync::Arc, time::Instant};
+use std::{
+    os::fd::AsRawFd,
+    sync::{Arc, OnceLock},
+    time::Instant,
+};
 
 pub use butterpollo_media_policy::capture_policy::picture::{Image, Pixel, PointerShape};
 
+// Each picture holds exactly one. A box would cost an allocation per captured frame.
+#[allow(clippy::large_enum_variant)]
 enum Memory {
     Compositor(Frame),
     Driver {
@@ -26,6 +32,7 @@ enum Memory {
 /// The memory of one picture. It goes back to where it came from when the last user drops it.
 pub struct Picture {
     memory: Memory,
+    copied: OnceLock<Result<(), String>>,
     width: u32,
     height: u32,
 }
@@ -53,6 +60,7 @@ impl Picture {
         Self {
             width: frame.width(),
             height: frame.height(),
+            copied: OnceLock::new(),
             memory: Memory::Compositor(frame),
         }
     }
@@ -70,6 +78,7 @@ impl Picture {
             ((0, 0), (info.width, info.height))
         };
         Self {
+            copied: OnceLock::new(),
             memory: Memory::Driver {
                 frame,
                 offset: (x, y),
@@ -80,6 +89,7 @@ impl Picture {
     }
     fn own(width: u32, height: u32, stride: usize, fourcc: u32, bytes: Vec<u8>) -> Self {
         Self {
+            copied: OnceLock::new(),
             memory: Memory::Own {
                 bytes,
                 stride,
@@ -141,10 +151,19 @@ impl Picture {
     pub(crate) fn drawn(&self) -> Result<()> {
         let plane = match &self.memory {
             Memory::Driver { frame, .. } => return Ok(frame.drawn()?),
-            Memory::Compositor(frame) => frame.dmabuf().and_then(|planes| planes.first().copied()),
-            Memory::Own { .. } => None,
+            Memory::Compositor(Frame::Cast(cast)) => return Ok(cast.wait_drawn()?),
+            Memory::Compositor(frame) => frame,
+            Memory::Own { .. } => return Ok(()),
         };
-        if let Some((fd, ..)) = plane {
+        self.copied
+            .get_or_init(|| Self::wait_copy(plane).map_err(|e| e.to_string()))
+            .as_ref()
+            .map_err(|why| anyhow::anyhow!("{why}"))
+            .copied()
+    }
+
+    fn wait_copy(frame: &Frame) -> Result<()> {
+        if let Some((fd, ..)) = frame.dmabuf().and_then(|planes| planes.first().copied()) {
             // SAFETY: the picture keeps the descriptor open for longer than this borrow.
             let fd = unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) };
             let mut wait = [rustix::event::PollFd::new(
@@ -156,7 +175,8 @@ impl Picture {
                 tv_nsec: 0,
             };
             ensure!(
-                rustix::io::retry_on_intr(|| rustix::event::poll(&mut wait, Some(&limit)))? > 0,
+                rustix::io::retry_on_intr(|| rustix::event::poll(&mut wait, Some(&limit)))? > 0
+                    && wait[0].revents().contains(rustix::event::PollFlags::IN),
                 "the compositor did not finish drawing a picture"
             );
         }
@@ -164,6 +184,8 @@ impl Picture {
     }
     /// The picture as a GPU buffer. The descriptors live as long as it does.
     pub(crate) fn dmabuf(&self) -> Result<Option<encode::DmaBuf>> {
+        // Frame Warp and the import probe may be the first reader, too.
+        self.drawn()?;
         let plane = |fd: i32, offset: u32, stride: u32| encode::DmaBufPlane { fd, offset, stride };
         Ok(match &self.memory {
             Memory::Compositor(frame) => frame.dmabuf().map(|planes| encode::DmaBuf {
@@ -181,7 +203,6 @@ impl Picture {
                     return Ok(None);
                 }
                 let info = frame.info();
-                frame.drawn()?;
                 let fds = frame.dmabuf()?;
                 Some(encode::DmaBuf {
                     planes: info
@@ -290,6 +311,11 @@ pub struct GpuImage {
     pub desktop_updated: bool,
 }
 impl GpuImage {
+    #[cfg(test)]
+    pub(super) fn blank() -> Self {
+        let picture = Picture::own(1, 1, 4, 0x34325258, vec![0; 4]);
+        Self::new(Device::none(), picture, Pixel::Bgra8)
+    }
     pub(super) fn new(gpu: Device, picture: Picture, pixel: Pixel) -> Self {
         let now = Instant::now();
         Self {
@@ -311,6 +337,14 @@ impl GpuImage {
             origin: 0,
             desktop_updated: true,
         }
+    }
+    /// Only new desktop pixels take the publication `next`. A pointer that moved keeps the
+    /// desktop's, or its move passes for a new picture and takes the game's place in the stream.
+    pub(super) fn keep_origin(&mut self, shown: &mut u64, next: u64) {
+        if self.desktop_updated || *shown == 0 {
+            *shown = next;
+        }
+        self.origin = *shown;
     }
     pub fn cursor_separated(&self) -> bool {
         self.separated_cursor
@@ -455,7 +489,14 @@ pub fn capture_output_rgba(output: &str) -> Result<(u32, u32, Vec<u8>)> {
         cursor: true,
         ..Default::default()
     };
-    let mut source = match wl::Capture::open(&options) {
+    // Game Mode has one app and no output of this name.
+    let game_mode = rubylight_linux_desktop::game_mode::active();
+    let copy = if game_mode {
+        Err(wl::Error::Unsupported)
+    } else {
+        wl::Capture::open(&options)
+    };
+    let mut source = match copy {
         Ok(copy) => super::source::Source::Copy(copy),
         Err(wl::Error::Unsupported | wl::Error::Connect(_)) => {
             let options = cast::Options {
@@ -465,7 +506,6 @@ pub fn capture_output_rgba(output: &str) -> Result<(u32, u32, Vec<u8>)> {
                 refresh_mhz: display.refresh_mhz,
                 ..Default::default()
             };
-            let game_mode = rubylight_linux_desktop::game_mode::active();
             let first = if game_mode {
                 cast::Way::GameMode
             } else {

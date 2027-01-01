@@ -1,0 +1,16 @@
+#!/bin/sh
+# The devices keep the group for controllers before sign-in until a restart, also without the rules
+# that gave it (packaging/linux/postremove.sh). An upgrade leaves them as they are.
+if [ "$1" = remove ] || [ "$1" = purge ]; then
+	PATH="${PATH:+$PATH:}/usr/sbin:/sbin"
+	for device in uinput uhid; do
+		[ "$(stat -c %G /dev/$device 2>/dev/null)" = rubylight-input ] || continue
+		chown root:root /dev/$device
+		chmod 0600 /dev/$device
+		# What another package's rules give is back at once.
+		udevadm control --reload 2>/dev/null
+		udevadm trigger --settle --action=add --name-match=$device 2>/dev/null
+	done
+fi
+#DEBHELPER#
+exit 0

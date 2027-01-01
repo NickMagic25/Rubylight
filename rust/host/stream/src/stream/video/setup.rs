@@ -98,7 +98,7 @@ impl SessionThread<'_> {
     pub(super) fn configure(&self, workers: &mut Workers) -> Result<Option<Configured>> {
         let SessionThread { h, s, .. } = *self;
         let config_version = h.config_version.load(Ordering::Acquire);
-        let c = effective_config(&h, &s.launch)?;
+        let c = config::video_config(s, effective_config(h, &s.launch)?);
         if s.config.hdr
             && s.launch.role != Role::InputOnly
             && let Some(calibrated) =
@@ -210,7 +210,7 @@ impl SessionThread<'_> {
                 let previous = h.app_display.lock().unwrap().remove(&s.launch.client.uuid);
                 drop(previous);
                 match s.launch.nucleus {
-                    Some(_) => crate::nucleus::prepare(&h, &s.launch, &s.config, &c, crate::nucleus::WINDOW_WAIT)?,
+                    Some(_) => crate::nucleus::prepare(&h, &s.launch, &s.config, &c, crate::nucleus::START_WAIT, &|| s.stopping(), &mut || {})?,
                     None => {
                         let ended = || s.stopping() || h.stop.load(Ordering::Acquire);
                         match crate::display_session::prepare_stream(
@@ -246,45 +246,7 @@ impl SessionThread<'_> {
         }
         *s.launch.limiter_policy.lock().unwrap() = Some(prepared.framegen());
         stream_preparation.report_limiter(&s.launch.warnings, &c);
-        if let Some(scope) = Media::switch_scope(&h, &s, c, &prepared) {
-            *s.switch_scope.write().unwrap() = Some(scope.clone());
-            let shared = {
-                let mut overrides = h.monitor_overrides.lock().unwrap();
-                overrides.retain(|_, state| state.strong_count() > 0);
-                if let Some(existing) = overrides.get(&scope).and_then(Weak::upgrade) {
-                    existing
-                } else {
-                    let fresh = Arc::new(crate::display_session::MonitorOverride::default());
-                    overrides.insert(scope, Arc::downgrade(&fresh));
-                    fresh
-                }
-            };
-            let is_owner = Media::is_monitor_switch_owner(&h, &s, &prepared);
-            let owner_gen = prepared.bind_monitor_override(shared, is_owner && !s.stopping());
-            let registered = if let Some(owner_gen) = owner_gen {
-                let mut targets = h.monitor_targets.lock().unwrap();
-                targets.retain(|_, target| target.strong_count() > 0);
-                if !s.stopping() {
-                    s.monitor_switch_generation
-                        .store(owner_gen, Ordering::Release);
-                    targets.insert(s.launch.id.clone(), Arc::downgrade(&prepared));
-                    true
-                } else {
-                    false
-                }
-            } else {
-                false
-            };
-            if !registered {
-                s.monitor_switch_generation.store(0, Ordering::Release);
-            }
-            s.monitor_switch_eligible
-                .store(registered, Ordering::Release);
-        } else {
-            *s.switch_scope.write().unwrap() = None;
-            s.monitor_switch_generation.store(0, Ordering::Release);
-            s.monitor_switch_eligible.store(false, Ordering::Release);
-        }
+        Media::share_display(h, s, c, &prepared);
         // A foldable's display changes with its screens from here on. A picture that cannot
         // change its size, known only now, answers every request with a refusal.
         if let Some(screens) = crate::display_session::offered_screens(&h, &s.launch, c, &prepared) {
@@ -441,6 +403,33 @@ impl SessionThread<'_> {
         );
         focus.update(&s.encoder_focus, &s.encoder_focus_state, &s.launch.warnings);
         let gpu = butterpollo_win_graphics::host_diag::capture_gpu(&first_for_encoder.gpu);
+        // A measured start must reach the encoder's initial rate control
+        // and its first keyframe. The negotiated ceiling stays in s.config.
+        configure_video_fec(&s, &c)?;
+        s.configure_host_adaptive_fec(c.link_rate_adaptation());
+        let max_kbps = max_bitrate_kbps(&s, &c);
+        s.configure_link_rate(c.link_rate_adaptation(), max_kbps);
+        let ceiling = butterpollo_media_policy::stream_policy::explain_bitrate(&s.config, &c, max_kbps);
+        tracing::info!(
+            configured_bitrate_kbps = s.config.configured_bitrate_kbps,
+            encoder_kbps = ceiling.encoder_kbps,
+            fec_percent = s.config.launch_fec,
+            fec_reserved_kbps = ceiling.fec_reserved_kbps,
+            audio_channels = s.config.audio_channels,
+            audio_reserved_kbps = ceiling.audio_reserved_kbps,
+            overhead_reserved_kbps = ceiling.overhead_reserved_kbps,
+            max_bitrate_kbps = ceiling.host_max_bitrate_kbps,
+            link_ceiling_kbps = ceiling.link_ceiling_kbps,
+            ceiling_source = ceiling.ceiling_source,
+            "stream bitrate budget and link ceiling"
+        );
+        {
+            let (enabled, shadow) = congestion_mode(&c);
+            s.configure_congestion(enabled, max_kbps, shadow);
+        }
+        if let Some(delivered) = h.auto_rate.take_start(&s) {
+            s.start_measured(delivered);
+        }
         let c = focus.encoder_starts(&h.encoder_starts, gpu, &c);
         m.configure_encoder(&s, &c, &first_for_encoder, &prepared, &mut encoder, enhancer.hdr_peak(&c))
             .map_err(|error| error.context(EncoderFailure("the encoder could not be created")))?;
@@ -466,28 +455,6 @@ impl SessionThread<'_> {
         // Stream DVR arms before the audio thread so it hears the Opus layout.
         let _ = crate::stream::dvr::start(&h, &s, c);
         workers.audio = Some(m.spawn_audio(&h, &s)?);
-        configure_video_fec(&s, &c)?;
-        s.configure_host_adaptive_fec(c.link_rate_adaptation());
-        let max_kbps = max_bitrate_kbps(&s, &c);
-        s.configure_link_rate(c.link_rate_adaptation(), max_kbps);
-        let ceiling = butterpollo_media_policy::stream_policy::explain_bitrate(&s.config, &c, max_kbps);
-        tracing::info!(
-            configured_bitrate_kbps = s.config.configured_bitrate_kbps,
-            encoder_kbps = ceiling.encoder_kbps,
-            fec_percent = s.config.launch_fec,
-            fec_reserved_kbps = ceiling.fec_reserved_kbps,
-            audio_channels = s.config.audio_channels,
-            audio_reserved_kbps = ceiling.audio_reserved_kbps,
-            overhead_reserved_kbps = ceiling.overhead_reserved_kbps,
-            max_bitrate_kbps = ceiling.host_max_bitrate_kbps,
-            link_ceiling_kbps = ceiling.link_ceiling_kbps,
-            ceiling_source = ceiling.ceiling_source,
-            "stream bitrate budget and link ceiling"
-        );
-        {
-            let (enabled, shadow) = congestion_mode(&c);
-            s.configure_congestion(enabled, max_kbps, shadow);
-        }
         // Packet adaptation is opt-in, or automatic for a client that
         // reports a wireless route. Explicit pacing and host bitrate
         // adaptation keep their own policies.

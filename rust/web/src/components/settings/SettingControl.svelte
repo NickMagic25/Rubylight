@@ -2,6 +2,7 @@
   import { showField, storeField } from '../../lib/stream-units';
   import { tick, untrack } from 'svelte';
   import PathPicker from '../PathPicker.svelte';
+  import DisplaySizesControl from './DisplaySizesControl.svelte';
   import FoldersControl from './FoldersControl.svelte';
   import RomProfilesControl from './RomProfilesControl.svelte';
   import KeyBindings from './KeyBindings.svelte';
@@ -179,7 +180,9 @@
       editingCustom = false;
     });
   });
-  const hasValue = $derived(invalidText !== undefined || (control.kind === 'number' ? toNumber(value) !== null : current.trim() !== ''));
+  // Legacy host configs use zero for Automatic. Overrides have a distinct zero preset.
+  const legacyAuto = $derived(setting.key === 'minimum_fps_target' && toNumber(value) === 0 && presetValue === '');
+  const hasValue = $derived(invalidText !== undefined || (control.kind === 'number' ? !legacyAuto && toNumber(value) !== null : current.trim() !== ''));
   /** The field for a value of one's own shows. */
   const custom = $derived(presets.length > 0 && presetValue !== DAILY && (customChosen || (presetValue === '' && hasValue)));
   /** The id of the field that edits the value: the menu has the row's own id when there are presets. */
@@ -326,6 +329,8 @@
   <ListControl {setting} {id} {value} {onchange} {describedby} />
 {:else if control.kind === 'folders'}
   <FoldersControl {id} {value} {onchange} {oninvalid} />
+{:else if control.kind === 'display-sizes'}
+  <DisplaySizesControl {id} {value} {onchange} {oninvalid} />
 {:else if control.kind === 'rom-profiles'}
   <RomProfilesControl {id} {value} {onchange} {oninvalid} />
 {:else if setting.key === 'keybindings'}

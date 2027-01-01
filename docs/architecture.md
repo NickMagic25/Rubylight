@@ -31,6 +31,127 @@ Both hosts, the Moonlight protocol implementation, native helpers, the Windows s
 
 The earlier C++ host was removed after 2.0.0-rc.23; [that tag](https://github.com/RamazanKara/Rubylight/tree/2.0.0-rc.23) keeps its sources. The [Rust build](building.md) uses the workspace at the repository root; the service and the display and virtual gamepad drivers build as workspaces of their own, and Nightjar's protocol crate comes from `client/protocol` by path.
 
+## macOS host
+
+`rust/mac/` is the third platform implementation behind the same interfaces: ScreenCaptureKit
+captures, VideoToolbox encodes and CoreGraphics events carry the input. What [a Mac can't do
+yet](macos.md) reports that it isn't available.
+
+Browser sessions use the shared WebRTC server with the Mac's probed video modes and stereo Opus.
+Instant replay uses frames from the running encoder. A reconnect without a mode reuses the device's
+retained virtual display geometry. The crash handler reads bounded image metadata collected when
+libraries load, so it needs no live loader queries during a fault.
+
+The host runs as the signed-in user. The menu app owns AppKit, the per-user lock, and an optional
+per-user LaunchAgent. It supervises the Rust host over a private socket and reloads itself on
+restart. Only a local setup button requests capture or control. A stream wakes the screen and
+requires capture access. Keyboard and mouse access are optional. A command-line build can ask for
+capture when a stream starts.
+
+The shared updater checks GitHub origin, size and digest. The installed Mac app checks the staged
+bundle signature and exact certificate, then swaps directories on one volume with RENAME_SWAP.
+[Signing and handoff](../packaging/macos/README.md) explains the separate test identity and the
+old key's authorization of a later Developer ID team.
+
+Virtual displays use CoreGraphics' private `CGVirtualDisplay`, resolved when needed, so a macOS
+without it streams the Mac's own screen. One thread owns them all. macOS removes one only while the
+screen output is awake. The owner holds a sleep assertion for at most ten seconds while
+waiting to start removal and reacquires it on wake. It waits up to 1.5 seconds after release
+for the display to disappear. From 3840 pixels in
+width a virtual display is at double density, because macOS halves it otherwise. macOS can bring a
+display it remembers back at an earlier size. A helper process (`--pick-display-mode`) then picks
+the wanted one, for the reason below.
+
+After an unshared stream ends, the owner can keep its virtual display connected for 250 ms
+without a sleep assertion or a lease that other streams can join. An immediate relaunch by the
+same device can reuse it after checking the display identity and mode. A different device, a
+lock, a user switch, sleep or host shutdown ends the wait. The main-display helper still exits
+as soon as the stream ends.
+
+The stream's display is the main one, where macOS shows the lock screen and new windows. A process
+that changes the arrangement never again sees displays come and go, so a helper process
+(`--hold-main-display`) does it, and macOS undoes it when the helper ends with the stream or the
+host. When it can't, the stream goes on without.
+
+ScreenCaptureKit uses a serial output and keeps the newest complete IOSurface. On Apple
+silicon from macOS 15, HDR sessions on physical displays request canonical HDR with
+10-bit 4:4:4 samples, BT.2020 and PQ. The capture session owns this setting. Virtual
+displays stay SDR. For matching 8-bit BT.709 video-range 4:2:0 streams, the capture key
+includes native picture size. ScreenCaptureKit can supply 420v directly. All viewers
+of one capture may borrow up to three surfaces in total. Further submissions and
+menus use private copies. If native capture fails, the worker stays on BGRA across
+reopens. It checks the current viewer sizes when the display mode is checked.
+Other SDR formats and scaling use BGRA capture and VideoToolbox conversion.
+HEVC keyframes carry static mastering data. An encoder must return a picture before the
+host publishes its profile. AV1 needs a complete sequence header in the bitstream.
+
+The bounded rate controller processes one picture at a time. High pixel rates, low
+bitrates above 60 Hz and advanced HEVC profiles use two pictures in flight. The host asks
+VideoToolbox for a one-second HEVC rate limit after a pause. A driver may still
+overshoot when motion resumes. Recovery requests a keyframe. The browser throughput
+estimate uses short 1440p encodes while idle and caches the result by chip and macOS build.
+
+One host uses a profile at a time (`host.lock`). Switching to another user of the Mac ends the
+streams, removes their controllers and stops their input; a locked screen does not.
+
+A virtual stream can cover the other screens with black AppKit panels. The helper owns every
+window. A click dismisses them and EOF on the parent pipe exits even if AppKit stops responding.
+The host counts all physical displays, including captured and mirrored screens, but covers only
+active, independent screens outside the stream. A click dismisses the curtain. A monitor change
+or helper exit resets coverage and triggers a retry. The curtain leaves display preferences alone.
+
+The shared clipboard protocol enforces the paired device permissions and transfer limits.
+Before reading a pasteboard payload the Mac checks every item for private markers and checks
+the change count again before returning. Local file URLs go through the shared transfer path.
+Power uses IOKit for sleep and loginwindow Apple events for restart and shutdown, with permission
+checked without prompting. Network wake status is read only.
+
+ScreenCaptureKit takes stereo sound from the system or one verified running application before
+the output's volume and mute, under the permission the picture has already, and delivers 20 ms at a
+time. The host therefore keeps the Mac quiet by muting its default output. A screen or TV has no
+mute, so the Mac's own speakers, muted, become the default for the stream. `audio-recovery.json`
+records both before they happen. A login-wide lease excludes other profiles during mute and
+recovery. A second host process watches the control socket and restores sound on unexpected EOF.
+An unreadable journal blocks new changes. The next start retries a failed restore. A paused game
+gets its sound back too. Game capture selects exactly one process from the launch tree and
+rechecks its identity before delivering audio. A missing process gives silence.
+
+[ScreenCaptureKit accepts one or two channels](https://developer.apple.com/documentation/screencapturekit/scstreamconfiguration/channelcount).
+A 5.1 or 7.1 client therefore cannot receive discrete surround from this source. Core Audio
+[process taps](https://developer.apple.com/documentation/coreaudio/capturing-system-audio-with-core-audio-taps)
+can select a device stream through a private aggregate device. Before offering surround, check
+the actual tap format and channel layout on a multichannel output. A stereo mixdown loses those
+channels. A tap also needs `NSAudioCaptureUsageDescription` and separate system audio consent.
+Measure callback spacing and client decode delay with the same source before changing capture.
+A shorter device buffer alone cannot establish that the client hears sound sooner.
+
+A client microphone would need a virtual input visible to other applications. An
+[AudioServerPlugIn](https://developer.apple.com/documentation/coreaudio/creating-an-audio-server-driver-plug-in)
+is a system-wide HAL driver in `/Library/Audio/Plug-Ins/HAL`. Installing and removing it requires
+an administrator. The audio service must release the driver, potentially interrupting other
+sessions or requiring a reboot. A distributable driver needs a trusted signing and
+[notarization path](https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution).
+An ad hoc development build does not establish that it loads and uninstalls cleanly on a stock
+Mac. The host ships no driver. A future alternative is to route decoded audio to the output of an
+existing user-installed loopback device, with explicit selection and silence on disconnect.
+A process tap records playback and an aggregate device groups existing streams. Neither alone
+publishes remote microphone samples as an input to arbitrary apps.
+
+Every controller of a client is a USB DualSense: the shared USB/IP DualSense without its audio
+interfaces, asking for 100 mA, because macOS never configures a virtual port's 500 mA device and
+makes a controller's microphone the default input. Buttons, sticks, triggers, gyro, touchpad,
+rumble, light and trigger effects pass; sound through the controller does not. macOS has no USB/IP
+client, so the separately installed app MacUSBIP attaches each export. Rubylight never ships or
+installs it: it looks beside the host, in `~/Applications` and in `/Applications`, checks the
+bundle identifier and the Developer ID team of the signature, and runs one helper process per
+controller. Without it a stream has keyboard and mouse and says what to install. The device exists
+exactly as long as its helper. A supervisor terminates and reaps each helper when the host pipe closes, so
+a crashed host takes its controllers with it, and a record per helper lets the next start end one
+that outlived both, never another host's. The export accepts only the connection the kernel says
+that helper's process holds. Attaching and removing run off the controllers' thread, and a pad
+macOS dropped (a killed helper, a sleep) is attached again. A controller's input counts as the
+person's activity, so attaching one wakes the screen, as the stream does.
+
 ## Linux frame and session ownership
 
 The host, stream loop and console API are shared. Cargo selects the platform implementation of
@@ -69,9 +190,45 @@ Guests can capture its audio without changing the owner’s speaker route. Losin
 ends capture. The private compositor runs as the same user and supplies no account boundary.
 
 When capture and encoder agree on the device, format, modifier and synchronization, DMA-BUF
-keeps the image on the GPU. Otherwise the capture backend can supply a memory buffer. The
-selected encoder still applies. A hardware failure never selects software automatically. Work,
-described below, is the exception: it opens with software and says so.
+keeps the image on the GPU. Otherwise the capture backend can supply a memory buffer.
+The first reader of a PipeWire buffer waits on its drawing fence. The encoder includes
+that wait in submission latency. Cursor updates share the acquire result even when
+the original frame was replaced in the queue. An unread buffer returns without signalling
+a release. The selected encoder still applies. A hardware failure never selects software
+automatically. Work sessions, described below, open with software and say so.
+
+On AMD, the host checks DMA-BUF import through conversion and the VA surface wait.
+It asks VA-API for the requested encode profile, entry point and size limits without
+opening a codec. Packed ANNOUNCE checks the full coded size on the selected
+card before PLAY. AMD queries run outside the shared probe lock. Each card
+opens its own Vulkan device independently. A busy encoder gets four checks
+with increasing delays while idle, then waits for a new launch or retry.
+A crashed or hung child pauses that card once it has received its task.
+Cancellation allows two seconds for cleanup. The parent keeps its lease
+until the child exits. A stream waits up to two seconds for a check or closing
+worker on its render node. Active streams can still share it.
+A clean first-picture failure can move that capture to shared memory on the
+same encoder. Only a confirmed buffer incompatibility affects later captures.
+Each affected stream shows a notice.
+
+The Linux host maps one small file per AMD render node and profile in the login’s
+runtime directory, with the profile as a fallback. The encoder records an outstanding
+picture after its drawing fence. The waiting thread updates a heartbeat. Within the
+same boot a lost context or a picture pending for at least one second at the last
+heartbeat pauses checks on that card. Another host holding the file also blocks it.
+Missing storage disables the note. A live AMD stall requires two seconds of polling
+without a gap over half a second. **Try again** releases the pause once the workers
+have closed. A native driver I/O failure blocks the affected render node until
+Rubylight restarts. On Linux, logind sleep notifications retire the old device
+handles and interrupt running codec checks. An AMD helper that crashes or an
+old encoder still open two seconds after wake pauses its card. A lost wake
+notice expires after 60 seconds of awake time. A video session retains the
+shared Vulkan device through encoder rebuilds. Intel and NVIDIA release it
+about 30 seconds after the last stream or check. AMD keeps the device open
+between streams to preserve its driver startup and shutdown order.
+Home and the launch check use the selected card. If the
+pause stopped startup checks, a card change resumes them when the host is idle.
+
 [The shared UDP transport](../rust/transport/src) owns batching, per-frame retry limits and
 reply address selection. Only socket operations, control messages and timers are platform
 specific. Linux uses native UDP segmentation for regular batches and `sendmmsg` for uneven
@@ -130,7 +287,7 @@ The raw picture stays in GPU textures through preparation and encoding; compress
 
 On NVIDIA the same path ends in NVENC: its session opens on the compute conversion's D3D12 device and waits for the conversion's fence on the GPU (NVIDIA driver 522.25 or newer); without that it converts on the D3D11 graphics queue. [NVENC](nvenc.md) lists how each AMF behaviour carries over.
 
-Threaded delivery has separate packetizer and paced sender workers. The packetizer fixes Moonlight's host-processing field before constructing FEC and encrypted packets, then hands prepared frames to the sender. Conventional codecs keep frame order and use the combined encoder/sender admission limit; a keyframe can discard queued older frames while preserving frame numbers and encryption counters. PyroWave keeps the newest waiting intra frame at each handoff. Prepared-packet queue time has its own conventional timing stage and remains part of present-to-sent latency.
+Threaded delivery has separate packetizer and paced sender workers. The packetizer measures Moonlight’s host latency from the picture’s capture timestamp to packetization, before constructing FEC and encrypted packets. It hands prepared frames to the sender. Conventional codecs keep frame order and use the combined encoder/sender admission limit; a keyframe can discard queued older frames while preserving frame numbers and encryption counters. PyroWave keeps the newest waiting intra frame at each handoff. Prepared-packet queue time has its own conventional timing stage and remains part of present-to-sent latency.
 
 A large frame starts leaving before all of it is ready. For 4K-size H.264 and HEVC pictures the encoder hands over each slice as it finishes (`video_slice_delivery`), and an idle sender takes each FEC block of an H.264, HEVC, AV1 or PyroWave frame as soon as it is built (`video_send_early_blocks`, [early blocks](../rust/host/stream/src/video_send/early.rs)).
 
@@ -188,24 +345,53 @@ Full-resolution chroma gives each pixel its own colour samples. Use [Nightjar](h
 
 Pairing, app discovery and launch requests enter through the [Moonlight HTTP endpoints](../rust/host/stream/src/nvhttp.rs). An authorized launch lets the [RTSP server](../rust/host/stream/src/rtsp_server.rs) negotiate stream settings; the [stream host](../rust/host/stream/src/stream.rs) then manages display preparation, capture, encoding and media workers. The browser console has a separate [administration API](api.md). Paired clients that want more than Moonlight offers use the [native API](native-api.md) on the same HTTPS port: library, session state, and, with the device's host control permission, session actions and the graphics driver's settings (Radeon or NVIDIA).
 
+The host retries failed standard profiles after 5, 10 and 20 seconds while idle. If no standard codec works, retries continue at up to one minute apart. When only HEVC Main10 works, DESCRIBE carries `a=x-rl-hevc-main10:1` instead of the legacy HEVC offer. Nightjar also requires Main10 in ServerCodecModeSupport and in its decoder offer.
+
 The host keeps an explicit session state (idle, preparing, launching, streaming, suspended, stopping) that records what the stock Moonlight flows already do. Disconnect, End session and Close game are transitions between those states. Radeon or NVIDIA driver settings a client writes are journaled on disk and restored when the session ends, so a crash cannot leave them changed. [Session actions](configuration.md#session-actions) and [Radeon settings](configuration.md#radeon-settings-with-restore) describe the behaviour.
 
 Audio uses [WASAPI loopback capture and Opus encoding](../rust/windows/io/src/audio.rs) on its own worker. Client input follows the control path back to Windows. [Virtual controllers have a separate worker](../rust/core/session/src/gamepad_thread.rs), so a blocking controller-driver call does not hold up keyboard, mouse or touch input. [Control messages](control-messages.md) and [microphone transport](microphone.md) describe Rubylight's client extensions.
+
+On Windows, each ENet peer has one [desktop input worker](../rust/windows/io/src/input/worker.rs).
+Key, mouse, touch and pen events share its queue so a click stays between the same
+modifier press and release. A controller update goes straight to the controller worker.
+The desktop worker opens the virtual devices before processing the first queued input.
+It owns the state used to route a release back to the device that
+accepted its press. Disconnect, suspension and loss of permission cancel pending
+input and release held controls on that worker. A second without packets and the opening
+Couch Menu release held controls after the pending input.
+[Pending input](../rust/windows/io/src/input/worker/queue.rs) combines neighbouring
+moves and wheel deltas without crossing a click, key or state change. Moves from
+different fingers can interleave. There is one pending refresh. The worker drains
+long pastes in groups of up to 16 characters. Completing device discovery starts
+the clock. After 250 ms without progress, the worker skips stale presses but keeps
+movement and releases in order so a drag ends where the button went up. Keys and
+touchpad clicks still held by the player stay down. On overflow the worker clears
+pending input, releases held controls and accepts new input on the same connection.
+The control loop reports an input warning on dropped input or a desktop call
+taking a second. Logs include counts without key or text contents. A synchronous driver call can
+delay other peers' desktop input until Windows returns. The stream timing field
+`input_receive_to_injected_ms` includes the queue and driver. Pointer arrival
+logs report `queue_max_ms` and `inject_max_ms` separately.
+A [pointer handoff](../rust/windows/io/src/input/worker/handoff.rs) cancels
+the previous holder’s queued pointer events and releases buttons ahead of any
+remaining keyboard input. The next worker waits for the
+release, up to 100 ms from the handoff. The control loop keeps serving peers.
 
 ## Stream extensions
 
 Each of these sits beside the paths above; none replaces one.
 
-- **Dolby Vision, HDR10+ and HLG.** While the compute conversion writes a frame, a GPU pass measures its brightness ([`compute_hdr_stats.rs`](../rust/windows/graphics/src/compute_hdr_stats.rs)), and the host turns the previous frame's statistics into HDR10+ and HDR Vivid metadata ([`hdr_dynamic`](../rust/core/media-policy/src/hdr_dynamic.rs)) or a Dolby Vision RPU ([`dovi`](../rust/core/media-policy/src/dovi.rs)), placed in the encoded frame: a NAL unit for HEVC, a metadata OBU for AV1. HLG changes only the transfer curve of the same conversion. A device that did not ask for a format gets the plain HDR10 or HLG stream.
+- **Guest changes.** An opted-in Nightjar stream gets a [one-byte notice](control-messages.md#0x555f-guests-changed-1-byte) over its encrypted control connection. The join gate signals a waiting request immediately, even if the guest sweep stalls. The sweep publishes the list version. Each peer also observes changes to invitations, device rights and configuration without locking the list. Clients combine notices for two seconds after each read. Desktop, Apple and webOS share a reader and Android uses its stream worker. All read the authenticated list at startup and after changes, with a 30-second check while someone can join. A quiet list can sleep. Older peers keep polling.
+- **Dolby Vision, HDR10+ and HLG.** While the compute conversion writes a frame, a GPU pass measures its brightness ([`compute_hdr_stats.rs`](../rust/windows/graphics/src/compute_hdr_stats.rs)), and the host turns the previous frame's statistics into HDR10+ and HDR Vivid metadata ([`hdr_dynamic`](../rust/core/media-policy/src/hdr_dynamic.rs)) or a Dolby Vision RPU ([`dovi`](../rust/core/media-policy/src/dovi.rs)), placed in the encoded frame: a NAL unit for HEVC, a metadata OBU for AV1. The host ignores the outer 0.01% of grid samples at each end for Dolby Vision and Vivid extrema. Both means and HDR10+ percentiles still use all samples. Within a scene every level moves with a limited speed, quickly up and slowly down, and a peak stays for 2 s before it falls, so a small pulsing light doesn’t change the brightness of the whole picture; a cut is followed at once. HLG changes only the transfer curve of the same conversion. A device that did not ask for a format gets the plain HDR10 or HLG stream.
 - **Scene cuts and recovery inside error correction.** The automatic frame cap keeps every frame within what Moonlight's four FEC blocks can fully protect ([`network_pacing.rs`](../rust/core/media-policy/src/network_pacing.rs)). Neither AMF nor NVENC encodes a frame twice on its own, so an inter frame that still comes out past that bound, a scene cut, goes back to the encoder once as a keyframe from the same converted input, and only the keyframe is sent. A device that chooses its own error correction ([`statistical_fec.rs`](../rust/core/media-policy/src/statistical_fec.rs)) moves the bound with its share.
 - **Frame Warp.** For a Nightjar client that asks (control messages `0x5543` to `0x5546` and `0x5549`), the host keeps the client's recent input, measures how far each picture moved with small GPU thumbnail and HUD passes ([`compute_frame_warp.rs`](../rust/windows/graphics/src/compute_frame_warp.rs)), learns each game's gain, lag and HUD ([`frame_warp`](../rust/core/media-policy/src/frame_warp), [host side](../rust/host/stream/src/stream/frame_warp.rs)) and tags every frame with the input it shows. The client shifts each picture by the turn the game has not drawn yet; the encoded frames are unchanged. See [Frame Warp](frame-warp.md).
 - **Long-term reference recovery.** On H.264 and HEVC the host rewrites AMF's slice headers for a device that skipped lost frames, so a repair frame built on an older reference decodes on stock decoders ([`ltr.rs`](../rust/core/media-policy/src/ltr.rs), [`bitstream`](../rust/core/media-policy/src/bitstream.rs)); it sends a keyframe instead when that would be smaller.
 - **Roaming.** A device whose address changes proves the new one with the stream key before the host moves control, video and audio there ([`roaming`](../rust/core/session/src/roaming.rs), [host side](../rust/host/stream/src/stream/roaming.rs)); the new path's pacing and bitrate are learned from scratch.
 - **Background games.** The [host selector](../rust/core/session/src/nucleus/mode.rs) defaults to Workstation. The [game adapter](../rust/host/stream/src/workstation/games/adapter.rs) opens a Windows session for that one game, apart from any Work session, and starts the game only after its picture, sound and controller are proven private to that session. Its stream uses neither the display preparation, console capture, PC audio nor desktop input of other streams. It is installed only if the saved setup turns it on and the host can make a controller that one Windows session alone can read. That takes [Rubylight's gamepad driver](../rust/windows/io/src/input/private_pad.rs). Without it the default refuses the launch. The PC owner can [select the helper](configuration.md#background-streaming) for supported games.
 - **Nucleus Co-op.** Co-op and background streams using the helper run each player's copy of the game as a Nucleus Co-op instance ([`nucleus`](../rust/core/session/src/nucleus.rs), [host](../rust/host/stream/src/nucleus.rs)). The host captures that instance's window alone with WGC, plays only that instance's sound, and routes each device's controllers to its own instance; keyboard, mouse and clipboard stay with the PC user.
-- **Clipboard, files and folders.** Clipboard sync ([`clipboard_sync.rs`](../rust/host/stream/src/stream/clipboard_sync.rs)), file transfer and shared folders ([`files.rs`](../rust/windows/io/src/files.rs), [`shared_folder.rs`](../rust/windows/io/src/shared_folder.rs)) run on the streaming HTTPS port and the control channel, each behind its own per-device permission. Files are read and written as the signed-in Windows user.
+- **Clipboard, files and folders.** Clipboard sync ([`clipboard_sync.rs`](../rust/host/stream/src/stream/clipboard_sync.rs)), file transfer and shared folders ([`files.rs`](../rust/windows/io/src/files.rs), [`shared_folder.rs`](../rust/windows/io/src/shared_folder.rs)) run on the streaming HTTPS port and the control channel, each behind its own per-device permission. The [clipboard HTTP bodies](../rust/host/stream/src/nvhttp/clipboard_route/transfer.rs) share the upload and download speed limit with file transfers and shared folders. File ranges stream in slices of up to 64 KiB. Slow copies use the stream overlay below privacy warnings and menus. Files are read and written as the signed-in Windows user.
 - **Play in a browser.** A TV or PC browser can play over WebRTC on its own ports, and a stream from the console's **Stream** page can invite up to four browser guests ([`webrtc`](../rust/host/webrtc/src), [policy](../rust/core/session/src/webrtc)); see [Play in a TV browser](webrtc.md) and [Browser guests](browser-guests.md).
-- **USB forwarding.** The device serves a USB device over USB/IP inside a TLS tunnel on the stream's HTTPS port; the host relays the tunnel to usbip-win2 on 127.0.0.1 ([`usb_forward`](../rust/host/stream/src/usb_forward.rs)), so no USB/IP port is open to the network.
+- **USB forwarding.** The device serves a USB device over USB/IP inside a TLS tunnel on the stream's HTTPS port; the host relays the tunnel to usbip-win2 on 127.0.0.1 ([`usb_forward`](../rust/host/stream/src/usb_forward.rs)), so no USB/IP port is open to the network. The relay reads each device's own descriptors and ends the attachment of a network adapter the owner did not allow; a locked PC holds new requests. A client that launches with devices attaches them before `/launch` ([`ahead`](../rust/host/stream/src/usb_forward/ahead.rs)); its stream takes them over, and without one they go back after 30 seconds. [`usb_setup`](../rust/host/stream/src/usb_setup.rs) is the one press that installs the driver and turns USB devices on, from the console or a paired device, and [`state/usb.rs`](../rust/core/session/src/state/usb.rs) decides which device may use them.
 
 ## Recovery and updates
 
@@ -213,7 +399,7 @@ An encoder that returns no frame is recreated with the same encoder settings aft
 
 A GPU device loss triggers a broader rebuild: capture consumers first release their encoders, images and filters, then capture and encoding restart together. This has a separate [30-second recovery deadline](../rust/host/stream/src/stream/device_recovery.rs); repeated failures do not extend it. If the GPU stays unavailable, the stream ends while the host console remains available.
 
-Display recovery journals host-owned changes. Disconnecting restores displays after three seconds by default, a lost connection after up to a minute (`state/lost_connection.rs`), and exclusive layouts always release after the configured restore delay. An arrangement that disabled an original display restores the original layout even after a competing Win+P change; other arrangements preserve later user changes. Failed arrangement restores remain journaled, and a new stream adopts that original baseline. Virtual-display startup uses a short guard for unexpectedly reactivated displays, ending after startup or an observed competing layout change.
+Display recovery journals host-owned changes. Disconnecting restores displays after three seconds by default, a lost connection after up to a minute (`state/lost_connection.rs`), and exclusive layouts always release after the configured restore delay. An arrangement that disabled an original display restores the original layout even after a competing Win+P change; other arrangements preserve later user changes. A layout Windows refused, and a monitor's own mode, HDR or scale that a stream's end could not restore, stay journaled: a new stream adopts that original baseline, and while no stream runs the host tries again ([`recover_pending`](../rust/windows/display/src/display_recovery.rs)). A monitor that was only switched off beside the stream and is away when it ends gets its place, mode and rotation back from Windows' own display database when it returns. A mode or scale Windows refuses six times, or a scale somebody chose since, is given up. After a crash the layout goes back once the dead host's virtual displays have left, however Windows moved the others meanwhile. Virtual-display startup uses a short guard for unexpectedly reactivated displays, ending after startup or an observed competing layout change.
 
 Updates are offered before they install. The installed service verifies the official installer, waits for an idle host (or, on **Install now**, ends the stream) and upgrades with package recovery for copying or startup failures. See [configuration](configuration.md) for the update controls and [getting started](getting-started.md) for installation and migration.
 

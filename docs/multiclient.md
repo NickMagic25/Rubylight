@@ -4,6 +4,8 @@
 
 Several people can play one game on the PC from their own paired devices. While one device plays (the **owner**), a second paired device that joins the running game becomes its **guest**. The guest sees the same picture and hears the same sound, gets a controller of its own as the next player, and gets the keyboard and mouse only if the owner grants them. Nightjar on Android and desktop and stock Moonlight clients can all join; the owner answers on their own device, or anyone with access answers in the console.
 
+A game started at the PC belongs to no device, so end it at the PC, in the console, or from a device with **Host control**.
+
 Guests are paired devices. To share a stream with someone in a browser without pairing, use [browser guests](browser-guests.md) instead.
 
 ## Joining
@@ -60,7 +62,9 @@ The link is a secret, like a key to a guest seat: anyone who holds it before you
 | --- | --- |
 | **View only** (`view`) | The picture and sound. Its controller, keyboard and mouse are ignored, and no controller of its own is plugged in on the PC: a guest made view only loses the ones it had. |
 | **Controller** (`controller`) | A virtual controller of its own, as the next player. Its keyboard and mouse are ignored. |
-| **Controller, keyboard and mouse** (`controller-keyboard-mouse`) | Also the keyboard (shared concurrently) and mouse pointer (one holder at a time, see below). It also gets the clipboard, USB forwarding and its microphone, where its own device permissions allow them. |
+| **Controller, keyboard and mouse** (`controller-keyboard-mouse`) | Also the keyboard (shared concurrently) and mouse pointer (one holder at a time, see below). It also gets the clipboard, USB devices and its microphone, where its own device permissions allow them. |
+
+While a device is a guest, its guest permission also limits the couch menu and the native API on both screens. Guests can disconnect their own stream. They cannot run PC commands, change PC settings or the PC's speakers, manage guests, stop the game, see saved clips or inspect the workstation agent. Joining and leaving skip the device's connect and disconnect commands. Guests cannot start another game or transfer files, including files on the clipboard. A guest with keyboard and mouse may still copy text and pictures where the pairing permits it. The pairing keeps its original permissions for use after the guest session. Quitting after disconnect cannot end the game the guest joined. A separate Work grant from the PC owner still applies to that workspace.
 
 A guest's touch and pen input is always ignored: on the PC they act as a mouse. A guest never gets more than its own device permissions allow.
 
@@ -97,11 +101,15 @@ A guest that loses its connection keeps its place and can come back. If the play
 - **The console:**
   - on Home, a **Guests** card lists the joins waiting and the guests, with permission, stay, keyboard hand-over, **Kick** and **Block**;
   - each guest's stream card shows a **Guest** badge.
-- **Another device with Host control** can manage guests through the native API, as the owner can.
+- **Another device with Host control** that is not playing as a guest can manage guests through the native API, as the owner can.
 
 ## How the picture reaches each guest
 
 Each guest gets **its own encoder on the owner's capture**. The guest's stream shares the virtual display the game is on, as **Stream here too** always has. It takes that display as it is and never changes the display's mode, HDR or scale. The capture is shared between streams of that display, so the GPU captures once. Each stream encodes it at its own codec, size, frame rate and bitrate.
+
+A game on one of the PC's own monitors works the same way. The guest sees the monitor the player streams, whatever monitor the PC's settings, the game or the guest's own device name. That holds from the first picture and wherever the player goes: a monitor picked before the start, `Ctrl+Alt+Shift+F1` to `F12` during the stream, a return on another monitor, and **Continue here** on another device. While the player is away, guests stay on the monitor the player streamed last, also when that is one it had switched to and not the one its stream started on. They move only when the player streams again. If that monitor is off, a join fails and a guest's stream ends instead of showing another monitor.
+
+When the player of a game on a virtual display switches to one of the PC's monitors and leaves from there, its guests go back to the game's virtual display.
 
 We chose this over sending every viewer one shared encoded stream because:
 
@@ -115,7 +123,7 @@ Sound reaches each guest like any second stream of the PC.
 
 ## Privacy
 
-- A guest sees and hears everything the owner's stream shows, including notifications and other windows on that display. Let in only people you'd let watch your screen.
+- A guest sees and hears everything the owner's stream shows, including notifications and other windows on that display. Its stream never shows another monitor than the owner's, with one exception: on a PC that streams its own monitors, a guest's device with two screens shows the PC's next monitor on the second one, as every such device does. Let in only people you'd let watch your screen.
 - The owner's device, the console and devices with Host control see each guest's and requester's device name, what it may do, and when it joined. Guests and other paired devices see the same list but can't change it.
 - An invited friend's device name and when its time ends are listed under **Invited devices** in the console. The host keeps the invite links in memory only, and the invited device with its paired devices until its time ends.
 - The host keeps the guest list in memory only. Nothing about guests is written to disk, except log lines that name the device and what happened (joined, let in, denied, kicked, blocked, ended).
@@ -125,8 +133,10 @@ See also [Privacy](privacy.md#your-own-devices).
 
 ## For developers
 
+- `GuestLaunchVersion` 1 in `/serverinfo` means the same guest rules apply to the resolved game for a number, a UUID, or a shortcut with both. Nightjar can skip the extra list lookup for a library tile only when the host also supports launch by UUID.
+
 - **Invites:** the native API lists `session.guest-invites` while **Allow pairing** (`enable_pairing`) is on. An invite carries, after `#`, a 32-byte secret `k`, the PC's ID, certificate SHA-256, name, end, permission and ports, and the PC's last public endpoints, NAT type, IPv6 and forwarded IPv4 hints. Both sides derive from `k` (HKDF-SHA256, salt `rubylight internet play v1`) the rendezvous secret for [Play over the internet](internet-play.md) and a one-time pairing PIN of 32 hex digits, which the host accepts only for that invite; the client refuses a PC whose certificate is not the link's. The paired device carries `invited_guest` (`until`, `permission`) in its `extra`. Clients read the guests list and ask about joins while either feature is listed, since an invited device always waits for the player, also with `guest_join` off. Code: `rust/core/src/invites.rs`, `rust/host/src/invites.rs`, `client/protocol/core/src/invite_uri.rs`, `client/protocol/traverse/src/invite.rs`, `client/protocol/client/src/invite.rs`.
-- **Host capability:** the native API lists the feature `session.guests` while `guest_join` is not `off`. Clients show Join, the approval prompt and the guest list only when it is listed. The host keeps `PROTOCOL_VERSION`, and Moonlight clients use no new messages: a guest's stream is an ordinary stream.
+- **Host capability:** the native API lists the feature `session.guests` while `guest_join` is not `off`. Guests can also arrive by invitation when that setting is off. Nightjar reads the guest list when either feature is listed. With [guest notifications](control-messages.md#0x555f-guests-changed-1-byte), a change wakes the reader even when its previous list said `quiet`. The host keeps `PROTOCOL_VERSION`, and Moonlight clients use no new messages: a guest's stream is an ordinary stream.
 - **Endpoints:** the routes and types are in [Native API: Session](native-api.md#session), under Guests from other devices. The console's equivalents are under `/api/session-guests`.
 - **Code:**
   - The join policy, the guest list and the keyboard-and-mouse holder are pure state machines in `rust/core/src/multiclient.rs`, tested in `rust/core/src/multiclient/tests.rs`.

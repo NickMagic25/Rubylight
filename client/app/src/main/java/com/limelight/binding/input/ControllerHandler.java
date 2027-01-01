@@ -150,6 +150,7 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
     final float triggerDeadzone;
     final InputDeviceContext defaultContext = new InputDeviceContext();
     volatile boolean layoutGamepadUsed;
+    volatile long coverState;
     int layoutInputMap;
     short layoutLeftStickX, layoutLeftStickY, layoutRightStickX, layoutRightStickY;
     byte layoutLeftTrigger, layoutRightTrigger;
@@ -353,6 +354,7 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
         boolean takesPadShortcuts();
         /** Presses the keys on the PC. On the main thread. */
         void sendPadShortcut(int[] keys);
+        default void sendPadShortcut(KeyboardShortcuts.Shortcut saved) { sendPadShortcut(saved.keys()); }
     }
 
     /** What a controller's battery reported, in BatteryState's terms. */
@@ -413,6 +415,21 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
     public synchronized void stop() { lifecycle.stopHandler(); }
     public void destroy() { lifecycle.destroyHandler(); }
     public boolean hasUsbControllers() { return !usbDeviceContexts.isEmpty(); }
+
+    /** Whether a button, stick or trigger is held as it is, which sends nothing new. The drift of a stick at rest is not. */
+    public boolean holdsInput() {
+        for (InputDeviceContext context : inputDeviceContexts.values()) if (holdsInput(context)) return true;
+        for (UsbDeviceContext context : usbDeviceContexts.values()) if (holdsInput(context)) return true;
+        return holdsInput(defaultContext) || holdsInput(handheldContext);
+    }
+
+    // The values as the PC gets them: a trigger that rests at -1 is 0 here.
+    private static boolean holdsInput(GenericControllerContext context) {
+        return ControllerActivity.played(context.inputMap, context.leftStickX / 32767f, context.leftStickY / 32767f,
+                context.rightStickX / 32767f, context.rightStickY / 32767f,
+                (context.leftTrigger & 0xFF) / 255f, (context.rightTrigger & 0xFF) / 255f);
+    }
+
     public void resyncPadCapture() { captureGeneration.incrementAndGet(); }
 
     public void setPadCapture(PadCapture capture) {
@@ -636,6 +653,7 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
     public void enableSensors() { motion.enableSensors(); }
     public synchronized void setControllerAddedListener(Runnable listener) { controllerAddedListener = listener; }
     protected boolean[] findInternalGamepadAndSelect() { return classifier.findInternalGamepadAndSelect(); }
+    public boolean isHandheldSystemBack(KeyEvent event) { return buttons.isHandheldSystemBack(event); }
     public boolean handleHandheldBackAsGuide(KeyEvent event) { return buttons.handleHandheldBackAsGuide(event); }
     InputDeviceContext createInputDeviceContextForDevice(InputDevice dev) { return classifier.createInputDeviceContextForDevice(dev); }
     InputDeviceContext getContextForEvent(InputEvent event) { return gamepad.getContextForEvent(event); }
@@ -701,13 +719,26 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
         conn.sendControllerTouchEvent((byte) defaultContext.controllerNumber, eventType, pointerId, x, y, pressure);
     }
 
-    public void reportLayoutGamepadState(int buttonFlags, short leftStickX, short leftStickY,
-                                         short rightStickX, short rightStickY, byte leftTrigger, byte rightTrigger) {
-        if (stopped) return;
+    /** Publish one complete rear report to the same fusion pass as the layout and physical pad. */
+    public void reportCoverState(int buttons, int lt, int rt) {
+        long state = (buttons & 0xffffffffL) | ((long) lt << 32) | ((long) rt << 40);
+        if (stopped || state == coverState || (!inputEnabled && state != 0)) return;
+        coverState = state;
+        markLayoutUsed();
+        sendControllerInputPacket(defaultContext);
+    }
+
+    private void markLayoutUsed() {
         if (!layoutGamepadUsed) {
             layoutGamepadUsed = true;
             slots.invalidateActiveMask();
         }
+    }
+
+    public void reportLayoutGamepadState(int buttonFlags, short leftStickX, short leftStickY,
+                                         short rightStickX, short rightStickY, byte leftTrigger, byte rightTrigger) {
+        if (stopped) return;
+        markLayoutUsed();
         layoutInputMap = buttonFlags;
         layoutLeftStickX = leftStickX;
         layoutLeftStickY = leftStickY;
@@ -792,6 +823,7 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
     }
     public static boolean isGameControllerDevice(InputDevice device) { return ControllerDeviceClassifier.isGameControllerDevice(device); }
     public static short getAttachedControllerMask(Context context) { return ControllerDeviceClassifier.getAttachedControllerMask(context); }
+    public static boolean hasAttachedController(Context context) { return ControllerDeviceClassifier.hasAttachedController(context); }
     public static short getAttachedPlayStationMask(Context context) { return ControllerDeviceClassifier.getAttachedPlayStationMask(context); }
 
     static boolean onscreenOwnsPlayerOne(PreferenceConfiguration config) {

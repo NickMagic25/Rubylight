@@ -1,0 +1,102 @@
+name: macOS host
+on:
+  # Only when the maintainer asks with the label `full checks`, for the commit the pull request is at then
+  # (docs/building.md, "What a pull request runs"). A later push runs nothing here and stops what still runs.
+  pull_request:
+    types: [labeled, synchronize]
+    paths:
+      - 'rust/mac/**'
+      - 'rust/host/stream/src/updater*'
+      - 'rust/host/stream/src/updater/**'
+      - 'packaging/macos/**'
+      - '.github/workflows/macos-host.yml'
+  workflow_dispatch:
+    inputs:
+      release:
+        description: Sign a host release on main
+        type: boolean
+        default: false
+      commit:
+        description: Only for beta.yml, the version commit of a beta. Empty means the newest commit
+        type: string
+        default: ''
+permissions:
+  contents: read
+# A run by hand, such as a release's or a beta's, is never cancelled and never waits.
+concurrency:
+  group: macos-host-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}${{ github.event.action == 'labeled' && github.event.label.name != 'full checks' && github.run_id || '' }}
+  cancel-in-progress: true
+jobs:
+  package:
+    if: github.event_name != 'pull_request' || github.event.label.name == 'full checks'
+    runs-on: macos-15
+    # Pull requests get one Mac at a time here, so that a release finds the others free.
+    concurrency:
+      group: ${{ github.event_name == 'pull_request' && 'pull-request-macos' || format('{0}-package', github.run_id) }}
+      queue: max
+    timeout-minutes: 90
+    environment: ${{ inputs.release && 'macos-host-release' || 'macos-host-test' }}
+    env:
+      MACOSX_DEPLOYMENT_TARGET: '13.0'
+      RUBYLIGHT_TARGET: macos
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: ${{ inputs.commit && '0' || '1' }}
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: "3.13"
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with:
+          node-version: 24
+      # The signing identity is for main's code only: nothing but the version may differ.
+      - name: Take the beta's version commit
+        if: inputs.commit
+        env:
+          COMMIT: ${{ inputs.commit }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git fetch --quiet origin "$COMMIT"
+          python3 rust/release/beta.py verify "$COMMIT"
+          git checkout --quiet --detach "$COMMIT"
+      - name: Check host and console
+        run: |
+          test "$(uname -m)" = arm64
+          rustup component add clippy
+          # The sound tests load Homebrew's Opus, as a host from a source tree does. The image brings its own.
+          brew list opus > /dev/null 2>&1 || HOMEBREW_NO_AUTO_UPDATE=1 brew install --quiet opus
+          python3 packaging/macos/release.py check
+      - name: Build Apple silicon host
+        run: |
+          python3 packaging/macos/release.py build --prefix "$RUNNER_TEMP/opus"
+          echo "VERSION=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["workspace"]["package"]["version"])')" >> "$GITHUB_ENV"
+      - name: Package test build
+        if: ${{ !inputs.release }}
+        run: python3 packaging/macos/package.py --binary target/release/butterpollo --version "$VERSION" --prefix "$RUNNER_TEMP/opus"
+      - name: Sign the release with the protected identity
+        if: inputs.release
+        env:
+          MACOS_CERTIFICATE_P12: ${{ secrets.MACOS_CERTIFICATE_P12 }}
+          MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          MACOS_NOTARY_KEY_P8: ${{ secrets.MACOS_NOTARY_KEY_P8 }}
+          MACOS_TRANSITION_SIGNATURE: ${{ secrets.MACOS_TRANSITION_SIGNATURE }}
+          MACOS_NOTARY_KEY_ID: ${{ secrets.MACOS_NOTARY_KEY_ID }}
+          MACOS_NOTARY_ISSUER: ${{ secrets.MACOS_NOTARY_ISSUER }}
+        run: |
+          test "$GITHUB_REF" = refs/heads/main
+          python3 packaging/macos/release.py sign --prefix "$RUNNER_TEMP/opus"
+      - name: Verify the final image
+        run: |
+          cd dist
+          shasum -a 256 -c *.sha256
+          hdiutil verify *.dmg
+      - name: Verify the release certificate and contents
+        if: inputs.release
+        run: python3 packaging/macos/release.py verify
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: rubylight-macos-${{ inputs.release && 'signed' || 'test' }}-${{ inputs.commit || github.sha }}
+          path: dist/*.dmg*
+          if-no-files-found: error
+          retention-days: 7

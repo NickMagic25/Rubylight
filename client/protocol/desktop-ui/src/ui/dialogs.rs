@@ -4,21 +4,30 @@
 use super::settings::{apply_preset, preset_label};
 use super::*;
 use nightjar_policy::http::{PairingRequest, valid_pairing_pin};
+use rubylight_native_api::usb::UsbHostState;
 
-/// The in-app guide and Help use the same host-independent instructions.
+/// What the PC needs first. The first run, its guide and Help say the same.
+pub(super) const GET_THE_APP: &str = en(
+    "On the PC with your games, open rubylight.de and install Rubylight. It’s free. Apollo, Sunshine and Vibepollo work too.",
+);
+
+/// From nothing to a game. Help shows all three, the in-app guide what comes before a game.
 pub(super) const PAIRING_STEPS: [(&str, &str); 3] = [
-    (
-        en("Find your PC"),
-        en(
-            "Install a free streaming app on the PC, such as Apollo, Rubylight, Sunshine or Vibepollo, and start it. If the PC doesn’t show under PCs, add it by its address.",
-        ),
-    ),
+    (en("Get the PC app"), GET_THE_APP),
     (
         en("Pair"),
-        en("Select the PC, choose Pair, then enter the PIN in the PC’s streaming app."),
+        en("Choose your PC and select Pair. Nightjar shows a PIN; enter it on the PC."),
     ),
     (en("Play"), en("Open the PC’s library and choose a game.")),
 ];
+
+/// For a PC that has the app and still doesn't show up.
+pub(super) const PC_MISSING: (&str, &str) = (
+    en("PC not here?"),
+    en(
+        "Stay off guest Wi-Fi and pause any VPN. Or choose Add PC and type the PC’s address, which Rubylight shows on the PC.",
+    ),
+);
 
 /// What a PC's options list can hold.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -36,9 +45,12 @@ pub enum HostOption {
     UpdateHost,
     PairAnother,
     Files,
+    UsbDevices,
     Settings,
     Details,
     Rename,
+    HideDevice,
+    UnhideDevice,
     Unpair,
     PairingHelp,
     CheckAgain,
@@ -66,9 +78,12 @@ impl HostOption {
             Self::UpdateHost => Icon::Gear,
             Self::PairAnother => Icon::Key,
             Self::Files => Icon::Folder,
+            Self::UsbDevices => Icon::Usb,
             Self::Settings => Icon::Gear,
             Self::Details => Icon::Info,
             Self::Rename => Icon::Pencil,
+            Self::HideDevice => Icon::EyeOff,
+            Self::UnhideDevice => Icon::Eye,
             Self::Unpair => Icon::Unlink,
             Self::PairingHelp => Icon::Help,
             Self::CheckAgain => Icon::Refresh,
@@ -130,7 +145,10 @@ impl HostOption {
         };
         MenuRow {
             icon: self.icon(),
-            label: self.label(),
+            label: match self {
+                Self::QuitApp => host.quit_label(),
+                _ => self.label(),
+            },
             hint: (Some(self) == enter && self.blocked(host).is_none()).then_some(en("Enter")),
             destructive: self.destructive(),
             blocked: self.blocked(host),
@@ -153,9 +171,12 @@ impl HostOption {
             Self::UpdateHost => en("Update the PC’s streaming app"),
             Self::PairAnother => en("Pair another device"),
             Self::Files => en("Files"),
+            Self::UsbDevices => en("USB devices"),
             Self::Settings => en("Customize for this PC"),
             Self::Details => en("View details"),
             Self::Rename => en("Rename"),
+            Self::HideDevice => en("Hide device"),
+            Self::UnhideDevice => en("Unhide device"),
             Self::Unpair => en("Unpair"),
             Self::PairingHelp => en("Pairing help"),
             Self::CheckAgain => en("Check again"),
@@ -198,8 +219,9 @@ impl HostMenuPage {
                 if host.update_offer().is_some() {
                     options.push(HostOption::UpdateHost);
                 }
-                // Unpairing asks the PC to forget this device, so the PC must be reachable.
-                if host.paired() && host.reach == Reach::Online {
+                // Unpairing asks the PC to forget this device, so the PC must be reachable. One that
+                // was set up again never can be: this device lets go of it alone.
+                if host.paired() && (host.reach == Reach::Online || pcs::replaced(host)) {
                     options.push(HostOption::Unpair);
                 }
                 options.push(HostOption::Remove);
@@ -223,8 +245,24 @@ impl Launcher {
     /// The options of `page`, without what a TV has no part for (files, a microphone).
     pub(super) fn menu_options(&self, page: HostMenuPage, host: &Host) -> Vec<HostOption> {
         let mut options = page.options(host);
+        if page == HostMenuPage::Manage
+            && self.screen == Screen::Hosts
+            && !host.record.unique_id.is_empty()
+        {
+            options.insert(
+                2,
+                if !self.in_library(host) {
+                    HostOption::UnhideDevice
+                } else {
+                    HostOption::HideDevice
+                },
+            );
+        }
         if self.tv {
             options.retain(|o| !matches!(o, HostOption::Files | HostOption::MicOnly));
+        }
+        if self.tv || !crate::device::HAS_USB_DEVICES {
+            options.retain(|o| *o != HostOption::UsbDevices);
         }
         options
     }
@@ -305,6 +343,9 @@ pub fn host_options(host: &Host) -> Vec<HostOption> {
     if crate::device::HAS_FILES && files::offers_files(host) {
         options.push(HostOption::Files);
     }
+    if host.usb_state().is_some() {
+        options.push(HostOption::UsbDevices);
+    }
     if host.pair_another_option().is_some() {
         options.push(HostOption::PairAnother);
     }
@@ -312,7 +353,7 @@ pub fn host_options(host: &Host) -> Vec<HostOption> {
     if !power_options(host).is_empty() {
         options.push(HostOption::Power);
     }
-    if running {
+    if running && host.can_quit_running() {
         options.push(HostOption::QuitApp);
     }
     options
@@ -351,6 +392,8 @@ pub enum GameAction {
     Open,
     Play,
     Resume,
+    /// Choose the monitor of the PC, then play.
+    PlayOn,
     End,
     Star,
     Unstar,
@@ -376,6 +419,7 @@ impl GameAction {
             Self::Open => (Icon::Info, en("Game details")),
             Self::Play => (Icon::Play, en("Play")),
             Self::Resume => (Icon::Play, en("Resume")),
+            Self::PlayOn => (Icon::Monitor, en("Play on monitor…")),
             Self::End => (Icon::Power, en("Quit game")),
             Self::Star => (Icon::Star, en("Add to favourites")),
             Self::Unstar => (Icon::StarOff, en("Remove from favourites")),
@@ -383,7 +427,7 @@ impl GameAction {
             Self::Unhide => (Icon::Eye, en("Show game")),
             Self::Settings => (Icon::Sliders, en("Game settings")),
             Self::Library => (Icon::Grid, en("Open library")),
-            Self::OpenOnStart => (Icon::Play, en("Open this when Nightjar starts")),
+            Self::OpenOnStart => (Icon::Play, en("Open when Nightjar starts")),
             Self::StopOpenOnStart => (Icon::Stop, en("Stop opening this when Nightjar starts")),
             Self::CopyLink if cfg!(target_os = "ios") => (Icon::Link, en("Share")),
             Self::CopyLink => (Icon::Link, en("Copy link")),
@@ -564,6 +608,9 @@ impl Launcher {
             return;
         }
         let settings_row = match self.dialog {
+            Dialog::ConfirmStreamReset if self.settings_view.presets.lands_on_undo() => {
+                Some("preset-undo")
+            }
             Dialog::ConfirmStreamReset => Some(settings::STREAM_RESET_LINK),
             Dialog::ConfirmPreset(preset) => Some(settings::preset_key(preset)),
             Dialog::ColorLut => Some(settings::COLOR_LUT_LINK),
@@ -589,6 +636,7 @@ impl Launcher {
             // Treat returning from this prompt like a settings subpage. Initial screen focus
             // would clear the search, collapse previews and jump to the first row.
             self.dialog = Dialog::None;
+            self.focus_dialog = false;
             self.restore_key = Some(key.to_owned());
             return;
         }
@@ -597,12 +645,14 @@ impl Launcher {
             Dialog::HostOptions { .. }
                 | Dialog::PcSheet { .. }
                 | Dialog::GameMenu { .. }
+                | Dialog::MonitorMenu { .. }
                 | Dialog::Rename { .. }
                 | Dialog::ConfirmRemove { .. }
                 | Dialog::ConfirmUnpair { .. }
                 | Dialog::ConfirmSleep { .. }
                 | Dialog::ConfirmPcPower { .. }
                 | Dialog::ConfirmUpdate { .. }
+                | Dialog::ConfirmUsbSetup { .. }
                 | Dialog::PairRequests { .. }
                 | Dialog::ApprovePairing { .. }
                 | Dialog::Otp { .. }
@@ -625,6 +675,7 @@ impl Launcher {
                 | Dialog::Picture(_)
         );
         self.dialog = Dialog::None;
+        self.focus_dialog = false;
         // The first item takes the focus where the one it came from has gone (a deleted profile).
         self.focus_screen = true;
         if let Some(key) = self.focused_key.clone().filter(|_| from_item) {
@@ -750,7 +801,20 @@ impl Launcher {
                 }
                 commands.push(Command::HostSettings(id));
             }
+            HostOption::UsbDevices => {
+                if let Some(save) = self.screen.save_command() {
+                    commands.push(save);
+                }
+                commands.push(Command::LookAtUsb);
+                self.open(Screen::UsbDevices(id));
+            }
             HostOption::Details => self.open(Screen::HostDetails(id)),
+            HostOption::HideDevice | HostOption::UnhideDevice => {
+                commands.push(Command::SetDeviceHidden {
+                    key: host.record.unique_id.clone(),
+                    hidden: option == HostOption::HideDevice,
+                });
+            }
             HostOption::Rename => {
                 return Some(Dialog::Rename {
                     host: id,
@@ -807,6 +871,13 @@ impl Launcher {
                 }
             }
             (GameAction::End, _) => return self.end_game_prompt(host, game),
+            (GameAction::PlayOn, _) => {
+                return Some(Dialog::MonitorMenu {
+                    host: id,
+                    game,
+                    play: true,
+                });
+            }
             (GameAction::Library, _) => commands.push(Command::OpenApps(id)),
             (GameAction::OpenOnStart, _) => {
                 if let Some(chosen) = open_game_of(host, game, &self.favourites) {
@@ -1002,6 +1073,39 @@ impl Launcher {
         }
     }
 
+    /// The PC's answer to Set up for USB devices, and once more when an installation is through.
+    pub fn usb_setup_answered(
+        &mut self,
+        host: u64,
+        name: &str,
+        result: Result<UsbHostState, String>,
+    ) {
+        if let Dialog::UsbQuestion(question) = &mut self.dialog
+            && question.host == host
+            && question.stage == usb_devices::Stage::SettingUp
+        {
+            // The card itself says how it goes on.
+            if let Err(why) = result {
+                question.stage = usb_devices::Stage::Failed(why);
+            }
+            return;
+        }
+        match result {
+            Ok(UsbHostState::SettingUp) => {
+                self.sleep_toast(host, trf("Setting up USB devices on {}", &[&name]));
+            }
+            Ok(UsbHostState::NeedsRestart) => self.sleep_message(
+                host,
+                trf("Restart {} once", &[&name]),
+                tr("USB devices work on it after that.").to_owned(),
+            ),
+            Ok(_) => self.sleep_toast(host, trf("{} is ready for USB devices", &[&name])),
+            Err(e) => {
+                self.sleep_message(host, trf("Could not set up USB devices on {}", &[&name]), e)
+            }
+        }
+    }
+
     /// A request the PC took: a notice that asks for nothing, closing only the question it answers.
     pub(super) fn sleep_toast(&mut self, host: u64, text: String) {
         if matches!(&self.dialog, Dialog::ConfirmSleep { host: asked, .. } | Dialog::ConfirmPcPower { host: asked, .. } if *asked == host)
@@ -1061,6 +1165,7 @@ mod backup_dialogs;
 pub(super) mod error_details;
 mod host_dialogs;
 mod menus;
+mod monitor_menu;
 mod pair_dialogs;
 pub(super) mod pairing_panel;
 mod parts;
@@ -1080,6 +1185,7 @@ pub(super) use menus::{
 use menus::{
     PIN_LENGTH, PopoverOptions, next_of, pin_pad, popover, short_window, stored_favourite,
 };
+use monitor_menu::monitor_sheet;
 use parts::{asking_line, choice_row, name_dialog, two_rows, waiting_line, waiting_width};
 pub(super) use parts::{
     dialog_buttons, dialog_field, dialog_title, fit_width, ring_shapes, waiting_row,

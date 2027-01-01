@@ -9,6 +9,9 @@
 //! [`surface`] decides what the open Control Center is drawn on. Closed, it is nothing at all: no
 //! window, no blur pass, no surface.
 
+pub mod dropdown;
+pub mod favorites;
+
 use std::collections::BTreeMap;
 
 use serde::Serialize;
@@ -86,9 +89,8 @@ impl Module {
 /// ([`FOOTER`]) and the menu's own More and Close have none.
 pub fn module_of(tile: &str) -> Option<Module> {
     Some(match tile {
-        "keyboard" | "controller_mouse" | "overlay" | "shortcuts" | "touch_mode" | "help" => {
-            Module::Quick
-        }
+        "keyboard" | "controller_mouse" | "overlay" | "shortcuts" | "touch_mode" | "help"
+        | "home_screen" => Module::Quick,
         "bitrate"
         | "rate_change"
         | "video_output"
@@ -100,14 +102,10 @@ pub fn module_of(tile: &str) -> Option<Module> {
         | "automatic_bitrate"
         | "stream_size"
         | "frame_generation"
-        | "device_frame_generation"
-        | "stream_health"
         | "monitor_switch"
-        | "export_statistics"
         | "picture_position"
         | "flip_screen"
         | "zoom"
-        | "zoom_reset"
         | "magnifier"
         | "picture_in_picture" => Module::Picture,
         // Local stream volume and the PC's night mode / headphone surround sit beside the microphone.
@@ -121,11 +119,11 @@ pub fn module_of(tile: &str) -> Option<Module> {
         | "host_web_ui"
         | "host_status"
         | "clipboard_send"
-        | "clipboard_receive"
-        | "image_clipboard_send"
-        | "image_clipboard_receive" => Module::Pc,
+        | "clipboard_receive" => Module::Pc,
         "onscreen_controls"
+        | "controls_below"
         | "controls_layout"
+        | "cover_controls"
         | "menu_button"
         | "game_controls"
         | "usb_devices"
@@ -763,7 +761,7 @@ mod tests {
                 ]
             );
             assert_eq!(quick.cards.len(), 5);
-            assert_eq!(quick.rows, ["help"]);
+            assert_eq!(quick.rows, ["help", "home_screen"]);
             assert_eq!(dock.hotkey(Hotkey::Lb), Some((Module::Quick, 3)));
         }
     }
@@ -797,18 +795,18 @@ mod tests {
         let mut buttons = Buttons::new();
         buttons.insert(Hotkey::X, "clipboard_send".into());
         let d = dock(&everything(), Some(0), &buttons, &Gates::default()).unwrap();
-        for id in [
-            "clipboard_send",
-            "clipboard_receive",
-            "image_clipboard_send",
-            "image_clipboard_receive",
-        ] {
+        for id in ["clipboard_send", "clipboard_receive"] {
             assert_eq!(module_of(id), Some(Module::Pc));
         }
-        for id in ["pc_keyboard", "mouse_cursor", "keyboard_keys"] {
+        for id in [
+            "pc_keyboard",
+            "mouse_cursor",
+            "keyboard_keys",
+            "controls_below",
+        ] {
             assert_eq!(module_of(id), Some(Module::Controller));
         }
-        for id in ["zoom", "zoom_reset", "magnifier", "picture_in_picture"] {
+        for id in ["zoom", "magnifier", "picture_in_picture", "overlay_page"] {
             assert_eq!(module_of(id), Some(Module::Picture));
         }
         let (module, index) = d.hotkey(Hotkey::X).unwrap();

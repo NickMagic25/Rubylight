@@ -1,6 +1,7 @@
-//! Persisted update check timestamps, automatic install attempts, and failure warnings.
+//! The last update check with what it found, automatic install attempts, and failure warnings, kept
+//! across restarts.
 
-use super::last_install;
+use super::{automatic_checks, last_install, local_clock, now, schedule};
 use crate::state::Shared;
 use butterpollo_session::version::newer;
 use serde_json::{Value, json};
@@ -8,6 +9,9 @@ use std::sync::atomic::AtomicU64;
 
 /// The state file's entry for the last successful release check.
 pub(super) const LAST_CHECK: &str = "last_update_check";
+/// The state file's entry for what that check found: the release the console names, and whether it
+/// looked at betas too.
+pub(super) const LAST_FOUND: &str = "last_update_found";
 
 /// The last successful release check before this run, as Unix seconds; 0
 /// when there was none.
@@ -17,18 +21,51 @@ pub(super) fn remembered_check(h: &Shared) -> u64 {
         .unwrap_or(0)
 }
 
-/// Keep the moment of the release check that just succeeded across restarts,
-/// for the daily check at a time of day ([`schedule`]).
-pub fn remember_check(h: &Shared) {
-    let checked_at = h.updates.lock().unwrap()["checked_at"]
-        .as_u64()
-        .unwrap_or(0);
+/// When the last check before this run was and what it found, while the next one is not due yet.
+/// `None` also when it is not known what it found, when beta releases were switched since, and
+/// with automatic checks off.
+pub fn remembered_result(h: &Shared) -> Option<(u64, Vec<Value>)> {
+    let betas = h
+        .config
+        .read()
+        .unwrap()
+        .boolean("notify_pre_releases", false);
+    let (checked_at, releases) = {
+        let aliases = h.aliases.lock().unwrap();
+        let (checked_at, found) = (&aliases["root"][LAST_CHECK], &aliases["root"][LAST_FOUND]);
+        if found["betas"] != betas {
+            return None;
+        }
+        (checked_at.as_u64()?, found["releases"].as_array()?.clone())
+    };
+    let now = now();
+    let next = schedule::next_at(automatic_checks(h), checked_at, 0, now, &local_clock)?;
+    (next > now).then_some((checked_at, releases))
+}
+
+/// Keep the release check that just succeeded across restarts: its time, and what it found.
+/// `betas`: it looked at beta releases too.
+pub fn remember_check(h: &Shared, betas: bool) {
+    let (checked_at, found) = {
+        let state = h.updates.lock().unwrap();
+        let releases = state["releases"].as_array().map_or(&[][..], Vec::as_slice);
+        // The one the console names: the newer one, else the newest there is.
+        let named = releases
+            .iter()
+            .find(|release| release["tag_name"] == state["latest_version"])
+            .or(releases.first());
+        (
+            state["checked_at"].as_u64().unwrap_or(0),
+            json!({"betas": betas, "releases": Vec::from_iter(named)}),
+        )
+    };
     let mut aliases = h.aliases.lock().unwrap();
     let mut next = aliases.clone();
     if !next["root"].is_object() {
         next["root"] = json!({});
     }
     next["root"][LAST_CHECK] = json!(checked_at);
+    next["root"][LAST_FOUND] = found;
     match h.save_aliases(&next) {
         Ok(()) => *aliases = next,
         Err(error) => {
@@ -216,7 +253,7 @@ fn failed_install_warning(version: &str, reason: &str) -> String {
 
 /// Why setup exited without replacing this host: what it recorded when it
 /// refused before changing anything, else only how it exited.
-#[cfg(any(windows, test))]
+#[cfg(any(windows, all(test, not(target_os = "macos"))))]
 pub(super) fn setup_failure(
     profile: &std::path::Path,
     exit: std::io::Result<std::process::ExitStatus>,

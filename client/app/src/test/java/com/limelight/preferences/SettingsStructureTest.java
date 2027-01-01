@@ -65,8 +65,6 @@ public class SettingsStructureTest {
         ActivityController<StreamSettings> controller = settings();
         if (devices != null) controller.get().devices = devices;
         controller.create().start().postCreate(null).resume().postResume();
-        // StreamSettings installs the initial fragment in this callback.
-        controller.get().onAttachedToWindow();
         return controller;
     }
 
@@ -297,29 +295,34 @@ public class SettingsStructureTest {
                     "category_keyboard_shortcuts", "category_onscreen_controls"), Arrays.asList(StreamSettings.SECTIONS.get("input")));
             // The controller editor: every controller setting in one place, its main rows first.
             PreferenceScreen controller = open(screen, StreamSettings.CONTROLLER_SECTION).getPreferenceScreen();
-            assertEquals(Arrays.asList("category_controller_main", "category_more_controller"), keys(controller).subList(0, 2));
+            // Before them the rows of the chosen part, the sticks at first (ControllerPartsTest).
+            assertEquals(Arrays.asList("controller_part", "category_controller_main", "category_more_controller"),
+                    keys(controller).subList(0, 3));
+            assertEquals(Arrays.asList("seekbar_deadzone", "seekbar_stick_outer_deadzone", "controller_stick_calibration"),
+                    keys((PreferenceGroup) controller.getPreference(0)));
             assertEquals(Arrays.asList(StreamSettings.CONTROLLERS_KEY, "controller_button_mapping", "controller_test",
                     "list_rumble_feel"),
-                    keys((PreferenceGroup) controller.getPreference(0)));
-            assertEquals(Arrays.asList("seekbar_deadzone", "seekbar_stick_outer_deadzone", "seekbar_trigger_deadzone"),
-                    keys((PreferenceGroup) controller.findPreference("category_gamepad_settings")).subList(0, 3));
+                    keys((PreferenceGroup) controller.getPreference(1)));
+            assertEquals("seekbar_trigger_deadzone",
+                    keys((PreferenceGroup) controller.findPreference("category_gamepad_settings")).get(0));
             assertEquals(Arrays.asList("category_controller_main", "category_more_controller", "category_controller_shortcuts",
                     "category_gamepad_settings", "category_stream_menu", "category_usb_controllers"),
                     Arrays.asList(StreamSettings.SECTIONS.get(StreamSettings.CONTROLLER_SECTION)));
             // How the menu opens and what it holds, in one place; the keyboard's shortcuts sit with the keyboard.
             PreferenceGroup menu = (PreferenceGroup) open(screen, "controller").findPreference("category_stream_menu");
-            assertEquals(Arrays.asList("list_control_center_scale", "checkbox_floating_menu_button"), keys(menu));
+            assertEquals(Arrays.asList("control_center_favorites", "list_control_center_scale",
+                    "checkbox_floating_menu_button"), keys(menu));
             PreferenceGroup keyboard = (PreferenceGroup) open(screen, "input").findPreference("category_keyboard_shortcuts");
             assertEquals("keyboard_shortcuts_editor", keys(keyboard).get(keys(keyboard).size() - 1));
             PreferenceGroup usb = (PreferenceGroup) open(screen, "controller").findPreference("category_usb_controllers");
             assertEquals(Arrays.asList("checkbox_usb_driver", "checkbox_usb_bind_all", "checkbox_usb_dualsense",
-                    "checkbox_usb_switch_pro", "checkbox_usb_forwarding"), keys(usb));
+                    "checkbox_usb_switch_pro", "checkbox_usb_ask", "checkbox_usb_auto_forwarding"), keys(usb));
             // DualSense haptics shows under the DualSense switch while that is on.
             prefs().edit().putBoolean("checkbox_usb_dualsense", true).commit();
             usb = (PreferenceGroup) open(screen, "controller").findPreference("category_usb_controllers");
             assertEquals(Arrays.asList("checkbox_usb_driver", "checkbox_usb_bind_all", "checkbox_usb_dualsense",
                     "checkbox_usb_dualsense_haptics", "checkbox_usb_switch_pro",
-                    "checkbox_usb_forwarding"), keys(usb));
+                    "checkbox_usb_ask", "checkbox_usb_auto_forwarding"), keys(usb));
             // The waveform-to-rumble fallback sits with audio-to-haptics, whose output it outranks (#339).
             PreferenceGroup audio = (PreferenceGroup) open(screen, "audio").findPreference("category_audio_settings");
             assertEquals("checkbox_waveform_rumble_fallback", keys(audio).get(keys(audio).size() - 1));
@@ -347,7 +350,7 @@ public class SettingsStructureTest {
             assertEquals(Arrays.asList("controller_shortcuts_help", "list_gamepad_menu_combo", "list_guide_menu_hold",
                     "back_button", "list_gamepad_quit_combo", "checkbox_mouse_emulation", "analog_scrolling",
                     "checkbox_mouse_emulation_fixed_step", "seekbar_mouse_emulation_sensitivity", "gamepad_radial_wheel",
-                    "radial_wheel_places", "controller_shortcut_combos", "list_stream_menu_button_y",
+                    "list_gamepad_radial_wheel_button", "radial_wheel_places", "controller_shortcut_combos", "list_stream_menu_button_y",
                     "list_stream_menu_button_x", "list_stream_menu_button_lb", "list_stream_menu_button_rb"),
                     keys(shortcuts));
             // The first line only says how to open the Control Center: no arrow that promises a page.
@@ -524,17 +527,13 @@ public class SettingsStructureTest {
     }
 
     @Test
-    public void usbForwardingIsOffAndShown() {
+    public void automaticUsbForwardingIsOnAndShownWithoutAnotherSwitch() {
         shadowOf(RuntimeEnvironment.getApplication().getPackageManager())
                 .setSystemFeature(PackageManager.FEATURE_USB_HOST, true);
         touchscreen();
         try (ActivityController<StreamSettings> controller = startPreferences(null)) {
             PreferenceScreen controls = open(controller.get(), StreamSettings.CONTROLLER_SECTION).getPreferenceScreen();
-            SwitchPreference forwarding = (SwitchPreference) controls.findPreference("checkbox_usb_forwarding");
-            assertFalse(forwarding.isChecked());
-            assertEquals("USB forwarding", String.valueOf(forwarding.getTitle()));
-            assertNull(controls.findPreference("checkbox_usb_auto_forwarding"));
-            forwarding.setChecked(true);
+            assertNull(controls.findPreference("checkbox_usb_forwarding"));
             assertTrue(((SwitchPreference) controls.findPreference("checkbox_usb_auto_forwarding")).isChecked());
         }
     }

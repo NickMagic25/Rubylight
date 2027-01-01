@@ -55,13 +55,28 @@ To share one TV, start one stream and let Nucleus Co-op split the display.
 1. In **Games**, edit a saved game and choose **Play together → Set up
    split screen**. This option needs a [trusted helper folder](#installing-nucleus-co-op),
    a compatible handler with the game added and a Windows account that can
-   run Nucleus Co-op as administrator.
+   run Nucleus Co-op as administrator. Steam and other launcher-imported
+   library entries also match automatically by their install folder
+   (`steam-install-dir` / `launcher-install-dir`) once the game is added in
+   Nucleus Co-op, so you do not need a separate `.exe` entry.
 2. Review and save the new **Game name (Split screen)** entry. It opens
    Nucleus Co-op with the game selected. Rubylight fills in the helper's
    **Working directory**, enables **Run as administrator** and selects
    **Xbox One** controllers. You can edit this entry separately.
 3. Start the new entry on the shared device. Assign the controllers to
-   players and choose the screen layout in Nucleus Co-op.
+   players and choose the screen layout in Nucleus Co-op. On the very first
+   start, Windows may show one-time UAC prompts while Nucleus Co-op sets up
+   the game instances; later starts run without prompts.
+
+**Why `C:\Program Files` when Nucleus Co-op advises against it?** Rubylight
+starts Nucleus Co-op elevated, so it requires a folder that only
+administrators can change (such as under `C:\Program Files`). Nucleus Co-op's
+own startup check (`StartChecks.CheckInstallFolder`) warns against installing
+in `Program Files` because opening it manually without administrator rights
+prevents it from saving settings there. When Rubylight opens or launches a
+trusted helper folder, it sets `[Dev] DisablePathCheck=True` in `Settings.ini`
+to suppress that dialog; if the warning still appears (for example on a UTF-16
+`Settings.ini`), it is harmless when started elevated through Rubylight.
 
 If the game needs windowed mode, add its settings file under
 [Game settings per device](configuration.md#game-settings-per-device) on
@@ -73,10 +88,20 @@ forwarding**. You can still attach USB devices by hand.
 **Adding Nucleus Co-op manually?** For a regular library entry you create
 yourself to run `NucleusCoop.exe`, follow Nucleus Co-op's own folder advice.
 The protected folder under `C:\Program Files` is for Rubylight's helper setup.
-With OpenXInput handlers, menus may respond while the setup screen lists no
-controllers. Change that entry's **Virtual controller type** from **Xbox 360
-(works without focus)** to **Xbox One** (`gamepad = vhf_xbox_one`), quit
-Nucleus Co-op and restart the stream.
+
+**Nucleus Co-op's setup screen lists no controllers?** With **Xbox 360 (works
+without focus)** (`gamepad = xinput_x360`) its menus respond to the
+controllers, but the setup screen waits for a button press on a DirectInput
+joystick too, which this type doesn't have. Do one of these:
+
+- Set that entry's **Virtual controller type** to **Xbox One**
+  (`gamepad = vhf_xbox_one`), quit Nucleus Co-op and restart the stream.
+- Keep the type and right-click the game in Nucleus Co-op's own list, then
+  choose **Assign Gamepads By Index** (green when on). The switch of the same
+  name in Nucleus Co-op's settings only applies to games it adds later: each
+  game keeps the value it was first saved with. The menu leaves the option out
+  for games whose handler reads DirectInput or sorts controllers itself; use
+  **Xbox One** for those.
 
 ## Background streams
 
@@ -435,7 +460,16 @@ Each app whose game has a handler gets a second library entry, **\<app>
 how many players it seats and can hide the entry (**Show “\<app> (Co-op)” in
 the library**, the app setting `coop-entry`). The first device that launches it starts a session with
 one slot per player: the handler's maximum, capped at 4 and at
-`nucleus_coop_players` (1 to 4, 4 by default). Every other device that
+`nucleus_coop_players` (1 to 4, 4 by default). Nucleus Co-op starts one copy
+of the game per slot, one after another, even if fewer devices join: with two
+players, set it to 2. A player's stream starts as soon as their own copy shows
+its window. A launch that is still waiting after 110 s, before Moonlight and
+Nightjar give up on it, says how many copies are open and keeps the device's
+place, so starting again goes on waiting. Other devices launch, quit and end
+their streams meanwhile, and a Quit or a new launch of the waiting device ends
+its wait at once. If Nucleus Co-op starts nothing more
+for a minute, the session goes on for the players whose game is open, and fails
+only when nobody's is. Every other device that
 launches the same entry joins the running session in a free slot. Any
 Moonlight client can join this way.
 

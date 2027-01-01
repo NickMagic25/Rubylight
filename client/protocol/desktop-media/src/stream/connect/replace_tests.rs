@@ -17,16 +17,20 @@ pub(super) fn launch_plan() -> LaunchPlan {
             uuid: String::new(),
             host_index: None,
             art_version: String::new(),
+            desktop: false,
             control: nightjar_core::http::AppControl::None,
             monitor_resume: false,
         },
         resume: false,
+        launch_monitor: None,
         reconnecting: false,
         pyrowave_fallback_shown: false,
+        full_color_lost_shown: false,
         negotiated_packet_size: 0,
         join: false,
         joined: false,
         small_stream_input_only: false,
+        above_pad: false,
         audio_only: None,
         settings: Settings::default(),
         identity: Arc::new(ClientIdentity::generate().expect("an identity")),
@@ -72,6 +76,7 @@ pub(super) fn launch_plan() -> LaunchPlan {
         resume_bitrate_kbps: None,
         resume_quality: None,
         client_commands: Default::default(),
+        usb: Default::default(),
     }
 }
 
@@ -878,6 +883,7 @@ fn conventional_auto_uses_measurements_only_for_a_new_picture_stream() {
 fn auto_only_trusts_the_port_on_the_route_to_the_pc() {
     use crate::network::{Fallback, Route, Toward};
     let mut route = Route {
+        adapter: String::new(),
         toward: Ok(Toward {
             wireless: false,
             link_mbps: 100,
@@ -1006,6 +1012,7 @@ pub(super) fn connecting(
         result,
         progress: Instant::now(),
         worker,
+        audio_session: None,
     }
 }
 

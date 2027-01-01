@@ -1,7 +1,7 @@
 //! An opted-in user service can outlive a login and inherit its display names.
 //! This process stays private-only even when a login appears. Only a new host,
 //! with that login's environment and active-seat watch, gets desktop access.
-use super::SessionSignals;
+use super::{SessionSignals, early_controllers};
 use anyhow::Result;
 use std::{
     os::unix::process::CommandExt,
@@ -10,7 +10,8 @@ use std::{
 };
 use zbus::{blocking::Proxy, zvariant::OwnedObjectPath};
 
-pub(crate) const GAMEPAD_WARNING: &str = "Controllers need an active local login. Use Gamescope’s keyboard and mouse controls until you sign in at the PC and end this game.";
+pub const TARGET: &str = "rubylight-boot.target";
+pub(crate) const GAMEPAD_WARNING: &str = "Controllers don’t work before sign-in yet. The console shows what is missing under Settings → This PC. Or sign in at the PC and end this game.";
 
 const NORMAL: u8 = 0;
 const PRIVATE: u8 = 1;
@@ -41,7 +42,7 @@ pub fn initialize() -> Result<()> {
             "show",
             "--property=ActiveState",
             "--value",
-            "rubylight-boot.target",
+            TARGET,
         ])
         .output()?;
     if !output.status.success() {
@@ -97,6 +98,19 @@ pub fn initialize() -> Result<()> {
 
 pub fn private_only() -> bool {
     MODE.load(Ordering::Acquire) == PRIVATE
+}
+
+/// This user's name, as `loginctl` and `usermod` take it.
+pub fn user_name() -> Result<String> {
+    early_controllers::user()
+}
+/// What controllers before sign-in still need: `package`, `group`, `restart`, `devices` or `ready`.
+pub fn controllers(user: &str) -> &'static str {
+    early_controllers::state(user)
+}
+/// The command with which an administrator lets this user use them.
+pub fn join_command(user: &str) -> String {
+    early_controllers::join(user)
 }
 
 pub fn needs_seat() -> bool {

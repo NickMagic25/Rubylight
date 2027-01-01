@@ -69,6 +69,26 @@ pub(super) fn remote_touch_mouse_event(apple_tv: bool, event: &SDL_Event) -> boo
     }
 }
 
+/// A physical Right Alt and its bit on every chord stand for Right GUI together.
+/// Windows' added AltGr Ctrl is already filtered by the keyboard hook or SDL. A
+/// Ctrl still present here is a real one and must survive the remap.
+pub(crate) fn right_alt_to_meta(
+    scancode: SDL_Scancode,
+    held: SDL_Keymod,
+) -> (SDL_Scancode, SDL_Keymod) {
+    let key = if scancode == SDL_SCANCODE_RALT {
+        SDL_SCANCODE_RGUI
+    } else {
+        scancode
+    };
+    let mods = if held & SDL_KMOD_RALT != 0 {
+        SDL_Keymod((held.0 & !SDL_KMOD_RALT.0) | SDL_KMOD_RGUI.0)
+    } else {
+        held
+    };
+    (key, mods)
+}
+
 /// What a key sends to the PC, or None for a key without a Windows code.
 pub(super) fn key_input(
     scancode: SDL_Scancode,
@@ -82,28 +102,30 @@ pub(super) fn key_input(
     } else {
         (scancode, held)
     };
-    let right_alt_as_meta = right_alt_as_meta && !swap_macos_modifiers;
-    let has = |flag: SDL_Keymod| held.0 & flag.0 != 0;
-    let mapped = if right_alt_as_meta && scancode == SDL_SCANCODE_RALT {
-        SDL_SCANCODE_RGUI
+    // Exclude local GUI keys before applying the explicit Right Alt mapping.
+    let held = if system_keys {
+        held
     } else {
-        scancode
+        SDL_Keymod(held.0 & !SDL_KMOD_GUI.0)
     };
-    let (code, flags) = keymap::virtual_key(
-        mapped,
-        system_keys || (right_alt_as_meta && scancode == SDL_SCANCODE_RALT),
-    )?;
+    let (mapped, held) = if right_alt_as_meta && !swap_macos_modifiers {
+        right_alt_to_meta(scancode, held)
+    } else {
+        (scancode, held)
+    };
+    let (code, flags) = keymap::virtual_key(mapped, system_keys || mapped != scancode)?;
+    let has = |flag: SDL_Keymod| held.0 & flag.0 != 0;
     let mut modifiers = 0u8;
     if has(SDL_KMOD_CTRL) {
         modifiers |= modifier::CTRL;
     }
-    if has(SDL_KMOD_LALT) || (!right_alt_as_meta && has(SDL_KMOD_RALT)) {
+    if has(SDL_KMOD_ALT) {
         modifiers |= modifier::ALT;
     }
     if has(SDL_KMOD_SHIFT) {
         modifiers |= modifier::SHIFT;
     }
-    if (has(SDL_KMOD_GUI) && system_keys) || (right_alt_as_meta && has(SDL_KMOD_RALT)) {
+    if has(SDL_KMOD_GUI) {
         modifiers |= modifier::META;
     }
     Some(KeyInput {
@@ -213,21 +235,33 @@ pub(super) fn key_goes_out(captured: bool, focused: bool, down: bool, was_down: 
 
 /// A wheel turn as the PC's high-resolution scroll. SDL gives a trackpad's turn in fractions of a
 /// notch; the queue carries the fraction to the next turn. `shift_wheel_vertical` is the setting
-/// that keeps a Mac's wheel vertical while Shift is held ([`crate::sdl::wheel_turn_under_shift`]).
+/// that keeps a Mac's wheel vertical while Shift is held ([`crate::sdl::wheel_turn_under_shift`]),
+/// `scroll_speed` the one that scales every turn, in percent.
 pub(super) fn send_wheel(
     w: &SDL_MouseWheelEvent,
     shift_wheel_vertical: bool,
+    scroll_speed: u32,
+    filter: impl FnOnce((f32, f32)) -> (f32, f32),
     q: &mut nightjar_core::input::InputQueue,
 ) {
     let turn = crate::sdl::wheel_turn(w);
     // SAFETY: SDL's modifier state, readable from any thread.
     let shift = || unsafe { SDL_GetModState() } & SDL_KMOD_SHIFT != 0;
-    let (x, y) = if cfg!(target_os = "macos") && shift_wheel_vertical && shift() {
+    let shifted = if cfg!(target_os = "macos") && shift_wheel_vertical && shift() {
         crate::sdl::wheel_turn_under_shift(turn)
     } else {
         turn
     };
-    let _ = q.send_wheel_turn(f64::from(x), f64::from(y));
+    // The axis lock counts in the trackpad's own notches, so it comes before the scaling.
+    let (x, y) = filter(shifted);
+    let speed = scroll_factor(scroll_speed);
+    let _ = q.send_wheel_turn(f64::from(x) * speed, f64::from(y) * speed);
+}
+
+/// What Scroll speed multiplies a wheel turn by; a value from a hand-edited file stays in the
+/// slider's range.
+pub(super) fn scroll_factor(scroll_speed: u32) -> f64 {
+    f64::from(scroll_speed.clamp(1, 300)) / 100.0
 }
 
 impl Streaming {
@@ -267,12 +301,14 @@ impl Streaming {
                     .map(|map| direct_motion::ClickRules {
                         nav_buttons: self.settings.mouse_nav_buttons,
                         shift_wheel_vertical: self.settings.shift_wheel_vertical,
+                        scroll_speed: self.settings.scroll_speed,
                         pointer: Some(map),
                     })
             } else {
                 Some(direct_motion::ClickRules {
                     nav_buttons: self.settings.mouse_nav_buttons,
                     shift_wheel_vertical: self.settings.shift_wheel_vertical,
+                    scroll_speed: self.settings.scroll_speed,
                     pointer: None,
                 })
             },
@@ -337,7 +373,8 @@ impl Streaming {
 
     /// "Mute in background" and session-lock muting: silences playback while the OS session is
     /// locked (regardless of `mute_on_focus_loss` or window focus) or while unfocused with
-    /// `mute_on_focus_loss` enabled. Audio keeps playing as silence so it stays in step.
+    /// `mute_on_focus_loss` enabled. Audio keeps playing as silence so it stays in step; with
+    /// that setting the output closes after a moment (`Audio::follow_background`).
     pub fn audio_follows_focus(&self, focused: bool) {
         let muted = audio_should_mute(
             self.session_locked,
@@ -345,6 +382,12 @@ impl Streaming {
             focused,
         );
         self.shared.background_muted.store(muted, Ordering::Relaxed);
+        // iOS and tvOS hand the sound on by themselves, and an output opened again behind another
+        // app would take it back.
+        let unused = self.settings.mute_on_focus_loss
+            && !focused
+            && !cfg!(any(target_os = "ios", target_os = "tvos"));
+        output_unused(&self.shared.output_unused_us, unused, nightjar_core::session::now_us());
     }
 
     /// The computer was locked or unlocked: the microphone and the sound are muted meanwhile, and
@@ -370,6 +413,7 @@ impl Streaming {
         renderer: *mut SDL_Renderer,
         pads: &mut Gamepads,
     ) {
+        self.remote_slide(event);
         if self.handle_remote_pointer_event(event, window, renderer)
             || remote_touch_mouse_event(cfg!(target_os = "tvos"), event)
         {
@@ -446,6 +490,10 @@ impl Streaming {
                 SDL_EVENT_WINDOW_RESIZED | SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED => {
                     #[cfg(target_os = "ios")]
                     {
+                        // Release contacts in the old coordinate space once per resize gesture.
+                        if self.mobile.resize_at.replace(Instant::now()).is_none() {
+                            self.raise_all_keys_with_pad_mask(pads.active_mask());
+                        }
                         // Rotation can swap the edges without changing the physical panel.
                         self.mobile.last_video_rect = None;
                         self.text_field.cancel_tap();
@@ -666,7 +714,7 @@ impl Streaming {
                             let map = self.pointer_map(window, renderer);
                             self.text_field.mouse(kind, b.which, b.x, b.y, &map);
                             if b.down
-                                && text_field::request(true, &self.plan.info.capabilities)
+                                && text_field::request(true, false, &self.plan.info.capabilities)
                                     .field_rect
                             {
                                 // The picture can pan under a stationary pointer.
@@ -721,8 +769,17 @@ impl Streaming {
                     }
                     self.direct_motion.note_human_input();
                     let vertical = self.settings.shift_wheel_vertical;
-                    self.session
-                        .input(|q| send_wheel(&event.wheel, vertical, q));
+                    let speed = self.settings.scroll_speed;
+                    let direct_motion = &self.direct_motion;
+                    self.session.input(|q| {
+                        send_wheel(
+                            &event.wheel,
+                            vertical,
+                            speed,
+                            |t| direct_motion.filter_wheel(t),
+                            q,
+                        )
+                    });
                 }
                 SDL_EVENT_FINGER_DOWN
                 | SDL_EVENT_FINGER_MOTION
@@ -743,6 +800,24 @@ impl Streaming {
                     // touchscreens may drive on-screen controls or screen-touch input.
                     if SDL_GetTouchDeviceType(f.touchID) != SDL_TOUCH_DEVICE_DIRECT {
                         return;
+                    }
+                    #[cfg(target_os = "ios")]
+                    if kind == SDL_EVENT_FINGER_DOWN
+                        && self.captured
+                        && !self.absolute
+                        && !self.overlay_capture.any_open()
+                        && !self.agent_approval_holds_cursor
+                        && self.mobile.retry_mouse
+                        && SDL_HasMouse()
+                        && !SDL_GetWindowRelativeMouseMode(window)
+                    {
+                        self.set_capture(window, true);
+                        // A refused retry must leave touch controls usable.
+                        self.mobile.retry_mouse = false;
+                        if SDL_GetWindowRelativeMouseMode(window) {
+                            self.show_toast(tr("Mouse: captured for games"));
+                            return;
+                        }
                     }
                     if cfg!(any(target_os = "ios", target_os = "tvos")) {
                         let mut win_size = (0, 0);
@@ -773,7 +848,8 @@ impl Streaming {
                         if osc_active {
                             // The pane below iPhone Duo's fold is wider than tall: the landscape layout's.
                             let pane = self.mobile.controls_pane;
-                            let portrait = portrait && pane.is_none();
+                            let portrait =
+                                portrait && (pane.is_none() || self.mobile.above_pad.is_some());
                             let safe_pt =
                                 pane.unwrap_or_else(|| self.mobile.safe_insets_for(window));
                             let safe = super::mobile_runtime::SafeInsets {
@@ -782,10 +858,13 @@ impl Streaming {
                                 left: safe_pt.left / zoom,
                                 right: safe_pt.right / zoom,
                             };
-                            let bounds = super::mobile_runtime::MobileRuntime::pad_bounds(
+                            let mut bounds = super::mobile_runtime::MobileRuntime::pad_bounds(
                                 (logical_w, logical_h),
                                 safe,
                             );
+                            if let Some((_, mm)) = self.mobile.above_pad {
+                                bounds.below_mm = mm / zoom;
+                            }
                             let scale =
                                 nightjar_policy::onscreen_pad::pad_scale(self.settings.osc_scale);
                             let fid = f.fingerID.0;
@@ -812,6 +891,9 @@ impl Streaming {
                                 ),
                             };
                             if consumed {
+                                if kind == SDL_EVENT_FINGER_DOWN {
+                                    self.mobile.touch_sm.stop_scroll();
+                                }
                                 if haptic && self.settings.osc_haptics {
                                     crate::ios_bridge::tap_haptic(0);
                                 }
@@ -845,6 +927,35 @@ impl Streaming {
                             fallback = Some((rect, area));
                         }
                         let vp = self.mobile.video_viewport(fallback, (win_w, win_h));
+                        // A direct contact belongs to the picture or to the black surround for
+                        // its lifetime, even if it later crosses the edge. Trackpads use both.
+                        let fid = f.fingerID.0;
+                        if kind == SDL_EVENT_FINGER_DOWN {
+                            self.mobile.outside_picture.retain(|&id| id != fid);
+                            if self.mobile.above_pad.is_some()
+                                && matches!(
+                                    touch_cfg.mode,
+                                    nightjar_policy::touch_modes::TouchMode::Direct
+                                        | nightjar_policy::touch_modes::TouchMode::MultiTouch
+                                )
+                                && (f.x < vp.x
+                                    || f.y < vp.y
+                                    || f.x >= vp.x + vp.w
+                                    || f.y >= vp.y + vp.h
+                                    || self
+                                        .mobile
+                                        .controls_pane
+                                        .is_some_and(|p| f.y * win_h >= p.top))
+                            {
+                                self.mobile.touch_beside_picture(fid);
+                                return;
+                            }
+                        } else if self.mobile.outside_picture.contains(&fid) {
+                            if kind != SDL_EVENT_FINGER_MOTION {
+                                self.mobile.outside_picture.retain(|&id| id != fid);
+                            }
+                            return;
+                        }
                         if self.flips_picture() {
                             flipped_touch = Some(self.mobile.flipped_touch(vp, f.x, f.y));
                         }
@@ -1144,6 +1255,7 @@ impl Streaming {
                         self.settings.background_controllers,
                     );
                     if acted.is_none() && !stream {
+                        pads.went_elsewhere(event);
                         return;
                     }
                     if launch_curtain::pad_input(kind) && self.curtain_down() && !self.menu_visible
@@ -1321,8 +1433,24 @@ impl Streaming {
         // SDL reports Siri Remote buttons as global keyboard events. Keep them local even
         // while input is captured. A paired keyboard still sends Pause and arrows to the PC.
         if remote_key(cfg!(target_os = "tvos"), k.which) {
+            let typing = text_field::is_tv_typing(k.raw, self.text_field.active());
+            if !typing && self.remote_press(k) {
+                return;
+            }
             if k.down && !k.repeat && k.scancode == SDL_SCANCODE_PAUSE {
                 self.toggle_menu(window, pads);
+            } else if typing {
+                // What tvOS's keyboard types also comes as this keyboard's keys.
+                match text_field::typed(k.scancode, k.down, k.raw) {
+                    text_field::Typed::Key(key) if self.captured && self.focused => {
+                        self.send_pc_keys(&[(key, true, 0, 0), (key, false, 0, 0)]);
+                    }
+                    text_field::Typed::Close => self.text_field.put_away(),
+                    _ => {}
+                }
+            } else if self.remote_keys.on() && k.down && k.raw != remote_keys::SWIPE {
+                // Select and Back on the launch curtain, while it is down.
+                self.curtain_press(launch_curtain::key_press(k.scancode), pads);
             }
             return;
         }
@@ -1622,6 +1750,15 @@ pub(super) fn muted_by_player(before: Option<bool>, muted: bool) -> bool {
 /// `mute_on_focus_loss`), while focus loss only mutes when `mute_on_focus_loss` is enabled.
 fn audio_should_mute(session_locked: bool, mute_on_focus_loss: bool, focused: bool) -> bool {
     session_locked || (mute_on_focus_loss && !focused)
+}
+
+/// Notes since when the sound output has no use (`Shared::output_unused_us`).
+fn output_unused(since_us: &std::sync::atomic::AtomicU64, unused: bool, now_us: u64) {
+    if !unused {
+        since_us.store(0, Ordering::Release);
+    } else if since_us.load(Ordering::Relaxed) == 0 {
+        since_us.store(now_us.max(1), Ordering::Release);
+    }
 }
 
 #[test]
@@ -1996,5 +2133,15 @@ mod mic_only_tests {
         assert!(audio_should_mute(true, true, true));
         assert!(audio_should_mute(false, true, false));
         assert!(!audio_should_mute(false, true, true));
+    }
+
+    /// Focus events repeat: the output counts from the first one.
+    #[test]
+    fn an_unused_output_counts_from_when_the_window_went_to_the_background() {
+        let since = std::sync::atomic::AtomicU64::new(0);
+        for (unused, now, kept) in [(true, 5, 5), (true, 9, 5), (false, 10, 0), (true, 12, 12)] {
+            output_unused(&since, unused, now);
+            assert_eq!(since.load(Ordering::Relaxed), kept);
+        }
     }
 }

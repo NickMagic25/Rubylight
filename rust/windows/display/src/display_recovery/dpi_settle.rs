@@ -23,6 +23,8 @@ pub(crate) struct Settled {
     /// Displays still at another scale at the last read, or that could not be
     /// read then.
     pub drifted: Vec<String>,
+    /// The scale the last read found on each of those it could read.
+    pub left: BTreeMap<String, u32>,
     /// How many times a scale was put back.
     pub reapplied: u32,
 }
@@ -82,6 +84,7 @@ pub(crate) fn settle_until(
                 matched_in_a_row = 0;
                 outcome.absent.clear();
                 outcome.drifted = expected.keys().cloned().collect();
+                outcome.left.clear();
                 continue;
             }
         };
@@ -96,6 +99,8 @@ pub(crate) fn settle_until(
             .map(|(id, want)| (id, *want))
             .collect();
         outcome.drifted = wrong.iter().map(|(id, _)| (*id).clone()).collect();
+        outcome.left = current;
+        outcome.left.retain(|id, _| outcome.drifted.contains(id));
         if wrong.is_empty() {
             matched_in_a_row += 1;
             if matched_in_a_row >= 2 {

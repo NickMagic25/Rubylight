@@ -1200,6 +1200,50 @@ impl WorkCoordinator {
         id
     }
 
+    #[cfg(any(windows, target_os = "linux"))]
+    pub(crate) fn recover_renderers(&mut self) {
+        self.rebuild_renderers(Instant::now(), false);
+    }
+
+    /// Tries again for the windows that got no graphics renderer while the driver restarted.
+    #[cfg(any(windows, target_os = "linux"))]
+    pub(crate) fn retry_renderers(&mut self, now: Instant) {
+        if self
+            .runtime
+            .as_ref()
+            .is_some_and(|rt| rt.windows().backend().renderer_due(now))
+        {
+            self.rebuild_renderers(now, true);
+        }
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    fn rebuild_renderers(&mut self, now: Instant, retry: bool) {
+        if self.runtime.is_none() {
+            return;
+        }
+        // Release the toolbar on the old renderer before replacing any window's renderer.
+        self.release_toolbar_gui_renderer();
+        let Some(rt) = self.runtime.as_mut() else {
+            return;
+        };
+        // The PC sends a picture only when something changes in its window: ask for one, or a
+        // window nobody touches stays black.
+        for handle in rt.windows_mut().backend_mut().rebuild_renderers(now, retry) {
+            if let Some(surface) = rt.windows().surface_for_handle(handle) {
+                rt.note_lost_picture(surface);
+            }
+        }
+    }
+
+    /// Whether a Work window could not show its picture since the last call.
+    #[cfg(windows)]
+    pub(crate) fn take_present_failed(&mut self) -> bool {
+        self.runtime
+            .as_mut()
+            .is_some_and(|rt| rt.windows_mut().backend_mut().take_present_failed())
+    }
+
     /// H1: Releases renderer-owned GUI textures while the SDL renderer is STILL alive.
     /// Must be called BEFORE destroying or replacing `self.runtime` or `self.toolbar_window`.
     fn release_toolbar_gui_renderer(&mut self) {
@@ -1252,15 +1296,12 @@ impl WorkCoordinator {
         };
         let settings = work_input_settings(launcher, hosts, host_id);
         self.sync_work_shortcut_mode(settings.work_shortcut_mode);
-        self.sync_work_modifier_swap(settings.swap_macos_modifiers);
-    }
-
-    /// "Swap Command and Option keys" for the open Work windows, as a game stream takes it
-    /// (`Streaming::swap_macos_modifiers`): only on Apple devices, where the row is shown.
-    fn sync_work_modifier_swap(&mut self, swap: bool) {
         if let Some(rt) = self.runtime.as_mut() {
-            rt.media_input_mut()
-                .set_swap_macos_modifiers(cfg!(target_vendor = "apple") && swap);
+            let input = rt.media_input_mut();
+            input.set_swap_macos_modifiers(
+                cfg!(target_vendor = "apple") && settings.swap_macos_modifiers,
+            );
+            input.set_right_alt_as_meta(settings.right_alt_as_meta);
         }
     }
 

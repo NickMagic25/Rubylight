@@ -2,11 +2,52 @@
  *  What the page says about the app comes from client/docs and client/README.md; tests/nightjar-text.test.ts keeps the
  *  wording rules. */
 
+import type { Room } from '../../data/scenes.ts'
 import { checked } from '../../data/version.ts'
 import type { Lang } from '@/i18n/routes.ts'
 
+/** The screens it plays on, each in a room of the house with the real app in it (data/scenes.ts). `to` is its place on /features/,
+ *  and the looks have a page of their own. */
+export const rooms = [
+  {
+    scene: 'touch',
+    shape: 'wide',
+    to: 'touch-controls',
+    name: { en: 'Your thumbs are enough', de: 'Deine Daumen reichen' },
+    text: { en: 'The buttons are on the screen, for every game right where you want them.', de: 'Die Tasten liegen auf dem Bildschirm, für jedes Spiel genau dort, wo du sie willst.' },
+  },
+  {
+    scene: 'unfolded',
+    shape: 'upright',
+    pair: true,
+    to: 'foldables',
+    name: { en: 'Unfold it, and the game follows', de: 'Klapp es auf, und das Spiel macht mit' },
+    text: { en: 'The PC’s screen takes the new shape.', de: 'Der Bildschirm am PC nimmt die neue Form an.' },
+  },
+  {
+    scene: 'wheel',
+    pair: true,
+    to: 'quick-wheel',
+    name: { en: 'Eight shortcuts under your thumb', de: 'Acht Kürzel unter dem Daumen' },
+    text: { en: 'Hold Start, pick one, let go.', de: 'Start halten, eins wählen, loslassen.' },
+  },
+  {
+    scene: 'together',
+    to: 'two-pcs',
+    name: { en: 'Two PCs, one screen', de: 'Zwei PCs, ein Bildschirm' },
+    text: { en: 'Two games side by side, each with its own controllers.', de: 'Zwei Spiele nebeneinander, jedes mit eigenen Controllern.' },
+  },
+  {
+    scene: 'yours',
+    across: true,
+    to: undefined,
+    name: { en: 'Give it another look', de: 'Gib ihm ein neues Design' },
+    text: { en: 'Five are ready to try.', de: 'Fünf liegen zum Ausprobieren bereit.' },
+  },
+] satisfies (Room & { to: string | undefined })[]
+
 /** The features on this page's wall (data/features.ts), each in a little room of its own. */
-export const little = ['touch-controls', 'gyro', 'magnifier', 'pin-lock', 'clips', 'microphone', 'frame-warp', 'stream-doctor']
+export const little = ['files', 'gyro', 'magnifier', 'pin-lock', 'clips', 'microphone', 'frame-warp', 'stream-doctor']
 
 /** One row of the table that says how the Control Center opens. */
 export interface Opening {
@@ -31,32 +72,32 @@ const en = {
 
   head: {
     title: 'Nightjar, for the screen you play on.',
-    lead: 'Your PC runs the game, and Nightjar brings it to you: on the TV, phone, handheld or laptop, at your screen’s own resolution and refresh rate. It works with Rubylight, Sunshine, Apollo and Vibepollo.',
+    lead: 'Your PC or Mac runs the game, and Nightjar brings it to your TV, phone, handheld or laptop. It works with Rubylight, Sunshine, Apollo and Vibepollo.',
     pad: 'Try your controller',
   },
 
   home: {
     title: 'Your last game is already waiting.',
-    lead: 'Open Nightjar, and the game you played last fills the screen. One press and you’re back in it. If the PC is asleep, Nightjar wakes it up first.',
-    more: 'Below it are the games of all your PCs with their covers, even while a PC sleeps. With Rubylight they are sorted into rows for Steam, Epic Games, GOG and your other launchers.',
+    lead: 'One press, and you’re back in it. If the PC is asleep, Nightjar wakes it up first.',
+    more: 'Below it are the games of all your PCs. With Rubylight, every launcher has a row of its own.',
   },
 
   center: {
-    title: ['The menu slides in.', 'The game stays.'],
-    lead: 'Open the Control Center over your game. On Android and computers, you can bring up the keyboard, adjust quality or pause a supported game. Choose “More” for the rest.',
+    title: ['The menu stays low.', 'The game plays on.'],
+    lead: 'The Control Center is one row along the bottom of your running game. What you change under “Picture” shows in the game at once, and “Undo” takes it back.',
     /** What each area of the menu is good for, in the order of center/app.ts. */
     sections: [
-      'Mouse, overlay, shortcuts',
-      'Bitrate, magnifier, and a check-up for the stream',
+      'Mouse, overlay, your own shortcuts and macros',
+      'Bitrate, video output, zoom, and a check-up for the stream',
       'Volume, microphone, balance of game and voices',
       'Save the last moments, or record',
       'Clipboard, files and the Couch menu',
       'PC keyboard, USB devices, settings',
       'Who’s playing, and what they may do',
-      'Pause the game or reconnect',
+      'Pause the game, or reconnect',
       'Games from two paired PCs, including on Android TV',
     ],
-    ways: '“Leave” keeps the game running on the PC. “Pause” holds it where you are. “Quit game” closes it.',
+    ways: '“Leave” keeps the game running on the PC, and “Quit game” closes it. You choose which actions stand in the row.',
     mine: 'On this device, you open it like this. Click the keys:',
     every: 'How it opens on every device',
     openings: [
@@ -88,8 +129,10 @@ const en = {
 
   screen: {
     title: 'It adapts to your screen.',
-    lead: 'Nightjar checks what your screen and device can show. When it has a connection measurement, Auto uses it to choose the starting bitrate.',
-    more: 'With Rubylight, Apollo or Vibepollo on Windows 11, the PC even makes a display in exactly this size, ultrawide included.',
+    lead: 'One app for the phone in the garden, the handheld in bed and the big TV.',
+    even: 'Even to this one.',
+    fits: 'Nightjar checks what your screen can show, and “Auto” starts with a bitrate that fits.',
+    more: 'With Rubylight on Windows 11 or a Mac with Apple silicon, the PC even makes a display in exactly this size, ultrawide included.',
     yours: 'The screen you’re reading this on',
     size: 'pixels',
     rate: 'refresh rate in this browser',
@@ -103,7 +146,7 @@ const en = {
 
   pad: {
     title: 'Go on, press something.',
-    lead: 'Connect a controller and press a button, or play with the one made of paper. You see what your sticks really do, and what Nightjar makes of it.',
+    lead: 'Connect a controller and press a button, or play with the one made of paper.',
     noscript: 'To play with it, your browser needs JavaScript.',
     paper: 'This one is made of paper, so its sticks stand a little crooked. Press a button on your own controller, and yours takes over.',
     blocked: 'This browser doesn’t show controllers to websites. The one made of paper works all the same.',
@@ -155,7 +198,7 @@ const en = {
     readingsNote: 'That’s what arrives in this browser. Your controller may send more.',
     here: 'All of this runs in your browser, and nothing leaves it.',
     fullTitle: 'The full version is in Nightjar.',
-    full: 'There you test every connected controller, set the dead zones for good and give each button a new job. On Android the test also shows motion sensors and touchpad and tries out the lights, if your controller has them.',
+    full: 'Press a stick, trigger or button on the drawing of your controller, and its settings open right below, with your own movement in them.',
     works: 'It works with Xbox, PlayStation, Nintendo Switch Pro, Switch 2 Pro and Steam controllers, up to 16 at the same time.',
     names: {
       xbox: ['A', 'B', 'X', 'Y', 'LB', 'RB', 'LT', 'RT', 'View', 'Menu'],
@@ -178,16 +221,16 @@ const en = {
       number: 'button {n}',
     },
     more: [
-      ['Every button does what you want.', 'Give each button, stick and trigger a new task and try it on the spot. Nightjar remembers it for each controller model.'],
-      ['No gyro in your controller?', 'Clip your phone to it and aim by moving both, with Nightjar on Android, iPhone and iPad.'],
-      ['Triggers that push back.', 'Rubylight sends the DualSense’s adaptive triggers along with the stream.'],
-      ['Windows shortcuts without a keyboard.', 'Turn on the wheel, hold Start, and eight shortcuts are right under your thumb. You choose what goes where.'],
+      ['Every button does what you want.', 'Give it a new task and try it on the spot. Each controller model keeps its own.'],
+      ['No gyro in your controller?', 'Clip your Android phone or iPhone to it and aim by moving both.'],
+      ['Triggers that push back.', 'Rubylight sends the DualSense’s adaptive triggers along.'],
+      ['Windows shortcuts without a keyboard.', 'They’re on the wheel. On Android and computers, your own macros fit there, too.'],
     ],
   },
 
   move: {
     title: ['Start on the sofa.', 'Finish in bed.'],
-    lead: 'Pick the game on the other device and press “Continue here”. Rubylight sends the stream over, and the game keeps running on the PC the whole time.',
+    lead: 'Press “Continue here” on the other device, and Rubylight sends the game over. It keeps running on the PC the whole time.',
     sofa: 'The living room with its TV.',
     bed: 'The bed, with a handheld in both hands.',
     here: 'Continue here',
@@ -196,19 +239,20 @@ const en = {
 
   friend: {
     title: 'Bring a friend in with a link.',
-    lead: 'You just keep playing. Your friend sees the same picture, hears the same sound and has their own controller.',
+    lead: 'Your friend sees the same picture, hears the same sound and has their own controller.',
     steps: [
-      ['You create a link', 'During the game, choose “More” and then “Guests” in the Control Center.'],
+      ['You create a link', 'In the Control Center, under “More” and “Guests”.'],
       ['They open it in Nightjar', 'No PIN, no open port on your router.'],
       ['You let them in', 'Nightjar asks you first.'],
     ],
-    tag: 'One of the things Rubylight adds.',
+    browser: 'No Nightjar on their side? Up to four friends join in their browser.',
+    browserMore: 'Friends in the browser',
   },
 
   wall: { title: 'The little things add up.', lead: 'Eight of {n} features that make an evening easier.' },
 
   works: {
-    title: 'It works with the PC you have.',
+    title: 'It works with the PC or Mac you have.',
     any: 'On every PC',
     anyNames: 'With Rubylight, Sunshine, Apollo, Vibepollo and whatever else works with Moonlight.',
     anyList: [
@@ -220,31 +264,36 @@ const en = {
       'Brings you back into the game on its own',
     ],
     more: 'Rubylight adds',
-    moreNames: 'Free, for Windows and Linux.',
+    moreNames: 'Free for Windows, Mac and Linux.',
+    rest: 'And {n} more',
     /** What it is, and where it runs. */
     moreList: [
       ['“Continue here”, and links for friends', ''],
-      ['A game in the background, while somebody uses the PC', ''],
       ['Playing away from home, without a VPN or an open port', ''],
+      ['A game in the background, while somebody uses the PC', ''],
+      ['Friends without Nightjar, right in their browser', ''],
+      ['Clips, and pausing the game', ''],
+      ['Pairing by scanning a code', 'Android, iPhone, iPad'],
+      ['Tailscale and ZeroTier, built in as a second way home', ''],
+      ['Pairing over Tailscale, even when you’re away from home', ''],
+      ['Pick the PC’s monitor before the game starts', 'Computers, iPhone, iPad, Apple TV'],
       ['Your own Windows desktop, for working', 'Android, computers'],
       ['HDR10+, HLG and Dolby Vision', 'Android, HLG and Dolby Vision on Windows, too'],
       ['Frame Warp shows your camera turn at the next refresh', 'Android, iPhone, iPad, computers, Apple TV'],
-      ['Every button press arrives, even on busy Wi-Fi', `New in ${checked.version}`],
-      ['Clips, and pausing the game', ''],
+      ['Every button press arrives, even on busy Wi-Fi', ''],
       ['Text and files, both ways', 'Android, iPhone, iPad, computers'],
       ['Plug in a USB device here, use it on the PC', 'Android, computers'],
-      ['Pairing by scanning a code', 'Android, iPhone, iPad'],
       ['A row for each launcher', ''],
     ],
     coming: 'Coming from Moonlight?',
-    comingText: `On Windows, Mac and Linux, Nightjar brings over the PCs you paired in Moonlight. It offers to do that at the first start, and you play right away. New in ${checked.version}.`,
+    comingText: 'On Windows, Mac and Linux, Nightjar brings over the PCs you paired in Moonlight. It offers to do that at the first start, and you play right away.',
     comingMore: 'How that works',
     rubylight: 'What Rubylight does on the PC',
   },
 
   get: {
     title: 'What do you play on?',
-    lead: 'Nightjar is free, with no sign-up, no ads and no tracking. On Google Play it costs a little, updates automatically and supports the project. Version 8.1 is on its way there.',
+    lead: 'Nightjar is free, with no sign-up, no ads and no tracking. On Google Play it costs a little, updates automatically and supports the project.',
     list: 'Devices',
     needs: 'For',
     updates: 'Updates',
@@ -282,22 +331,22 @@ const de: typeof en = {
 
   head: {
     title: 'Nightjar, für den Bildschirm, auf dem du spielst.',
-    lead: 'Dein PC rechnet, und Nightjar bringt dir das Spiel: auf Fernseher, Handy, Handheld oder Laptop, in der Auflösung und Bildwiederholrate deines Bildschirms. Es funktioniert mit Rubylight, Sunshine, Apollo und Vibepollo.',
+    lead: 'Dein PC oder Mac rechnet, und Nightjar bringt dir das Spiel auf Fernseher, Handy, Handheld oder Laptop. Es funktioniert mit Rubylight, Sunshine, Apollo und Vibepollo.',
     pad: 'Controller ausprobieren',
   },
 
   home: {
     title: 'Dein letztes Spiel wartet schon.',
-    lead: 'Öffne Nightjar, und das Spiel vom letzten Mal füllt den Bildschirm. Ein Knopfdruck, und du bist wieder drin. Schläft der PC, weckt Nightjar ihn vorher auf.',
-    more: 'Darunter stehen die Spiele all deiner PCs mit ihren Covern, auch wenn ein PC gerade schläft. Mit Rubylight sind sie nach Steam, Epic Games, GOG und deinen anderen Launchern geordnet.',
+    lead: 'Ein Knopfdruck, und du bist wieder drin. Schläft der PC, weckt Nightjar ihn vorher auf.',
+    more: 'Darunter stehen die Spiele all deiner PCs. Mit Rubylight hat jeder Launcher seine eigene Reihe.',
   },
 
   center: {
-    title: ['Das Menü kommt dazu.', 'Das Spiel bleibt.'],
-    lead: 'Öffne das Kontrollzentrum direkt über dem Spiel. Auf Android und am Computer kannst du die Tastatur einblenden, die Qualität anpassen oder ein unterstütztes Spiel pausieren. Alles Weitere findest du unter „Mehr“.',
+    title: ['Das Menü bleibt unten.', 'Dein Spiel läuft weiter.'],
+    lead: 'Das Kontrollzentrum ist eine Reihe am unteren Rand deines laufenden Spiels. Was du unter „Bild“ änderst, siehst du sofort im Spiel, und „Rückgängig“ nimmt es zurück.',
     sections: [
-      'Maus, Overlay, Tastenkürzel',
-      'Bitrate, Lupe und ein Check für deinen Stream',
+      'Maus, Overlay, eigene Kürzel und Makros',
+      'Bitrate, Videoausgabe, Zoom und ein Check für deinen Stream',
       'Lautstärke, Mikrofon, Spiel und Stimmen abmischen',
       'Die letzten Momente sichern oder aufnehmen',
       'Zwischenablage, Dateien und Sofamenü',
@@ -306,7 +355,7 @@ const de: typeof en = {
       'Spiel pausieren oder neu verbinden',
       'Spiele von zwei gekoppelten PCs, auch auf Android TV',
     ],
-    ways: '„Verlassen“ lässt das Spiel auf dem PC weiterlaufen. „Pausieren“ hält es an dieser Stelle an. „Spiel beenden“ schließt es.',
+    ways: '„Verlassen“ lässt das Spiel auf dem PC weiterlaufen, „Spiel beenden“ schließt es. Welche Aktionen in der Reihe stehen, bestimmst du.',
     mine: 'Auf diesem Gerät öffnest du es so. Klick auf die Tasten:',
     every: 'So öffnest du es auf jedem Gerät',
     openings: [
@@ -338,8 +387,10 @@ const de: typeof en = {
 
   screen: {
     title: 'Es richtet sich nach deinem Bildschirm.',
-    lead: 'Nightjar prüft, was dein Bildschirm und dein Gerät darstellen können. Liegt ein Messwert für die Verbindung vor, berücksichtigt „Auto“ ihn bei der Wahl der Startbitrate.',
-    more: 'Mit Rubylight, Apollo oder Vibepollo unter Windows 11 legt der PC sogar ein Display in genau dieser Größe an, auch in Ultrabreit.',
+    lead: 'Eine App für das Handy im Garten, den Handheld im Bett und den großen Fernseher.',
+    even: 'Sogar nach dem hier.',
+    fits: 'Nightjar prüft, was dein Bildschirm darstellen kann, und „Auto“ startet mit einer passenden Bitrate.',
+    more: 'Mit Rubylight unter Windows 11 oder auf einem Mac mit Apple-Chip legt der PC sogar ein Display in genau dieser Größe an, auch in Ultrabreit.',
     yours: 'Der Bildschirm, auf dem du das hier liest',
     size: 'Pixel',
     rate: 'Bildwiederholrate in diesem Browser',
@@ -353,7 +404,7 @@ const de: typeof en = {
 
   pad: {
     title: 'Na los, drück mal was.',
-    lead: 'Schließ einen Controller an und drück eine Taste, oder spiel mit dem aus Papier. Du siehst, was deine Sticks wirklich machen und was Nightjar daraus macht.',
+    lead: 'Schließ einen Controller an und drück eine Taste, oder spiel mit dem aus Papier.',
     noscript: 'Zum Ausprobieren braucht dein Browser JavaScript.',
     paper: 'Der hier ist aus Papier, darum stehen seine Sticks ein wenig schief. Drück auf deinem eigenen Controller eine Taste, und du siehst deinen.',
     blocked: 'Dieser Browser zeigt Webseiten keine Controller. Der aus Papier geht trotzdem.',
@@ -405,7 +456,7 @@ const de: typeof en = {
     readingsNote: 'So viele kommen in diesem Browser an. Dein Controller schickt vielleicht mehr.',
     here: 'Das alles läuft in deinem Browser, und nichts davon verlässt ihn.',
     fullTitle: 'Die vollständige Fassung steckt in Nightjar.',
-    full: 'Dort testest du jeden angeschlossenen Controller, stellst die Totzonen dauerhaft ein und gibst jeder Taste eine andere Aufgabe. Auf Android zeigt der Test auch Bewegungssensoren und Touchpad und probiert die Lichter aus, wenn dein Controller welche hat.',
+    full: 'Drück auf der Zeichnung deines Controllers einen Stick, einen Trigger oder eine Taste an, und darunter öffnen sich die passenden Einstellungen samt deiner eigenen Bewegung.',
     works: 'Nightjar funktioniert mit Xbox-, PlayStation-, Switch-Pro-, Switch-2-Pro- und Steam-Controllern, bis zu 16 gleichzeitig.',
     names: {
       xbox: ['A', 'B', 'X', 'Y', 'LB', 'RB', 'LT', 'RT', 'Ansicht', 'Menü'],
@@ -430,17 +481,17 @@ const de: typeof en = {
     more: [
       [
         'Jede Taste, wie du sie willst.',
-        'Gib Tasten, Sticks und Triggern eine neue Aufgabe und probier sie sofort aus. Nightjar merkt sie sich für jedes Controller-Modell.',
+        'Gib ihr eine neue Aufgabe und probier sie sofort aus. Jedes Controller-Modell behält seine eigenen.',
       ],
-      ['Dein Controller hat keinen Gyro?', 'Klemm dein Handy daran und ziele, indem du beide bewegst. Das geht mit Nightjar auf Android, iPhone und iPad.'],
-      ['Trigger, die sich wehren.', 'Rubylight schickt die adaptiven Trigger des DualSense mit in den Stream.'],
-      ['Windows-Kürzel ohne Tastatur.', 'Schalte das Rad ein, halte Start gedrückt, und acht Kürzel liegen unter deinem Daumen. Was wo liegt, bestimmst du.'],
+      ['Dein Controller hat keinen Gyro?', 'Klemm dein Android-Handy oder iPhone daran und ziele, indem du beide bewegst.'],
+      ['Trigger, die sich wehren.', 'Rubylight schickt die adaptiven Trigger des DualSense mit.'],
+      ['Windows-Kürzel ohne Tastatur.', 'Sie liegen auf dem Rad. Auf Android und am Computer passen auch eigene Makros darauf.'],
     ],
   },
 
   move: {
     title: ['Auf dem Sofa anfangen.', 'Im Bett weiterspielen.'],
-    lead: 'Wähl das Spiel auf dem anderen Gerät und drück „Hier fortsetzen“. Rubylight schickt den Stream hinüber, und das Spiel läuft auf dem PC die ganze Zeit weiter.',
+    lead: 'Drück auf dem anderen Gerät „Hier fortsetzen“, und Rubylight schickt das Spiel hinüber. Auf dem PC läuft es die ganze Zeit weiter.',
     sofa: 'Das Wohnzimmer mit dem Fernseher.',
     bed: 'Das Bett, mit einem Handheld in beiden Händen.',
     here: 'Hier fortsetzen',
@@ -449,19 +500,20 @@ const de: typeof en = {
 
   friend: {
     title: 'Hol jemanden mit einem Link dazu.',
-    lead: 'Du spielst einfach weiter. Dein Gast sieht dasselbe Bild, hört denselben Ton und hat seinen eigenen Controller.',
+    lead: 'Dein Gast sieht dasselbe Bild, hört denselben Ton und hat seinen eigenen Controller.',
     steps: [
-      ['Du erstellst einen Link', 'Wähl während des Spiels im Kontrollzentrum „Mehr“ und dann „Gäste“.'],
+      ['Du erstellst einen Link', 'Im Kontrollzentrum, unter „Mehr“ und „Gäste“.'],
       ['Dein Gast öffnet ihn in Nightjar', 'Ohne PIN und ohne offenen Port am Router.'],
       ['Du lässt ihn rein', 'Nightjar fragt dich vorher.'],
     ],
-    tag: 'Das kommt mit Rubylight dazu.',
+    browser: 'Dein Gast hat kein Nightjar? Bis zu vier Freunde spielen in ihrem Browser mit.',
+    browserMore: 'Freunde im Browser (Englisch)',
   },
 
   wall: { title: 'Auch die kleinen Dinge zählen.', lead: 'Acht von {n} Funktionen, die dir den Abend leichter machen.' },
 
   works: {
-    title: 'Es passt zu dem PC, den du hast.',
+    title: 'Es passt zu dem PC oder Mac, den du hast.',
     any: 'An jedem PC',
     anyNames: 'Mit Rubylight, Sunshine, Apollo, Vibepollo und allem, was sonst mit Moonlight funktioniert.',
     anyList: [
@@ -473,30 +525,35 @@ const de: typeof en = {
       'Bringt dich von allein zurück ins Spiel',
     ],
     more: 'Mit Rubylight kommt dazu',
-    moreNames: 'Kostenlos, für Windows und Linux.',
+    moreNames: 'Kostenlos für Windows, Mac und Linux.',
+    rest: 'Und {n} weitere',
     moreList: [
       ['„Hier fortsetzen“ und Links für Gäste', ''],
-      ['Ein Spiel im Hintergrund, während jemand den PC benutzt', ''],
       ['Unterwegs spielen, ohne VPN und ohne offenen Port', ''],
+      ['Ein Spiel im Hintergrund, während jemand den PC benutzt', ''],
+      ['Gäste ohne Nightjar, direkt im Browser', ''],
+      ['Clips, und das Spiel pausieren', ''],
+      ['Koppeln per QR-Code', 'Android, iPhone, iPad'],
+      ['Tailscale und ZeroTier, eingebaut als zweiter Weg nach Hause', ''],
+      ['Koppeln über Tailscale, auch wenn du unterwegs bist', ''],
+      ['Den Monitor am PC schon vor dem Start wählen', 'Computer, iPhone, iPad, Apple TV'],
       ['Dein eigener Windows-Desktop zum Arbeiten', 'Android, Computer'],
       ['HDR10+, HLG und Dolby Vision', 'Android, HLG und Dolby Vision auch unter Windows'],
       ['Frame Warp zeigt deine Kameradrehung schon beim nächsten Bildwechsel', 'Android, iPhone, iPad, Computer, Apple TV'],
-      ['Jeder Tastendruck kommt an, auch im vollen WLAN', `Neu in ${checked.version}`],
-      ['Clips, und das Spiel pausieren', ''],
+      ['Jeder Tastendruck kommt an, auch im vollen WLAN', ''],
       ['Text und Dateien in beide Richtungen', 'Android, iPhone, iPad, Computer'],
       ['Ein USB-Gerät hier einstecken, am PC benutzen', 'Android, Computer'],
-      ['Koppeln per QR-Code', 'Android, iPhone, iPad'],
       ['Eine Reihe für jeden Launcher', ''],
     ],
     coming: 'Du kommst von Moonlight?',
-    comingText: `Unter Windows, Mac und Linux übernimmt Nightjar die PCs, die du mit Moonlight gekoppelt hast. Beim ersten Start bietet es dir das an, und du spielst gleich los. Neu in ${checked.version}.`,
+    comingText: 'Unter Windows, Mac und Linux übernimmt Nightjar die PCs, die du mit Moonlight gekoppelt hast. Beim ersten Start bietet es dir das an, und du spielst gleich los.',
     comingMore: 'So geht das (Englisch)',
     rubylight: 'Was Rubylight auf dem PC macht',
   },
 
   get: {
     title: 'Worauf spielst du?',
-    lead: 'Nightjar ist kostenlos, ohne Registrierung, Werbung und Tracking. Bei Google Play kostet es ein wenig, aktualisiert sich von selbst und unterstützt das Projekt. Version 8.1 ist dorthin unterwegs.',
+    lead: 'Nightjar ist kostenlos, ohne Registrierung, Werbung und Tracking. Bei Google Play kostet es ein wenig, aktualisiert sich von selbst und unterstützt das Projekt.',
     list: 'Geräte',
     needs: 'Für',
     updates: 'Updates',

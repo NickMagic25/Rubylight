@@ -413,11 +413,11 @@ unsafe fn serve(
     unsafe {
         if wakes.set {
             let watch = control.state().watch;
-            if let Err(error) = watcher.apply(watch, report) {
+            if let Err(error) = watcher.apply(watch, front(), report) {
                 failed(error);
             }
         } else if wakes.focus && watcher.registered {
-            watcher.focus_moved(report);
+            watcher.focus_moved(front(), report);
         } else if wakes.text {
             watcher.text_changed(report);
         } else if wakes.look {

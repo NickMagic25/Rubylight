@@ -91,6 +91,7 @@ fn parse(config: &Value) -> Result<Vec<Head>> {
                 },
                 primary: output["enabled"] == true && output["priority"].as_u64() == lowest,
                 hdr: output["hdr"].as_bool(),
+                native_sdr: false,
             }
         })
         .collect())
@@ -131,14 +132,14 @@ fn arguments(changes: &[Change], config: &Value) -> Vec<String> {
     }
     words
 }
-pub(crate) fn apply(changes: &[Change]) -> Result<()> {
-    let config = if changes.iter().any(|change| change.mode.is_some()) {
-        config()?
-    } else {
-        Value::Null
-    };
+pub(crate) fn apply(plan: &crate::heads::Plan<'_>) -> Result<()> {
+    let config = config()?;
+    let changes = plan(&parse(&config)?)?;
+    if changes.is_empty() {
+        return Ok(());
+    }
     let answer = Command::new(TOOL)
-        .args(arguments(changes, &config))
+        .args(arguments(&changes, &config))
         .output()?;
     ensure!(
         answer.status.success(),

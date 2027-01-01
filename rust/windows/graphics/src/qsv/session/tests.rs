@@ -31,6 +31,8 @@ pub(in crate::qsv) enum Mode {
     /// Does not open at 5,000 Kbps.
     RefusesRate,
     RejectCodingOptionBuffers,
+    /// Knows no choice of quantization matrices, whatever its version says.
+    RefusesMatrixChoice,
     /// A VPL runtime of a GPU without an AV1 encoder, such as Tiger Lake's.
     NoAv1,
     /// It has the encoder, but not for these parameters.
@@ -99,6 +101,8 @@ struct Driver {
     syncs: usize,
     force_idr: bool,
     last_mem_type: u16,
+    /// What it was opened with as `AdaptiveCQM`.
+    matrices: u16,
     allocator: *mut mfxFrameAllocator,
     device: mfxHDL,
     /// Frames the runtime allocated for itself.
@@ -125,6 +129,7 @@ unsafe extern "C" fn init(_: mfxInitializationParam, out: *mut mfxSession) -> mf
             syncs: 0,
             force_idr: false,
             last_mem_type: u16::MAX,
+            matrices: u16::MAX,
             allocator: ptr::null_mut(),
             device: ptr::null_mut(),
             own: None,
@@ -196,6 +201,19 @@ unsafe fn has_ext_buffer(param: *const mfxVideoParam, id: impl Into<i64>) -> boo
     }
 }
 
+/// What `param` says about quantization matrices, 0 if nothing.
+unsafe fn matrices(param: *const mfxVideoParam) -> u16 {
+    let expected = (i64::from(MFX_EXTBUFF_CODING_OPTION3) as u32).to_le_bytes();
+    // SAFETY: caller ensures `param` and its `ExtParam` slice are live, and a buffer with this id
+    // is an mfxExtCodingOption3.
+    unsafe {
+        let ptrs = std::slice::from_raw_parts((*param).ExtParam, usize::from((*param).NumExtParam));
+        ptrs.iter()
+            .find(|&&ptr| (*ptr).BufferId.to_le_bytes() == expected)
+            .map_or(0, |&ptr| (*ptr.cast::<mfxExtCodingOption3>()).AdaptiveCQM)
+    }
+}
+
 unsafe extern "C" fn query(
     session: mfxSession,
     input: *mut mfxVideoParam,
@@ -207,6 +225,13 @@ unsafe extern "C" fn query(
         let driver = &mut *session.cast::<Driver>();
         if matches!(driver.mode, Mode::NoAv1 | Mode::Av1Refused) {
             return if input.is_null() && driver.mode == Mode::Av1Refused {
+                OK
+            } else {
+                mfxStatus_MFX_ERR_UNSUPPORTED
+            };
+        }
+        if input.is_null() && has_ext_buffer(output, MFX_EXTBUFF_ENCODED_FRAME_INFO) {
+            return if matches!(driver.mode, Mode::Blurred | Mode::TellsNothing) {
                 OK
             } else {
                 mfxStatus_MFX_ERR_UNSUPPORTED
@@ -232,6 +257,9 @@ unsafe extern "C" fn query(
             && (has_ext_buffer(input, MFX_EXTBUFF_CODING_OPTION2)
                 || has_ext_buffer(input, MFX_EXTBUFF_CODING_OPTION))
         {
+            return mfxStatus_MFX_ERR_UNSUPPORTED;
+        }
+        if driver.mode == Mode::RefusesMatrixChoice && matrices(input) != 0 {
             return mfxStatus_MFX_ERR_UNSUPPORTED;
         }
         if on_card(&*input) && (driver.allocator.is_null() || driver.mode == Mode::CardAtQuery) {
@@ -291,6 +319,8 @@ unsafe extern "C" fn configure(session: mfxSession, param: *mut mfxVideoParam) -
     driver.stream.begin();
     // SAFETY: params is a C value. Never retain references to the caller's extensions.
     driver.params = unsafe { *param };
+    // SAFETY: Init's extension buffers live for the call.
+    driver.matrices = unsafe { matrices(param) };
     driver.params.ExtParam = ptr::null_mut();
     driver.params.NumExtParam = 0;
     let rate = asked_rate(&driver.params);
@@ -414,7 +444,11 @@ unsafe extern "C" fn encode(
             if extra.NumExtParam != 0 {
                 let mfx = driver.params.__bindgen_anon_1.mfx;
                 let avc = MFX_CODEC_AVC.to_le_bytes();
-                assert_eq!(mfx.CodecId.to_le_bytes(), avc, "no other codec has it");
+                assert!(
+                    mfx.CodecId.to_le_bytes() == avc
+                        || (mfx.CodecId.to_le_bytes() == MFX_CODEC_AV1.to_le_bytes()
+                            && matches!(driver.mode, Mode::Blurred | Mode::TellsNothing))
+                );
                 if driver.mode == Mode::TellsNothing {
                     return mfxStatus_MFX_ERR_UNDEFINED_BEHAVIOR;
                 }
@@ -758,6 +792,49 @@ fn legacy_media_sdk_gates_p010_and_retries_without_unsupported_coding_buffers() 
     Ok(())
 }
 
+unsafe extern "C" fn query_version_2_2(_: mfxSession, out: *mut mfxVersion) -> mfxStatus {
+    // SAFETY: create_session supplies a writable version union.
+    unsafe { (*out).Version = (2 << 16) | 2 };
+    OK
+}
+
+#[test]
+fn h264_and_hevc_keep_to_one_quantization_matrix_where_the_runtime_has_the_choice() -> Result<()> {
+    let off = MFX_CODINGOPTION_OFF as u16;
+    for (codec, version, mode, told) in [
+        (0, query_version_2_2 as _, Mode::Plain, off),
+        (1, query_version_2_2 as _, Mode::Plain, off),
+        (2, query_version_2_2 as _, Mode::Plain, 0),
+        // The field was reserved before VPL 2.2.
+        (1, query_version as _, Mode::Plain, 0),
+        // The stream starts all the same, and stays so at a new bitrate.
+        (0, query_version_2_2 as _, Mode::RefusesMatrixChoice, 0),
+        (1, query_version_2_2 as _, Mode::RefusesMatrixChoice, 0),
+    ] {
+        let coded = Negotiated {
+            width: 320,
+            height: 192,
+            fps: 60,
+            codec,
+            references: 1,
+            ..Default::default()
+        };
+        let api = Runtime {
+            query_version: version,
+            ..runtime()?
+        };
+        let mut session = Session::start(api, Path::new("mock"), 0, &coded)?;
+        // SAFETY: init constructed this session from a live Driver.
+        unsafe { (*session.raw.cast::<Driver>()).mode = mode };
+        session.configure(&coded, 10_000)?;
+        assert_eq!(driver(&session).matrices, told, "codec {codec}, {mode:?}");
+        session.change_bitrate(15_000)?;
+        assert_eq!(driver(&session).inits, 2);
+        assert_eq!(driver(&session).matrices, told, "codec {codec}, {mode:?}");
+    }
+    Ok(())
+}
+
 #[test]
 fn submission_retries_busy_grows_waits_and_takes_a_new_rate() -> Result<()> {
     let (mut slot, mut session) = start(Mode::DelayedWrite)?;
@@ -972,7 +1049,12 @@ fn hevc_gets_a_keyframe_before_its_picture_order_count_reaches_16_bits() -> Resu
         session.coded.codec = codec;
         let now = Instant::now();
         assert!(session.submit(&mut slot, false, now, now, 0)?.idr);
-        session.frame_index = rollover - 1;
+        session.frame_index = rollover - 601;
+        session.set_repeat(true);
+        assert!(!session.submit(&mut slot, false, now, now, 0)?.idr);
+        assert_eq!(session.submit(&mut slot, false, now, now, 0)?.idr, keyframe);
+        session.set_repeat(false);
+        session.frame_index = session.last_idr_frame + rollover - 1;
         for expected in [false, keyframe, false] {
             assert_eq!(
                 session.submit(&mut slot, false, now, now, 0)?.idr,
@@ -980,6 +1062,45 @@ fn hevc_gets_a_keyframe_before_its_picture_order_count_reaches_16_bits() -> Resu
                 "codec {codec}"
             );
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn av1_samples_only_when_supported_and_a_refusal_does_not_lose_the_picture() -> Result<()> {
+    for mode in [Mode::Plain, Mode::Blurred, Mode::TellsNothing] {
+        let coded = Negotiated {
+            width: 1560,
+            height: 720,
+            fps: 120,
+            codec: 2,
+            references: 1,
+            ..Default::default()
+        };
+        let mut session = Session::start(runtime()?, Path::new("mock"), 0, &coded)?;
+        // SAFETY: init constructed this session from a live Driver.
+        unsafe { (*session.raw.cast::<Driver>()).mode = mode };
+        session.check_reports()?;
+        session.configure(&coded, 30_988)?;
+        let mut slot = SurfaceSlot::new(
+            session.frame_info(),
+            Shape::new(&coded)?,
+            session.uses_vpl(),
+            session.supports_mem_type(),
+        )?;
+        let now = Instant::now();
+        for _ in 0..34 {
+            session.submit(&mut slot, false, now, now, 0)?;
+        }
+        assert_eq!(session.untold, mode != Mode::Blurred);
+        assert_eq!(
+            driver(&session).submissions,
+            if mode == Mode::TellsNothing { 35 } else { 34 }
+        );
+        assert_eq!(
+            session.usage.samples(),
+            if mode == Mode::Blurred { 2 } else { 0 }
+        );
     }
     Ok(())
 }

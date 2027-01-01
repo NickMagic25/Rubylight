@@ -186,6 +186,23 @@ fn note_client_agent(h: &Shared, uuid: &str, headers: &axum::http::HeaderMap) {
         agents.insert(uuid.to_owned(), agent);
     }
 }
+/// Whether `client` has a stream of the running game to come back to, though another device or
+/// nobody owns the game: `/resume` takes it up again. Nightjar asks this after a lost connection and
+/// when the player returns, and a game that isn't named means that the PC ended the stream. Any
+/// other device learns nothing of the game.
+fn comes_back(h: &Shared, client: &Client, generation: &str) -> bool {
+    if client.perm & VIEW == 0 || crate::invites::invited(client).is_some() {
+        return false;
+    }
+    h.device_guests
+        .place_in(generation, &client.uuid)
+        .unwrap_or_else(|| {
+            h.current_app.lock().unwrap().as_ref().is_some_and(|game| {
+                game.generation == generation
+                    && game.streamed_by.contains(device_uuid(&client.uuid))
+            })
+        })
+}
 #[allow(clippy::too_many_arguments)]
 pub fn serverinfo_response(
     h: &Shared,
@@ -205,6 +222,13 @@ pub fn serverinfo_response(
         config,
         config.virtual_display_mode(windows_11) != "disabled",
     );
+    let guest = client.and_then(|client| {
+        let id = h.device_guests.guest_id(h, &client.uuid)?;
+        let mut guest = client.clone();
+        h.device_guests.restrict_guest(&mut guest, id);
+        Some(guest)
+    });
+    let client = guest.as_ref().or(client);
     let permission = client.as_ref().map_or(0, |client| client.perm);
     // Artemis lists these commands; a client runs one by its index: the
     // host-wide ones, then the running app's own (`menu_commands`).
@@ -272,7 +296,8 @@ pub fn serverinfo_response(
         .as_ref()
         .filter(|game| {
             client.as_ref().is_some_and(|client| {
-                (device_uuid(&game.owner) == device_uuid(&client.uuid)
+                ((device_uuid(&game.owner) == device_uuid(&client.uuid)
+                    || comes_back(h, client, &game.generation))
                     && remote_owner(h, &client.uuid) == butterpollo_session::remote::Owner::None)
                     || h.confirmations.lock().unwrap().active(
                         &client.uuid,
@@ -334,6 +359,7 @@ pub fn serverinfo_response(
         ("PairStatus", u8::from(paired).to_string()),
         ("currentgame", current.to_string()),
         ("currentgameuuid", current_uuid),
+        ("GuestLaunchVersion", "1".into()),
         (
             "state",
             if current == 0 {
@@ -436,11 +462,20 @@ pub fn serverinfo_response(
             (config.virtual_display_mode(windows_11) != "disabled").to_string(),
         ),
         ("VirtualDisplayDriverReady", driver_ready.to_string()),
+        (
+            "VirtualDisplayDefault",
+            (driver_ready
+                && crate::extensions::default_virtual_display(offered_config, windows_11, client))
+            .to_string(),
+        ),
         ("ControllerPreparation", "1".into()),
         (
             "VirtualDisplayHDRCapable",
-            (config.virtual_display_mode(windows_11) != "disabled" && supports_hdr(codecs))
-                .to_string(),
+            // macOS has no HDR on virtual displays.
+            (!cfg!(target_os = "macos")
+                && config.virtual_display_mode(windows_11) != "disabled"
+                && supports_hdr(codecs))
+            .to_string(),
         ),
         // The web console ships the Devices page and global pending banner, so Nightjar may use
         // this host's pre-pairing guidance copy. Informational only, and sent unpaired too.
@@ -461,6 +496,14 @@ pub fn serverinfo_response(
                 .map(|game| game_target(h, game).to_string())
                 .unwrap_or_else(|| "none".into());
             fields.push(("GameQuitTarget", target));
+        }
+        // What `currentgame` names is the desktop: there is no game to quit or lose.
+        if current != 0
+            && game
+                .as_ref()
+                .is_some_and(|game| current == game.app.id && game.app.desktop)
+        {
+            fields.push((super::GAME_IS_DESKTOP, "1".into()));
         }
         fields.extend([
             (
@@ -503,6 +546,9 @@ pub fn serverinfo_response(
             & crate::state::packed_modes_allowed(offered_config))
         .to_string(),
     ));
+    if paired && offered_config.link_rate_adaptation() {
+        fields.push(("AutoRateCheckVersion", "1".into()));
+    }
     fields.extend(crate::extensions::offered(h, offered_config).serverinfo_fields());
     fields.extend(commands.into_iter().map(|name| ("ServerCommand", name)));
     let mut response = xml(200, &fields, None);
@@ -516,6 +562,8 @@ pub fn serverinfo_response(
     response
 }
 
+#[cfg(test)]
+mod return_tests;
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -554,6 +602,45 @@ pub(crate) mod tests {
         let mut headers = axum::http::HeaderMap::new();
         headers.insert(axum::http::header::HOST, "127.0.0.1:47984".parse().unwrap());
         serverinfo_xml_with_headers(h, &headers, client).await
+    }
+
+    #[tokio::test]
+    async fn guest_rights_hide_the_stream_menu_commands_on_both_screens() {
+        let f = crate::state::test_support::Fixture::new();
+        let client = f.client(u32::MAX);
+        f.host.config.write().unwrap().values.insert(
+            "server_cmd".into(),
+            r#"[{"name":"PC","cmd":"echo test"}]"#.into(),
+        );
+        assert!(
+            serverinfo_xml(&f.host, Some(&client))
+                .await
+                .contains("<ServerCommand>PC")
+        );
+        let _guest = f.guest_stream(client.clone().second_screen());
+        assert!(
+            !serverinfo_xml(&f.host, Some(&client))
+                .await
+                .contains("<ServerCommand>")
+        );
+    }
+
+    #[tokio::test]
+    async fn virtual_display_default_follows_this_device_without_changing_capability() {
+        let f = crate::state::test_support::Fixture::new();
+        let mut client = f.client(u32::MAX);
+        let default = serverinfo_xml(&f.host, Some(&client)).await;
+        assert!(default.contains("<VirtualDisplayDefault>true</VirtualDisplayDefault>"));
+        for (key, value) in [
+            ("virtual_display_mode", "disabled"),
+            ("output_name_override", "monitor"),
+        ] {
+            client.extra.insert(key.into(), serde_json::json!(value));
+            let physical = serverinfo_xml(&f.host, Some(&client)).await;
+            assert!(physical.contains("<VirtualDisplayCapable>true</VirtualDisplayCapable>"));
+            assert!(physical.contains("<VirtualDisplayDefault>false</VirtualDisplayDefault>"));
+            client.extra.remove(key);
+        }
     }
 
     #[test]
@@ -600,6 +687,32 @@ pub(crate) mod tests {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn serverinfo_names_the_mac_without_offering_uncapturable_audio_or_input() {
+        let f = crate::state::test_support::Fixture::new();
+        let plain = f.client(u32::MAX);
+        for client in [None, Some(&plain)] {
+            let body = serverinfo_xml(&f.host, client).await;
+            assert!(
+                body.contains("<HostPlatform>macos</HostPlatform>"),
+                "{body}"
+            );
+            assert!(
+                body.contains("<VirtualDisplayHDRCapable>false</VirtualDisplayHDRCapable>"),
+                "{body}"
+            );
+            for field in [
+                rubylight_protocol::audio_ext::CODECS_SERVERINFO_FIELD,
+                rubylight_protocol::gamepad_override::GAMEPAD_OVERRIDE_SERVERINFO_FIELD,
+                rubylight_protocol::keyboard_layout::SERVERINFO_FIELD,
+            ] {
+                assert!(!body.contains(&format!("<{field}>")), "{body}");
+            }
+        }
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
     #[tokio::test]
     async fn serverinfo_always_advertises_audio_passthrough_codecs() {
         let tag = format!(
@@ -732,7 +845,9 @@ pub(crate) mod tests {
                 f.host.paired.write().unwrap().clients[0] = client.clone();
             }
             let info = serverinfo_xml(&f.host, Some(&client)).await;
-            assert_eq!(info.contains("<HdrFormats>"), enabled, "{info}");
+            // A Mac streams no HDR yet.
+            let formats = enabled && !cfg!(target_os = "macos");
+            assert_eq!(info.contains("<HdrFormats>"), formats, "{info}");
             let response = applist(State(f.host.clone()), Extension(f.connection(true))).await;
             let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
             let list = String::from_utf8(bytes.to_vec()).unwrap();
@@ -744,7 +859,10 @@ pub(crate) mod tests {
                 "{list}"
             );
         }
-        assert!(serverinfo_xml(&f.host, None).await.contains("<HdrFormats>"));
+        assert_eq!(
+            serverinfo_xml(&f.host, None).await.contains("<HdrFormats>"),
+            !cfg!(target_os = "macos")
+        );
     }
 
     #[tokio::test]

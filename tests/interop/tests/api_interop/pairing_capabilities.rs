@@ -229,6 +229,7 @@ const SERVERINFO_FIELDS: &[(&str, Reading)] = &[
     ("PairingGuide", Reading::Read),
     ("VirtualDisplayCapable", Reading::Read),
     ("VirtualDisplayDriverReady", Reading::Read),
+    ("VirtualDisplayDefault", Reading::Read),
     ("VirtualDisplayHDRCapable", Reading::Read),
     ("FrameLimiterSupported", Reading::Read),
     ("FrameLimiterEnabled", Reading::Read),
@@ -243,6 +244,7 @@ const SERVERINFO_FIELDS: &[(&str, Reading)] = &[
     ("PyroWaveCriticalFecPercentage", Reading::Read),
     ("PyroWaveMinParityShards", Reading::Read),
     ("Packed444Modes", Reading::Read),
+    ("AutoRateCheckVersion", Reading::Read),
     ("MaxVideoPacket", Reading::Read),
     ("HdrFormats", Reading::Read),
     ("FecControlVersion", Reading::Read),
@@ -270,6 +272,8 @@ const SERVERINFO_FIELDS: &[(&str, Reading)] = &[
     ("HdrCalibrationVersion", Reading::Read),
     ("GamepadOverrideVersion", Reading::Read),
     ("WifiKeepAwakeVersion", Reading::Read),
+    ("GuestsChangedVersion", Reading::Read),
+    ("GuestLaunchVersion", Reading::Read),
     ("HostPlatform", Reading::Read),
     ("RustHostInternetPlayVersion", Reading::Read),
     ("PrivateNetworksEpoch", Reading::Read),
@@ -381,6 +385,7 @@ fn expected(feature: Feature) -> Availability {
         | Feature::BandwidthProbe
         | Feature::WebUi
         | Feature::NativeApi
+        | Feature::LaunchMonitor
         | Feature::Sleep
         // 7.1.4 and PCM audio are on by default.
         | Feature::Surround714
@@ -394,6 +399,8 @@ fn expected(feature: Feature) -> Availability {
         Feature::SecondScreen => Supported,
         // `frame_warp` is on by default.
         Feature::FrameWarp => Supported,
+        // Offered while the host may lower the bitrate on a busy link, which is on by default.
+        Feature::AutoRateCheck => Supported,
         // Always listed; a stream gets it only when its launch asks (`rlMotionCover`).
         Feature::MotionCover => Supported,
         // Always listed; a stream gets it only when its launch asks (`rlInputRepeat`).
@@ -426,8 +433,10 @@ fn expected(feature: Feature) -> Availability {
         Feature::CursorShape | Feature::AutomaticMouse => Unsupported(None),
         // File transfer is off; listed by the native API only when on.
         Feature::FileUpload | Feature::FileDownload => Unsupported(None),
-        // The 3.0 extensions are defined but offered by nothing yet.
-        Feature::UsbForwarding | Feature::SharedFolders => Unsupported(None),
+        // Off until somebody presses Set up, which the device may do from here.
+        Feature::UsbForwarding => Unsupported(Some(Reason::UsbSetup)),
+        // Defined by 3.0 but offered by nothing yet.
+        Feature::SharedFolders => Unsupported(None),
         // Nucleus Co-op runs only in the service host, which the fixture is not.
         Feature::Coop => Unsupported(None),
         // Play over the internet is off by default: RustHostInternetPlayVersion is 0.
@@ -465,6 +474,9 @@ fn expected(feature: Feature) -> Availability {
         // Following a foldable's screens needs a virtual display driver that takes a pair of
         // modes; the fixture has none, so ScreenChangeVersion is not sent.
         Feature::ScreenChange => Unsupported(None),
+        Feature::GuestsChanged => Supported,
+        // Always listed: the host checks a guest's rights against the app a launch really starts.
+        Feature::GuestLaunch => Supported,
         // The launch curtain is off by default (`launch_curtain`).
         Feature::LaunchCurtain => Unsupported(None),
         // Always listed; the device has every permission, View and Launch among them.

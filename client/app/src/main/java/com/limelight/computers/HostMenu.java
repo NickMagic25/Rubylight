@@ -7,6 +7,7 @@ import com.limelight.R;
 import com.limelight.grid.PcGridAdapter;
 import com.limelight.nativeapi.KnownCapabilities;
 import com.limelight.nativeapi.KnownUpdates;
+import com.limelight.nativeapi.UsbHostState;
 import com.limelight.nvstream.http.ComputerDetails;
 import com.limelight.nvstream.http.HostCapabilities;
 import com.limelight.nvstream.http.NvApp;
@@ -61,6 +62,10 @@ public final class HostMenu {
     public static final int DVR_CLIPS = 28;
     public static final int SPEAKERS_ONLY = 29;
     public static final int STOP_SPEAKERS = 30;
+
+    public static final int HIDE_DEVICE = 31;
+    public static final int UNHIDE_DEVICE = 32;
+    public static final int USB_DEVICES = 33;
 
     private final Activity activity;
     private final ActionSheet sheet;
@@ -137,6 +142,12 @@ public final class HostMenu {
         if (offersDvrClips(details, state)) {
             action(DVR_CLIPS, R.drawable.ic_video, R.string.dvr_clips_title);
         }
+        UsbHostState usb = usbDevices(activity, details, state);
+        if (usb != null) {
+            String label = activity.getString(R.string.stream_usb_devices);
+            choose(usb.waitsFor == 0 ? sheet.addAction(R.drawable.ic_usb, label)
+                    : sheet.addAction(R.drawable.ic_usb, label, activity.getString(usb.waitsFor)), USB_DEVICES);
+        }
         SleepEntry pairing = pairAnotherEntry(caps);
         if (pairing == SleepEntry.ENABLED) {
             action(PAIR_ANOTHER, R.drawable.ic_add, R.string.host_menu_pair_another);
@@ -146,13 +157,13 @@ public final class HostMenu {
         int detail = webUi ? R.string.host_feature_web_ui
                 : ready ? R.string.pcview_menu_unpair_pc : R.string.pcview_menu_delete_pc;
         page(R.drawable.ic_tune, R.string.host_menu_manage, summary(R.string.host_menu_rename, detail),
-                () -> manage(ready, ready && address, webUi, update));
+                () -> manage(details.uuid, ready, ready && address, webUi, update));
         power(details, caps, webUi);
-        if (running && details.hasPermission(ComputerDetails.PERMISSION_LAUNCH)) {
+        if (running && details.canQuitGame()) {
             sheet.addDivider();
-            choose(sheet.addDestructiveAction(R.drawable.ic_stop, runningGame != null
+            choose(sheet.addDestructiveAction(R.drawable.ic_stop, runningGame != null && !details.runsDesktop()
                     ? activity.getString(R.string.pc_menu_quit_game, runningGame)
-                    : activity.getString(R.string.applist_menu_quit)), QUIT);
+                    : activity.getString(GameAction.quitLabel(details))), QUIT);
         }
     }
 
@@ -166,9 +177,12 @@ public final class HostMenu {
         } else {
             sheet.setSubtitle(activity.getString(state == PcGridAdapter.RowState.WAKING ? R.string.pc_status_waking
                     : state == PcGridAdapter.RowState.OFFLINE ? Away.offlineText(details) : Away.checkingText(details)));
+            boolean again = state == PcGridAdapter.RowState.OFFLINE && details.anotherCertificate;
+            if (again) primary(PAIR, R.drawable.ic_lock, activity.getString(R.string.pair_again));
             if (WakeOnLanSender.isEnabled(activity)) {
                 if (details.state != ComputerDetails.State.ONLINE && WakeTargets.hasMac(activity, details)) {
-                    primary(WAKE, R.drawable.ic_power, activity.getString(R.string.pcview_menu_send_wol));
+                    if (again) action(WAKE, R.drawable.ic_power, R.string.pcview_menu_send_wol);
+                    else primary(WAKE, R.drawable.ic_power, activity.getString(R.string.pcview_menu_send_wol));
                 } else if (state == PcGridAdapter.RowState.OFFLINE) {
                     boolean paired = details.pairState == PairState.PAIRED || details.serverCert != null;
                     sheet.addNote(sheet.addGroup(), activity.getString(
@@ -181,8 +195,15 @@ public final class HostMenu {
         }
     }
 
-    private void manage(boolean ready, boolean address, boolean webUi, boolean update) {
+    private void manage(String key, boolean ready, boolean address, boolean webUi, boolean update) {
         action(RENAME, R.drawable.ic_edit, R.string.host_menu_rename);
+        if (activity instanceof com.limelight.PcView && key != null && !key.isEmpty()) {
+            if (HiddenDevices.keys(activity).contains(key)) {
+                action(UNHIDE_DEVICE, R.drawable.ic_visibility, R.string.unhide_device);
+            } else {
+                action(HIDE_DEVICE, R.drawable.ic_visibility_off, R.string.hide_device);
+            }
+        }
         if (address) action(CONNECTION_ADDRESS, R.drawable.ic_network, R.string.host_menu_connection_address);
         if (webUi) action(WEB_UI, R.drawable.ic_web, R.string.host_administration_menu);
         if (update) action(UPDATE_HOST, R.drawable.ic_download, R.string.host_menu_update);
@@ -326,6 +347,15 @@ public final class HostMenu {
         }
         return availability.reason == HostCapabilities.Reason.PAIRING_APPROVE_PERMISSION ? SleepEntry.DISABLED
                 : SleepEntry.HIDDEN;
+    }
+
+    /**
+     * USB devices: where a ready PC stands with them, as last read in this process. Null from a PC that has nothing to say about
+     * them, and on a device that has no USB devices to hand over.
+     */
+    static UsbHostState usbDevices(Activity activity, ComputerDetails details, PcGridAdapter.RowState state) {
+        boolean ready = state == PcGridAdapter.RowState.RUNNING || state == PcGridAdapter.RowState.READY;
+        return ready && UsbQuestions.hasUsb(activity) ? UsbHostState.known(details.uuid) : null;
     }
 
     /**

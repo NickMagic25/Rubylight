@@ -15,7 +15,7 @@ use rubylight_traverse::wake_relay::{Status, WakeStatus};
 use rubylight_traverse::wake_relay_node::requester::{self, Failure, Progress, RequestConfig};
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
@@ -25,9 +25,6 @@ use crate::slab::MutexSlab;
 
 /// The native API op that reads `GET /wake/relay` (`native_api::request`).
 pub const KEYS_OP: &str = "wake_relay";
-
-/// Where a request's socket binds on a device: any address, any port.
-const BIND: SocketAddr = SocketAddr::new(std::net::IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
 
 /// One relay of the bundle: its name, for the app's words, and what this device asks it with.
 pub struct Relay {
@@ -92,6 +89,8 @@ pub enum Outcome {
     RelayOffline,
     /// No path to a relay opened, or it never answered.
     RelayUnreachable,
+    /// No path to a relay opens between its network and this one.
+    RelayNoPath,
     Cancelled,
     /// This device could not open its socket.
     Network(String),
@@ -112,6 +111,7 @@ impl Outcome {
             Outcome::NotOnPcNetwork => "not_on_pc_network",
             Outcome::RelayOffline => "relay_offline",
             Outcome::RelayUnreachable => "relay_unreachable",
+            Outcome::RelayNoPath => "relay_no_path",
             Outcome::Cancelled => "cancelled",
             Outcome::Network(_) => "network",
             Outcome::NoRelay => "no_relay",
@@ -183,6 +183,7 @@ pub fn wake(
         return Outcome::NoRelay.json(&[]);
     }
     let (mut offline, mut unreachable, mut elsewhere) = (Vec::new(), Vec::new(), Vec::new());
+    let mut no_path = Vec::new();
     for relay in relays {
         if cancel.load(Ordering::Acquire) {
             return Outcome::Cancelled.json(&[]);
@@ -198,6 +199,7 @@ pub fn wake(
             },
             Err(Failure::RelayOffline) => offline.push(name),
             Err(Failure::RelayUnreachable) => unreachable.push(name),
+            Err(Failure::NoDirectPath) => no_path.push(name),
             Err(Failure::Cancelled) => return Outcome::Cancelled.json(&[]),
             Err(Failure::Network(detail)) => return Outcome::Network(detail).json(&[name]),
         }
@@ -207,6 +209,8 @@ pub fn wake(
         Outcome::NotOnPcNetwork.json(&elsewhere)
     } else if !unreachable.is_empty() {
         Outcome::RelayUnreachable.json(&unreachable)
+    } else if !no_path.is_empty() {
+        Outcome::RelayNoPath.json(&no_path)
     } else {
         Outcome::RelayOffline.json(&offline)
     }
@@ -257,7 +261,12 @@ pub fn request(id: i64, bundle: Option<&str>, progress: &mut dyn FnMut(Value)) -
     let defaults = |list: &[&str]| list.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
     let stun = defaults(rubylight_traverse::STUN_SERVERS);
     let bootstrap = defaults(rubylight_traverse::DHT_BOOTSTRAP);
-    let answer = match relays(bundle, BIND, &stun, &bootstrap) {
+    let answer = match relays(
+        bundle,
+        rubylight_traverse::node::any_dual_stack(),
+        &stun,
+        &bootstrap,
+    ) {
         Ok(relays) => wake(relays, &flag, progress, &mut requester::request_wake),
         Err(outcome) => outcome.json(&[]),
     };
@@ -351,7 +360,7 @@ fn status_json(status: &WorkerStatus) -> String {
         "targets": status.targets,
         "devices": status.devices,
         "refused": status.refused,
-        "symmetric_nat": status.symmetric_nat,
+        "hard_to_reach": status.hard_to_reach,
         "has_saved": status.has_saved,
         "busy": status.busy,
         "problem": problem,

@@ -23,11 +23,11 @@ pub(super) fn says_something(facts: &Facts) -> bool {
         || facts.rating.is_some()
         || facts.aggregated_rating.is_some()
         || !grid(facts, false).is_empty()
+        || times(facts).next().is_some()
 }
 
 /// The facts as names and values. A TV leaves out the genres: its stage says them, and its screen is low.
-fn grid(facts: &Facts, tv: bool) -> Vec<(&'static str, String)> {
-    use nightjar_policy::game_info::library::hours;
+pub(super) fn grid(facts: &Facts, tv: bool) -> Vec<(&'static str, String)> {
     let list = |values: &[String]| {
         let named: Vec<&str> = values
             .iter()
@@ -36,18 +36,6 @@ fn grid(facts: &Facts, tv: bool) -> Vec<(&'static str, String)> {
             .collect();
         (!named.is_empty()).then(|| named.join(", "))
     };
-    let time = |label: &'static str, seconds: Option<u64>| {
-        let hours = hours(seconds)?;
-        Some(format!("{} {}", tr(label), trf("{} h", &[&hours])))
-    };
-    let times: Vec<String> = [
-        time(en("Story"), facts.hastily),
-        time(en("Story + extras"), facts.normally),
-        time(en("Everything"), facts.completely),
-    ]
-    .into_iter()
-    .flatten()
-    .collect();
     [
         (
             tr("Publisher"),
@@ -59,14 +47,22 @@ fn grid(facts: &Facts, tv: bool) -> Vec<(&'static str, String)> {
         ),
         (tr("Genres"), list(&facts.genres).filter(|_| !tv)),
         (tr("Themes"), list(&facts.themes).filter(|_| !tv)),
-        (
-            tr("Time to beat"),
-            (!times.is_empty()).then(|| times.join("\n")),
-        ),
     ]
     .into_iter()
     .filter_map(|(name, value)| Some((name, value?)))
     .collect()
+}
+
+/// How long the game takes: the story alone, with what is beside it, and all there is.
+pub(super) fn times(facts: &Facts) -> impl Iterator<Item = (&'static str, String)> {
+    use nightjar_policy::game_info::library::hours;
+    [
+        (en("Story"), facts.hastily),
+        (en("Story + extras"), facts.normally),
+        (en("Everything"), facts.completely),
+    ]
+    .into_iter()
+    .filter_map(|(name, seconds)| Some((tr(name), trf("{} h", &[&hours(seconds)?]))))
 }
 
 /// A count in few characters: 394200 is "394k", 12500 is "12.5k".
@@ -228,13 +224,26 @@ pub(super) fn show(
     extra: Option<&Facts>,
     mut personal: Vec<(&'static str, String)>,
     tv: bool,
+    blocks_shown: Option<[bool; 2]>,
+    style: nightjar_policy::plugin::Facts,
+    minutes: Option<u64>,
 ) {
+    use nightjar_policy::plugin::Facts as Format;
+    let [ratings_visible, time_visible] = blocks_shown.unwrap_or([true, true]);
     let heading = column_heading(ui, tr("About"));
-    if let Some(facts) = extra {
-        let provider = if facts.steam_id.is_some() {
-            "Steam"
-        } else {
-            "IGDB.com"
+    #[cfg(test)]
+    let show_source = !ui.ctx().data(|d| {
+        d.get_temp::<bool>(Id::unique("catalogue-demo"))
+            .unwrap_or_default()
+    });
+    #[cfg(not(test))]
+    let show_source = true;
+    if let Some(facts) = extra.filter(|_| show_source) {
+        let provider = match (facts.steam_id.is_some(), facts.filled) {
+            (true, false) => "Steam",
+            (true, true) => "Steam · IGDB.com",
+            (false, true) => "IGDB.com · Steam",
+            (false, false) => "IGDB.com",
         };
         let quiet = *ON_SURFACE_VARIANT;
         let font = regular(t::TYPE_CAPTION_SIZE);
@@ -250,6 +259,17 @@ pub(super) fn show(
     let empty = Facts::default();
     let facts = extra.unwrap_or(&empty);
     let room = ui.available_width();
+    if style == Format::Table {
+        personal.extend(super::blocks::values(facts, minutes));
+        super::blocks::table(ui, personal);
+        return;
+    }
+    // Between the text, the ratings and the facts. A TV brings the first facts over its button hints.
+    let blocks = if tv {
+        crate::theme::plugin_metrics::gap(space::M)
+    } else {
+        crate::theme::plugin_metrics::gap(space::L)
+    };
     let mut between = 0.0;
     if let Some(summary) = filled(facts.summary.as_ref()) {
         let ink = *ON_SURFACE;
@@ -266,7 +286,7 @@ pub(super) fn show(
         if cut {
             response.on_hover_text(summary);
         }
-        between = space::L;
+        between = blocks;
     }
     let ratings = [
         (
@@ -286,26 +306,35 @@ pub(super) fn show(
                 .map(|n| trf("{} reviews", &[&short_count(n)])),
         ),
     ];
-    if ratings.iter().any(|(score, ..)| score.is_some()) {
+    if ratings_visible && ratings.iter().any(|(score, ..)| score.is_some()) {
         ui.add_space(between);
         ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = vec2(space::XXL, space::M);
+            ui.spacing_mut().item_spacing = vec2(
+                crate::theme::plugin_metrics::gap(space::XXL),
+                crate::theme::plugin_metrics::gap(space::M),
+            );
             for (score, who, count) in ratings {
                 if let Some(score) = score {
                     rating(ui, score, who, count);
                 }
             }
         });
-        between = space::L;
+        between = blocks;
     }
-    personal.extend(grid(facts, tv));
+    let times: Vec<_> = times(facts).filter(|_| time_visible).collect();
+    if !matches!(style, Format::Tiles | Format::None) {
+        personal.extend(grid(facts, tv));
+    }
     let facts = personal;
-    if facts.is_empty() {
+    if facts.is_empty() && times.is_empty() {
         return;
     }
     ui.add_space(between);
     let columns = if room < 280.0 { 1 } else { 2 };
-    let gap = vec2(space::XL, space::M);
+    let gap = vec2(
+        crate::theme::plugin_metrics::gap(space::XL),
+        crate::theme::plugin_metrics::gap(space::M),
+    );
     let width = Some(((room + gap.x) / columns as f32 - gap.x).max(1.0));
     for line in facts.chunks(columns) {
         ui.horizontal_top(|ui| {
@@ -316,25 +345,117 @@ pub(super) fn show(
         });
         ui.add_space(gap.y);
     }
+    if !times.is_empty() {
+        time_to_beat(ui, &times, room);
+        ui.add_space(gap.y);
+    }
 }
 
-/// A fact's name over its value.
-fn fact(ui: &mut Ui, name: &str, value: &str, width: Option<f32>) {
-    let room = width.unwrap_or(f32::INFINITY);
+/// How long a game takes, under one name: side by side where they fit on a line, else each on its own with
+/// the hours in line under each other.
+fn time_to_beat(ui: &mut Ui, times: &[(&'static str, String)], room: f32) {
+    const VALUE_GAP: f32 = 6.0;
+    let (quiet, ink) = (*ON_SURFACE_VARIANT, *ON_SURFACE);
+    let set = |text: &str, font: egui::FontId, line: f32, ink: Color32| {
+        let job = words(text, font, line, ink, f32::INFINITY);
+        ui.painter().layout_job(job)
+    };
+    let title = tr("Time to beat");
+    let head = set(title, regular(t::TYPE_SUB_SIZE), t::TYPE_SUB_LINE, quiet);
+    let set: Vec<_> = times
+        .iter()
+        .map(|(name, value)| {
+            (
+                set(name, regular(t::TYPE_BODY_SIZE), t::TYPE_BODY_LINE, quiet),
+                set(value, semibold(t::TYPE_BODY_SIZE), t::TYPE_BODY_LINE, ink),
+            )
+        })
+        .collect();
+    let gaps = (set.len() - 1) as f32 * crate::theme::plugin_metrics::gap(space::XL);
+    let across: f32 = set
+        .iter()
+        .map(|(name, value)| name.size().x + VALUE_GAP + value.size().x)
+        .sum();
+    let beside = across + gaps <= room;
+    let names_w = set.iter().map(|(name, _)| name.size().x);
+    let values_w = set.iter().map(|(_, value)| value.size().x);
+    let hours_end = names_w.fold(0.0, f32::max)
+        + crate::theme::plugin_metrics::gap(space::L)
+        + values_w.fold(0.0, f32::max);
+    let lines = if beside { 1 } else { set.len() };
+    let size = vec2(room, head.size().y + lines as f32 * t::TYPE_BODY_LINE);
+    let (rect, response) = ui.allocate_exact_size(size, Sense::hover());
+    response.widget_info(|| {
+        let said: Vec<_> = times
+            .iter()
+            .map(|(name, value)| format!("{name} {value}"))
+            .collect();
+        let said = format!("{title}: {}", said.join(", "));
+        egui::WidgetInfo::labeled(egui::Role::Label, true, said)
+    });
+    let mut at = pos2(rect.left(), rect.top() + head.size().y);
+    if !frame::shows_words(ui.ctx(), rect.bottom()) {
+        return;
+    }
+    ui.painter().galley(rect.min, head, quiet);
+    for (name, value) in set {
+        let (name_w, value_w) = (name.size().x, value.size().x);
+        let value_x = if beside {
+            at.x + name_w + VALUE_GAP
+        } else {
+            at.x + hours_end - value_w
+        };
+        ui.painter().galley(at, name, quiet);
+        ui.painter().galley(pos2(value_x, at.y), value, ink);
+        if beside {
+            at.x = value_x + value_w + crate::theme::plugin_metrics::gap(space::XL);
+        } else {
+            at.y += t::TYPE_BODY_LINE;
+        }
+    }
+}
+
+/// A fact's name and its value, laid out for `room`.
+pub(super) fn fact_words(
+    ui: &Ui,
+    name: &str,
+    value: &str,
+    room: f32,
+) -> [std::sync::Arc<egui::Galley>; 2] {
     let quiet = *ON_SURFACE_VARIANT;
     let name_font = regular(t::TYPE_SUB_SIZE);
     let key = words(name, name_font, t::TYPE_SUB_LINE, quiet, room);
     let value_font = semibold(t::TYPE_BODY_SIZE);
     let text = words(value, value_font, t::TYPE_BODY_LINE, *ON_SURFACE, room);
-    let (key, text) = (ui.painter().layout_job(key), ui.painter().layout_job(text));
+    [ui.painter().layout_job(key), ui.painter().layout_job(text)]
+}
+
+/// A fact's name over its value.
+pub(super) fn fact(ui: &mut Ui, name: &str, value: &str, width: Option<f32>) {
+    let words = fact_words(ui, name, value, width.unwrap_or(f32::INFINITY));
+    paint_fact(ui, name, value, words, width);
+}
+
+/// [`fact`] from its laid out [`fact_words`].
+pub(super) fn paint_fact(
+    ui: &mut Ui,
+    name: &str,
+    value: &str,
+    [key, text]: [std::sync::Arc<egui::Galley>; 2],
+    width: Option<f32>,
+) {
+    let quiet = *ON_SURFACE_VARIANT;
     let size = vec2(
         width.unwrap_or_else(|| key.size().x.max(text.size().x)),
         key.size().y + text.size().y,
     );
     let (rect, response) = ui.allocate_exact_size(size, Sense::hover());
-    let said = format!("{name}: {}", value.replace('\n', ", "));
+    let said = format!("{name}: {value}");
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, said.clone()));
     let below = rect.top() + key.size().y;
+    if !frame::shows_words(ui.ctx(), rect.bottom()) {
+        return;
+    }
     ui.painter().galley(rect.min, key, quiet);
     ui.painter()
         .galley(pos2(rect.left(), below), text, *ON_SURFACE);

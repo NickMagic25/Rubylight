@@ -30,6 +30,7 @@
 //! ```
 #![cfg(target_os = "linux")]
 
+mod dkms;
 pub mod edid;
 #[cfg(test)]
 mod fake;
@@ -84,10 +85,13 @@ pub enum Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::NotInstalled => write!(
-                f,
-                "the virtual display driver is not loaded ({CONTROL_NODE} does not exist)"
-            ),
+            Self::NotInstalled => match dkms::missing_driver() {
+                Some(message) => f.write_str(&message),
+                None => write!(
+                    f,
+                    "the virtual display driver is not loaded ({CONTROL_NODE} does not exist)"
+                ),
+            },
             Self::PermissionDenied => write!(f, "no permission to open {CONTROL_NODE}"),
             Self::Incompatible {
                 driver_major,
@@ -695,6 +699,7 @@ impl Display {
             display: self.clone(),
             info: raw.info,
             fence: raw.fence,
+            drawn: std::sync::Mutex::new(false),
             released: false,
         }))
     }
@@ -798,6 +803,7 @@ pub struct Frame {
     display: Display,
     info: FrameInfo,
     fence: Option<OwnedFd>,
+    drawn: std::sync::Mutex<bool>,
     released: bool,
 }
 
@@ -842,7 +848,12 @@ impl Frame {
 
     /// Waits for the picture, but not for ever: a compositor whose GPU hangs never finishes it.
     pub fn drawn(&self) -> Result<()> {
-        if self.wait_rendered(Some(Duration::from_secs(1)))? {
+        let mut drawn = self
+            .drawn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *drawn || self.wait_rendered(Some(Duration::from_secs(1)))? {
+            *drawn = true;
             return Ok(());
         }
         Err(Error::Os {

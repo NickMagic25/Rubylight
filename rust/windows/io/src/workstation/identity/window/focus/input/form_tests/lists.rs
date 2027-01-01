@@ -255,6 +255,8 @@ impl Lists {
     /// that is really open would close without the mouse.
     #[track_caller]
     fn is_there_without_the_mouse(&self) {
+        // A press that the list hasn't read yet would give it the mouse again afterwards.
+        self.form.reads_all();
         self.form.ask(self.form.dialog, CAPTURE, 0, 0);
         // SAFETY: shows this test's own window where it was open last.
         let _ = unsafe { ShowWindow(hwnd_of(self.list), SW_SHOWNA) };

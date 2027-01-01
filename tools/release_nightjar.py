@@ -72,7 +72,7 @@ def _artifacts(run, get):
 
 
 def _dry_run(sha, get):
-    # As in rc.yml, refreshes of the feeds and tag builds are not dry runs.
+    # Refreshes of the feeds and tag builds are not dry runs.
     data = get(REPO, "actions/workflows/release.yml/runs?branch=main&event=workflow_dispatch&per_page=20")
     runs = (data or {}).get("workflow_runs")
     if runs is None:
@@ -83,7 +83,7 @@ def _dry_run(sha, get):
                 and (r.get("head_repository") or {}).get("full_name") == REPO), None)
     if not run or not run.get("id"):
         return check("nightjar_dry_run", "missing", f"No recent main dry run for {sha[:12]}.",
-                     "Check the Nightjar mirror and release candidate workflows.")
+                     "Check the Nightjar mirror and its Release build workflow.")
     run_id = run["id"]
     if run.get("status") != "completed":
         return check("nightjar_dry_run", "pending", f"Dry run {run_id} is {run.get('status')}.",
@@ -159,7 +159,7 @@ def inspect(host_sha, client_tree, version, get):
 def published_files(version):
     """Required platforms in release.yml. Decky and aarch64 Linux remain optional."""
     return {f"SHA256SUMS-{version}.txt", "nightjar.apk", "nightjar.flatpakref",
-            f"com.butterpollo.nightjar_{version}_arm.ipk",
+            f"com.butterpollo.nightjar_{version}_arm.ipk", f"com.butterpollo.nightjar.root_{version}_arm-rooted.ipk",
             *(f"nightjar-{version}{s}" for s in (".apk", ".aab", "-mapping.txt", "-play-mapping.txt",
                                                 "-native-debug-symbols.zip")),
             *(f"nightjar-desktop-{version}-windows-{arch}{s}" for arch in ("x86_64", "arm64")

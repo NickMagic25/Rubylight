@@ -1,6 +1,6 @@
 <script lang="ts">
   import type { PendingPairing } from '../lib/api';
-  import { pairingSource } from '../lib/format';
+  import { fromTailscale, pairingSource } from '../lib/format';
   import { link } from '../lib/router.svelte';
   import { pendingKey } from '../lib/session.svelte';
   import PairingActions from './devices/PairingActions.svelte';
@@ -17,7 +17,7 @@
     <div class="text">
       <!-- The address first and apart: the name is the device's to choose, and could name one. -->
       {#if first.address}<span class="from">Pairing request from {pairingSource(first.address)}</span>{/if}
-      <strong class="name"><bdi>{first.name}</bdi> wants to connect{first.internet ? ' from the internet' : ''}.</strong>
+      <strong class="name"><bdi>{first.name}</bdi> wants to connect{fromTailscale(first.address) ? ' over Tailscale' : first.internet ? ' from the internet' : ''}.</strong>
       <span class="muted">{first.internet
           ? 'Enter its PIN only if you expect this device.'
           : 'Enter the four-digit PIN shown on that device.'}{requests.length > 1

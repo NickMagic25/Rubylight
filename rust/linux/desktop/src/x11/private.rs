@@ -274,27 +274,10 @@ fn alive(lifetime: &OwnedFd) -> bool {
 
 fn connect(pid: u32, number: u16, lifetime: &OwnedFd) -> Result<(RustConnection, u32)> {
     let socket = UnixStream::connect(format!("/tmp/.X11-unix/X{number}"))?;
-    let mut peer = libc::ucred {
-        pid: 0,
-        uid: u32::MAX,
-        gid: u32::MAX,
-    };
-    let mut size = size_of::<libc::ucred>() as libc::socklen_t;
-    // SAFETY: the socket is live and peer has exactly the size passed to getsockopt.
-    let ok = unsafe {
-        libc::getsockopt(
-            socket.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_PEERCRED,
-            (&raw mut peer).cast(),
-            &mut size,
-        ) == 0
-            && peer.uid == libc::geteuid()
-    };
+    let peer = crate::sockets::peer(&socket)?;
     ensure!(
-        ok && size as usize == size_of::<libc::ucred>()
-            && peer.pid == pid as i32
-            && alive(lifetime),
+        // SAFETY: always succeeds.
+        peer.uid == unsafe { libc::geteuid() } && peer.pid == pid as i32 && alive(lifetime),
         "the private X server's owner changed"
     );
     // Verify the peer before sending the worker's cookie. Never try TCP or anonymous setup.

@@ -12,10 +12,21 @@ mod decoder_limit;
 mod doctor;
 #[cfg(target_os = "linux")]
 mod extras;
+// What only Nightjar Root does; its tests run with the ordinary app's too.
+#[cfg(all(target_os = "linux", any(feature = "root", test)))]
+#[cfg_attr(not(feature = "root"), allow(dead_code))]
+mod game_mode;
 #[cfg(target_os = "linux")]
 mod gfx;
 #[cfg(target_os = "linux")]
 mod guests;
+// Pure HEVC Main10 PQ encoder runs its tests on every system.
+#[cfg(any(target_os = "linux", test))]
+mod hdr_calibration;
+// As `game_mode`.
+#[cfg(all(target_os = "linux", any(feature = "root", test)))]
+#[cfg_attr(not(feature = "root"), allow(dead_code))]
+mod homebrew;
 #[cfg(target_os = "linux")]
 mod hosts;
 #[cfg(target_os = "linux")]
@@ -47,16 +58,27 @@ mod pages;
 mod pairing;
 #[cfg(target_os = "linux")]
 mod paths;
+// Pure PhaseTracker and closed-loop tests run on every OS; Wayland FFI is Linux-only.
+#[cfg(any(target_os = "linux", test))]
+mod phase;
 #[cfg(target_os = "linux")]
 mod power;
 #[cfg(target_os = "linux")]
 mod quit;
+// As `game_mode`.
+#[cfg(all(target_os = "linux", any(feature = "root", test)))]
+#[cfg_attr(not(feature = "root"), allow(dead_code))]
+mod root_tune;
+#[cfg(target_os = "linux")]
+mod rooted;
 #[cfg(target_os = "linux")]
 mod sdl;
 #[cfg(target_os = "linux")]
 mod settings;
 #[cfg(target_os = "linux")]
 mod stream;
+#[cfg(target_os = "linux")]
+mod telemetry;
 // As above.
 #[cfg(any(target_os = "linux", test))]
 mod ten_bit;
@@ -65,10 +87,28 @@ mod ten_bit;
 mod text_follow;
 #[cfg(target_os = "linux")]
 mod trouble;
+#[cfg(target_os = "linux")]
+mod usb_mouse;
+// As above.
+#[cfg(any(target_os = "linux", test))]
+mod vdec_guard;
 
 /// The app id in `appinfo.json`; webOS also passes it to the process as `APPID`.
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(feature = "root")))]
 pub const APP_ID: &str = "com.butterpollo.nightjar";
+#[cfg(all(target_os = "linux", feature = "root"))]
+pub const APP_ID: &str = "com.butterpollo.nightjar.root";
+
+/// The app's name on the TV, in `appinfo.json` as well, and the TV's name on a PC and in a private
+/// network.
+#[cfg(all(target_os = "linux", not(feature = "root")))]
+pub const APP_NAME: &str = "Nightjar";
+#[cfg(all(target_os = "linux", not(feature = "root")))]
+pub const DEVICE_NAME: &str = "LG TV (Nightjar)";
+#[cfg(all(target_os = "linux", feature = "root"))]
+pub const APP_NAME: &str = "Nightjar Root";
+#[cfg(all(target_os = "linux", feature = "root"))]
+pub const DEVICE_NAME: &str = "LG TV (Nightjar Root)";
 
 #[cfg(target_os = "linux")]
 fn main() {
@@ -123,6 +163,8 @@ fn platform_hooks() -> nightjar_desktop_ui::platform_hooks::PlatformHooks {
         // Homebrew Channel updates the app, from the repository added on the TV.
         self_update_checks: || false,
         conn_test_start: net_test::start,
+        hdr_calibration_supported: hdr_calibration::supported,
+        tv_root: rooted::access,
         ..nightjar_desktop_ui::platform_hooks::PlatformHooks::default()
     }
 }
@@ -131,7 +173,7 @@ fn platform_hooks() -> nightjar_desktop_ui::platform_hooks::PlatformHooks {
 fn run() -> i32 {
     register_platform_hooks();
     logf!(
-        "Nightjar {} for webOS starting, data in {}{}",
+        "{APP_NAME} {} for webOS starting, data in {}{}",
         nightjar_desktop_config::VERSION,
         paths::data_dir().display(),
         if paths::data_dir_persistent() {
@@ -144,6 +186,7 @@ fn run() -> i32 {
     for refused in paths::data_dir_refused() {
         logf!("data folder not writable: {refused}");
     }
+    rooted::take_over();
     let sdl = match sdl::Sdl::load() {
         Ok(sdl) => sdl,
         Err(e) => {
@@ -281,11 +324,17 @@ fn run() -> i32 {
         }
     }
     logf!("exiting");
-    app.shutdown();
-    ndl::shutdown();
+    if !app.shutdown() || !ndl::shutdown() {
+        // A TV call still owns the decoder and may be inside SDL. Do not run
+        // destructors or native exit hooks underneath it. The OS reclaims both.
+        logf!("shutdown: TV still busy, leaving native cleanup to the system");
+        log::flush();
+        // SAFETY: settings and logs have been saved and the process is exiting.
+        unsafe { libc::_exit(0) }
+    }
     gfx.destroy(&sdl);
     sdl.disable_wake();
-    sdl::disable_audio();
+    let _audio_shutdown = sdl::disable_audio();
     // SAFETY: last SDL call; both wake and legacy audio guards are closed above.
     unsafe { (sdl.quit)() };
     log::flush();

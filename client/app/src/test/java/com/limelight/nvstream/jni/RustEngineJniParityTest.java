@@ -297,6 +297,7 @@ public class RustEngineJniParityTest {
                 "com/limelight/computers/SleepFlow",
                 "com/limelight/computers/PcPowerFlow",
                 "com/limelight/computers/HostUpdateFlow",
+                "com/limelight/computers/UsbSetupFlow",
                 "com/limelight/computers/PairingWatch",
                 "com/limelight/computers/Invites",
                 "com/limelight/console/OpenPlayModel",
@@ -396,6 +397,7 @@ public class RustEngineJniParityTest {
         passedAs.put("codecDirectRequested", "codecDirect");
         passedAs.put("receiveDecodePriorityRequested", "receiveDecodePriority");
         passedAs.put("receiveCoalescingRequested", "receiveCoalescing");
+        passedAs.put("controllerSpeakerRequested", "psSpeakerPcm");
         List<String> jniDeclared = new ArrayList<>();
         for (String parameter : splitParameters(jniDecl.group(1))) {
             String[] words = parameter.trim().split("\\s+");

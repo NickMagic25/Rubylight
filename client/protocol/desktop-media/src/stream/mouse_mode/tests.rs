@@ -846,6 +846,50 @@ fn automatic_mode_cursor_request_is_invariant_across_absolute_and_relative_trans
     assert_eq!(cursor_mode_asked(captured), CursorMode::Automatic);
 }
 
+/// A menu's pointer is this device's, so a PC cursor back in the video would be a second one: the
+/// PC goes on leaving it out until the menu closes, in every mouse mode it left it out in.
+#[test]
+fn the_pc_keeps_its_cursor_out_of_the_video_while_a_menu_has_the_mouse() {
+    for (automatic, absolute) in [(true, true), (true, false), (false, true), (false, false)] {
+        let menu = CursorAsk {
+            captured: false,
+            automatic,
+            absolute,
+            ..ask()
+        };
+        assert_eq!(cursor_mode_asked(menu), CursorMode::Off, "off on this side");
+        assert!(keeps_cursor_out(menu, true, true));
+        assert!(
+            !keeps_cursor_out(menu, true, false),
+            "input released without a menu shows the PC's own cursor"
+        );
+        assert!(
+            !keeps_cursor_out(menu, false, true),
+            "a cursor that is in the video stays there"
+        );
+        for shown in [
+            CursorAsk {
+                captured: true,
+                ..menu
+            },
+            CursorAsk {
+                setting: false,
+                ..menu
+            },
+            CursorAsk {
+                sdl_cursor_shows: false,
+                ..menu
+            },
+            CursorAsk {
+                overlay_only: true,
+                ..menu
+            },
+        ] {
+            assert!(!keeps_cursor_out(shown, true, true), "{shown:?}");
+        }
+    }
+}
+
 /// Apple TV: UIKit shows no pointer, so the sprite is the cursor in absolute input too, and
 /// automatic mode is still negotiated.
 #[test]
@@ -1102,4 +1146,18 @@ fn camera_drag_synthetic_release_respects_a_manual_lock_and_an_ordinary_press() 
     ordinary.policy.set_buttons_held(1, true);
     assert_eq!(ordinary.release_buttons(2), None);
     assert_eq!(ordinary.policy.decision().mode, Mode::Absolute);
+}
+
+#[test]
+fn a_touch_scroll_runs_on_only_where_no_game_holds_the_pointer() {
+    // Desktop pointer, and Captured; the PC says nothing.
+    assert!(pointer_is_free(true, None, false));
+    assert!(!pointer_is_free(false, None, false));
+    // The PC says that a game holds its cursor; touch alone left the input absolute.
+    assert!(!pointer_is_free(true, Some(true), false));
+    assert!(pointer_is_free(true, Some(false), false));
+    // Locked to Captured on a desktop.
+    assert!(!pointer_is_free(false, Some(false), true));
+    // A Mac.
+    assert!(pointer_is_free(false, None, true));
 }

@@ -41,9 +41,13 @@ fn follow_focus_inset(ui: &mut egui::Ui, last: &mut Option<egui::Id>, top_inset:
 /// top edge.
 pub fn scroll_into_view(ui: &egui::Ui, rect: egui::Rect, top_inset: f32) {
     // Clear of the screen's bottom safe area too (a TV's overscan, a phone's home indicator),
-    // and a little more, so the focus ring is not cut at the edge.
-    let below = crate::ui::safe_area::safe_area(ui.ctx()).bottom;
-    let below = if below > 0.0 { below + 16.0 } else { 0.0 };
+    // or the bottom fade above controller/TV button hints, so the focus ring and labels stay clear.
+    let safe = crate::ui::safe_area::safe_area(ui.ctx()).bottom;
+    let below = if safe > 0.0 && crate::ui::frame::foot(ui.ctx()) == 0.0 {
+        safe + 16.0
+    } else {
+        crate::ui::frame::focus_foot(ui.ctx())
+    };
     ui.scroll_to_rect(
         rect.with_min_y(rect.top() - top_inset)
             .with_max_y(rect.bottom() + below),
@@ -52,7 +56,7 @@ pub fn scroll_into_view(ui: &egui::Ui, rect: egui::Rect, top_inset: f32) {
 }
 
 fn holds(ui: &egui::Ui, response: &egui::Response) -> bool {
-    if response.layer_id != ui.layer_id() {
+    if response.layer_id != ui.layer_id() || crate::ui::frame::in_dock(ui.ctx(), response.rect) {
         return false;
     }
     if response.interact_rect.is_positive() {
@@ -91,11 +95,21 @@ pub fn follow_focus_apart(
     area: impl std::hash::Hash + std::fmt::Debug,
     top_inset: f32,
 ) {
-    let apart = Apart(ui.clip_rect(), ui.ctx().cumulative_frame_nr());
+    // Its own width: a vertical scroll area clips only its top and bottom.
+    let own = ui.max_rect();
+    let apart = Apart(own, ui.ctx().cumulative_frame_nr());
     ui.data_mut(|d| d.insert_temp(egui::Id::NULL, apart));
     let key = egui::Id::unique(("follow-focus", area));
     let mut last = ui.data(|d| d.get_temp::<Option<egui::Id>>(key)).flatten();
-    follow_focus_inset(ui, &mut last, top_inset);
+    let focused = ui.memory(|m| m.focused());
+    let beside = focused
+        .and_then(|id| ui.ctx().read_response(id))
+        .is_some_and(|r| !own.x_range().contains(r.rect.center().x));
+    if beside {
+        last = focused;
+    } else {
+        follow_focus_inset(ui, &mut last, top_inset);
+    }
     ui.data_mut(|d| d.insert_temp(key, last));
 }
 
@@ -139,8 +153,10 @@ pub fn unseen(ctx: &egui::Context) -> bool {
 /// top bar outside the cone is not reached at all (Help's chips). Called after the page, with the
 /// focus `before` it: a page or widget that moved focus itself, or uses the arrows itself (a text
 /// field, a slider: they drag), keeps its own way.
-pub fn tv_focus(ctx: &egui::Context, before: Option<egui::Id>) {
-    let Some(current) = before else { return };
+/// Returns the page item at which Down ran out of rows. A TV trial can then
+/// move to its fixed confirmation bar without competing with any page control.
+pub fn tv_focus(ctx: &egui::Context, before: Option<egui::Id>) -> Option<egui::Id> {
+    let current = before?;
     // What had focus before `current`: going back the way focus came returns to it, as a TV's
     // focus engine remembers (Up from a wide card under Play and Favourite goes back to Play).
     let trail_id = egui::Id::unique("tv-focus-trail");
@@ -150,7 +166,7 @@ pub fn tv_focus(ctx: &egui::Context, before: Option<egui::Id>) {
     let came_from = if was == current { came_from } else { Some(was) };
     ctx.data_mut(|d| d.insert_temp(trail_id, (current, came_from)));
     if ctx.memory(|m| m.focused()) != Some(current) || ctx.text_edit_focused() {
-        return;
+        return None;
     }
     let direction = ctx.input(|i| {
         i.events.iter().find_map(|event| match event {
@@ -169,7 +185,7 @@ pub fn tv_focus(ctx: &egui::Context, before: Option<egui::Id>) {
             _ => None,
         })
     });
-    let Some(direction) = direction else { return };
+    let direction = direction?;
     let widgets: Vec<egui::WidgetRect> = ctx.viewport(|v| {
         v.prev_pass
             .widgets
@@ -177,11 +193,9 @@ pub fn tv_focus(ctx: &egui::Context, before: Option<egui::Id>) {
             .flat_map(|(_, layer)| layer.iter().copied())
             .collect()
     });
-    let Some(from) = widgets.iter().find(|w| w.id == current).copied() else {
-        return;
-    };
+    let from = widgets.iter().find(|w| w.id == current).copied()?;
     if from.sense.senses_drag() {
-        return;
+        return None;
     }
     // In a menu or dialog (Foreground and above) focus stays in it; elsewhere the page and the
     // chrome over it.
@@ -203,6 +217,12 @@ pub fn tv_focus(ctx: &egui::Context, before: Option<egui::Id>) {
                     w.layer_id.order <= egui::Order::Middle
                 }
             })
+            // Nothing of the page is above the bar over it: what is there has scrolled out of sight.
+            .filter(|w| {
+                from.layer_id.order <= w.layer_id.order
+                    || direction != egui::Vec2::UP
+                    || w.rect.center().y > from.rect.center().y
+            })
             .filter(|w| m.allows_interaction(w.layer_id))
             .map(|w| (w.id, w.rect))
             .collect()
@@ -217,6 +237,7 @@ pub fn tv_focus(ctx: &egui::Context, before: Option<egui::Id>) {
         // one stays.
         m.move_focus(egui::FocusDirection::None);
     });
+    (!own_layer && direction == egui::Vec2::DOWN && target.is_none()).then_some(current)
 }
 
 /// The item `direction` of `from` a TV moves to (see [`tv_focus`]).

@@ -159,7 +159,7 @@ impl Launcher {
                 words(ui);
             } else if width < 560.0 || safe_area::duo_narrow(ui.ctx()) {
                 words(ui);
-                ui.add_space(space::S);
+                ui.add_space(crate::theme::plugin_metrics::gap(space::S));
                 ui.horizontal_wrapped(|ui| {
                     cleared = reset_actions(ui, screen, confirm, clear, en("Clear all")).1;
                 });
@@ -172,7 +172,7 @@ impl Launcher {
                 });
             }
         });
-        ui.add_space(space::S);
+        ui.add_space(crate::theme::plugin_metrics::gap(space::S));
         if cleared {
             self.edit_overrides = Overrides::default();
             self.edit_settings = self.inherited_settings.clone();
@@ -194,7 +194,7 @@ impl Launcher {
         let (rect, _) = ui.allocate_exact_size(vec2(width, SIDE_ITEM_H), Sense::hover());
         let focused = ui.memory(|m| m.has_focus(search_id()));
         let lit = focused || safe_area::shows_hover(ui.ctx(), ui.rect_contains_pointer(rect));
-        let round = radius::CONTROL;
+        let round = crate::theme::plugin_metrics::control_u8(radius::CONTROL);
         let mut shapes = Vec::new();
         glass::control(&mut shapes, ui.ctx(), rect, f32::from(round));
         paint_lift(
@@ -219,6 +219,13 @@ impl Launcher {
             Pos2::new(glyph.right() + 12.0, rect.top()),
             Pos2::new(rect.right() - 8.0 - clear_w, rect.bottom()),
         );
+        // The field keeps 4 pt at each side of its words.
+        let hint_font = fitting(
+            ui,
+            tr("Search settings"),
+            egui::TextStyle::Body.resolve(ui.style()),
+            field.width() - 9.0,
+        );
         let edit = ui
             .scope_builder(
                 UiBuilder::new()
@@ -232,7 +239,9 @@ impl Launcher {
                             .font(regular(text::CONTROL))
                             .text_color(*ON_SURFACE)
                             .hint_text(
-                                RichText::new(tr("Search settings")).color(ON_SURFACE_VARIANT),
+                                RichText::new(tr("Search settings"))
+                                    .font(hint_font)
+                                    .color(ON_SURFACE_VARIANT),
                             )
                             .desired_width(field.width())
                             // The words and the hint on the magnifier's line, not at the field's top.
@@ -310,7 +319,12 @@ impl Launcher {
                     *ON_SURFACE_VARIANT
                 },
             );
-            focus_ring(ui, spot.shrink(6.0), &clear, radius::SMALL);
+            focus_ring(
+                ui,
+                spot.shrink(6.0),
+                &clear,
+                crate::theme::plugin_metrics::inset_u8(radius::SMALL),
+            );
             if clear.clicked() {
                 view.query.clear();
                 view.to_top = true;
@@ -335,14 +349,14 @@ impl Launcher {
             Pos2::new(rect.right() - PAD - size.x / 2.0, rect.center().y),
             size,
         );
+        let left = rect.left() + PAD;
+        let room = (at.left() - crate::theme::plugin_metrics::gap(space::S) - left).max(1.0);
         let mut job = egui::text::LayoutJob::simple_singleline(
             tr(label).to_owned(),
-            semibold(text::CONTROL),
+            fitting(ui, tr(label), semibold(text::CONTROL), room),
             *ON_SURFACE_VARIANT,
         );
-        let left = rect.left() + PAD;
-        job.wrap =
-            egui::text::TextWrapping::truncate_at_width((at.left() - space::S - left).max(1.0));
+        job.wrap = egui::text::TextWrapping::truncate_at_width(room);
         let words = ui.painter().layout_job(job);
         ui.painter().galley(
             Pos2::new(left, rect.center().y - words.size().y / 2.0),
@@ -386,7 +400,12 @@ impl Launcher {
         let mut entries = Vec::new();
         if place == ListPlace::Side {
             ui.add_space(SIDE_INSET);
-            ui.spacing_mut().item_spacing.y = space::XS;
+            // A TV's focus ring stands further out: closer, the next entry's fill would lie on it.
+            ui.spacing_mut().item_spacing.y = if self.apple_tv {
+                crate::theme::plugin_metrics::gap(space::M)
+            } else {
+                crate::theme::plugin_metrics::gap(space::XS)
+            };
         }
         // Simple first: the sections most people need, then More settings,
         // which unfolds Profiles and the sections of detail under it.
@@ -458,9 +477,12 @@ impl Launcher {
             entries.push((*name, item.id));
             if item.clicked() {
                 self.settings_view.open(name);
-                // Its page takes the list's place, so the focus goes to its rows.
-                if place == ListPlace::Page {
+                // Its page takes the list's place, so the focus goes to its rows. It does so from an
+                // Apple TV's side list too, whose remote has just chosen them.
+                if place == ListPlace::Page || self.apple_tv {
                     self.settings_view.focus_rows = true;
+                }
+                if place == ListPlace::Page {
                     self.settings_view.to_top = true;
                 }
             }
@@ -489,6 +511,24 @@ impl Launcher {
     }
 }
 
+/// A row as it was drawn, for the tests that try them all.
+#[cfg(test)]
+#[derive(Clone)]
+pub(in crate::ui) struct DrawnRow {
+    pub(in crate::ui) id: &'static str,
+    pub(in crate::ui) label: String,
+    /// It says that it is the profile's.
+    pub(in crate::ui) of_profile: bool,
+    pub(in crate::ui) control: Id,
+}
+
+#[cfg(test)]
+impl DrawnRow {
+    pub(in crate::ui) fn store() -> Id {
+        Id::unique("rows drawn, for tests")
+    }
+}
+
 /// A setting's row, or None while it is not shown (another section, a closed fold, a setting it
 /// depends on, or the search passes it). `keys` empty: an action row (`Rows::action`), with no
 /// default and no scope state.
@@ -501,19 +541,27 @@ pub(in crate::ui) fn setting_row(
     description: &str,
     control: impl FnOnce(&mut Ui, &mut Settings) -> Response,
 ) -> Option<Response> {
+    rows.settle(settings);
     let (action, mut note, room) = (
         rows.action.take(),
         rows.note.take(),
         std::mem::take(&mut rows.room),
     );
     let (reason, held, defer_reset, custom_reset) = (
-        rows.idle.take(),
+        rows.row_reason(),
         std::mem::take(&mut rows.held),
         std::mem::take(&mut rows.defer_reset),
         rows.custom_reset.take(),
     );
+    let under = rows.under.take();
+    let line = std::mem::take(&mut rows.line);
     let id = keys.first().copied().or(action).unwrap_or_default();
     let scope_keys = super::rows::scope_keys(keys);
+    let from_profile = rows
+        .profile
+        .as_ref()
+        .is_some_and(|profile| profile.sets(id, scope_keys));
+    let parent = reason.as_ref().and_then(|idle| idle.parent);
     let has_reason = reason.is_some();
     let row_id = action.unwrap_or(id);
     let kept_id = egui::Id::unique(("setting row in use", row_id));
@@ -547,7 +595,14 @@ pub(in crate::ui) fn setting_row(
             || rows
                 .layer
                 .as_ref()
-                .is_some_and(|(_, overrides)| !keys.is_empty() && overrides.has(scope_keys)));
+                .is_some_and(|(_, overrides)| !keys.is_empty() && overrides.has(scope_keys))
+            // The profile's value is worth seeing where it differs from the one under it.
+            || (from_profile && custom_reset.is_none() && {
+                let of = [keys, super::profile_values::written_by(id)].concat();
+                rows.profile
+                    .as_ref()
+                    .is_some_and(|p| p.main.keys_digest(&of) != settings.keys_digest(&of))
+            }));
     // A row whose own control had focus or was dragged when last drawn stays while that control still
     // has it, so setting it back to its default does not take the row from under the slider or the focus.
     let in_use_id = check_changed
@@ -574,7 +629,14 @@ pub(in crate::ui) fn setting_row(
         return None;
     }
     let idle = need_idle && !changed && !kept && !rows.customized_only();
-    let pinned = foldable && (changed || kept);
+    // A link may lead behind a closed fold. Surface just its target, then let the existing
+    // focused-row rule keep it there without changing the user's saved folds.
+    let landing = if rows.listing() {
+        None
+    } else {
+        row::parent_pass(ui, rows.layer_id, id)
+    };
+    let pinned = foldable && (changed || kept || landing.is_some());
     let shows = rows.shows(ui, id, label, description, idle, pinned);
     // Contextual preview: stays tucked away behind "Show details" until the user opens it,
     // changes this setting, or searches for words inside its diagram legend.
@@ -588,6 +650,8 @@ pub(in crate::ui) fn setting_row(
         }
         return None;
     }
+    rows.of_profile = from_profile;
+    let guide = id == "simple_smoothness" && preview.is_some();
     let was_preview_open =
         preview.is_some() && (rows.open_previews.contains(&id) || preview_matched);
     let card = std::cell::RefCell::new(None::<PreviewSlot>);
@@ -602,7 +666,7 @@ pub(in crate::ui) fn setting_row(
             } else {
                 (kind.picture(s), kind.caption(s))
             };
-            if !picture.tells_the_value() {
+            if !guide && !picture.tells_the_value() {
                 return;
             }
             *card.borrow_mut() = Some(PreviewSlot {
@@ -612,11 +676,18 @@ pub(in crate::ui) fn setting_row(
                 caption,
                 open: was_preview_open || opened_now,
                 toggled: false,
+                toggle: None,
             });
         }
     };
-    if let Some(reason) = reason.filter(|_| note.is_none()) {
-        note = Some((reason, *ON_SURFACE_VARIANT));
+    if let Some(idle) = reason {
+        if let Some((text, _)) = &mut note {
+            if parent.is_some() {
+                *text = format!("{} · {text}", idle.reason);
+            }
+        } else {
+            note = Some((idle.reason, *ON_SURFACE_VARIANT));
+        }
     }
     if let Some(also) = also.filter(|_| note.is_none()) {
         note = Some((trf("Also: {}", &[&also]), *ON_SURFACE_VARIANT));
@@ -636,10 +707,45 @@ pub(in crate::ui) fn setting_row(
             .x
             + 2.0 * size.pad
     };
+    // Do not run a blocked editor, even inside a disabled Ui. Sliders can clamp while
+    // drawing and action editors can open another page. The parent link takes their focus.
+    let control = |ui: &mut Ui, settings: &mut Settings| {
+        if let Some(parent) = parent {
+            let saved = value_text_for(id, settings, &rows.display, rows.style, rows.tv);
+            row::inactive(ui, rows.layer_id, id, label, &saved, parent, note)
+        } else {
+            control(ui, settings)
+        }
+    };
+    let row_text = |state, quiet| row::RowText {
+        label,
+        hint: description,
+        guide,
+        note,
+        state,
+        quiet,
+        inactive: parent.is_some(),
+    };
     let essentials = rows.essentials();
-    let response = match (rows.layer.as_mut(), first) {
+    // A profile's value on the main settings is changed and set back as on the profile's own page.
+    let profile_row = first.is_some_and(|_| from_profile && custom_reset.is_none() && !defer_reset);
+    let from = rows
+        .profile
+        .as_ref()
+        .filter(|_| from_profile)
+        .map(|profile| profile.from.clone());
+    let own_name = from.clone().unwrap_or_else(|| tr(rows.own).to_owned());
+    let profile_state = |otherwise| {
+        let from = from.clone()?;
+        Some(LayerState::Profile { from, otherwise })
+    };
+    let layer = match (rows.layer.as_mut(), rows.profile.as_mut()) {
+        (Some((inherited, overrides)), _) => Some((*inherited, &mut **overrides)),
+        (None, Some(profile)) if profile_row => Some((&profile.main, &mut profile.own)),
+        _ => None,
+    };
+    let response = match (layer, first) {
         (Some((inherited, overrides)), Some(key)) => {
-            let inherited = *inherited;
             let own = overrides.has(scope_keys);
             // A PC without display arrangements offers the virtual switch alone. Keeping that
             // switch should save exactly what choosing the visible option would have saved.
@@ -657,10 +763,13 @@ pub(in crate::ui) fn setting_row(
                 .iter()
                 .find(|(layer, _)| layer.has(scope_keys))
                 .map_or(tr("From main settings"), |(_, from)| from.as_str());
-            let state = if own {
+            let otherwise = trf("Otherwise {}", &[&inherited_val]);
+            let state = if let Some(state) = profile_state(Some(otherwise.clone())) {
+                state
+            } else if own {
                 LayerState::Customized {
                     scope: rows.own,
-                    otherwise: trf("Otherwise {}", &[&inherited_val]),
+                    otherwise,
                 }
             } else {
                 LayerState::Inherited(source.to_owned())
@@ -672,20 +781,15 @@ pub(in crate::ui) fn setting_row(
             };
             // Both actions occupy one target. Keeping a choice doesn't move its Reset or the
             // value beside it, and custom inputs for the same keys need no second action.
-            let width = if second {
+            let show_action = !second && (own || parent.is_none());
+            let width = if !show_action {
                 0.0
             } else {
                 action_width(tr("Keep this value"), size).max(action_width(tr("Use default"), size))
             };
             settings_row(
                 ui,
-                &row::RowText {
-                    label,
-                    hint: description,
-                    note,
-                    state: Some(state),
-                    quiet: false,
-                },
+                &row_text(Some(state), false),
                 width + room,
                 &card,
                 |ui| {
@@ -697,7 +801,7 @@ pub(in crate::ui) fn setting_row(
                     let value = control(ui, settings);
                     name_for_readers(ui, &value, label, description);
                     ui.ctx().accesskit_node_builder(value.id, |node| {
-                        let context = if own { tr(rows.own) } else { source };
+                        let context = if own { own_name.as_str() } else { source };
                         let hint = node.description().unwrap_or(tr(description));
                         node.set_description(format!("{context}. {hint}"));
                     });
@@ -710,7 +814,7 @@ pub(in crate::ui) fn setting_row(
                     if preview_changed {
                         auto_open_preview = true;
                     }
-                    if !second {
+                    if show_action {
                         let action = if own {
                             tr("Use default")
                         } else {
@@ -730,7 +834,7 @@ pub(in crate::ui) fn setting_row(
                         let name = if own {
                             trf("Reset {} to its default, {}", &[&tr(label), &inherited_val])
                         } else {
-                            format!("{action}, {}, {inherited_val}, {}", tr(label), tr(rows.own))
+                            format!("{action}, {}, {inherited_val}, {own_name}", tr(label))
                         };
                         ui.ctx().accesskit_node_builder(button.id, |node| {
                             node.set_label(name.as_str());
@@ -741,7 +845,11 @@ pub(in crate::ui) fn setting_row(
                         } else {
                             name
                         };
-                        if button.on_hover_text(tooltip).clicked() {
+                        let button = button.on_hover_text(tooltip);
+                        if button.clicked() {
+                            if parent.is_some() && button.has_focus() {
+                                value.request_focus();
+                            }
                             if own {
                                 overrides.clear(scope_keys);
                                 *settings = overrides.apply(inherited);
@@ -761,13 +869,7 @@ pub(in crate::ui) fn setting_row(
             )
         }
         (None, Some(_)) if essentials && custom_reset.is_none() && !defer_reset => {
-            let text = row::RowText {
-                label,
-                hint: description,
-                note,
-                state: None,
-                quiet: true,
-            };
+            let text = row_text(profile_state(None), true);
             settings_row(ui, &text, room, &card, |ui| {
                 let value = control(ui, settings);
                 name_for_readers(ui, &value, label, description);
@@ -794,15 +896,17 @@ pub(in crate::ui) fn setting_row(
                 }
             };
             let mut reset = false;
+            let otherwise = under
+                .as_ref()
+                .map(|main| trf("Otherwise {}", &[&main.value]));
+            let differs = differs || under.as_ref().is_some_and(|main| main.release);
+            let (default, tip) = match (under, &otherwise) {
+                (Some(main), Some(otherwise)) => (main.value, otherwise.clone()),
+                _ => (default.clone(), trf("Default: {}", &[&default])),
+            };
             let response = settings_row(
                 ui,
-                &row::RowText {
-                    label,
-                    hint: description,
-                    note,
-                    state: None,
-                    quiet: false,
-                },
+                &row_text(profile_state(otherwise), false),
                 reset_w + room,
                 &card,
                 |ui| {
@@ -817,8 +921,7 @@ pub(in crate::ui) fn setting_row(
                     }
                     build_card(settings, preview_changed);
                     if differs {
-                        let button =
-                            text_button(ui, "Reset").on_hover_text(trf("Default: {}", &[&default]));
+                        let button = text_button(ui, "Reset").on_hover_text(tip);
                         rows.actions.push((button.id, value.id));
                         let name = trf("Reset {} to its default, {}", &[&tr(label), &default]);
                         ui.ctx()
@@ -845,13 +948,7 @@ pub(in crate::ui) fn setting_row(
         }
         _ => settings_row(
             ui,
-            &row::RowText {
-                label,
-                hint: description,
-                note,
-                state: None,
-                quiet: false,
-            },
+            &row_text(profile_state(None), false),
             room,
             &card,
             |ui| {
@@ -866,9 +963,9 @@ pub(in crate::ui) fn setting_row(
     if auto_open_preview {
         rows.reveal_preview(id);
     }
-    if let Some(slot) = card.into_inner()
-        && slot.toggled
-    {
+    let slot = card.into_inner();
+    let details = slot.as_ref().and_then(|slot| slot.toggle);
+    if let Some(slot) = slot.filter(|slot| slot.toggled) {
         if let Some(pos) = rows
             .open_previews
             .iter()
@@ -879,19 +976,48 @@ pub(in crate::ui) fn setting_row(
             rows.open_previews.push(slot.id);
         }
     }
-    if std::mem::take(&mut rows.focus_first) {
+    if rows.focus_first || landing == Some(0) {
+        rows.focus_first = false;
         response.request_focus();
+    }
+    #[cfg(test)]
+    ui.ctx().data_mut(|d| {
+        d.get_temp_mut_or_default::<Vec<DrawnRow>>(DrawnRow::store())
+            .push(DrawnRow {
+                id,
+                label: label.to_owned(),
+                of_profile: from_profile,
+                control: response.id,
+            })
+    });
+    let line = line.filter(|_| parent.is_none());
+    let upright = line.and_then(|line| line.upright(ui));
+    rows.walk(
+        ui,
+        super::rows::RowSpot {
+            control: response.id,
+            rect: response.rect,
+            ends: upright.unwrap_or([response.id; 2]),
+            details,
+            line: line.is_some(),
+            link: parent.is_some(),
+        },
+    );
+    // Follow the moving parent without taking focus back from the next D-pad press.
+    if landing.is_some() && response.has_focus() {
+        crate::gui::scroll_into_view(ui, response.rect, frame::page_top(ui.ctx()));
     }
     if check_changed {
         // The control that has the focus or the drag, if it is this row's: a slider's rail or its number
-        // field, which have ids of their own.
+        // field, which have ids of their own. A finger that scrolls the page drags the page, which
+        // lies under every row, is no control and takes no focus.
         let ctx = ui.ctx().clone();
         let in_use = [ctx.memory(|m| m.focused()), ctx.dragged_id()]
             .into_iter()
             .flatten()
             .find(|held| {
                 ctx.read_response(*held)
-                    .is_some_and(|r| response.rect.intersects(r.rect))
+                    .is_some_and(|r| r.sense.is_focusable() && response.rect.intersects(r.rect))
             });
         ctx.data_mut(|d| match in_use {
             Some(held) => {
@@ -1011,7 +1137,7 @@ fn list_item(
     let feel = glass::feel(ctx, &response, 1.0, 1.0);
     let lit = current || feel.hovered || feel.focused;
     let ink = if lit || page { *ON_SURFACE } else { ink };
-    let r = f32::from(radius::CONTROL);
+    let r = f32::from(crate::theme::plugin_metrics::control_u8(radius::CONTROL));
     let mut shapes = Vec::new();
     if current {
         Tone::Selected.paint(&mut shapes, ctx, rect, r);
@@ -1051,8 +1177,10 @@ fn list_item(
     } else {
         semibold(if page { text::BODY } else { text::CONTROL })
     };
+    let room = (right - left).max(1.0);
+    let font = fitting(ui, words, font, room);
     let mut job = egui::text::LayoutJob::simple_singleline(words.to_owned(), font, ink);
-    job.wrap = egui::text::TextWrapping::truncate_at_width((right - left).max(1.0));
+    job.wrap = egui::text::TextWrapping::truncate_at_width(room);
     let name = ui.painter().layout_job(job);
     let at = Pos2::new(left, y - name.size().y / 2.0);
     shapes.push(egui::Shape::galley(at, name, ink));
@@ -1061,7 +1189,12 @@ fn list_item(
     if page {
         focused_surface_row(ui, &response);
     }
-    focus_ring(ui, ring, &response, radius::CONTROL);
+    focus_ring(
+        ui,
+        ring,
+        &response,
+        crate::theme::plugin_metrics::control_u8(radius::CONTROL),
+    );
     response
 }
 
@@ -1116,15 +1249,6 @@ pub(super) fn rail_fold_item(ui: &mut Ui, open: bool, place: ListPlace) -> Respo
     response
 }
 
-/// A preset or another choice of several in a line: the current one is a stronger neutral.
-pub(super) fn section_chip(ui: &mut Ui, name: &str, current: bool, size: Size) -> Response {
-    let words = tr(name);
-    let tone = if current { Tone::Selected } else { Tone::Quiet };
-    let response = button(ui, None, words, tone, size);
-    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, current, words));
-    response
-}
-
 /// A fact above the rows on a surface of its own: words on the left, the button that deals with it
 /// on the right, or under them where there is no room.
 pub(super) fn banner(
@@ -1137,7 +1261,7 @@ pub(super) fn banner(
         if ui.available_width() < 520.0 || safe_area::duo_narrow(ui.ctx()) {
             ui.vertical(|ui| {
                 words(ui);
-                ui.add_space(space::S);
+                ui.add_space(crate::theme::plugin_metrics::gap(space::S));
                 out = Some(action(ui));
             });
             return;
@@ -1163,7 +1287,7 @@ pub(super) fn banner(
         });
     });
     flush_group_run(ui.ctx());
-    ui.add_space(space::L);
+    ui.add_space(crate::theme::plugin_metrics::gap(space::L));
     out.expect("action drawn")
 }
 

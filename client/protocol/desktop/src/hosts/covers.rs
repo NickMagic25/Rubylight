@@ -30,10 +30,19 @@ const COVER_BUDGET: usize = 256 << 20;
 /// At 1920x1080 RGBA8 (~8 MB each), 8 textures caps hero VRAM well under 64 MB while keeping
 /// rapid back-and-forth game detail browsing instant; evicted entries reload from disk cache.
 pub(super) const HERO_ART_CAP: usize = 8;
+/// How much they may hold together, in bytes of pixels: five of a 4K window's.
+const HERO_ART_BUDGET: usize = 96 << 20;
+/// The least and the most pixels a wide picture is kept wide, whatever the window: a full HD screen's and a 4K one's.
+pub(super) const HERO_WIDTHS: (usize, usize) = (1920, 3840);
 
 #[cfg(test)]
 pub use nightjar_desktop_ui::hosts_model::cover_used;
-pub use nightjar_desktop_ui::hosts_model::covers_noted;
+use nightjar_desktop_ui::hosts_model::stamp_covers;
+
+/// SDL reports physical RAM in MiB. An unknown size is no reason to evict the cache.
+pub(crate) fn trim_stream_art(ram_mib: i32) -> bool {
+    (1..=4096).contains(&ram_mib)
+}
 
 impl Hosts {
     /// As [`Self::spawn`], for a cover: on one of the few threads covers load on.
@@ -75,9 +84,11 @@ impl Hosts {
         // A saved library or an evicted texture can ask while the PC is away. Read only from disk.
         let record = (host.reach == Reach::Online).then(|| host.connect_record());
         let cache = store.art_path(&host.record.unique_id, app, &version);
+        let job = host.library_jobs.clone();
         let files = self.art_files.clone();
         let scale = self.art_scale;
         self.load_art(move || {
+            let _job = job;
             let (bytes, decoded) = match pc_cover(&identity, record.as_ref(), &cache, &files, app) {
                 PcCover::Here(bytes, image) => (bytes, image),
                 // It may have a cover of its own that is not here. Where it lists none, the one found earlier
@@ -154,14 +165,14 @@ impl Hosts {
         };
         let away = host.reach != Reach::Online;
         let record = host.connect_record();
-        let hero_ver = if version.is_empty() {
-            "hero".to_owned()
-        } else {
-            format!("hero-{version}")
-        };
-        let cache = store.art_path(&record.unique_id, app, &hero_ver);
+        let cache = store.art_path(&record.unique_id, app, &hero_version(&version));
+        let job = host.library_jobs.clone();
         let files = self.art_files.clone();
+        let width = self.hero_width;
+        let hero_event =
+            move |id, app, version, retry, image| hero_event(id, app, version, retry, image, width);
         self.load_art(move || {
+            let _job = job;
             if let Ok(bytes) = std::fs::read(&cache) {
                 if let Some(img) = decode_image(&bytes) {
                     return Some(hero_event(id, app, version, false, Some(img)));
@@ -225,15 +236,23 @@ impl Hosts {
     /// the cover textures hold more than their budget, the ones longest off screen are given up.
     pub fn covers_shown(&mut self, ctx: &egui::Context, store: &Store) {
         self.art_frame += 1;
-        let used = covers_noted(ctx);
-        for texture in used {
-            self.art_used.insert(texture, self.art_frame);
-        }
+        stamp_covers(ctx, &mut self.art_used, self.art_frame);
         let scale = ctx.pixels_per_point();
         let grew = scale > self.art_scale;
         self.art_scale = scale;
         if grew || self.art_landed {
             self.sharpen_covers(store);
+        }
+        let window = ctx.content_rect().size().max_elem() * scale;
+        let width = (window.ceil() as usize).clamp(HERO_WIDTHS.0, HERO_WIDTHS.1);
+        // A window dragged larger comes by here in every frame: a tenth more is worth another read.
+        let grew =
+            width * 10 >= self.hero_width * 11 || width == HERO_WIDTHS.1 && width > self.hero_width;
+        if grew || width < self.hero_width {
+            self.hero_width = width;
+        }
+        if grew {
+            self.sharpen_heroes(store);
         }
         if std::mem::take(&mut self.art_landed) {
             self.drop_covers(COVER_BUDGET);
@@ -250,7 +269,28 @@ impl Hosts {
                     }
                 }
             }
+            // Replaced textures and removed PCs need neither a stamp nor an ambient copy.
+            self.art_used.retain(|texture, _| live.contains(texture));
             crate::ambient::retain_covers(ctx, |id| live.contains(&id));
+        }
+    }
+
+    /// Loads the wide art again that was made smaller for a smaller window. Each shows as it is until then.
+    fn sharpen_heroes(&mut self, store: &Store) {
+        let width = self.hero_width;
+        for (id, app) in std::mem::take(&mut self.hero_cut) {
+            let Some(host) = self.get(id) else { continue };
+            let (Some(version), Some(Art::Ready(_))) =
+                (host.hero_art_versions.get(&app), host.hero_art.get(&app))
+            else {
+                continue;
+            };
+            let version = version.clone();
+            let cache = store.art_path(&host.record.unique_id, app, &hero_version(&version));
+            self.load_art(move || {
+                let image = decode_image(&std::fs::read(&cache).ok()?)?;
+                Some(hero_event(id, app, version, false, Some(image), width))
+            });
         }
     }
 
@@ -318,6 +358,21 @@ impl Hosts {
     /// screen first, and never one that was drawn or asked for in the frame just shown, so a
     /// cover on screen cannot be dropped and loaded in turns.
     pub(super) fn drop_covers(&mut self, budget: usize) {
+        self.trim_art(budget, HERO_ART_CAP);
+    }
+
+    /// Keep the last launcher page ready for Back, and the playing game's poster
+    /// for the curtain even when the stream started from another page.
+    pub(crate) fn trim_for_stream(&mut self, ctx: &egui::Context, host: u64, app: i32) {
+        if let Some(Art::Ready(texture)) = self.get(host).and_then(|h| h.art.get(&app)) {
+            let id = texture.id();
+            self.art_used.insert(id, self.art_frame);
+        }
+        self.trim_art(0, 0);
+        crate::ambient::retain_covers(ctx, |id| self.art_used.contains_key(&id));
+    }
+
+    fn trim_art(&mut self, budget: usize, hero_cap: usize) {
         // The demo's covers are drawn into textures and have no file to come back from.
         if cfg!(feature = "demo-library") {
             return;
@@ -325,37 +380,35 @@ impl Hosts {
         let mut covers = Vec::new();
         let mut heroes = Vec::new();
         let mut held = 0;
+        let mut held_heroes = 0;
         for (at, host) in self.list.iter().enumerate() {
             for (&app, art) in host.art.iter() {
                 if let Art::Ready(texture) = art {
-                    held += texture.byte_size();
+                    let bytes = texture.byte_size();
+                    held += bytes;
                     covers.push((
                         self.art_used.get(&texture.id()).copied().unwrap_or(0),
                         at,
                         app,
                         texture.id(),
-                        texture.byte_size(),
+                        bytes,
                     ));
                 }
             }
             for (&app, art) in host.hero_art.iter() {
                 if let Art::Ready(texture) = art {
+                    let bytes = texture.byte_size();
+                    held_heroes += bytes;
                     heroes.push((
                         self.art_used.get(&texture.id()).copied().unwrap_or(0),
                         at,
                         app,
                         texture.id(),
+                        bytes,
                     ));
                 }
             }
         }
-        // The textures that are gone (dropped here, replaced, their PC removed) need no stamp.
-        let live: std::collections::HashSet<egui::TextureId> = covers
-            .iter()
-            .map(|cover| cover.3)
-            .chain(heroes.iter().map(|hero| hero.3))
-            .collect();
-        self.art_used.retain(|texture, _| live.contains(texture));
         if held > budget {
             covers.sort_unstable_by_key(|&(used, at, app, ..)| (used, at, app));
             for (used, at, app, texture, bytes) in covers {
@@ -369,17 +422,19 @@ impl Hosts {
                 held -= bytes;
             }
         }
-        if heroes.len() > HERO_ART_CAP {
-            let mut live_heroes = heroes.len();
-            heroes.sort_unstable_by_key(|&(used, at, app, _)| (used, at, app));
-            for (used, at, app, texture) in heroes {
-                if live_heroes <= HERO_ART_CAP || used >= self.art_frame {
+        let mut live_heroes = heroes.len();
+        let over = |live: usize, held: usize| live > hero_cap || held > HERO_ART_BUDGET;
+        if over(live_heroes, held_heroes) {
+            heroes.sort_unstable_by_key(|&(used, at, app, ..)| (used, at, app));
+            for (used, at, app, texture, bytes) in heroes {
+                if !over(live_heroes, held_heroes) || used >= self.art_frame {
                     break;
                 }
                 let host = &mut self.list[at];
                 Arc::make_mut(&mut host.hero_art).insert(app, Art::Dropped);
                 self.art_used.remove(&texture);
                 live_heroes -= 1;
+                held_heroes -= bytes;
             }
         }
     }
@@ -543,8 +598,11 @@ pub(super) fn prepare_cover(image: egui::ColorImage, scale: f32) -> PreparedArt 
 
 /// Converts an already-decoded [`image::DynamicImage`] to [`egui::ColorImage`] without re-decoding.
 pub(super) fn color_image(decoded: image::DynamicImage) -> egui::ColorImage {
-    let image = decoded.to_rgba8();
-    let size = [image.width() as usize, image.height() as usize];
+    let size = [decoded.width() as usize, decoded.height() as usize];
+    if let image::DynamicImage::ImageRgb8(rgb) = decoded {
+        return egui::ColorImage::from_rgb(size, rgb.as_raw());
+    }
+    let image = decoded.into_rgba8();
     egui::ColorImage::from_rgba_unmultiplied(size, image.as_raw())
 }
 
@@ -655,15 +713,26 @@ pub(super) fn decode_image(bytes: &[u8]) -> Option<egui::ColorImage> {
     reader.decode().ok().map(color_image)
 }
 
-/// Wide art as it lands, None when nobody has any: sized for a screen, with the soft copy a stage puts behind it.
+/// The version a game's wide art has among the files of its covers.
+fn hero_version(version: &str) -> String {
+    if version.is_empty() {
+        "hero".to_owned()
+    } else {
+        format!("hero-{version}")
+    }
+}
+
+/// Wide art as it lands, None when nobody has any: at most `width` pixels wide, with the soft copy a stage puts behind it.
 fn hero_event(
     id: u64,
     app: i32,
     version: String,
     retry: bool,
     image: Option<egui::ColorImage>,
+    width: usize,
 ) -> Event {
-    let image = image.map(hero_sized);
+    let cut = image.as_ref().is_some_and(|image| image.size[0] > width);
+    let image = image.map(|image| hero_sized(image, width));
     let prepared = image.as_ref().map(crate::ambient::PreparedCover::from_wide);
     Event::HeroArt {
         retry,
@@ -671,19 +740,19 @@ fn hero_event(
         app,
         version,
         image,
+        cut,
         prepared,
     }
 }
 
-/// Caps a wide hero banner to 1920 px wide so 4K banners stay sharp without wasting VRAM.
-fn hero_sized(image: egui::ColorImage) -> egui::ColorImage {
-    const MAX_W: usize = 1920;
+/// Wide art no wider than the window can show, so that a small one keeps no 4K picture in its memory.
+fn hero_sized(image: egui::ColorImage, width: usize) -> egui::ColorImage {
     let [w, h] = image.size;
-    if w <= MAX_W || w == 0 || h == 0 {
+    if w <= width || w == 0 || h == 0 {
         return image;
     }
-    let scale = MAX_W as f32 / w as f32;
-    let nw = MAX_W;
+    let scale = width as f32 / w as f32;
+    let nw = width;
     let nh = ((h as f32 * scale).round() as usize).max(1);
     let bytes: Vec<u8> = image.pixels.iter().flat_map(|p| p.to_array()).collect();
     let Some(full) = image::RgbaImage::from_raw(w as u32, h as u32, bytes) else {

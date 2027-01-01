@@ -5,6 +5,7 @@ import android.text.TextUtils;
 import android.view.KeyEvent;
 import android.view.View;
 import android.view.ViewGroup;
+import android.widget.FrameLayout;
 import android.widget.TextView;
 
 import com.google.android.material.button.MaterialButton;
@@ -16,6 +17,7 @@ import com.limelight.preferences.StreamProfilePicker;
 import com.limelight.ui.ActionSheet;
 import com.limelight.ui.GlassButton;
 import com.limelight.ui.GlassForm;
+import com.limelight.ui.GlassHost;
 import com.limelight.ui.InputSource;
 import com.limelight.ui.NavigationDialogBuilder;
 import com.limelight.ui.PageMetrics;
@@ -54,8 +56,12 @@ final class GameDetailView {
     private GameInfoModel.Details known;
     private String knownFor;
     private Long steamId;
+    private GameInfo.Game lookedUp;
     private boolean fromSteam;
-    private boolean loadingSteam;
+    /** A press on Steam or IGDB is on its way. */
+    private boolean loadingFacts;
+    /** The lookup by itself has ended, with or without an answer. */
+    private boolean factsAnswered;
     private ComputerDetails shownComputer;
     private ActionSheet profileSheet;
     /** Play could not take the focus at the start, so another button holds it until Play can or a key says otherwise. */
@@ -84,8 +90,9 @@ final class GameDetailView {
         about = new GameAbout(activity.findViewById(R.id.detail_about));
         bindHints(activity.findViewById(R.id.detail_hints));
         frame.setSafeAreaListener(this::place);
-        scroll.setOnScrolled(frame::setScroll);
-        stage.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> scroll.setFirst(b - t));
+        // In half a screen nothing scrolls under the bar.
+        scroll.setOnScrolled(pixels -> frame.setScroll(stageHalf == null ? pixels : 0));
+        stage.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> scroll.setFirst(stageHalf == null ? b - t : 0));
         clearGameActions();
         if (!metrics.phone()) holdBar(true);
     }
@@ -126,17 +133,89 @@ final class GameDetailView {
 
     /** The room the window and the frame leave. The page runs under both, and what has the focus comes to stand between them. */
     private void place(int left, int top, int right, int bottom) {
-        ((GamePage) activity.findViewById(R.id.detail_page)).place(left, frame.windowTop(), right, top);
-        boolean phone = metrics.phone();
+        android.graphics.Rect fold = metrics.form == GlassForm.TELEVISION ? null : frame.hinge();
+        boolean book = GlassHost.isBook(fold), rtl = scroll.getLayoutDirection() == View.LAYOUT_DIRECTION_RTL, phone = metrics.phone();
+        int width = frame.getWidth(), from = book && !rtl ? fold.right : 0, to = book && rtl ? width - fold.left : 0;
+        split(fold != null);
+        // With very large letters a stage may need more than its half: then the rest begins under it, not over its buttons.
+        int over = fold == null ? 0 : book ? top : Math.max(fold.bottom, stageHalf.getHeight());
+        GamePage page = activity.findViewById(R.id.detail_page);
+        int room = PluginPlace.roomHeight(frame, top);
+        if (fold == null) {
+            page.place(left, frame.windowTop(), right, top, room, 0);
+        } else {
+            FrameLayout.LayoutParams half = (FrameLayout.LayoutParams) stageHalf.getLayoutParams();
+            half.gravity = android.view.Gravity.TOP | android.view.Gravity.LEFT;
+            half.leftMargin = book && rtl ? fold.right : 0;
+            half.width = !book ? width : rtl ? width - fold.right : fold.left;
+            stageHalf.setLayoutParams(half);
+            // The destinations stand under the other half, their bar under both.
+            stageHalf.place(book && rtl ? 0 : left, frame.windowTop(), book && !rtl ? 0 : right, top, room,
+                    book ? PluginPlace.windowHeight(activity) - frame.foot() : fold.top);
+            page.place(from > 0 ? 0 : left, 0, to > 0 ? 0 : right, 0, room, 0);
+        }
+        ViewGroup.MarginLayoutParams at = (ViewGroup.MarginLayoutParams) scroll.getLayoutParams();
+        if (at.leftMargin != from || at.rightMargin != to || at.topMargin != over) {
+            at.setMargins(from, over, to, 0);
+            scroll.setLayoutParams(at);
+        }
+        scroll.setPane(fold != null);
         scroll.setPadding(0, 0, 0, bottom + (phone ? metrics.px(UNDER_LAST_DP) : HomeHints.room(metrics)));
         // A phone's top row leaves with the page.
-        scroll.setCovered((phone ? frame.windowTop() : top) + ShellFrame.fade(metrics), bottom + (phone ? 0 : HomeHints.room(metrics)));
+        scroll.setCovered(fold != null ? 0 : (phone ? frame.windowTop() : top) + ShellFrame.fade(metrics), bottom + (phone ? 0 : HomeHints.room(metrics)));
         ViewGroup.MarginLayoutParams line = (ViewGroup.MarginLayoutParams) loading.getLayoutParams();
-        if (line.topMargin != frame.windowTop()) {
-            line.topMargin = frame.windowTop();
+        int above = Math.max(0, frame.windowTop() - line.height);
+        if (line.topMargin != above) {
+            line.topMargin = above;
             loading.setLayoutParams(line);
         }
-        HomeHints.place(activity.findViewById(R.id.detail_hints), metrics, left, right, bottom);
+        HomeHints.place(activity.findViewById(R.id.detail_hints), metrics, from > 0 ? from : left, to > 0 ? to : right, bottom);
+    }
+
+    /** The stage's own half of a half-open screen, else null. */
+    private GamePage stageHalf;
+
+    /** Half open the stage and the way back stand in one half and everything else scrolls in the other. */
+    private void split(boolean halves) {
+        if (halves == (stageHalf != null)) return;
+        GamePage page = activity.findViewById(R.id.detail_page);
+        View focused = activity.getCurrentFocus(), row = rowAtTop();
+        int at = row == null ? 0 : scroll.under(row);
+        boolean fromStart = scroll.getScrollY() == 0;
+        if (halves) {
+            ViewGroup root = activity.findViewById(R.id.detail_root);
+            stageHalf = new GamePage(page.getContext(), null);
+            root.addView(stageHalf, 0, new FrameLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT));
+            stageHalf.addOnLayoutChangeListener((v, l, t, r, b, oldL, oldT, oldR, oldB) -> {
+                // Asks for the frame's bars once more, now that its height is known.
+                if (b - t != oldB - oldT) v.post(() -> frame.setSafeAreaListener(this::place));
+            });
+            page.hand(stageHalf);
+            scroll.setFirst(0);
+            frame.setScroll(0);
+        } else {
+            stageHalf.hand(page);
+            ((ViewGroup) stageHalf.getParent()).removeView(stageHalf);
+            stageHalf = null;
+            frame.setScroll(scroll.getScrollY());
+        }
+        // A view that changes its place loses the focus.
+        if (focused != null && focused != activity.getCurrentFocus()) focused.requestFocus();
+        if (row != null) scroll.hold(row, at, fromStart);
+    }
+
+    /** The first row under the page's head, of how the game streams or of what it is. */
+    private View rowAtTop() {
+        View first = null;
+        for (int id : new int[] {R.id.detail_rows, R.id.detail_about}) {
+            ViewGroup part = activity.findViewById(id);
+            for (int i = 0; i < part.getChildCount(); i++) {
+                View row = part.getChildAt(i);
+                if (!row.isShown() || row.getHeight() == 0 || scroll.under(row) + row.getHeight() <= 0) continue;
+                if (first == null || scroll.under(row) < scroll.under(first)) first = row;
+            }
+        }
+        return first;
     }
 
     // ---- The keys' line ----
@@ -164,7 +243,7 @@ final class GameDetailView {
         if (focused == play || focused == check) hints.onFocus(((TextView) focused).length() > 0 ? ((TextView) focused).getText() : focused.getContentDescription(), more);
         else if (focused == favourite) hints.onFocus(text(R.string.console_favourite_description), more);
         else if (focused == update) hints.onFocus(text(R.string.game_update_now), more);
-        else if (focused == end) hints.onFocus(text(R.string.applist_menu_quit), more);
+        else if (focused == end) hints.onFocus(end.getContentDescription(), more);
         else if (focused == options) hints.onFocus(more, null);
         else hints.onFocus(rows.opens(focused) ? text(R.string.console_hint_open) : null, null);
     }
@@ -262,6 +341,8 @@ final class GameDetailView {
         renderUpdate(m);
         end.setVisibility(offersEnd(m) ? View.VISIBLE : View.GONE);
         end.setEnabled(offersEnd(m));
+        String quit = text(com.limelight.computers.GameAction.quitLabel(computer));
+        if (!quit.contentEquals(end.getContentDescription())) stage.setActionWord(end, quit, quit);
         favourite.setEnabled(true);
         options.setEnabled(true);
         renderFavourite(activity.favouriteCache);
@@ -322,42 +403,76 @@ final class GameDetailView {
         if (id.equals(knownFor)) return;
         knownFor = id;
         steamId = GameInfo.steamId(game);
-        loadingSteam = false;
+        lookedUp = game;
+        loadingFacts = false;
+        factsAnswered = false;
         about.loading(false);
         applyFacts(null);
         activity.lookUpFacts(game, found -> {
-            // A late background answer must not replace the store entry the player chose.
-            if (!fromSteam && !activity.isFinishing() && !activity.isDestroyed() && id.equals(knownFor)) applyFacts(found);
+            // The player's last choice of Steam or IGDB is in what was found.
+            if (activity.isFinishing() || activity.isDestroyed() || !id.equals(knownFor)) return;
+            factsAnswered = true;
+            applyFacts(found);
         });
     }
 
+    private JSONObject found;
+
+    /** What {@link #applyFacts} drew last, or null. */
+    JSONObject facts() {
+        return found;
+    }
+
     void applyFacts(JSONObject found) {
+        this.found = found;
         known = GameInfoModel.details(found);
         fromSteam = found != null && "steam".equals(found.optString("nightjar_source"));
         renderAbout(activity.model);
+        if (about.plugin != null && about.plugin.wantsSimilar()) activity.similarGames(about.plugin, known);
         if (activity.model != null && found != null && shownComputer != null) renderWords(activity.model);
     }
 
     private void renderAbout(GameDetailModel game) {
-        about.show(known, game == null ? null : game.source, fromSteam,
-                steamId == null || game == null || activity.quiet() ? null : this::fetchSteam);
+        boolean asks = game != null && !activity.quiet();
+        // With IGDB keys it can always be asked again: while Steam's info comes first, or when its own lookup brought nothing.
+        boolean igdb = asks && lookedUp != null && (fromSteam || factsAnswered && (known == null || known.isEmpty()))
+                && GameInfo.factsWanted(activity) && GameInfo.isGame(lookedUp);
+        about.show(known, game == null ? null : game.source, fromSteam, found != null && found.optBoolean("filled"),
+                steamId == null || !asks || fromSteam ? null : this::fetchSteam, igdb ? this::fetchIgdb : null);
+    }
+
+    private void fetchIgdb() {
+        if (loadingFacts || lookedUp == null || !com.limelight.computers.GameAction.inFront(activity)) return;
+        String key = knownFor;
+        loadingFacts = true;
+        about.loading(true);
+        GameInfo.get(activity).requestIgdb(lookedUp, answer -> {
+            if (activity.isFinishing() || activity.isDestroyed() || !key.equals(knownFor)) return;
+            loadingFacts = false;
+            about.loading(false);
+            if (answer.facts != null) applyFacts(answer.facts);
+            else failed(answer.refused ? R.string.game_info_igdb_refused : R.string.game_info_igdb_unavailable, this::fetchIgdb);
+        });
+    }
+
+    private void failed(int why, Runnable again) {
+        if (!com.limelight.computers.GameAction.inFront(activity)) return;
+        UiHelper.showDialog(activity, new NavigationDialogBuilder(activity)
+                .setMessage(why)
+                .setPositiveButton(R.string.library_retry, (dialog, which) -> again.run()).create());
     }
 
     private void fetchSteam() {
-        if (loadingSteam || steamId == null || !com.limelight.computers.GameAction.inFront(activity)) return;
+        if (loadingFacts || steamId == null || !com.limelight.computers.GameAction.inFront(activity)) return;
         String key = knownFor;
-        loadingSteam = true;
+        loadingFacts = true;
         about.loading(true);
-        GameInfo.get(activity).requestSteam(steamId, facts -> {
+        GameInfo.get(activity).requestSteam(lookedUp, steamId, facts -> {
             if (activity.isFinishing() || activity.isDestroyed() || !key.equals(knownFor)) return;
-            loadingSteam = false;
+            loadingFacts = false;
             about.loading(false);
             if (facts != null) applyFacts(facts);
-            else if (com.limelight.computers.GameAction.inFront(activity)) {
-                UiHelper.showDialog(activity, new NavigationDialogBuilder(activity)
-                        .setMessage(R.string.game_info_steam_unavailable)
-                        .setPositiveButton(R.string.library_retry, (dialog, which) -> fetchSteam()).create());
-            }
+            else failed(R.string.game_info_steam_unavailable, this::fetchSteam);
         });
     }
 
@@ -373,10 +488,9 @@ final class GameDetailView {
 
     // ---- What the page offers ----
 
-    /** The game runs, and the PC lets this device quit games: a friend with an invite can only join one. */
+    /** The game runs, and the PC lets this device quit it: not a friend with an invite, nor a game another device started. */
     private boolean offersEnd(GameDetailModel m) {
-        return m.endAction != GameDetailModel.EndAction.NONE
-                && shownComputer != null && shownComputer.hasPermission(ComputerDetails.PERMISSION_LAUNCH);
+        return m.endAction != GameDetailModel.EndAction.NONE && shownComputer != null && shownComputer.canQuitGame();
     }
 
     /** Update now, for a device that may start games on the PC, as the PC checks too. */
@@ -463,7 +577,7 @@ final class GameDetailView {
         List<CharSequence> labels = new ArrayList<>();
         List<Runnable> actions = new ArrayList<>();
         if (offersEnd(m)) {
-            labels.add(text(R.string.applist_menu_quit));
+            labels.add(end.getContentDescription());
             actions.add(end::performClick);
         }
         if (configurable(m)) {

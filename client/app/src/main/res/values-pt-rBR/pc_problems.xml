@@ -2,6 +2,7 @@
 <resources>
     <string name="pc_problem_picture_stopped">A imagem parou no PC, e o PC está reiniciando-a. Se ela continuar parada por meio minuto, reconecte.</string>
     <string name="pc_problem_display_lost">A tela que esta transmissão mostra desapareceu no PC. O PC está esperando ela voltar. Se não voltar, reconecte.</string>
+    <string name="pc_problem_window_lost">A janela do jogo que esta transmissão mostra desapareceu no PC. O PC está esperando ela voltar. Se não voltar, inicie o jogo de novo no PC e reconecte.</string>
     <string name="pc_problem_sound_stopped">O PC parou de enviar som. Reconecte para recuperá-lo.</string>
     <string name="pc_problem_sound_unavailable">O PC não consegue captar o próprio som agora, por isso a transmissão está sem som. Ele continua tentando. Se o som não voltar, verifique a saída de áudio do PC e reconecte.</string>
     <string name="pc_problem_sound_not_connected">A conexão de som deste dispositivo não chegou ao PC. Reconecte. Se continuar sem som, um firewall ou uma VPN pode estar bloqueando-a.</string>
@@ -23,4 +24,14 @@
     <string name="pc_colour_plays_on_hdr_display">A partir do próximo início, o PC exibe este jogo na tela HDR dele. Isso fica salvo para o jogo.</string>
     <string name="pc_colour_button_read_as_hdr10">Ler como HDR10</string>
     <string name="pc_colour_button_play_on">Jogar em %1$s na próxima vez</string>
+    <string name="pc_problem_controller_admin">Para usar controles, inicie o Rubylight como administrador no PC ou use o serviço instalado.</string>
+    <string name="pc_problem_controller_unavailable">O PC não pode usar seu controle agora. Reconecte e tente de novo.</string>
+    <string name="pc_problem_controller_unseen">O Windows no PC não mostra seu controle virtual aos jogos. Reconecte. Se não adiantar, reinicie o PC.</string>
+    <string name="pc_problem_xbox_controller_unseen">Os jogos não veem seu controle porque o Windows no PC não tem um driver para controles Xbox One e Xbox Series ou não o carregou. O Windows Server não inclui esse driver. No PC, abra a interface web do app de transmissão, selecione este dispositivo em “Dispositivos” e defina “Tipo de controle virtual” como “Xbox 360 (funciona em segundo plano)”. Depois, reconecte.</string>
+    <string name="pc_problem_xbox_stand_in">Seu controle joga como Xbox 360 (funciona em segundo plano) porque o Windows no PC não tem um driver para controles Xbox One e Xbox Series. Todos os jogos abertos que leem controles Xbox recebem os comandos, não só o que está em primeiro plano.</string>
+    <string name="pc_pad_unseen">Os jogos não veem seu controle porque o Windows no PC não tem um driver para controles Xbox One e Xbox Series ou não o carregou. O Windows Server não inclui esse driver. O tipo Xbox 360 (funciona em segundo plano) não precisa dele.</string>
+    <string name="pc_pad_instead">Nesta transmissão, seu controle joga como Xbox 360 (funciona em segundo plano). Para manter assim, escolha no PC esse tipo de controle para este dispositivo.</string>
+    <string name="pc_pad_needs_setup">Os jogos não veem seu controle porque o Windows no PC não tem um driver para controles Xbox One e Xbox Series ou não o carregou. O driver de controle do PC é antigo demais para o tipo que não precisa dele. Execute de novo no PC a instalação do app de transmissão e selecione o driver de controle.</string>
+    <string name="pc_pads_full">Os jogos não veem um dos seus controles. O Windows mostra aos jogos no máximo quatro controles Xbox, e quatro já estão em uso. Desconecte um deles primeiro.</string>
+    <string name="pc_pad_button">Usar Xbox 360 (funciona em segundo plano)</string>
 </resources>

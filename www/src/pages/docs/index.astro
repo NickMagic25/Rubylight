@@ -19,8 +19,9 @@ const wishes = [
     text: 'Play away from home',
     href: guide('docs/play-anywhere.md'),
     ways: [
-      ['With Tailscale or another VPN', guide('docs/play-anywhere.md', 'tailscale-or-another-vpn')],
+      ['With a VPN app, such as Tailscale', guide('docs/play-anywhere.md', 'tailscale-or-another-vpn')],
       ['Without a VPN', guide('docs/play-anywhere.md', 'play-over-the-internet')],
+      ['Tailscale and ZeroTier, built into both apps', guide('docs/internet-play.md', 'private-networks')],
       ['Wake the PC while you’re away', guide('docs/play-anywhere.md', 'wake-the-pc-from-away')],
     ],
   },
@@ -56,6 +57,7 @@ const wishes = [
     text: 'Find your way around',
     href: guide('docs/everyday-use.md'),
     ways: [
+      ['Rubylight on a Mac', guide('docs/macos.md')],
       ['Rubylight on a Linux PC', guide('docs/linux.md')],
       ['Games, covers and apps', guide('docs/everyday-use.md', 'games-and-apps')],
       ['Leave a game running and come back', guide('docs/everyday-use.md', 'start-leave-and-end-a-game')],
@@ -64,9 +66,9 @@ const wishes = [
   },
   {
     text: 'Look up a setting',
-    href: guide('docs/configuration.md'),
+    href: guide('docs/settings.md'),
     ways: [
-      ['Every setting on the PC', guide('docs/configuration.md')],
+      ['Every setting on the PC', guide('docs/settings.md')],
       ['Every setting in Nightjar', guide('client/docs/settings.md')],
       ['What each device may do', guide('docs/everyday-use.md', 'devices-and-permissions')],
     ],

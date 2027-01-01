@@ -176,17 +176,24 @@ impl Launcher {
             (_, Some((screen, _))) => *screen,
             (_, None) => match self.screen {
                 Screen::Game { .. } | Screen::AllGames | Screen::SplitScreen => Screen::Home,
-                Screen::Apps(_) | Screen::HostDetails(_) | Screen::Files(_) => Screen::Hosts,
+                Screen::Apps(_)
+                | Screen::HostDetails(_)
+                | Screen::Files(_)
+                | Screen::UsbDevices(_) => Screen::Hosts,
                 _ => Screen::Settings,
             },
         };
         match above {
+            Screen::Plugins => tr(plugins::TITLE).to_owned(),
             Screen::Home => tr("Games").to_owned(),
             Screen::AllGames => tr("All games").to_owned(),
             Screen::Hosts => tr("PCs").to_owned(),
             Screen::Help => tr("Help").to_owned(),
             Screen::Profiles => tr("Profiles").to_owned(),
-            Screen::Apps(id) | Screen::HostDetails(id) | Screen::Files(id) => pc(id),
+            Screen::Apps(id)
+            | Screen::HostDetails(id)
+            | Screen::Files(id)
+            | Screen::UsbDevices(id) => pc(id),
             Screen::Game { host, app } => view
                 .hosts
                 .get(host)

@@ -231,6 +231,13 @@ impl Converter {
             }
             bail!("compute conversion queue reached its bounded limit");
         }
+        LinearRefused::target(
+            self.layout == OutputLayout::Linear444,
+            self.allocate_target(),
+        )
+    }
+
+    fn allocate_target(&mut self) -> Result<usize> {
         // SAFETY: `compute.device` is a live D3D12 device and the description and out-parameter
         // outlive the call.
         unsafe {
@@ -243,20 +250,27 @@ impl Converter {
                         ..Default::default()
                     },
                     self.layout.heap_flags(),
-                    &D3D12_RESOURCE_DESC {
-                        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-                        Width: u64::from(self.width),
-                        Height: self.layout.rows(self.height),
-                        DepthOrArraySize: 1,
-                        MipLevels: 1,
-                        Format: self.layout.texture_format(),
-                        SampleDesc: DXGI_SAMPLE_DESC {
-                            Count: 1,
-                            Quality: 0,
-                        },
-                        Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
-                        Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-                        Alignment: 0,
+                    &if self.layout == OutputLayout::Linear444 {
+                        D3D12_RESOURCE_DESC {
+                            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                            ..buffer_desc(u64::from(linear_elements(self.width, self.height)) * 2)
+                        }
+                    } else {
+                        D3D12_RESOURCE_DESC {
+                            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                            Width: u64::from(self.width),
+                            Height: self.layout.rows(self.height),
+                            DepthOrArraySize: 1,
+                            MipLevels: 1,
+                            Format: self.layout.texture_format(),
+                            SampleDesc: DXGI_SAMPLE_DESC {
+                                Count: 1,
+                                Quality: 0,
+                            },
+                            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                            Alignment: 0,
+                        }
                     },
                     D3D12_RESOURCE_STATE_COMMON,
                     None,
@@ -333,7 +347,7 @@ impl Converter {
         // SAFETY: `self.heap` is live on `device` and holds `MAX_TARGETS * 2` descriptors past
         // `TARGET_UAV_BASE`.
         unsafe {
-            let cpu = self.heap.GetCPUDescriptorHandleForHeapStart();
+            let cpu = self.cpu_start;
             for (plane, &uav_format) in self.layout.uav_formats().iter().enumerate() {
                 let handle = D3D12_CPU_DESCRIPTOR_HANDLE {
                     ptr: cpu.ptr + (TARGET_UAV_BASE + index * 2 + plane) * self.increment as usize,
@@ -341,7 +355,20 @@ impl Converter {
                 device.CreateUnorderedAccessView(
                     target.as_ref(),
                     None,
-                    Some(&texture_uav(uav_format, plane as u32)),
+                    Some(&if self.layout == OutputLayout::Linear444 {
+                        D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                            Format: uav_format,
+                            ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                                Buffer: D3D12_BUFFER_UAV {
+                                    NumElements: linear_elements(self.width, self.height),
+                                    ..Default::default()
+                                },
+                            },
+                        }
+                    } else {
+                        texture_uav(uav_format, plane as u32)
+                    }),
                     handle,
                 );
             }
@@ -372,7 +399,7 @@ impl Converter {
         // SAFETY: `self.heap` is live on `device` and the caller waited for `slot` to finish.
         unsafe {
             let device = &self.compute.device;
-            let cpu = self.heap.GetCPUDescriptorHandleForHeapStart();
+            let cpu = self.cpu_start;
             let at = |index: usize| D3D12_CPU_DESCRIPTOR_HANDLE {
                 ptr: cpu.ptr + (slot * VIEWS + index) * self.increment as usize,
             };
@@ -411,7 +438,7 @@ impl Converter {
         // SAFETY: `self.heap` is live on `device` and the caller guarantees `slot` is idle.
         unsafe {
             let device = &self.compute.device;
-            let cpu = self.heap.GetCPUDescriptorHandleForHeapStart();
+            let cpu = self.cpu_start;
             let at = |index: usize| D3D12_CPU_DESCRIPTOR_HANDLE {
                 ptr: cpu.ptr + (slot * VIEWS + index) * self.increment as usize,
             };
@@ -457,7 +484,7 @@ impl Converter {
             self.write_values(slot);
             self.update_input_srvs(slot, source, format, pointer);
             let target = &self.targets[index].texture;
-            let gpu = self.heap.GetGPUDescriptorHandleForHeapStart();
+            let gpu = self.gpu_start;
             let Slot {
                 allocator, list, ..
             } = &self.slots[slot];
@@ -489,10 +516,7 @@ impl Converter {
             drop_barriers(&mut barriers);
             list.SetComputeRootSignature(root);
             list.SetDescriptorHeaps(&[Some(self.heap.clone())]);
-            list.SetComputeRootConstantBufferView(
-                0,
-                self.constants.GetGPUVirtualAddress() + (slot * 256) as u64,
-            );
+            list.SetComputeRootConstantBufferView(0, self.config_base + (slot * 256) as u64);
             let target_uav = D3D12_GPU_DESCRIPTOR_HANDLE {
                 ptr: gpu.ptr + ((TARGET_UAV_BASE + index * 2) * self.increment as usize) as u64,
             };
@@ -521,7 +545,7 @@ impl Converter {
                 focus.record(list, slot);
             }
             if let Some(menu) = menu {
-                menu.record(list, self.constants.GetGPUVirtualAddress(), slot, table);
+                menu.record(list, self.config_base, slot, table);
             }
             let mut barriers = [transition(
                 target.as_ref(),

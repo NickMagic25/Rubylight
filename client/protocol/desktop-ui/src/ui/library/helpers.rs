@@ -88,7 +88,7 @@ pub(super) fn count_chips(
 pub(in crate::ui) fn loading_covers(ui: &mut Ui, words: &str, rows: usize, least: f32) {
     let grid = CoverGrid::on(ui, least);
     let top = ui.cursor().min;
-    let row_h = cover_height(grid.width) + Caption::NAME.height();
+    let row_h = cover_height(grid.width) + Caption::name(grid.width).height();
     ui.vertical(|ui| {
         ui.spacing_mut().item_spacing.y = grid.row_gap;
         for _ in 0..rows {
@@ -120,7 +120,12 @@ fn loading_chip(ui: &mut Ui, room: Rect, words: &str) {
         vec2(14.0 + 2.0 * R + 10.0 + words.size().x + 18.0, H),
     );
     let mut out = Vec::new();
-    glass::control(&mut out, ui.ctx(), rect, design_tokens::RADIUS_CONTROL);
+    glass::control(
+        &mut out,
+        ui.ctx(),
+        rect,
+        crate::theme::plugin_metrics::control(design_tokens::RADIUS_CONTROL),
+    );
     ui.painter().extend(out);
     let spinning = Rect::from_min_size(
         pos2(rect.left() + 14.0, rect.center().y - R),
@@ -167,9 +172,10 @@ pub(in crate::ui) fn shown_cover_art<'a>(
 }
 
 /// Whether a paired PC that is up and shares its library has not sent it yet.
-pub(in crate::ui) fn library_loading(view: &View<'_>) -> bool {
+pub(in crate::ui) fn library_loading(launcher: &Launcher, view: &View<'_>) -> bool {
     view.hosts.list.iter().any(|h| {
-        h.reach == Reach::Online
+        launcher.in_library(h)
+            && h.reach == Reach::Online
             && h.paired()
             && h.native_api()
             && h.native.library.is_none()

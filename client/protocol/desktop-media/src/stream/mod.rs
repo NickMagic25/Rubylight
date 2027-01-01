@@ -32,6 +32,7 @@ pub mod present;
 mod quality;
 mod rate_change;
 pub(crate) mod recovery;
+pub mod sound_memory;
 mod stick_mouse;
 mod system_keys;
 pub mod tips;
@@ -123,6 +124,8 @@ fn cached_device_list(
     guard.1.clone()
 }
 
+pub use pipeline::sound_period_offered;
+
 pub fn audio_playback_devices() -> Vec<String> {
     static CACHE: std::sync::OnceLock<std::sync::Mutex<(u64, Vec<String>)>> =
         std::sync::OnceLock::new();
@@ -150,8 +153,10 @@ pub mod frame_gen;
 pub mod frame_gen_d3d11;
 pub mod frame_warp;
 pub mod frame_warp_v2;
-#[cfg_attr(not(windows), allow(dead_code))]
-pub mod win_directflip;
+#[cfg(any(target_os = "windows", test))]
+mod win_modal;
+#[cfg(any(target_os = "windows", test))]
+mod win_queue;
 // The latency benchmark reads the launcher's vblanks with `phase::timing` too.
 mod clipboard_sync;
 #[cfg(any(target_os = "linux", test))]
@@ -162,14 +167,15 @@ mod even_refresh;
 mod glass_turn;
 pub mod lfc;
 pub mod phase;
+mod picture_diagnostics;
 #[cfg(any(windows, target_os = "linux", test))]
 mod pointer_refresh;
 pub mod race_probe;
 pub mod scan_sync;
 pub mod scanline;
 mod text_field;
-// SteamOS Gamescope VRR overlay warning and opt-in BenQ GR10 dock VRR recovery; pure logic and
-// state machines are tested on every desktop OS, live hardware hooks run on Linux only.
+// SteamOS Gamescope VRR overlay warning; its logic is tested on every desktop OS, the live check
+// runs on Linux only.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub mod kms_hdr_calibration;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -202,6 +208,9 @@ pub(crate) mod direct_planes;
 #[cfg(any(target_os = "linux", test))]
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) mod gpu_clocks;
+/// Whether the settings for AMD graphics, and "AMD stable clocks", can do anything on this computer.
+#[cfg(target_os = "linux")]
+pub use gpu_clocks::hold::{amd_graphics, offered as amd_stable_clocks_offered};
 pub mod gpu_planes;
 #[cfg(any(windows, target_vendor = "apple", test))]
 mod pull_queue;
@@ -225,11 +234,12 @@ pub(crate) mod connect;
 pub mod decoder_cache;
 mod ime_guard;
 mod input;
-pub(crate) use input::swap_macos_modifier_key;
+pub(crate) use input::{right_alt_to_meta, swap_macos_modifier_key};
 mod launch_curtain;
 mod microphone_watch;
 mod notices;
 mod power_watch;
+mod remote_keys;
 mod remote_pointer;
 mod render;
 pub use render::LensSupport;
@@ -288,14 +298,14 @@ pub use connect::env_flag;
 use connect::*;
 pub use connect::{
     Attempts, CONNECT_TIMEOUT, ConnectFailed, Connecting, LEAVE_WAIT, connect_timeout_text,
-    end_all_before, host_ended_stream, jumbo_untested_text, offers_714, termination_text,
+    end_all_before, end_text, idle_auto_rate, jumbo_untested_text, offers_714,
 };
 pub use frame_warp::frame_warp_notice;
 use negotiate::*;
 pub use negotiate::{
     base_probe_formats, claimed_color_notice, codec_name, color_probe_formats, hdr_lost_notice,
     plain_formats, probes_color, pyrowave_bitrate_warning, pyrowave_minimum_notice,
-    pyrowave_notices_if_stream, stream_mode,
+    pyrowave_notices_if_stream, stream_mode, yuv444_lost,
 };
 use pipeline::{Notice, Shared, lock};
 use present::{Pacer, PacingMode, VideoTexture, viewport};
@@ -319,6 +329,12 @@ pub use types::{
     Overlay, OverlayChange, Sheet, SheetChord, StartBitrate, Teardown, Wait, host_client_for,
     prune_teardowns, reap_session, sheet_chord, spawn_background, spawn_background_checked,
 };
+
+/// A clipboard action, and what ends its transfer once a newer copy comes.
+type ClipboardWork = (
+    clipboard_sync::AsyncAction,
+    std::sync::Arc<nightjar_core::http::TransferCancel>,
+);
 
 // Kept in `stream/mod.rs` so `desktop-config`'s `strings::tests` scans every marked stream literal.
 const MSG_IMAGE_TOO_LARGE: &str = en("The image is too large for the PC’s clipboard: {}");
@@ -373,6 +389,9 @@ pub(super) use nightjar_policy::recovery::{automatic_bitrate_start, reconnect_bi
 pub struct Streaming {
     // Disarm and release before the session closes even when finish() is bypassed.
     remote_pointer: remote_pointer::RemotePointer,
+    remote_keys: remote_keys::RemoteKeys,
+    /// Owned iOS/tvOS `AVAudioSession` hold moved from `Connecting`, released on finish/background/drop.
+    audio_session: Option<crate::ios_bridge::AudioSessionGuard>,
     pub session: Session,
     pub shared: Arc<Shared>,
     pub mobile: mobile_runtime::MobileRuntime,
@@ -415,11 +434,6 @@ pub struct Streaming {
     /// (e.g. full-range PQ HDR), shown in `upscaling_line()`.
     #[cfg(windows)]
     ai_enhance_reason: Option<&'static str>,
-    /// Optional DXGI waitable-latency swapchain handle (`win_directflip`, probed once per swapchain).
-    #[cfg(windows)]
-    waitable_swapchain: Option<win_directflip::native::WaitableSwapChain>,
-    #[cfg(windows)]
-    waitable_probed: bool,
     upscale_failed: bool,
     /// The swapchain as of the last pictures, logged once on a change.
     #[cfg(target_os = "linux")]
@@ -486,6 +500,8 @@ pub struct Streaming {
     /// The picture skipped last, drawn after all if no newer one comes, and how long a refused
     /// present tries again (from `NIGHTJAR_PRESENT_HOLD_US` for measurement runs).
     skipped: present::SkippedPicture,
+    #[cfg(target_os = "windows")]
+    queued_flip: win_queue::QueuedFlip,
     /// That picture, counted as shown if it is drawn after all and as replaced if a newer one comes.
     skipped_picture: Option<present::Pending>,
     /// `VideoTexture::destroy_epoch` when `skipped_picture` was uploaded (or drawn into it).
@@ -547,6 +563,9 @@ pub struct Streaming {
     /// Unified capture restoration state across nested overlays (Control Center, PC virtual
     /// keyboard, and MCP agent banner cursor release).
     overlay_capture: OverlayCaptureState,
+    /// A menu has the mouse and the PC was not told that the stream gave it up: it leaves its
+    /// cursor out of the video until the menu closes ([`mouse_mode::keeps_cursor_out`]).
+    cursor_kept_out: bool,
     /// The pictures on a display plane when Nightjar draws straight to the display.
     #[cfg(target_os = "linux")]
     pub kms: Option<kms_scanout::Scanout>,
@@ -560,6 +579,10 @@ pub struct Streaming {
     pub overlay_size: u32,
     /// The size as last kept in the settings; see `take_overlay_size_change`.
     overlay_size_kept: u32,
+    /// The values Compact shows; the Control Center's list changes them.
+    pub compact_metrics: u32,
+    /// Those as last kept in the settings; see `take_compact_metrics_change`.
+    compact_metrics_kept: u32,
     /// The overlay as last kept in the settings; see `take_overlay_change`.
     overlay_kept: (bool, OverlayMode, OverlayCorner),
     /// The stream menu's other settings as last kept; see `keep_menu_changes`.
@@ -599,11 +622,16 @@ pub struct Streaming {
     render_device_lost: bool,
     /// The Settings section to open once the stream has ended, as the Control Center's Controller settings asks.
     pub settings_after: Option<&'static str>,
+    /// The player hid the floating button where its setting shows it, or the other way around, until
+    /// the Control Center opens or the stream ends.
+    pub floating_button_turned: bool,
     /// The Control Center's Controller settings was chosen once: the second choice leaves the stream.
     pub settings_asked: bool,
     /// Nightjar closes once this stream ends (a command-line start that quits on exit, an autostream
     /// run), so the Control Center offers no way to Settings.
     pub closes_app: bool,
+    /// What the sound settled on is in the PC's record, but not on disk yet.
+    pub sound_unsaved: bool,
     pub toast: Option<(String, Instant)>,
     /// The route toward the PC is gone: the lost-network notice stays until one returns.
     pub network_lost: bool,
@@ -633,7 +661,7 @@ pub struct Streaming {
     /// Clipboard sync, while the PC offered it.
     clipboard_sync: Option<clipboard_sync::Sync<clipboard_sync::Sdl>>,
     /// Serialized background worker channel for clipboard HTTPS/file-staging actions.
-    clipboard_async_tx: Option<std::sync::mpsc::Sender<clipboard_sync::AsyncAction>>,
+    clipboard_async_tx: Option<std::sync::mpsc::Sender<ClipboardWork>>,
     command: CommandGate,
     audio_status: ([u8; 16], Instant),
     controller_mouse_active: bool,
@@ -655,6 +683,9 @@ pub struct Streaming {
     spatial_sound: spatial_sound::Live,
     /// Join requests and guests of this device's game, on a PC that offers them.
     pub guests: guests::Guests,
+    /// The number in Steam's store of the game that runs, None while none does. No answer at all
+    /// from a PC that doesn't say it.
+    running_game: Option<Option<u32>>,
     /// Suspend game and Resume game, on a PC that announced Quick Suspend (0x554B).
     pub quick_suspend: quick_suspend::QuickSuspend,
     /// The launch curtain over the picture while the game starts; None without one.
@@ -702,7 +733,9 @@ pub struct Streaming {
     mode_before: Option<ModeBefore>,
     /// The sizes decoded pictures are cropped to past an encoder's alignment padding.
     stream_sizes: render::StreamSizes,
+    /// When to ask for the size of a changed display ([`Self::follow_display`]).
     display_change: Option<Instant>,
+    controls_room: adaptation::ControlsRoom,
     /// The window's pixel size on the screen it last stood on: a fold or unfold of a phone that
     /// folds (iPhone Duo) moves it to the other screen ([`Self::panel_resized`]).
     panel_size: (u32, u32),
@@ -734,8 +767,10 @@ pub struct Streaming {
     /// The shortcut sheet over the stream controls, and how it was opened.
     pub shortcut_sheet: Option<Sheet>,
     keys_down: HashSet<u16>,
-    /// A shortcut's chord held on the PC, and when it goes up.
-    shortcut_held: Option<(crate::shortcuts_runtime::Held, Instant)>,
+    /// A keyboard trigger waiting for the physical modifiers to be released.
+    pending_macro: crate::shortcuts_runtime::MacroHotkey,
+    /// Allocated only for the lifetime of a chord or timed sequence.
+    shortcut_held: Option<Box<crate::shortcuts_runtime::Playback>>,
     mouse_down: HashSet<u8>,
     physical_left_in_mouse_down: bool,
     touch: touch::Touch,
@@ -779,9 +814,6 @@ pub struct Streaming {
     /// (`sdl::leave_tearing`).
     #[cfg(target_os = "linux")]
     _in_window: crate::sdl::InWindow,
-    /// The last picture that did, for the timing CSV's next row.
-    #[cfg(target_os = "linux")]
-    glass_row: crate::timing_csv::Glass,
     /// The stream's presents, and how many the GPU renderer drew straight into the swapchain.
     #[cfg(target_os = "linux")]
     window_target: WindowTargetCount,
@@ -810,6 +842,8 @@ pub struct Streaming {
     behind: stats::Behind,
     started: Instant,
     first_frame: bool,
+    /// When the first whole picture of the PC's was seen to be here, shown or not.
+    picture_came: Option<Instant>,
     /// Pictures in a row the presenter could not show.
     unshown: render::Unshown,
     /// Nobody sees the window: nothing is drawn.
@@ -855,6 +889,31 @@ pub struct Streaming {
 }
 
 impl Streaming {
+    /// Compact's line with the player's own choice of values; None while that is a new install's
+    /// ([`Overlay::compact`]). Made when the overlay is drawn, once per window.
+    pub fn compact_choice(&self) -> Option<overlay::Compact> {
+        (self.compact_metrics != nightjar_policy::overlay::COMPACT_METRICS).then(|| {
+            overlay::chosen(
+                &self.last_measures,
+                self.compact_metrics,
+                self.hardware.as_ref(),
+            )
+        })
+    }
+
+    /// When the PC took the readings the overlay has now.
+    pub fn hardware_sampled_at(&self) -> Option<i64> {
+        self.hardware.as_ref().map(|pc| pc.sampled_at_unix_ms)
+    }
+
+    /// Whether the overlay in view shows the host's readings, which are only asked for then.
+    fn shows_hardware(&self) -> bool {
+        self.overlay_visible
+            && (!self.overlay_mode.one_line()
+                || self.overlay_mode == OverlayMode::Compact
+                    && self.compact_metrics & nightjar_policy::overlay::METRIC_HOST_HW != 0)
+    }
+
     /// Whether the compact overlay appends device battery percentage and local clock time.
     pub fn compact_overlay_device_info(&self) -> bool {
         // An Apple TV has no battery and shows the time itself: the row is hidden there too.
@@ -1108,15 +1167,18 @@ impl Streaming {
     }
 
     fn enqueue_clipboard_sync_action(&mut self, action: clipboard_sync::AsyncAction) {
+        let Some(stop) = self.clipboard_sync.as_ref().map(|sync| sync.transfers()) else {
+            return;
+        };
         if self.clipboard_async_tx.is_none() {
-            let (tx, rx) = std::sync::mpsc::channel::<clipboard_sync::AsyncAction>();
+            let (tx, rx) = std::sync::mpsc::channel::<ClipboardWork>();
             let shared = self.shared.clone();
             if std::thread::Builder::new()
                 .name("clipboard sync io".into())
                 .spawn(move || {
-                    for action in rx {
+                    for (action, stop) in rx {
                         let client = lock(&shared.host_client).clone();
-                        let done = clipboard_sync::run_async_action(client.as_deref(), action);
+                        let done = clipboard_sync::run_async_action(client.as_deref(), action, &stop);
                         shared.notify(Notice::ClipboardSyncAsync(done));
                     }
                 })
@@ -1128,7 +1190,7 @@ impl Streaming {
             }
         }
         if let Some(tx) = &self.clipboard_async_tx
-            && tx.send(action).is_err()
+            && tx.send((action, stop)).is_err()
         {
             self.clipboard_async_tx = None;
         }
@@ -1136,6 +1198,12 @@ impl Streaming {
 
     /// Follows the host's focused text field with SDL text input, once per frame.
     pub fn follow_text_field(&mut self, window: *mut SDL_Window) {
+        #[cfg(target_os = "tvos")]
+        if self.text_field.active() {
+            let editing =
+                crate::ios_bridge::text_field_editing(crate::ios_bridge::uikit_window(window));
+            self.text_field.left(editing);
+        }
         self.text_field.apply(window, self.menu_visible);
         #[cfg(target_os = "ios")]
         {
@@ -1186,9 +1254,10 @@ impl Streaming {
         self.ime_guard.sync(want_suspended);
     }
 
-    /// Whether the optional floating Control Center button is enabled for this stream.
+    /// Whether the optional floating Control Center button is on now: its setting, or the other way
+    /// around while the player has [turned](Self::floating_button_turned) it.
     pub fn floating_button_enabled(&self) -> bool {
-        self.settings.floating_stream_button
+        self.settings.floating_stream_button != self.floating_button_turned
     }
 
     /// Whether the floating button stands in for the tap that opens the Control Center, which the
@@ -1243,6 +1312,18 @@ impl Streaming {
         } else if changed && visible {
             self.direct_motion
                 .set_active(false, self.settings.mouse_speed);
+        }
+    }
+
+    /// The question about a USB device is up over the picture: the pointer and the keyboard answer it,
+    /// and go back to the PC with it. Controllers play on.
+    pub fn set_question_open(&mut self, window: *mut SDL_Window, open: bool) {
+        let target = self
+            .overlay_capture
+            .set_question(open, self.captured, self.curtain_down());
+        if let Some(target) = target {
+            self.raise_all_keys();
+            self.set_capture(window, target);
         }
     }
 
@@ -1418,6 +1499,22 @@ impl Streaming {
         self.panel_size = size;
     }
 
+    /// The TV took or left a 120 Hz mode for this stream (`sdl::tv_mode`): the timing starts over on
+    /// the new rate. The stream keeps its size, which was chosen for the screen as it was.
+    #[cfg(target_os = "tvos")]
+    pub fn output_rate_changed(&mut self, renderer: *mut SDL_Renderer) {
+        let pending = self.display_change;
+        self.display_changed(renderer);
+        self.display_change = pending;
+    }
+
+    /// Puts this stream's sync interval and present mode on the swapchain, which the other side of
+    /// Split Screen may have set for itself.
+    #[cfg(target_os = "linux")]
+    pub fn take_swapchain(&mut self, renderer: *mut SDL_Renderer) {
+        self.sync_vrr(renderer, true);
+    }
+
     pub fn display_changed(&mut self, renderer: *mut SDL_Renderer) {
         if let Some(warp) = &mut self.frame_warp {
             warp.display_changed();
@@ -1428,7 +1525,10 @@ impl Streaming {
         phase::reset_display_timing();
         self.skipped.restart();
         #[cfg(windows)]
-        self.screen_times.new_display();
+        {
+            self.screen_times.new_display();
+            self.queued_flip = Default::default();
+        }
         #[cfg(target_os = "linux")]
         {
             self.kms_last_flip_us = None;
@@ -1504,11 +1604,7 @@ impl Streaming {
             self.race_probe = None;
         }
         #[cfg(windows)]
-        {
-            self.waitable_swapchain = None;
-            self.waitable_probed = false;
-            self.texture.release_back_buffers();
-        }
+        self.texture.release_back_buffers();
         #[cfg(any(windows, target_os = "linux"))]
         {
             self.last_output_size = (0, 0);
@@ -1517,7 +1613,7 @@ impl Streaming {
         self.scan_tally.forget_landing();
         // Fractional V-Sync's turns count on the old display's refreshes: they start over.
         (self.held_anchor, self.held_clock, self.held_stats) = Default::default();
-        self.display_change = Some(Instant::now());
+        self.settle_display();
         // Re-resolve active 3D LUT when the stream window moves to another monitor; if the new
         // display cannot be identified, clear eligibility so it never inherits another monitor's LUT.
         // SAFETY: `renderer` is live on the presenting thread.
@@ -1731,5 +1827,3 @@ mod hevc_test_support;
 mod macos_vt_tests;
 #[cfg(test)]
 mod tests;
-#[cfg(test)]
-mod win_perf_tests;

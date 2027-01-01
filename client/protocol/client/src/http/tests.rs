@@ -132,11 +132,11 @@ fn the_pictures_a_host_brings_itself_are_no_covers() {
 
 /// A paired PC on loopback: answers `requests` HTTPS requests, one a connection, with the status
 /// and body `answer` gives for the request head.
-fn https_host(
+pub(super) fn https_host(
     requests: usize,
     answer: impl Fn(&str) -> (&'static str, String) + Send + 'static,
 ) -> (HostClient, std::thread::JoinHandle<()>) {
-    https_host_that_sends(requests, move |head, tls| {
+    https_host_that_sends(std::net::Ipv4Addr::LOCALHOST, requests, move |head, tls| {
         let (status, body) = answer(head);
         let reply = format!(
             "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -147,7 +147,8 @@ fn https_host(
 }
 
 /// The same with an answer that `send` writes itself, for the request head it gets.
-fn https_host_that_sends(
+pub(super) fn https_host_that_sends(
+    bind: std::net::Ipv4Addr,
     requests: usize,
     send: impl Fn(&str, &mut dyn std::io::Write) -> std::io::Result<()> + Send + 'static,
 ) -> (HostClient, std::thread::JoinHandle<()>) {
@@ -166,11 +167,15 @@ fn https_host_that_sends(
         )
         .unwrap();
     let config = Arc::new(config);
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let listener = std::net::TcpListener::bind((bind, 0)).unwrap();
     let port = listener.local_addr().unwrap().port();
     let server = std::thread::spawn(move || {
         for _ in 0..requests {
-            let (socket, _) = listener.accept().unwrap();
+            let (socket, source) = listener.accept().unwrap();
+            if !bind.is_loopback() {
+                let peer = rubylight_traverse::host::pairing_peer(source);
+                assert!(rubylight_traverse::peers::is_tunnelled(peer));
+            }
             let session = rustls::ServerConnection::new(config.clone()).unwrap();
             let mut tls = rustls::StreamOwned::new(session, socket);
             let mut head = Vec::new();
@@ -185,7 +190,7 @@ fn https_host_that_sends(
             let _ = tls.flush();
         }
     });
-    let client = HostClient::new("127.0.0.1", 47989, identity)
+    let client = HostClient::new(&bind.to_string(), 47989, identity)
         .unwrap()
         .with_https_port(port);
     client.pin_server_certificate_der(Some(certificate));
@@ -198,7 +203,7 @@ fn bandwidth_host(
     bytes: usize,
     parts: Vec<(usize, u64)>,
 ) -> (HostClient, std::thread::JoinHandle<()>) {
-    https_host_that_sends(1, move |head, tls| {
+    https_host_that_sends(std::net::Ipv4Addr::LOCALHOST, 1, move |head, tls| {
         assert!(head.starts_with("GET /pyrowave-bandwidth-probe"), "{head}");
         write!(
             tls,
@@ -348,6 +353,7 @@ type Seen = (usize, String, String);
 #[derive(Clone, Copy)]
 enum Reply {
     Answers,
+    QuietGuests,
     /// Answers this late, and does nothing else meanwhile.
     Late(Duration),
     /// Closes the connection without a word.
@@ -408,7 +414,7 @@ fn keeping_host(
                 let reply = answers[seen.len()];
                 seen.push((connection, path, field));
                 match reply {
-                    Answers => {}
+                    Answers | Reply::QuietGuests => {}
                     Late(by) => std::thread::sleep(by),
                     Drops => break,
                     Never => {
@@ -419,6 +425,10 @@ fn keeping_host(
                 }
                 let body = if head.starts_with("GET /launch?") || head.starts_with("GET /resume?") {
                     r#"<root status_code="200"><gamesession>1</gamesession><resume>1</resume></root>"#
+                } else if matches!(reply, Reply::QuietGuests) {
+                    r#"{"policy":"off","manage":true,"quiet":true}"#
+                } else if head.starts_with("GET /api/native/v1/session/guests?") {
+                    r#"{"policy":"off","manage":true,"quiet":false}"#
                 } else {
                     serverinfo::tests::RUBYLIGHT
                 };
@@ -499,6 +509,53 @@ fn a_launchs_requests_share_a_connection_once_the_pc_says_it_keeps_them() {
             // The launch is the connection's last request.
             seen(2, "launch", "close"),
             seen(3, "serverinfo", "keep-alive"),
+        ]
+    );
+}
+
+#[test]
+fn guest_reads_share_one_worker_and_keep_the_connection_until_quiet() {
+    let (client, server) = keeping_host(
+        "Keep-Alive: timeout=10\r\n",
+        &[Answers, Answers, Answers, Reply::QuietGuests, Answers],
+    );
+    classic(&client, "serverinfo").unwrap();
+    let client = Arc::new(client);
+    let mut reader = GuestReader::new(true);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut worker = None;
+    let start = Instant::now();
+    for i in 0..4 {
+        let tx = tx.clone();
+        let now = start + Duration::from_secs(i * 2);
+        assert!(reader.due(now));
+        assert!(reader.request(
+            false,
+            || Some(client.clone()),
+            move |answer| {
+                tx.send((std::thread::current().id(), answer)).unwrap();
+            }
+        ));
+        let (thread, answer) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(*worker.get_or_insert(thread), thread);
+        let GuestsAnswer::Read(Ok(list)) = answer else {
+            panic!("guest list missing")
+        };
+        assert!(list.manage);
+        reader.answered(now, &list);
+        assert_eq!(list.quiet, i == 2);
+        assert!(!reader.due(now + Duration::from_millis(1_999)));
+        client.close_kept(); // The Android pool puts the client away between calls.
+        reader.changed();
+    }
+    assert_eq!(
+        server.join().unwrap(),
+        [
+            seen(1, "serverinfo", "close"),
+            seen(2, "api", "keep-alive"),
+            seen(2, "api", "keep-alive"),
+            seen(2, "api", "keep-alive"),
+            seen(3, "api", "keep-alive"),
         ]
     );
 }
@@ -793,6 +850,29 @@ fn a_refused_pairing_keeps_the_pcs_own_words() {
         refused_words(port, None),
         (Failed, Some("pairing is disabled".into()))
     );
+}
+
+/// A PC that offered PAKE while paired is asked for a PIN in no older way, whatever it says now.
+/// Removed and added again, it pairs like any new PC.
+#[test]
+fn a_pc_that_paired_by_pake_is_paired_again_in_no_older_way() {
+    use crate::hosts::{HostEntry, pairing::PairSecret, pairing::execute_pair_for_entry};
+    use nightjar_policy::hosts::PairFailureKind::{Failed, OlderWay};
+    let pin = PairSecret::Pin("1234".into());
+    for pake in [None, Some("404 Not Found")] {
+        let port = refusing_pc(identity::tests::fixture_other(), pake, PAIRING_OFF, "");
+        let client =
+            HostClient::new("127.0.0.1", port, Arc::new(identity::tests::fixture())).unwrap();
+        let mut entry = HostEntry::default();
+        entry.shared.unique_id = "0123-ABCD".into();
+        for (before, expected) in [(true, OlderWay), (false, Failed)] {
+            entry.shared.pairs_by_pake = before;
+            let kind = execute_pair_for_entry(&client, &pin, &entry, false).unwrap_err();
+            assert_eq!(kind, expected, "PAKE {pake:?}");
+            // Only the older way was refused by the PC itself.
+            assert_eq!(client.take_pairing_refusal().is_some(), !before);
+        }
+    }
 }
 
 /// Refused before anyone looked at the PIN, so the PIN is not called wrong.

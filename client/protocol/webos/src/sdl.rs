@@ -67,14 +67,15 @@ pub const WINDOWEVENT_HIDDEN: u8 = 2;
 pub const WINDOWEVENT_SIZE_CHANGED: u8 = 6;
 pub const WINDOWEVENT_MINIMIZED: u8 = 7;
 pub const WINDOWEVENT_RESTORED: u8 = 9;
+pub const WINDOWEVENT_ENTER: u8 = 10;
 pub const WINDOWEVENT_FOCUS_GAINED: u8 = 12;
+pub const WINDOWEVENT_FOCUS_LOST: u8 = 13;
 pub const WINDOWEVENT_CLOSE: u8 = 14;
 
 // Game controller buttons and axes (SDL_GameControllerButton, SDL_GameControllerAxis).
 pub mod pad {
     pub const A: u8 = 0;
     pub const B: u8 = 1;
-    #[cfg(test)]
     pub const X: u8 = 2;
     pub const Y: u8 = 3;
     pub const BACK: u8 = 4;
@@ -103,6 +104,10 @@ pub mod pad {
     pub const TYPE_NINTENDO_SWITCH_PRO: i32 = 5;
     pub const TYPE_PS5: i32 = 7;
 }
+
+/// The upper half of the `which` in the mouse events [`crate::usb_mouse`] sends, above the id of
+/// the sender: no pointer of SDL's has it.
+const TAKEN_MOUSE: u32 = 0x4E4A_0000;
 
 /// `SDL_Event`: 56 bytes, read through the typed views below.
 #[repr(C, align(8))]
@@ -174,6 +179,45 @@ impl Event {
     /// `SDL_MouseWheelEvent`: (x, y).
     pub fn wheel(&self) -> (i32, i32) {
         (self.i32_at(16), self.i32_at(20))
+    }
+
+    fn of_taken(kind: u32, id: u16) -> Self {
+        let mut event = Self::default();
+        event.bytes[..4].copy_from_slice(&kind.to_ne_bytes());
+        event.bytes[12..16].copy_from_slice(&(TAKEN_MOUSE | u32::from(id)).to_ne_bytes());
+        event
+    }
+
+    fn with_i32(mut self, at: usize, value: i32) -> Self {
+        self.bytes[at..at + 4].copy_from_slice(&value.to_ne_bytes());
+        self
+    }
+
+    pub fn of_taken_motion(id: u16, xrel: i32, yrel: i32) -> Self {
+        Self::of_taken(MOUSEMOTION, id)
+            .with_i32(28, xrel)
+            .with_i32(32, yrel)
+    }
+
+    pub fn of_taken_button(id: u16, button: u8, down: bool) -> Self {
+        let mut event = Self::of_taken(if down { MOUSEBUTTONDOWN } else { MOUSEBUTTONUP }, id);
+        event.bytes[16] = button;
+        event.bytes[17] = u8::from(down);
+        event
+    }
+
+    pub fn of_taken_wheel(id: u16, x: i32, y: i32) -> Self {
+        Self::of_taken(MOUSEWHEEL, id).with_i32(16, x).with_i32(20, y)
+    }
+
+    /// Which [`crate::usb_mouse::UsbMouse`] sent this mouse event, if one did.
+    pub fn taken_mouse(&self) -> Option<u16> {
+        let which = self.u32_at(12);
+        (matches!(
+            self.kind(),
+            MOUSEMOTION | MOUSEBUTTONDOWN | MOUSEBUTTONUP | MOUSEWHEEL
+        ) && which & 0xFFFF_0000 == TAKEN_MOUSE)
+            .then_some(which as u16)
     }
 
     /// The `which` of a controller event: the device index for an added controller, the
@@ -324,6 +368,7 @@ sdl_api! {
         game_controller_set_led = b"SDL_GameControllerSetLED\0": fn(*mut GameController, u8, u8, u8) -> c_int;
         game_controller_get_player_index = b"SDL_GameControllerGetPlayerIndex\0": fn(*mut GameController) -> c_int;
         webos_cursor_visibility = b"SDL_webOSCursorVisibility\0": fn(c_int) -> c_int;
+        get_relative_mouse_mode = b"SDL_GetRelativeMouseMode\0": fn() -> c_int;
         set_relative_mouse_mode = b"SDL_SetRelativeMouseMode\0": fn(c_int) -> c_int;
         show_cursor = b"SDL_ShowCursor\0": fn(c_int) -> c_int;
         webos_get_refresh_rate = b"SDL_webOSGetRefreshRate\0": fn(*mut c_int) -> c_int;
@@ -343,6 +388,9 @@ sdl_api! {
 /// Guarded by a mutex so [`disable_wake`] synchronises with any in-flight push before `SDL_Quit`.
 static WAKE_PUSH: Mutex<Option<unsafe extern "C" fn(*mut Event) -> c_int>> = Mutex::new(None);
 
+#[cfg(test)]
+pub static AUDIO_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Gates legacy SDL audio FFI calls against process-wide `SDL_Quit` teardown. Audio workers hold
 /// a read guard across each non-blocking SDL audio call; [`disable_audio`] takes the write lock
 /// before `SDL_Quit`, so even a detached worker after shutdown timeout can never race teardown.
@@ -355,9 +403,12 @@ pub fn audio_guard() -> Option<std::sync::RwLockReadGuard<'static, bool>> {
 }
 
 /// Marks SDL audio inactive and waits for any in-flight legacy SDL audio FFI call before `SDL_Quit`.
-pub fn disable_audio() {
+/// Keep the guard until SDL_Quit has joined the callback so a detached
+/// producer cannot release its callback data during shutdown.
+pub fn disable_audio() -> std::sync::RwLockWriteGuard<'static, bool> {
     let mut active = SDL_AUDIO_ACTIVE.write().unwrap_or_else(|p| p.into_inner());
     *active = false;
+    active
 }
 
 /// Re-enables SDL audio lifetime tracking (used when initialising SDL and in unit tests).
@@ -368,17 +419,20 @@ pub fn enable_audio() {
 
 /// Wakes the main thread's `SDL_WaitEventTimeout` from any thread, if SDL is active.
 pub fn wake() {
-    let guard = WAKE_PUSH.lock().unwrap_or_else(|p| p.into_inner());
-    let Some(push) = *guard else {
-        return;
-    };
     let mut event = Event::default();
     event.bytes[0..4].copy_from_slice(&USEREVENT.to_ne_bytes());
+    push(event);
+}
+
+/// Puts `event` into SDL's queue from any thread, if SDL is active. False when the queue is full.
+pub fn push(mut event: Event) -> bool {
+    let guard = WAKE_PUSH.lock().unwrap_or_else(|p| p.into_inner());
+    let Some(push) = *guard else {
+        return true;
+    };
     // SAFETY: `SDL_PushEvent` is thread-safe while SDL is initialised, and `WAKE_PUSH` is cleared
     // under this mutex before `SDL_Quit`.
-    unsafe {
-        push(&mut event);
-    }
+    unsafe { push(&mut event) >= 0 }
 }
 
 /// Whether [`wake`] can wake `SDL_WaitEventTimeout` immediately on worker events.
@@ -455,11 +509,16 @@ impl Sdl {
     }
 
     /// Hides the Magic Remote's pointer (LG's SDL extension), as arrow keys and streams should.
-    pub fn hide_pointer(&self) {
-        if let Some(f) = self.webos_cursor_visibility {
-            // SAFETY: SDL_webOSCursorVisibility(SDL_bool) on the main thread.
-            unsafe { f(0) };
-        }
+    pub fn hide_pointer(&self) -> Option<i32> {
+        let visibility = self.webos_cursor_visibility?;
+        // SAFETY: SDL_webOSCursorVisibility(SDL_bool) on the main thread.
+        // SDL_TRUE means the request was sent. The compositor does not acknowledge the result.
+        Some(unsafe { visibility(0) })
+    }
+
+    pub fn relative_mouse_active(&self) -> Option<bool> {
+        // SAFETY: SDL_GetRelativeMouseMode() on the main thread after SDL_Init.
+        self.get_relative_mouse_mode.map(|get| unsafe { get() != 0 })
     }
 
     /// Switches SDL relative mouse mode (locks/warps pointer and reports `xrel`/`yrel` deltas).
@@ -750,12 +809,13 @@ mod tests {
 
     #[test]
     fn audio_guard_blocks_disable_audio_until_dropped_and_refuses_after() {
+        let _guard = AUDIO_TEST.lock().unwrap_or_else(|p| p.into_inner());
         enable_audio();
         let guard = audio_guard().expect("audio active");
         let disabled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let flag = std::sync::Arc::clone(&disabled);
         let handle = std::thread::spawn(move || {
-            disable_audio();
+            drop(disable_audio());
             flag.store(true, std::sync::atomic::Ordering::SeqCst);
         });
         std::thread::sleep(std::time::Duration::from_millis(15));

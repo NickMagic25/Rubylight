@@ -1,10 +1,427 @@
-# Rubylight 8.1.7 for Windows and Linux
+# Rubylight 8.3.1 for Windows, Linux and Mac
 
 [Documentation](../docs/README.md) · [Install and migrate](../docs/getting-started.md) · [Configuration](../docs/configuration.md) · [Features](../docs/features.md)
 
-**Release history:** [8.1.7](#new-in-817) · [8.1.6](#new-in-816) · [8.1.5](#new-in-815) · [8.1.4](#new-in-814) · [8.1.3](#new-in-813) · [8.1.2](#new-in-812) · [8.1.1](#new-in-811) · [8.1.0](#new-in-810) · [8.0.2](#new-in-802) · [8.0.1](#new-in-801) · [8.0.0](#new-in-800) · [7.9.6](#new-in-796) · [7.9.5](#new-in-795) · [7.9.4](#new-in-794) · [7.9.3](#new-in-793) · [7.9.2](#new-in-792) · [7.9.1](#new-in-791) · [7.9.0](#new-in-790) · [7.8.10](#new-in-7810) · [7.8.9](#new-in-789) · [7.8.8](#new-in-788) · [7.8.7](#new-in-787) · [7.8.6](#new-in-786) · [7.8.5](#new-in-785) · [7.8.4](#new-in-784) · [7.8.3](#new-in-783) · [7.8.2](#new-in-782) · [7.8.1](#new-in-781) · [7.8.0](#new-in-780) · [7.7.1](#new-in-771) · [7.7.0](#new-in-770) · [7.6.0](#new-in-760) · [7.5.1](#new-in-751) · [7.5.0](#new-in-750) · [7.4.2](#new-in-742) · [7.4.1](#new-in-741) · [7.4.0](#new-in-740) · [7.3.2](#new-in-732) · [7.3.1](#new-in-731) · [7.3.0](#new-in-730) · [7.2.0](#new-in-720) · [7.1.2](#new-in-712) · [7.1.1](#new-in-711) · [7.1.0](#new-in-710) · [7.0.4](#new-in-704) · [7.0.3](#new-in-703) · [7.0.2](#new-in-702) · [7.0.1](#new-in-701) · [7.0.0](#new-in-700) · [older versions](RELEASE_NOTES_OLD.md)
+**Release history:** [8.3.1](#new-in-831) · [8.3.0](#new-in-830) · [8.2.1](#new-in-821) · [8.2.0](#new-in-820) · [8.1.7](#new-in-817) · [8.1.6](#new-in-816) · [8.1.5](#new-in-815) · [8.1.4](#new-in-814) · [8.1.3](#new-in-813) · [8.1.2](#new-in-812) · [8.1.1](#new-in-811) · [8.1.0](#new-in-810) · [8.0.2](#new-in-802) · [8.0.1](#new-in-801) · [8.0.0](#new-in-800) · [7.9.6](#new-in-796) · [7.9.5](#new-in-795) · [7.9.4](#new-in-794) · [7.9.3](#new-in-793) · [7.9.2](#new-in-792) · [7.9.1](#new-in-791) · [7.9.0](#new-in-790) · [7.8.10](#new-in-7810) · [7.8.9](#new-in-789) · [7.8.8](#new-in-788) · [7.8.7](#new-in-787) · [7.8.6](#new-in-786) · [7.8.5](#new-in-785) · [7.8.4](#new-in-784) · [7.8.3](#new-in-783) · [7.8.2](#new-in-782) · [7.8.1](#new-in-781) · [7.8.0](#new-in-780) · [7.7.1](#new-in-771) · [7.7.0](#new-in-770) · [7.6.0](#new-in-760) · [7.5.1](#new-in-751) · [7.5.0](#new-in-750) · [7.4.2](#new-in-742) · [7.4.1](#new-in-741) · [7.4.0](#new-in-740) · [7.3.2](#new-in-732) · [7.3.1](#new-in-731) · [7.3.0](#new-in-730) · [7.2.0](#new-in-720) · [7.1.2](#new-in-712) · [7.1.1](#new-in-711) · [7.1.0](#new-in-710) · [7.0.4](#new-in-704) · [7.0.3](#new-in-703) · [7.0.2](#new-in-702) · [7.0.1](#new-in-701) · [7.0.0](#new-in-700) · [older versions](RELEASE_NOTES_OLD.md)
 
-Rubylight, called Butterpollo until rc.29, is written in Rust: host, native helpers, service and setup, with a Svelte web console. The 8.1.7 installer is named `rubylight-setup-8.1.7.exe` and upgrades an existing Vibepollo or Butterpollo installation in place, keeping settings, paired devices, the app library and covers. Codec SDKs and Windows drivers remain external components; the setup installs the drivers.
+Rubylight, called Butterpollo until rc.29, is written in Rust: host, native helpers, service and setup, with a Svelte web console. The 8.3.1 installer is named `rubylight-setup-8.3.1.exe` and upgrades an existing Vibepollo or Butterpollo installation in place, keeping settings, paired devices, the app library and covers. Codec SDKs and Windows drivers remain external components; the setup installs the drivers.
+
+## New in 8.3.1
+
+**Your first game in minutes, fullscreen games without the stutter, and monitors that come back just as you left them.** Rubylight 8.3.1 has a small number and a lot inside: about 80 improvements and fixes, many of them because you told us what went wrong.
+
+- **Playing in minutes.** Install with one click, scan one code with your phone, and let your devices through Windows Firewall with one button.
+- **No more stutter from 120 to 60 Hz.** Fullscreen games on Windows now keep the virtual display at its full refresh rate.
+- **KDE Plasma at full speed.** In our measurements, a 60 fps game now streams with 60 pictures a second while the mouse moves, instead of about 30.
+- **USB from your sofa.** Press **Set up** once, and drives, wheels and drawing tablets plugged in at your device work on the PC. Your wheel is there before the game starts.
+- **Everything back in its place.** Your game returns to the stream after a lost connection, and your monitors come back sooner when it ends.
+- **No monitor, no dummy plug.** Debian and Ubuntu get virtual displays as an ordinary package, and Rubylight now runs on NixOS.
+
+**Get Nightjar 8.3.1 with it:** some of this needs both. It brings a first start in three steps, **Pair again** with one press, your Steam controller layouts for each game and an app of its own for rooted LG TVs. [See what’s new in Nightjar](https://github.com/RamazanKara/nightjar/releases/tag/v8.3.1).
+
+#### Thank you!
+
+Thanks to **JackRushante** (@JackRushante, [#505](https://github.com/RamazanKara/Rubylight/pull/505)), whose first contribution keeps text steady on a quiet PyroWave desktop, and to **Ricardo Silva** (@rtlsilva, [#510](https://github.com/RamazanKara/Rubylight/pull/510)), whose first contribution brings back the covers of games that came over from Vibepollo or Apollo. Welcome, both of you!
+
+**Your reports made this version better:**
+
+- **Linux:** [@yeyeoke](https://github.com/RamazanKara/Rubylight/issues/485) for six reports in one week, each with the trace or the workaround that led to the cause ([#486](https://github.com/RamazanKara/Rubylight/issues/486), [#506](https://github.com/RamazanKara/Rubylight/issues/506), [#507](https://github.com/RamazanKara/Rubylight/issues/507), [#508](https://github.com/RamazanKara/Rubylight/issues/508), [#509](https://github.com/RamazanKara/Rubylight/issues/509)), [@MaxRozendaal](https://github.com/RamazanKara/Rubylight/issues/484) for the measurements that showed how the pointer disturbs a game on KDE Plasma and why a still scene hitched when it began to move ([#511](https://github.com/RamazanKara/Rubylight/issues/511)), [@Felitendo](https://github.com/RamazanKara/Rubylight/issues/378) for asking for controllers before anyone signs in, and [@mrtnvgr](https://github.com/RamazanKara/Rubylight/issues/481) for asking for NixOS.
+- **Windows:** [@Shazb0t](https://github.com/RamazanKara/Rubylight/issues/460) for staying with the frame rate drops until we had them, [@stevenx37](https://github.com/RamazanKara/Rubylight/issues/500) for test after test that showed why games froze, [@razz2234](https://github.com/RamazanKara/Rubylight/issues/465) for the game that didn’t come back and for co-op on a laptop with two graphics cards ([#516](https://github.com/RamazanKara/Rubylight/issues/516)), [@Hetex](https://github.com/RamazanKara/Rubylight/issues/482) for the report about two programs fighting over the displays, [@christantoan](https://github.com/RamazanKara/Rubylight/issues/458) for asking for sizes of your own, [@Niz09090](https://github.com/RamazanKara/Rubylight/issues/454) for trying HEVC again and again, [@MuiPicante](https://github.com/RamazanKara/Rubylight/issues/332) for testing Work again, and [@Loyola-London](https://github.com/RamazanKara/nightjar/issues/535) for controllers on Windows Server.
+- **Mac:** [@yangzz05](https://github.com/RamazanKara/Rubylight/issues/495) for the reports about sharp text, scrolling and the menu bar icon, and [@cliwen21](https://github.com/RamazanKara/Rubylight/issues/490) for the one about HDR.
+- **Everywhere:** [@Warkratos](https://github.com/RamazanKara/Rubylight/issues/487) for the support file that showed why streams over Tailscale stopped, [@VirtualGIT20](https://github.com/RamazanKara/Rubylight/issues/557) for tracing a home network’s pauses to play over the internet, [@joseluisametller](https://github.com/RamazanKara/nightjar/issues/521) for finding the pulsing light, [@vincentbobi-boop](https://github.com/RamazanKara/nightjar/issues/537) for the black bars after turning a tablet back, and [@kinland](https://github.com/RamazanKara/nightjar/issues/254) and [@Larsh01](https://github.com/RamazanKara/nightjar/issues/533) for the ideas about Steam.
+
+Nightjar 8.3.1 has changes by **NickMagic25**, **JustAnotherPU**, **Jason**, **Randy Kim**, **Kamil Postrożny**, **Cliwen21** and **harleybong**. [Its notes](https://github.com/RamazanKara/nightjar/releases/tag/v8.3.1) say what they made.
+
+#### An easier start
+
+- **Install with one click.** Setup asked three pages of questions before it began. Now the first page has **Install Rubylight**, and all you need to play comes with it. The folder, controllers, USB devices and waking the PC are still yours to choose, under **Change folder…** and **Options…**. An update keeps what you chose before.
+- **Your first device in two steps.** Home now says where to get Nightjar and shows a QR code that opens the download on your phone, tablet or handheld. Then you choose **Add PC** and **Scan QR code** in Nightjar on your phone or tablet and scan the PC's own code. TVs, computers and Moonlight pair with a PIN from the same page.
+- **Windows Firewall in the way? One click lets your devices through.** Home says so when Rubylight's own firewall rules keep devices from finding your PC, and **Allow Rubylight** puts it right: it turns off the rules that shut Rubylight out, tells you their names, and adds its own again. Rules you made for single ports or devices stay as they are.
+- **“Ready to play” as soon as you are.** Home no longer warns about a codec your graphics card was built without, and what Rubylight merely chose for you no longer looks like a fault: it is listed under **Good to know**. Work appears on Home once you have set it up. Until then it is in the menu.
+- **Something wrong? A useful report in two clicks.** Under **Help → Report a problem**, one button saves the support bundle and the other opens a report that already names your version, system and graphics card. Say what happened and on which device, drop the file in and send it. Before, the form asked for twelve things.
+- **Your covers come along from Vibepollo and Apollo.** Games you brought over showed the default cover, and Home warned about a network path. Now they show their own covers again, also if you moved to Rubylight before this version. Thanks to **Ricardo Silva** (@rtlsilva, [#510](https://github.com/RamazanKara/Rubylight/pull/510)).
+
+#### Smoother games
+
+- **Games no longer freeze for seconds during a stream.** It could happen on the virtual display when a game drew more pictures a second than the stream shows, for example 240 for a stream of 120 ([#500](https://github.com/RamazanKara/Rubylight/issues/500)).
+- **Fullscreen games stay smooth on the virtual display.** A game in exclusive fullscreen could set the streamed display from 120 to 60 Hz, and a 60 fps stream then dropped to about 40 pictures a second for a moment, several times a minute. Games now find only the display's own fast refresh rate, at every size. Setup updates the display driver for this. If a game insists on 60 Hz, choose **Off (match stream rate)** for it under **Virtual display refresh rate** (#460).
+- **Go on playing on a faster device.** A game you started on your phone at 60 fps and take over on another device at 120 fps now gets the faster virtual display it needs. The display used to stay as it was, and pictures got lost every few seconds. Setup updates the display driver for this.
+- **Games on KDE Plasma keep their full frame rate while the mouse moves.** Plasma left out pictures of the game while the pointer moved. In our measurements, a game at 60 fps reached the stream with about 30 pictures a second and now does with 60. One at 40 fps went from about 13 to 40, also with a mouse that reports 1,000 times a second. This works when one graphics card does it all and its driver allows it: see [when it applies](https://github.com/RamazanKara/Rubylight/blob/main/docs/linux.md#a-moving-pointer-on-kde-plasma). On Plasma and GNOME, Rubylight also no longer counts movements of the pointer as new pictures.
+- **A shorter hitch when a still scene starts to move, on Linux with AMD.** The first moving picture of an HEVC stream is many times as large as the others and can arrive late. In a player's measurements it's now up to a quarter smaller, and the graphics card encodes each picture in about half the time ([#511](https://github.com/RamazanKara/Rubylight/issues/511)).
+- **Steady brightness in Dolby Vision, HDR10+ and HDR Vivid.** A small, very bright light that pulses, such as a warning lamp in a dark scene, no longer makes the whole picture brighter and darker with it. When such a light goes out or leaves the picture, the brightness stays for two seconds and then settles gently. Cuts and flashes are followed as quickly as before.
+- **Text stays steady on a quiet PyroWave desktop.** Above 60 fps, still text could shimmer at its coloured edges whenever a caret blinked or a spinner turned. Now it keeps one quality, and small changes such as typed letters reach the screen a little sooner. Thanks to **JackRushante** (@JackRushante, [#505](https://github.com/RamazanKara/Rubylight/pull/505)).
+- **Packet pacing has a real Off.** Off now sends every picture as fast as your network ports carry it, over Wi-Fi and with PyroWave too. Until now it still slowed streams down on Wi-Fi. If you had chosen Off, your streams stay as they are and the setting now reads **Slower on Wi-Fi only**. Choose **Off** once more under **Settings → Picture → Bitrate and network** to lift that limit as well.
+
+#### Your game and your monitors come back
+
+- **Away from the PC, the game always comes back to your stream.** After a lost connection, Windows moves a game to the PC's own monitor. When you resumed, Rubylight often left it there. Now the game's windows return to the stream every time, at the size they had, also if the PC was used or locked in the meantime (#465).
+- **Your monitors come back as you left them, also the one that was late.** A TV or monitor that was switched off, or slow to wake, when a stream ended kept the stream’s HDR, resolution or scaling until Rubylight started again. Now Rubylight tries again while nobody streams, and puts them back once the monitor is there. HDR and scaling that only the stream used no longer stay on your monitor either. Signing out, shutting down and updates give them a few seconds to finish, and **Sleep PC** says for that moment that a stream is still ending. If Rubylight ever stops in the middle of a stream, your main monitor, positions and refresh rates now come back and stay. Only where Windows has made another monitor the main one by then does Rubylight leave them, as that could be your own choice.
+- **Another player’s stream no longer decides how your monitors come back.** When a stream that had your monitors off ends while a separate one goes on, they return with their own resolution, refresh rate, HDR and scaling.
+- **A stream starts faster when Windows had switched its display off.** Your other monitors keep their refresh rate while it comes back on, so the first picture is there after about 3 seconds instead of 5.
+- **The game’s windows follow you to another device.** With **Continue here**, a game that had moved to your monitor meanwhile now goes to the display of the device you continue on.
+- **Your monitors come back faster when a stream ends.** With **Extend (make stream primary)** they return in one step instead of five, in our measurements after about half a second instead of more than four. With **Exclusive** it took 4 seconds instead of 6.5.
+- **Your other monitors keep their refresh rate during a stream.** A second monitor could fall from 120 to 60 Hz until the stream ended, when the streamed display became the main one or got another refresh rate.
+- **Your PC’s sound is back the moment you sit down at it.** If you disconnect in the middle of a game, your PC stays quiet while nobody is there. As soon as somebody uses its keyboard, mouse or touchscreen, its own speakers play the game again. Until now they stayed silent until the game ended. When your device returns, the sound moves back to it. This works on Windows, and on Linux where Rubylight may read the PC’s keyboard and mouse.
+- **RTSS doesn’t stay behind after a stream on Windows.** If Rubylight started RivaTuner Statistics Server (RTSS) to limit a game’s frame rate, it closes it again about a minute after the stream, once your game has ended. An RTSS you had running, or whose window you opened, stays open.
+- **Leaving Steam Big Picture brings you back to Nightjar.** Close Big Picture on a PC with Windows or Linux and the stream of the **Steam Big Picture** entry ends by itself, as it does with Playnite. If a game is still running, the stream stays until the game ends, too. Steam itself stays open, and on Linux a Steam you have quit is no longer started again to close Big Picture.
+- **The first tap lands on the screen you see.** With a virtual display beside your monitors, the PC’s pointer could still be on one of those monitors when you started, and your first tap clicked there. On Windows and Mac, your first tap or mouse move now brings the pointer to the middle of the streamed display first. A pointer that is already there stays where it is, and so does one that somebody at the PC is using.
+
+#### More ways to play
+
+- **USB devices from your sofa.** Press **Set up** once, under **Devices** in the console or under **USB devices** in Nightjar’s menu for the PC, and your PC with Windows or Linux is ready for drives, wheels, joysticks and drawing tablets plugged in at your device. Android then only asks whether Nightjar may use the device. Windows, Linux and Mac need [one step more](https://github.com/RamazanKara/Rubylight/blob/main/docs/usb-forwarding.md#set-it-up-once) on the device you play on. Your own paired devices with keyboard and mouse can use it right away, without a tick for each. Most PCs need no restart for it, and where DualSense sound already works, there is nothing to install. If something goes wrong, the console says what and offers **Try again**.
+- **The wheel is there before the game.** A USB device that comes along from Nightjar is on the PC before the game starts, so games that look for a wheel only once find it.
+- **You decide who may.** A yes or no for a device always counts. Guests and browsers get USB only when you tick it for them, together with keyboard and mouse. If USB forwarding was on already, everything stays as it was: devices you had not allowed stay without it.
+- **The PC looks at each USB device itself.** It reads what the device really is, takes network adapters only if you allow them, waits with new devices while the PC is locked (your keyboard, mouse or controller keeps working in the stream, so you can sign in), and tells you about each new model.
+- **Your Steam controller layouts follow the game.** Rubylight now tells Nightjar which Steam game runs, also when you start another one during the stream. On a Steam Deck or a computer where Steam opened Nightjar, your layout for that game can then replace the one for all of Nightjar. Turn on **Use the game's Steam controller layout** in Nightjar under **Settings → Controller → More Controller settings**. It suits layouts that send gamepad buttons.
+- **Turn your tablet as often as you like.** Start a stream with the tablet held upright, turn it to landscape and back again, and the picture fills the screen each time. Until now it had black bars once you turned back. A stream that starts in landscape keeps its wide desktop when you hold the tablet upright, because a new shape can throw a running game out of full screen. If you want it to turn as well, choose **Match device** under **Settings → Picture → Streamed display → Display rotation** on the PC (Windows and Linux).
+- **From the desktop straight into a game.** If you left the desktop running, starting a game no longer asks you to confirm, because there is nothing to lose. Rubylight still asks when another device is showing that desktop. While you stream the desktop, Nightjar 8.3.1 shows one clear **Leave** in place of **Quit game**. Thanks to **Jason** (@jtsorlinis, [#512](https://github.com/RamazanKara/Rubylight/pull/512)).
+- **Take a break without losing your game.** If you let Rubylight quit the game when everyone leaves, you can now give yourself time to come back. Set **Delay before quitting the game** under **Settings → Games → App behavior**, up to a full day. If you return in time, the game just goes on. Thanks to **ouryuk** (@ouryuk, [#520](https://github.com/RamazanKara/Rubylight/pull/520)).
+- **Your own sizes for the virtual display.** Some older games only offer sizes your screen doesn’t have, such as 1280×1024. Add up to 8 sizes of your own under **Settings → Picture → Streamed display**, start a new stream and choose the size in the game. The picture keeps its shape, and mouse, touch and pen land where you see them. A stream offers the sizes that fit into its picture, so games still start in the size of your device. This needs Windows 11 23H2 or later; Setup updates the display driver for it.
+- **All your games show again.** The game list limits are gone, so Moonlight and Nightjar list every game in your library again. To hide one, remove it under **Games**, or add it to **Excluded games** in its launcher’s options, behind the gear under **Games → Where your games come from**.
+- **Stream over the Tailscale built into Rubylight.** Set it up once under **Settings → Network** in Rubylight, use the ordinary Tailscale app on your phone, and play: picture, sound and controls all get through. Before, the PC answered, but the stream stopped at “Setting up the stream”. Only the PC needs the update.
+- **Pair Moonlight over the Tailscale built into Rubylight.** Add the PC by its Tailscale address in any Moonlight app, then type its PIN in the console on the PC, or approve it from a paired Nightjar. Before, the PC refused and asked for its own network.
+- **Play over the internet goes easy on your router.** To be found from outside, your PC asks other computers on the internet, and each one takes a place in your router. With four devices Rubylight now asks fewer than 50 a minute instead of nearly 300, and about half as many in the first minute after a start. Small routers, and providers that share one address among several homes, have more room left for everything else at home. If the internet is gone, Rubylight only checks now and then until it's back.
+- **Your PC is there again soon after a power cut or sleep.** When the PC was up before the router, or woke before its network did, devices away from home could take five minutes to find it. Now it's usually less than a minute. A connection that drops out for a few seconds no longer gets in the way either.
+
+#### New on Linux
+
+- **Virtual displays on Debian and Ubuntu.** Your Linux PC gets a display in the size and refresh rate of your device, even without a monitor or a dummy plug. The driver for it is now an ordinary package for Debian 13 and Ubuntu 24.04 or newer: download `rubylight-vdisplay-dkms` from the files below. [The guide](https://github.com/RamazanKara/Rubylight/blob/main/docs/linux-vdisplay-install.md) has the commands, also for Secure Boot.
+- **Rubylight on NixOS.** Add the flake from the repository and turn on `services.rubylight.enable`. The host starts with your desktop. `beforeSignIn` starts it with the PC on a server without a screen, and `virtualDisplays` builds the virtual display module for your kernel. The [NixOS page](https://github.com/RamazanKara/Rubylight/blob/main/docs/linux-nixos.md) has the lines to copy.
+- **Controllers before anyone signs in.** Private Gamescope games that stream right after the PC starts now take controllers too. Turn on **Settings → This PC → Sleep and wake → Stream private games before anyone signs in**. The console then shows what your PC still needs, with the command to copy. Nobody gets access to input devices until an administrator adds them. Do that only on a PC of your own, for a user you trust: their programs can then type into the session of whoever sits at the PC.
+- **You see the mouse pointer in private Gamescope games.** Menus reacted to the mouse, but no pointer was in the picture. Now there is one, in every mouse mode, and none while a game hides it. This needs the new Rubylight Gamescope package.
+- **Steam Big Picture fills the whole private display from the start.** On some PCs it was drawn small in a corner until its window changed size. This needs the new Rubylight Gamescope package.
+- **Rubylight's own Gamescope is updated together with Rubylight.** If you installed the optional Rubylight Gamescope package, updates in the console and the install command now bring its new version along. If a release has none for your distribution yet, Rubylight tells you how to get it later. If it is still an older version after this update, Home shows the command that updates it.
+- **HDR streams from GNOME with any monitor.** From GNOME 48 on, Rubylight switches only a monitor to HDR that can show it. With any other, or if the switch fails, the stream now starts in standard color with a notice.
+- **GNOME keeps your monitor's own colors.** The wide colors you can choose for a monitor in GNOME 50 now survive a stream, also one in HDR. Before, any change to the displays reset them.
+- **Rubylight starts beside another streaming host.** If one already runs on your PC, the first start takes ports and a name of its own and tells you the address of the console. Before, it stopped.
+- **The browser's warning, explained when it appears.** The first time the console opens, a notification says why your browser warns and what to choose.
+
+#### Better on the Mac
+
+- **Sharp text on the Mac's virtual display.** It can now show everything at 200%, as a Mac's own screen does, in the exact size of your MacBook, tablet or phone. Choose **200%** under **PC display scaling** in Nightjar or for the virtual display in the console, for all devices or a single one. Rubylight remembers it.
+- **Leave HDR on in Nightjar, and your Mac still streams.** A stream of the Mac’s virtual display ended right away when HDR was on. It now starts in standard color, and a notice says how to get HDR. HDR from an HDR screen stays as it was.
+- **Volume and mute keys work.** From your device they now set the volume of the Mac's own speakers. They do nothing while a stream keeps those quiet.
+- **European keyboards: two keys are no longer swapped.** With a German, French, Spanish, Nordic or similar layout on the Mac, the key beside the 1 and the key beside the left Shift typed each other's characters, `<` for `^` in German.
+- **Rubylight notices a permission that was taken away.** Home says so at once, and **Review permissions…** in the menu asks for exactly what is missing, also after you turn keyboard or mouse on later. Until now both kept to what held when Rubylight started.
+- **Updates say how they ended.** If an update can't be installed, Home and the menu bar now tell you why. Everything else keeps working while it installs, an update that hangs gives up by itself, and no download is left behind.
+
+#### 40 more fixes
+
+<details><summary><b>Show all fixes</b>: picture, controllers, Linux, Mac and more</summary>
+
+##### Picture and displays
+
+- **The picture goes on when the main display changes.** With a layout that keeps your monitors on, the picture could stand still for the rest of the stream once the streamed display became the main one again, whether Rubylight, another program or you had changed it. This happened with Windows Graphics Capture. Rubylight now notices the move and opens the picture again.
+- **The picture rarely turns black when the main display changes.** When the streamed display became the main one again, or another program moved it, Windows often handed over a black picture, and it stayed on your screen until the capture was open again. The last real picture now stays instead. Rubylight also keeps its capture method then: it used to change to Desktop Duplication for some seconds.
+- **Streams with Windows Graphics Capture start with it.** Shortly after a virtual display appears, Windows can refuse to capture it for a second or two, and the stream then began on Desktop Duplication. Rubylight now waits up to three seconds until Windows is ready. (#247)
+- **No more endless flicker when something keeps switching the streamed display off.** With the Exclusive monitor layout, another program on the PC could switch the stream’s display off again and again, and Rubylight kept putting it back. From the third time within a minute, it now leaves your monitors on and only switches the streamed display back on, after a wait of a few seconds. The stream’s card in the console tells you so, and what to try. A single interruption is over as fast as before.
+- **A stutter every few seconds now tells you its cause.** A game in fullscreen can set the streamed display to the stream's own frame rate, and then pictures get lost every few seconds. The stream's card now says so and what helps: borderless instead of fullscreen in the game, or Windows Graphics Capture for this app (#460).
+- **HEVC from Intel Arc cards shows a picture.** The card put so much ahead of the first picture that a device did not find it, and the stream ended with “no complete video frame”. Rubylight now asks the card to leave that out, and the new Nightjar finds the picture either way.
+- **A virtual display always starts upright.** If you had turned it in Windows, a later stream could begin sideways and in the wrong size, such as 720x1280 instead of 1280x720. Now every stream starts upright. If you turn it while you play, it stays that way, and your own monitors keep their rotation.
+
+##### Playing together
+
+- **Co-op on laptops with two graphics cards shows its picture.** The PC could read a game's window on one card and stream it from the other, so every co-op stream ended after a few seconds. Both now use the same card.
+- **Co-op games that start slowly no longer open and close in a loop.** You play as soon as your own game is open, while the PC still starts the others. If yours needs longer, Rubylight tells you so and keeps your place. Other devices can start and stop their own streams meanwhile. The settings now also say that the PC starts one copy of the game per player: for two players, set **Max co-op players** to 2.
+
+##### Controllers and keyboard
+
+- **A second controller stays connected.** If you connected one while the first was in use, it could drop out and come back as a plain Xbox 360 controller, without its gyro, touchpad or light. It now stays what it is, also on a poor connection and with every Moonlight app.
+- **Controllers rest in the browser.** They stop vibrating when you open the menu, switch to another window or hide the tab, and stay still there.
+- **Mac: controllers let go completely.** When everything is released, a controller’s turning stops and its fingers leave the touchpad too. Its battery level now also shows when it arrives while the controller is still being connected.
+- **Controllers work in games on Windows Server.** Windows Server has no driver for Xbox One and Xbox Series controllers, so games didn’t see them ([nightjar#535](https://github.com/RamazanKara/nightjar/issues/535)). Automatic and co-op sessions now use Xbox 360 (works without focus) there, and the console tells you. If you chose one of the other two yourself, Home offers the change with one click.
+- **You are told when games can’t see a controller.** On any Windows, Rubylight now checks that each virtual controller really arrives, and says why if it doesn’t.
+- **Your device's keyboard keeps following text fields.** A program on the PC that stopped answering could keep the keyboard from opening by itself, even in the next stream. Rubylight now waits only a moment for such a program and goes on with the others. Taps in a full-screen game without a text field no longer ask the game anything.
+
+##### On Linux
+
+- **A game in a private Gamescope display no longer ends Rubylight at its start.** On some Linux PCs Rubylight stopped a few seconds after such a game began and no picture arrived: Linux ended it because the graphics driver took long to get ready. Rubylight now gives the driver that time, and a slow driver can no longer end it.
+- **Debian and Ubuntu: Rubylight finds the system's Gamescope.** They install it in a folder that Rubylight's service did not search, so a private game stopped with “Install Gamescope to start this game”. Games in that folder now start too.
+- **Private games with the Rubylight Gamescope package alone.** A game in its own Gamescope display now starts when only our package is installed. Before, Rubylight asked for the system's own Gamescope as well.
+- **Streams find the desktop after it restarted.** On Sway, Hyprland, niri and COSMIC, the next stream now shows the screen or a single window again when the desktop was started anew, without restarting the host. Games started from then on open there, and the PIN window and Work's question at the PC find it too.
+- **Capture stays on the graphics card with NVIDIA.** On Sway, Hyprland, niri and COSMIC, the desktop could hand out pictures in a compressed form that NVIDIA's encoder can't read. Every stream then took a slower way through memory until Rubylight was restarted. Rubylight no longer asks for that form.
+- **Pause and play on more Linux systems.** It was missing where the system sets no memory limits for the session, however much memory was free.
+- **Smooth scrolling stays smooth and even.** Where Rubylight moves the mouse through the desktop (Sway, Hyprland and niri without access to `/dev/uinput`), a trackpad or a fine wheel now scrolls by exactly the distance you moved, in most programs as far as a plain mouse wheel does, and a plain mouse wheel by whole steps.
+- **Your own sound output and microphone come back.** They now return after a stream even when PipeWire restarted during it and needs a while. If you choose another device in the meantime, that one stays.
+- **The tray names the right firewall.** When a firewall blocks Rubylight on Linux, the tray no longer blames Windows Firewall.
+- **Build a beta on Arch yourself.** `packaging/arch/build.sh` now also makes a package of a beta version, and pacman replaces it with the final release. Keyboard, mouse and controllers of a stream work right after the installation, without a restart.
+- **The first stream on Intel graphics starts cleanly on Linux.** After an installation or a driver update, Intel's driver needs almost a second to get ready for the first picture. Rubylight took that for a stuck encoder and started it again. Now it has this ready before the stream begins, and gives the first picture the time it needs.
+
+##### On the Mac
+
+- **The menu bar icon stays after a restart.** On macOS 27, restarting Rubylight from the menu bar or the console, or installing an update, left it running without its icon. It now comes back each time. If your icon is missing, quit Rubylight in Activity Monitor and open it once more.
+- **Caps Lock switches once, however long you hold it.** Holding it for more than a quarter of a second flipped it on and off until you let go.
+- **Game only is quiet on the Mac too.** With **Game only (stereo)** as the audio source, the game kept playing on the Mac's own speakers during the stream. They are now muted as with System audio, unless you turn on **Keep PC audio playing**.
+- **HDR asked for on an ordinary monitor falls back to SDR with a notice**, as a virtual display already does. Before, the picture was sent as HDR although the monitor has none.
+- **The privacy curtain on Mac and Linux tries again.** If the monitors couldn’t be covered right after the stream moved to another display, the curtain now goes up on its own a moment later, as it already did on Windows. Until then the console no longer says that everything is covered.
+
+##### Everything else
+
+- **Work is ready after a restart.** If Windows’ Remote Desktop service starts a little later than Rubylight, Work waits for it instead of staying off until you check again.
+- **Clearer help when Windows can’t sign you in to Work.** If Windows has no password to pass on, for example after signing in with a PIN, Work says so and tells you what to do. In every other case, the log now has Windows’ own answer, without any names.
+- **Play over the internet works on a PC set to IPv6 only.** Before, devices found the PC, but every connection failed. The built-in Tailscale needs IPv4 on the PC: the console now says so and names the setting.
+- A pairing request over the built-in Tailscale now says **over Tailscale**, on the PC and in the console. Before, it said the device came from the internet.
+- **Rubylight looks for a new version once a day.** Before, it asked every hour and each time your PC started. A frequency you chose yourself stays, and **Hourly** is still there under **Settings → This PC → Updates → Update check frequency**.
+- **Beta releases, on and off at once.** Turn the switch on and, with **Automatic updates** on, Rubylight looks for the newest beta right away. Turn it off and no beta is offered any more, not in the console, not in the tray, not in Nightjar. During a stream, it looks as soon as the stream is over.
+- **The weekly version is always found.** With Beta releases off, Rubylight asks for the newest full version directly, however many betas came out in between.
+- **Betas and Chocolatey get along.** `choco upgrade` leaves a newer beta alone instead of going back to the last full version, and the full version still replaces its own betas.
+- **Work and background games survive going back to 8.2.1.** One AMD setting left on its default was saved in a form 8.2.1 doesn't know, and those streams then didn't start there. The default is no longer written into the settings file.
+
+</details>
+
+## New in 8.3.0
+
+**Your Mac is a game streaming host now.** Rubylight 8.3.0 streams your games and your whole desktop from a Mac with Apple silicon, just as it does from Windows and Linux. And everyone gets quicker starts on slow connections, fewer freezes on busy Wi-Fi and more to choose yourself.
+
+- **The first Mac host.** Your library appears on its own, on a virtual display in your device’s size and refresh rate.
+- **Slow connection, quick start.** On a simulated 9 Mbit/s line, the first picture came after 0.6 seconds instead of 2.3.
+- **Voice chat without Steam.** Rubylight brings its own microphone to Windows, and a test that shows whether it arrives.
+- **Playnite Fullscreen on your home screen,** right beside Steam Big Picture.
+- **A bigger, smoother Linux.** Stream a monitor that’s off, choose your Gamescope, and see clearer HDR and smoother capture on KDE Plasma.
+- **A new version every week,** and a beta every day for the curious.
+
+**Get Nightjar 8.3.0 with it:** some of this needs both. It brings five new looks, a connection check while you choose a game, controls below the picture and your own actions in the Control Center. [See what’s new in Nightjar](https://github.com/RamazanKara/nightjar/releases/tag/v8.3.0).
+
+#### Thank you!
+
+Thanks to [**Karan Misra**](https://github.com/kidoman) (@kidoman), who wrote the Mac host and brought it to Rubylight ([#397](https://github.com/RamazanKara/Rubylight/pull/397)). Streaming from a Mac exists because of this work.
+
+Thanks to [**Jason Tsorlinis**](https://github.com/jtsorlinis) (@jtsorlinis), who added the switch that turns Remote Monitor off ([#469](https://github.com/RamazanKara/Rubylight/pull/469)).
+
+Thanks to **Eric Zhang** (@bit24, [#467](https://github.com/RamazanKara/Rubylight/pull/467)). Their stream simulator tests Auto bitrate against 62 kinds of networks.
+
+**Your reports made this version better:**
+
+- [@Furazum](https://github.com/RamazanKara/Rubylight/issues/466) for the build log that showed why the virtual display driver failed on Linux 7.4, [@Shazb0t](https://github.com/RamazanKara/Rubylight/issues/460) for the report about frame rate drops, [@cliwen21](https://github.com/RamazanKara/Rubylight/issues/459) for tracing how one failed check took HEVC and HDR away and for a fix that keeps text suggestions inside the text field ([#478](https://github.com/RamazanKara/Rubylight/pull/478)), [@christantoan](https://github.com/RamazanKara/Rubylight/issues/458) for asking for 4:3 sizes for classic games, and [@Dur-K](https://github.com/RamazanKara/Rubylight/issues/476) for the logs of a wired TV box that showed why a pacing rate didn’t count.
+- [@razz2234](https://github.com/RamazanKara/Rubylight/issues/465) for the reports about resuming a game and starting with Windows, [@EarthCity](https://github.com/RamazanKara/Rubylight/issues/462) for finding out why updates failed behind a proxy, and [@himynameismate](https://github.com/RamazanKara/Rubylight/issues/332), @tapiokapudding, @Smiie-2 and @MuiPicante for testing Work again and again until its messages could name the cause.
+- [@9SpeedRoll and @Zayr64](https://github.com/RamazanKara/Rubylight/issues/32) for the measurements on a Switch and AMD cards that showed how constant bitrate overshoots and why a planned keyframe can cost a picture.
+- [@luchoarielramirez](https://github.com/RamazanKara/Rubylight/issues/383) for the logs from a Radeon RX 570, [@VirtualGIT20](https://github.com/RamazanKara/Rubylight/issues/226) for the report about sound that stayed away after reconnecting, and [@Soladus](https://github.com/RamazanKara/Rubylight/issues/329) for asking for clearer options.
+
+Nightjar 8.3.0 has changes by **Kamil Postrożny**, **Slowie**, **cliwen21** and **NickMagic25**. [Its notes](https://github.com/RamazanKara/nightjar/releases/tag/v8.3.0) say what they made.
+
+#### A new version every week
+
+- **Weekly, for everyone.** From now on, Rubylight and Nightjar get a new version every week. You no longer wait long for a fix.
+- **Daily, for the curious.** Beta releases come out every day with the newest features and fixes. Expect a rough edge now and then: they’re made for experienced players who don’t mind one. Turn on **Settings → This PC → Updates → Beta releases**, and Rubylight offers them to you. Turn it off, and you go on with the next weekly version. Nightjar has the same switch.
+
+#### Stream from a Mac
+
+- **Your Mac games on every screen.** Rubylight runs on Macs with Apple silicon and macOS 13 or later. Play in Nightjar, Moonlight or a browser, or use the whole desktop. Thanks to **Karan Misra** (@kidoman, [#397](https://github.com/RamazanKara/Rubylight/pull/397)).
+- **A display that fits your device.** The Mac creates a virtual display in your device’s size and refresh rate. Your own arrangement returns when the stream ends.
+- **Your library is already there.** Games from Steam, Epic, GOG and Heroic appear on their own.
+- **Sound, keyboard, mouse and clipboard** work right away. Controllers with rumble, gyro and touchpad need the free app [MacUSBIP](https://github.com/RamazanKara/Rubylight/blob/main/docs/macos.md#controllers).
+- **A picture as good as your Mac can make it.** Its own chip encodes H.264 and HEVC, and AV1 on a Mac that can encode it. HEVC also carries 10-bit color, full color (4:4:4) and, on macOS 15 or later, HDR from an HDR screen. On a virtual display, a device that asks for HDR gets 10-bit color without HDR.
+- **Quick at high resolutions and 120 fps.** The Mac hands its screen straight to the video encoder, so pictures leave sooner. Nightjar gets this with its standard color settings when the stream has the size of the display and HDR is off.
+- **Installing it.** Drag Rubylight to Applications, or run `brew install --cask ramazankara/tap/rubylight`. macOS stops it the first time, because Apple hasn’t notarized the app: choose **Done**, then **Open Anyway** under **System Settings → Privacy & Security**. Rubylight then explains the two permissions it needs, for the screen and for keyboard and mouse. [Stream from a Mac](https://github.com/RamazanKara/Rubylight/blob/main/docs/macos.md) has every step.
+- A microphone, surround sound and pen input aren’t available when you stream from a Mac.
+
+#### Play your way
+
+- **Playnite Fullscreen has its own tile.** On Windows, it appears beside Steam Big Picture when Rubylight finds Playnite, no plugin needed. Browse with your controller and start a game, and the stream goes back to Playnite afterwards.
+- **4:3 for classic games.** The virtual display on Windows offers 4:3 fullscreen sizes such as 1440×1080 on a 1080p stream, with black bars at the sides (#458).
+- **Turn the tablet, and the black bars go.** If a stream started with the device held upright, the virtual display takes the wide shape as soon as you turn it. If you want an upright desktop during the stream as well, choose **Match device** under **Settings → Picture → Streamed display → Display rotation**.
+- **Your device’s microphone without Steam.** On Windows, install USB audio and haptics support in Setup, and Rubylight brings a microphone of its own. If Steam Streaming Microphone is there, Automatic keeps using it. To always use Rubylight’s, choose **Rubylight Microphone** in **Sound & controls**.
+- **Test the microphone before the voice chat.** **Sound & controls** sends a test signal to the virtual microphone and shows whether it arrives and how loud. The test stays on your PC.
+- **Constant frame rate.** With **Picture → Frame pacing → Constant**, Rubylight sends at your device’s full rate even when the desktop is still or a game runs slower. You can switch during a stream. It uses more bandwidth and power. Automatic stays the default.
+
+#### Faster starts, fewer freezes
+
+- **Slow connections: a quicker, cleaner start.** When most of the first pictures arrive broken, **Auto** lowers the bitrate sooner. On a simulated 9 Mbit/s line, the first picture came after 0.6 seconds instead of 2.3, and the picture froze for half a second instead of 2.2 in the first three seconds. A single brief gap no longer costs quality.
+- **The right bitrate from the first picture.** Nightjar can check your home connection while you choose a game. If the quality you asked for is too much for it, the video starts lower and rises as far as the network allows. On a simulated 9 Mbit/s line, the picture stood still for 0.19 seconds over the whole start instead of 1.07.
+- **Quicker start with a frame rate limit.** If RivaTuner limits your game, picture and sound now get ready while the limit is being set. In our measurements with such a limit, the first picture left the PC after 0.4 seconds instead of 0.75.
+- **Fewer delays when a stream starts.** Rubylight puts your new stream ahead of its own encoder checks, and Windows skips a sound device check when your monitors stay on.
+- **Wi-Fi: fewer freezes when it gets busy.** Rubylight can lower the quality sooner when pictures start arriving late, and raises it again when the connection recovers. After an early hiccup, pictures reach you quickly again within seconds. Update Nightjar too.
+- **Cable: back to full pace.** After brief congestion, large pictures reach you sooner again, also in long sessions.
+- **Unfold the phone, keep the smooth picture.** When the stream changes its size, Rubylight remembers how much your connection could carry.
+- **Copy and paste without a stutter.** Large pictures and files share the speed limit for file transfers while anyone streams, and controller feedback gets through in between. A large copy can take longer, and the stream shows how far it is.
+- **Several people, one screen.** On Windows, viewers with and without HDR can share the virtual display without recording it twice. When someone joins, nobody waits for the new player’s devices, and a slow mouse, keyboard or touchpad driver is less likely to delay the others.
+
+#### A better picture
+
+- **AMD: a constant bitrate that stays constant.** The constant bitrate modes now limit bursts, so a busy scene no longer sends far more than you chose. Such scenes can lose some detail. **Strict buffer limits** still turns this on or off, and the default mode is unchanged (#32).
+- **NVIDIA: smoother gradients with AV1.** 10-bit streams without HDR now keep the extra shades of skies and shadows all the way to the encoder. This uses more graphics memory.
+- **Fewer interruptions in long HEVC streams on Windows.** Rubylight now does its planned picture refresh while the picture stands still, when it can (#32).
+
+#### New on Linux
+
+- **Stream a monitor that’s off.** Select it anyway, or let your preparation commands switch it on. Rubylight waits for its picture before the game starts. If it never appears, the message names the displays you can use.
+- **Smoother capture on KDE Plasma.** Screen sharing and virtual displays follow the screen’s refresh rate more closely, and the pointer keeps moving while the game is still drawing.
+- **Clearer HDR, truer colors.** Small highlights stay bright when an HDR desktop is made smaller for your device, and HDR text has fewer colored edges. This applies when Vulkan converts the picture on the graphics card, and can take more of its time.
+- **Choose your Gamescope.** **Settings → Games → Gamescope to use** decides between Rubylight’s own and the one of your system.
+- **Stream first, or game first.** When a game fills the graphics card, **Settings → Expert → GPU priority of the stream** decides who goes first in a PyroWave stream.
+- **A frame limit for Steam games.** If Steam was already open, a game could start without it. **Settings → Picture → Frame limiter** now has the launch option for it, ready to copy.
+- **Closed ports, named.** The console checks every streaming port and shows the command that opens a closed one in ufw or firewalld.
+- **An easier first evening.** The installer explains how to pair your first device and where to go on after a restart.
+
+#### Your PC, your rules
+
+- **A privacy curtain you can rely on.** It counts the monitors it covers and warns you in the stream if one is uncovered. With **Require full monitor coverage**, a stream only starts when all are covered, and ends if one stays uncovered for three seconds.
+- **Guests stay guests.** Someone who joins your game can’t start another one, run PC commands, transfer files, change settings or manage guests, even if their device usually can. When they disconnect, only their own stream ends.
+- **Start with the PC, or don’t.** Choose in **Settings → This PC → Sleep and wake** whether Rubylight starts with Windows, or when you sign in on Linux (#463).
+- **Remote Monitor can go.** Turn off **Settings → Picture → Remote monitors → Remote Monitor app entry**, and it disappears from every device’s list. Thanks to **Jason** (@jtsorlinis, [#469](https://github.com/RamazanKara/Rubylight/pull/469)).
+- **A maximum bitrate that counts at once.** Change it during a stream, and the stream follows. Remove it, and the full picture quality comes back.
+- **Only settings your PC can use.** AMD settings for a device show only with an AMD card, and the encoder list leaves out makers whose card you don’t have. What you already chose stays visible.
+- **Settings that need a restart** have a small warning badge now (#329).
+- **An idle PC gets more rest.** Rubylight wakes the processor less often while nobody is streaming.
+
+#### 34 fixes
+
+<details><summary><b>Show all fixes</b>: picture, displays, sound, Linux and more</summary>
+
+##### Picture
+
+- **Dolby Vision and HDR Vivid: the whole picture flickers in brightness.** A tiny highlight or a moving shadow edge could change the brightness of everything. It’s now far less likely to ([nightjar#521](https://github.com/RamazanKara/nightjar/issues/521)).
+- **HEVC and HDR are gone until Rubylight restarts.** If a video format fails its check at startup, Rubylight tries it again while no one is streaming. When only the 8-bit check fails, Nightjar can still use HEVC with HDR (#459).
+- **Large pictures arrive too late on some wired TV boxes, although you set a packet pacing rate.** The rate you set counts for every normal picture again. Only repair pictures still leave more gently, and **Off** no longer slows any picture for a device’s small receive buffer ([#476](https://github.com/RamazanKara/Rubylight/issues/476)).
+- **NVIDIA: one slow viewer freezes the picture for everyone.** Rubylight no longer waits for the slowest one.
+- **NVIDIA: Lowest Latency still used the slower two-pass mode** if an older profile had **High refresh** on.
+- **NVIDIA: AV1 sends far more than the bitrate you chose.** Grainy pictures could take two to almost five times as much, which cost pictures on a tight connection. AV1 now stays close to your bitrate there and encodes a little faster. In 4K, dark scenes can still go over it, by a third to a half in our tests and for a moment further. If that’s too much for your connection, set **NVIDIA NVENC → Multi-pass encoding** to **Full resolution**: dark scenes then stay within the bitrate, and each picture takes a little longer.
+- **Two graphics chips, and the wrong one is asked.** Rubylight now checks video formats on the card that streams the virtual display, and warns you before playback if another screen’s card can’t start the format.
+- **Features missing after the PC starts.** If the graphics driver was still starting, Rubylight checks again when it’s idle. RTX video features and sharper colored text come back without a restart.
+- **PyroWave is missing at the Windows sign-in screen.** Rubylight remembers that it worked until the graphics card, its driver or Rubylight changes ([nightjar#518](https://github.com/RamazanKara/nightjar/issues/518)).
+- **HEVC from Intel graphics never shows a picture.** If data arrives but no complete picture, the stream card now suggests AV1 or H.264. Your choice stays as it is (#454).
+- **A game’s own display settings had no effect** when you had chosen a different display before. **Reset** also clears settings left by older versions.
+
+##### Displays and games on Windows
+
+- **The PC can’t be reached because the display driver stopped answering.** It stays reachable now. Rubylight checks the driver again and restarts the virtual display once if it stays silent.
+- **After a disconnect, the game stays on the PC’s own monitor.** When you resume, Rubylight brings its windows back to your stream. If someone used the PC in the meantime, the windows stay where they are (#465).
+- **Your stream ends when you come back to it, because another device started the game.** Your device now returns to its stream, also after a lost connection.
+- **Pause and play: the second game keeps the first one’s display and frame rate limit, or is silent at the PC.** It gets its own now. Back in the first game, its window is on the stream again.
+- **The virtual display comes back although you turned it off for one device.** An old setting saved with a game no longer turns it on again.
+- **One graphics card is listed twice.** The copy made by a virtual display is hidden. Two cards of the same model both stay (#383).
+
+##### Sound, microphone and clipboard
+
+- **Some games are silent in surround after Rubylight starts.** Rubylight now refreshes its virtual speakers once after each start, while nothing plays on them. If a game still starts silent, please tell us (#226).
+- **Pictures and files copied on a device don’t arrive over a slow connection.** They do now. A copy only stops when the device goes quiet, disconnects, loses its permission or copies something else.
+- **Text suggestions show text from around the field.** With **Send text context for suggestions** on, Chrome could add words from the page around the text field. Only the field’s own text is sent now. Thanks to **cliwen21** (@cliwen21, [#478](https://github.com/RamazanKara/Rubylight/pull/478)).
+- **Clipboard images or file transfers, switched during a stream, only worked in one direction.** The change now counts both ways, without a reconnect.
+- **Linux: a second player hears nothing, or cuts off the first one’s sound.** Both hear the game now, also with surround.
+- **Linux: regular gaps in voice chat** when the PC’s sound system worked in large blocks.
+- **A recording with a DualSense microphone gets out of step** after the PC has been running for days.
+
+##### On Linux
+
+- **After sleep, the graphics card no longer encodes.** Rubylight opens the encoder again when the PC wakes up. Some unused graphics cards can also go to sleep again.
+- **The desktop’s compositor restarts, and picture and controls are gone.** Rubylight finds the screen and windows again and reconnects your controls.
+- **The virtual display driver doesn’t build on Linux 7.4.** It does again. If a build fails, the console points to the log (#466).
+- **Long HEVC streams freeze on older players.** They keep playing.
+- **AMD: a Gamescope stream freezes the graphics card.** Rubylight skips a startup step that may have caused it. If a card’s video still stops responding, only streams on that card pause: switch cards, or choose **Try again** on Home.
+- **Pen: shading goes in the wrong direction.** It follows the way you lean the pen.
+
+##### Everything else
+
+- **Updates and covers don’t load behind a company proxy.** Rubylight now trusts the certificates your system trusts and uses the proxy set by hand in Windows (#462).
+- **Work can’t sign in, and nothing says why.** Its message now tells a failed connection from a failed sign-in, and says when another program handles Remote Desktop (#332).
+- **Private networks asks for a restart that doesn’t help.** When Rubylight only listens on the PC itself, the page now says so.
+- **Rubylight could crash when you quit it while covers were loading.**
+
+</details>
+
+<details><summary>Under the hood</summary>
+
+- The host time shown in Moonlight now covers everything from capturing a picture until it is ready to send. The number can look higher than in 8.2, but the stream is not slower (#32).
+- The poster and the console show the shortcut that dismisses the privacy curtain. With the default shortcut, one press also stops AI control.
+- With **Fixed grid**, or when a new picture is due while the encoder is busy, picture timing is more precise and uses slightly more CPU.
+- On your home network, the stream keeps its Wi-Fi settings when only the network port changes. Over the internet, Rubylight checks the new connection afresh.
+- Rubylight tells an updated Nightjar when someone asks to join, so Nightjar no longer asks every two seconds.
+- The guide explains how fast Rubylight sends over Wi-Fi (#32).
+- On a Mac, Homebrew updates the app with `brew upgrade --cask --greedy rubylight`. End your stream first. To remove it, turn off **Start at login** and run `brew uninstall --cask rubylight`.
+
+</details>
+
+## New in 8.2.1
+
+**Rubylight 8.2.1 makes streams from Intel graphics clearer and lighter on Wi-Fi, keeps your choice of monitor and virtual display, and fixes pairing after the PC's address changed.** Update Nightjar too: 8.2.1 remembers the sound buffer that suited each PC and brings surround sound back after a TV changes its display mode.
+
+#### Thank you!
+
+Thanks to [@Niz09090](https://github.com/RamazanKara/Rubylight/issues/454) for the support bundle that showed where the bitrate of an Intel Arc card went.
+
+Thanks to [@jun182](https://github.com/RamazanKara/Rubylight/issues/450) for asking for stick touch from movement beside the on-screen Steam Controller controls, [@ludipraxa](https://github.com/RamazanKara/Rubylight/issues/406) for testing controllers in Nucleus Co-op again and again until the missing switch was found, and [@ironicsoul9](https://github.com/RamazanKara/Rubylight/issues/439) for tracing what RPCS3 reads from a virtual DualSense.
+
+Nightjar 8.2.1 has changes by **Cliwen21**, **donny110**, **Kamil Postrożny** and **mightymietz**. [Its notes](https://github.com/RamazanKara/nightjar/releases/tag/v8.2.1) say what each of them made.
+
+#### What’s new
+
+- **Clearer AV1 from Intel graphics.** While a video or a busy game played, the encoder could leave more than half of the bitrate unused. AV1 now gets the larger bitrate buffer that H.264 already had (#454).
+- **Less Wi-Fi traffic from Intel graphics.** The stream no longer carries the padding the encoder adds to keep its bitrate constant. That could be more than half of what was sent.
+- **Stick touch beside the on-screen controls.** **Stick touch from movement** also works for a controller's own sticks while Nightjar's on-screen **Steam Controller controls** are on. Update Nightjar too (#450).
+
+#### Fixes
+
+- **HEVC from Intel graphics never shows a picture.** If a device keeps asking for a first picture, the host now opens the encoder again in a simpler way within a few seconds, without the older pictures it keeps for repairs. If HEVC still shows nothing, please send a new support bundle (#454).
+- **The stream comes back on another monitor.** This happened when a stream names its monitor and that monitor was unplugged and plugged in again while the device was away.
+- **A device's virtual display setting beats the game's custom one.** What you choose for a game under **Custom for this game**, or for one device under **Per device**, counts again. This broke in 8.2.0. A device's own setting still wins over **Virtual display** in the game's **Display** section, except **Always**.
+- **A virtual display appears although you chose Off.** An older “force virtual display” switch could still be saved out of sight. The console now shows it as the game's or device's **Virtual display** setting, a new choice replaces it, and **Use default** clears it.
+- **“Show a new code” fails after the PC's address changed.** With the pairing page left open, it and **Try again** kept saying “is not an address of this PC” until you reloaded the page.
+- **The wrong frame rate cap after a display switch.** Rubylight could save the previous screen's refresh rate and cap the next stream's game at it.
+- **A “Display refresh” warning although nothing is wrong.** It could show for a virtual display that matched the device's own refresh rate.
+
+#### Guides
+
+- **Nucleus Co-op lists no controllers with “Xbox 360 (works without focus)”.** The [guide](../docs/nucleus-coop.md) now names the switch that works: right-click the game in Nucleus Co-op and choose **Assign Gamepads By Index**. The one in its settings leaves games alone that it already knows (#406).
+- **RPCS3 logs a “wrong size” for the virtual DualSense.** [Troubleshooting](../docs/troubleshooting.md#rpcs3-says-a-dualsense-report-has-the-wrong-size) explains the message and which controller type to choose if a program refuses the controller over it (#439).
+
+<details><summary>Under the hood</summary>
+
+Support bundles show what Quick Sync put into the first HEVC picture and how much of the AV1 bitrate went to picture detail. The sender's packet pool, the NVENC picture completion and the AMF unit recorder lost duplicate code without changing what they do.
+
+</details>
+
+## New in 8.2.0
+
+**Rubylight 8.2.0 is a major release across Windows and Linux — adding launch-time monitor selection, exact fractional refresh-rate matching on Windows, direct Tailscale pairing and multi-ZeroTier private networks, a SteamOS/Linux Decky Loader plugin, faster GPU capture and encoding defaults, lower idle memory use, and a noticeably snappier web console.** Update both Rubylight and Nightjar together to keep direct internet punching and Remote wake relay working over OpenDHT; local network, IPv6, forwarded IPv4 ports, Tailscale and ZeroTier keep working across versions.
+
+#### Thank you!
+
+Thanks to **Jonathan LoBue** (@jlobue10, [https://github.com/RamazanKara/Rubylight/pull/432](https://github.com/RamazanKara/Rubylight/pull/432)). A background game can now keep running when another stream connects an Xbox 360 (works without focus) controller.
+
+Thanks to [@fxxxsxxxxxx](https://github.com/RamazanKara/Rubylight/issues/418) for reporting the virtual keyboard numeric keypad issue on PCs without a mouse, [@Roxburn](https://github.com/RamazanKara/Rubylight/issues/425) for reporting the Workstation isolated-playback false conflict with onboard motherboard audio, [@ludipraxa](https://github.com/RamazanKara/Rubylight/issues/405) for reporting [split-screen Steam/launcher matching](https://github.com/RamazanKara/Rubylight/issues/405) and [controller type setup](https://github.com/RamazanKara/Rubylight/issues/406), [@ironicsoul9](https://github.com/RamazanKara/Rubylight/issues/438) for tracing [idle DualSense disconnects](https://github.com/RamazanKara/Rubylight/issues/438) and [WPF software rendering in child sessions](https://github.com/RamazanKara/Rubylight/issues/440), and [@Dur-K](https://github.com/RamazanKara/Rubylight/issues/291) for testing virtual display modes.
+
+#### What’s new
+
+- **Pick which monitor to stream before the game starts.** Paired Nightjar devices with launch and keyboard permission can list your PC’s active displays and pick a monitor right before launching — without changing any saved setting or overriding virtual-display rules. Joined guests follow the chosen display and live monitor switches automatically, and an unavailable monitor falls back cleanly with a notice.
+- **Exact refresh-rate matching on Windows.** A client screen listed as 120 Hz may really refresh at 119.73 Hz, causing a periodic extra frame from a 120 fps cap. Just like on Linux, Rubylight now measures each paired device’s real screen rate during streaming and remembers it: from the next stream on, RTSS caps games at that exact fractional rate and the virtual display runs at a clean multiple of it (without touching a running game or overriding a manual limit).
+- **Direct Tailscale pairing, multiple ZeroTier networks and OpenDHT away play.** Pair directly from Nightjar over Tailscale (including away from home), join multiple ZeroTier networks with per-network subnet-route control without altering your default internet route, and use OpenDHT (`bootstrap.jami.net:4222`) with encrypted rotating records for direct internet punching and Remote wake relay.
+- **Manage the Linux host in Gaming Mode (Decky Loader plugin).** Releases now ship an optional Decky Loader plugin (`rubylight-decky.zip`) so you can start, stop or restart Rubylight, pair by PIN or QR code, inspect live stream details and disconnect viewers straight from Quick Access.
+- **Snappier, sharper web console and routing previews.** Repeat sidebar switches render immediately without blocking rapid clicks, Settings search skips off-screen work, idle animations pause off-screen, Home live stream cards/shelves/phone layouts are sharper, and routing previews show your display, capture method, graphics card, encoder and audio path together before you save.
+- **Background games beside another stream’s controller.** With **Games in the background** on, new streams’ **Xbox 360 (works without focus)** controllers stay in the PC’s Windows session so a background game can keep running. Reconnect existing controllers to apply the change. Programs that read controllers through a Windows service may lose access, and other controllers or audio-device changes can still stop the game. Thanks to **Jonathan LoBue** (@jlobue10, https://github.com/RamazanKara/Rubylight/pull/432).
+
+#### Web console, settings and usability
+
+- **Cleaner host settings with automatic migration.** Paired settings fold into single controls (`dd_snapshot_restore_hotkey`, `auto_dualsense_features`, `nvenc_twopass = below_120`, `remote_takeover_confirm` **Only when quitting**, `virtual_display_mode`), **RTX Video** uses NVIDIA’s discrete Level 1–4 tiers, Stream DVR shows estimated RAM and replay length, and existing configs and overrides migrate automatically. *(DualSense note: if only one of `motion_as_ds4` and `touchpad_as_ds4` was enabled, both now use automatic emulation; turn off `auto_dualsense_features` to disable both.)*
+- **Inactive settings stay recoverable and keyboard focus stays put.** Disabled host settings remain visible and resettable, host-wide display controls stay editable, Undo returns focus cleanly when an inactive row clears, and page scrolling stays steady when actions appear or disappear.
+- **Smarter Games library and split-screen setup.** Games remembers your search, filter and sort order, matches titles without accents or punctuation, copies alternate PC addresses in one click, and matches Steam and launcher-imported games by install folder automatically in **Play together → Set up split screen** (with clearer Program Files and UAC notes).
+- **Clearer Private networks and Home polish.** Private networks uses the console’s own design controls, explains provider-specific routing and membership limits, keeps setup gated through restart, and preserves keyboard/TV focus after removal. Home keeps long stream states and clip play marks readable across desktop and phone screens.
+
+#### Performance, picture and sound
+
+- **Faster Windows GPU conversion and queue defaults.**
+  - **Direct RGB on virtual displays:** On Windows 11 24H2 and later, **Automatic** now tries D3D12 with direct conversion by default to save GPU work at high resolutions. If a driver stutters or shows a black picture, try **D3D12, copy only** under **Settings → Expert → Capture**, then **D3D11**. Saved choices still apply.
+  - **Zero-copy NVIDIA 10-bit 4:4:4 beside the game:** Native HEVC 10-bit 4:4:4 now converts on a separate compute queue by default using a shared D3D12 linear buffer into CUDA (cutting an extra GPU copy) to reduce stalls when a game fills the GPU, with clean retry/fallback when a linear target is refused. Waiting before the CUDA handoff can add slight delay; turn off **Prepare NVIDIA 10-bit 4:4:4 beside the game** under **Settings → Expert → NVIDIA NVENC** if needed.
+  - **Frame Warp separate analysis:** Motion analysis now runs on a separate queue by default so color conversion starts sooner; a busy queue can skip motion measurements. Set `frame_warp_separate_analysis = false` in the configuration file to share the queue again.
+- **Smoother live bitrate changes and encoder efficiency on Linux.** Linux VA-API streams now change bitrate in place without restarting the encoder or emitting a burst keyframe, applying small adjustments too. Linux NVENC pipelines two pictures in flight for steadier frame pacing, and eligible 10-bit SDR AV1 streams convert 8-bit NV12 input inside the encoder (halving conversion writes while keeping full P010 precision for HDR).
+- **Lower idle RAM usage.** The host releases idle memory and worker threads after startup codec checks and finished streams, freeing roughly 25 MiB at idle in automatic mode and 125 MiB in software mode in our measurements.
+- **Lower host CPU overhead.** Once the client’s refresh rate is known, per-frame phase tracking drops to near-zero cost. The host also skips repeated background-game XInput updates, does less work on AMD H.264 recovery frames and packet feedback, reuses Linux software encoder buffers, lets Quick Sync capture overlap system-memory pixel copies, and keeps input polling responsive during waits.
+- **Faster encrypted video, high-rate input and surround audio.** GF(2^16) streams encrypt large frames during parallel packet assembly; direct mouse, controller and motion input reuses receive slots and skips an extra ENet packet copy; host surround mixing, 5.1 Night Mode, surround resampling and passthrough audio assembly use significantly less CPU with identical output; and Windows batches dirty-region reads and reuses D3D12 conversion buffer addresses.
+
+#### Fixes
+
+- **Numeric keypad with the virtual keyboard on PCs without a mouse.** Rubylight no longer enables Windows Mouse Keys while a stream uses the virtual keyboard, so numpad keys work normally (#418).
+- **Virtual PlayStation controllers stay connected while idle.** Virtual DualSense and DualShock 4 controllers keep sending periodic reports while resting so games keep the pad connected between presses (#438).
+- **No stuck keys across desktop transitions.** Partial synthetic modifier chords and refused key releases during Windows desktop or UAC transitions send compensating releases immediately and retain still-refused releases for disconnect cleanup.
+- **Workstation audio check with onboard adapters.** The isolated playback check no longer flags a false conflict when your PC’s speakers, headphones or microphone share the computer container with Steam Streaming Speakers (#425).
+- **WebRTC negotiation and network roaming.** Rebuilds WebRTC offers cleanly when pending media and data channels share a MID, bounds offer waits, and discards stale UDP tails when a client roams networks.
+- **Linux audio, GPU fences and touch.** Linux audio capture sizes its backlog threshold from the observed PipeWire graph quantum so large 2048-frame buffers are no longer trimmed; Vulkan and Linux surface paths keep busy resources fenced on failed waits; and touch/pen tracking IDs stay unique across wraparound without per-move display-name allocations.
+- **Console reliability, private-network hardening and Windows recovery.** Changing pairing access invalidates previous QR codes and links immediately; single-address Windows binds isolate per-peer Tailscale lockout buckets cleanly; overlapping console status checks share one coordinator; Stream Doctor ignores stale averages; late-arriving virtual display drivers get a full minute before repair; interrupted-update recovery restarts a previously running host on failed verification; and reconnecting a disabled display resets its restore timer.
+
+<details><summary>Under the hood</summary>
+
+Host video encoding reuses output buffers across submission, polling and handoff, and end-of-stream logs report Quick Sync system-memory readbacks, UDP GSO fallback batches, compute demotions and shared capture fallbacks. ARM64 Linux hosts use vectorized AArch64 NEON kernels for GF(2^8) Cauchy FEC encoding. GPU device recovery models restart, fresh-capture and output phases explicitly, and Quick Sync teardown retains shared resources when a D3D11 copy fence signal fails. Retired legacy host knobs (`pyrowave_critical_fec_percentage`, `limit_framerate`, `nvenc_h264_cavlc`, `amd_coder`) migrate cleanly on load, and `docs/workstation-mode.md` documents WPF software rendering in child sessions.
+
+</details>
 
 ## New in 8.1.7
 

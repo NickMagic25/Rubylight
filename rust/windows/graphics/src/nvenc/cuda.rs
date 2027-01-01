@@ -292,8 +292,8 @@ impl Drop for Context {
 /// this lock only enqueues D3D11 work or waits on the GPU, never on the CUDA context or encoder.
 /// NGX likewise takes its own lock before this one and runs outside our holds. The one wait that
 /// is not measured is CUDA itself: whether a real driver's map or unmap blocks on GPU work while
-/// this lock is held is unknown without NVIDIA hardware. A synchronous copy on the default stream
-/// can wait for the GPU, so the lock is released around that copy and taken again for unmap.
+/// this lock is held. A synchronous copy on the default stream can wait for the GPU, so the lock is
+/// released around that copy and taken again for unmap.
 enum TextureLock {
     Direct3d(ID3D11Multithread),
     #[cfg(test)]
@@ -342,7 +342,7 @@ pub(crate) struct Input {
     _texture: Option<ID3D11Texture2D>,
     /// Present for inputs registered from a D3D11 texture.
     lock: Option<TextureLock>,
-    /// Present for inputs imported from a shared D3D12 texture.
+    /// Present for inputs imported from a shared D3D12 resource.
     imported: Option<compute::Imported>,
     resource: CUgraphicsResource,
     pub pointer: CUdeviceptr,
@@ -497,6 +497,31 @@ impl Input {
             result.and(unmapped)
         }
     }
+    pub(in crate::nvenc) fn linear(&self) -> bool {
+        self.imported
+            .as_ref()
+            .is_some_and(|imported| imported.buffer.is_some())
+    }
+
+    /// Called only after NVENC releases the input. During fallback the caller
+    /// must learn whether the IO stream can be reused, which Drop cannot report.
+    pub(in crate::nvenc) fn close_imported(&mut self, guard: &Guard) -> Result<()> {
+        debug_assert!(Rc::ptr_eq(&self.context, &guard.context));
+        let Some(imported) = self.imported.take() else {
+            return Ok(());
+        };
+        if imported.buffer.is_some() {
+            // Imported::close owns this alias, even if it must retain the mapping.
+            self.pointer = 0;
+        }
+        let result = imported.close(&self.context);
+        if result.as_ref().is_err_and(compute::still_running) {
+            // An outstanding array copy may still write the pitched allocation.
+            self.pointer = 0;
+        }
+        result
+    }
+
     /// Whether this imported input uses a GPU D3D12 external fence semaphore.
     #[cfg(test)]
     pub(in crate::nvenc) fn uses_semaphore(&self) -> bool {
@@ -507,7 +532,10 @@ impl Input {
 }
 impl Drop for Input {
     fn drop(&mut self) {
-        let Ok(_guard) = self.context.enter() else {
+        if self.pointer == 0 && self.imported.is_none() && self.resource.is_null() {
+            return;
+        }
+        let Ok(guard) = self.context.enter() else {
             // Without the context current we cannot sync or destroy imported CUDA objects safely;
             // retain them and the context rather than freeing behind unknown GPU state.
             if self.imported.is_some() {
@@ -520,15 +548,7 @@ impl Drop for Input {
         // SAFETY: The context is current; each resource is released only if acquired, before the
         // texture drops.
         unsafe {
-            let mut still_running = false;
-            if let Some(mut imported) = self.imported.take()
-                && let Err(error) = imported.close(stream)
-            {
-                still_running = compute::still_running(&error);
-                if still_running {
-                    std::mem::forget(imported);
-                    std::mem::forget(self.context.clone());
-                }
+            if let Err(error) = self.close_imported(&guard) {
                 tracing::error!(%error, "CUDA kept an imported 4:4:4 picture");
             }
             let _lock = if self.mapped || !self.resource.is_null() {
@@ -543,7 +563,7 @@ impl Drop for Input {
                 let _ = (self.context.api.unregister)(self.resource);
             }
             drop(_lock);
-            if !still_running && self.pointer != 0 {
+            if self.pointer != 0 {
                 let _ = (self.context.api.free)(self.pointer);
             }
         }
@@ -697,8 +717,10 @@ pub(super) mod tests {
         0
     }
     unsafe extern "C" fn free(_: CUdeviceptr) -> CUresult {
-        with_fake(|f| f.events.push("free"));
-        0
+        with_fake(|f| {
+            f.events.push("free");
+            u32::from(f.refuse == "free")
+        })
     }
     unsafe extern "C" fn copy_sync(_: *const CUDA_MEMCPY2D) -> CUresult {
         with_fake(|f| {

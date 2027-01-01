@@ -32,11 +32,22 @@ impl Folder {
         }
         // By `cp`: a copy this process wrote could still be open in a program another test
         // starts right then, and Linux refuses to run a file open for writing.
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         assert!(
             Command::new("cp")
                 .args(["-L", "/bin/sleep"])
                 .arg(&program)
+                .status()
+                .unwrap()
+                .success()
+        );
+        // macOS ends a copy of its own programs that still has Apple's signature.
+        #[cfg(target_os = "macos")]
+        assert!(
+            Command::new("codesign")
+                .args(["--force", "--sign", "-"])
+                .arg(&program)
+                .stderr(Stdio::null())
                 .status()
                 .unwrap()
                 .success()
@@ -51,7 +62,7 @@ impl Folder {
             use std::os::windows::process::CommandExt;
             command.args(ARGUMENTS).creation_flags(0x0800_0000);
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         command.arg("30");
         let child = command
             .stdin(Stdio::null())
@@ -343,4 +354,134 @@ fn check_emulator(has_folder: bool) {
         std::thread::sleep(Duration::from_millis(10));
     }
     assert!(!folder.ends_within(other, Duration::from_millis(300)));
+}
+
+#[test]
+fn the_big_picture_entry_ends_with_big_picture_and_leaves_steam_alone() {
+    use butterpollo_session::steam_big_picture::entry::Look;
+    let mut app = App::desktop();
+    app.name = "Steam Big Picture".into();
+    app.prep = serde_json::from_value(serde_json::json!([
+        {"do":"", "undo":r#"cmd /c start "" steam://close/bigpicture"#}, {"do":"", "undo":"exit 0"}
+    ]))
+    .unwrap();
+    assert!(
+        RunningApp::with_environment(&app, BTreeMap::new())
+            .unwrap()
+            .big_picture_due(std::time::Instant::now())
+            .is_none(),
+        "the plain desktop never ends by itself"
+    );
+    // Nothing is started here: the entry only watches.
+    app.extra.insert(
+        "detached".into(),
+        serde_json::json!(["steam://open/bigpicture"]),
+    );
+    let mut running = RunningApp::base(&app, BTreeMap::new());
+    running.undo = app.prep.clone();
+    let open = Look {
+        client: Some((1, 1)),
+        big_picture: true,
+        ..Look::default()
+    };
+    let desktop = Look {
+        big_picture: false,
+        desktop: true,
+        ..open
+    };
+    let mut now = std::time::Instant::now();
+    let mut look = |running: &mut RunningApp, steam: Look| {
+        // One look a second, without the app held.
+        now += Duration::from_secs(1);
+        let due = running.big_picture_due(now).unwrap();
+        assert!(!running.exited(None).unwrap());
+        running.big_picture_looked(due.look_with(now, |_| Some(steam)));
+        assert!(running.big_picture_due(now).is_none());
+        running.exited(None).unwrap()
+    };
+    assert!(!look(&mut running, open));
+    assert!(!look(&mut running, desktop));
+    // A game that is still open holds the stream, also one Steam does not know of.
+    let me = std::process::id();
+    running
+        .foreign
+        .insert(me, butterpollo_win_io::process::creation_time(me));
+    for _ in 0..3 {
+        assert!(!look(&mut running, desktop));
+    }
+    running.foreign.clear();
+    for _ in 0..3 {
+        assert!(!look(&mut running, desktop));
+    }
+    assert!(look(&mut running, desktop));
+    // Closing it once more could start a Steam the player has quit.
+    let undo: Vec<_> = running.undo.iter().map(|prep| prep.undo.as_str()).collect();
+    assert_eq!(undo, ["", "exit 0"]);
+}
+
+#[test]
+fn looks_that_find_nothing_out_never_count_towards_big_picture_being_closed() {
+    use butterpollo_session::steam_big_picture::entry::Look;
+    let mut app = App::desktop();
+    app.extra.insert(
+        "detached".into(),
+        serde_json::json!(["steam://open/bigpicture"]),
+    );
+    let mut running = RunningApp::base(&app, BTreeMap::new());
+    let mut now = std::time::Instant::now();
+    let mut ends_within = |seconds, look: Option<Look>| {
+        (1..=seconds).find(|_| {
+            now += Duration::from_secs(1);
+            let due = running.big_picture_due(now).unwrap();
+            running.big_picture_looked(due.look_with(now, |_| look));
+            running.exited(None).unwrap()
+        })
+    };
+    let open = Look {
+        client: Some((1, 1)),
+        big_picture: true,
+        ..Look::default()
+    };
+    // No window of Steam's is there: it counts as closed after 20 seconds.
+    let away = Look {
+        big_picture: false,
+        ..open
+    };
+    assert_eq!(ends_within(5, Some(open)), None);
+    assert_eq!(ends_within(19, Some(away)), None);
+    // A UAC prompt or the lock screen, for an hour.
+    assert_eq!(ends_within(3600, None), None);
+    // Then it takes the whole time again.
+    assert_eq!(ends_within(60, Some(away)), Some(21));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_private_big_picture_is_never_looked_for_on_the_desktop() {
+    let mut app = App::desktop();
+    app.cmd = butterpollo_session::steam_big_picture::OPEN_URI.into();
+    app.extra.insert("gamescope".into(), true.into());
+    let mut running = RunningApp::base(&app, BTreeMap::new());
+    assert!(running.big_picture.is_some());
+    // Its Gamescope isn't there yet, or not any more.
+    let later = std::time::Instant::now() + Duration::from_secs(5);
+    assert!(running.big_picture_due(later).is_none());
+    assert!(running.big_picture.is_some());
+}
+
+#[test]
+fn a_steam_the_player_quit_is_not_started_to_close_big_picture() {
+    // The stream may end before the host notices, or by hand.
+    let undos = |steam_runs| {
+        let mut running = RunningApp::base(&App::desktop(), BTreeMap::new());
+        running.undo = serde_json::from_value(serde_json::json!([
+            {"do":"", "undo":"exit 0"}, {"do":"", "undo":"\"steam://close/bigpicture\""}
+        ]))
+        .unwrap();
+        let undo = running.undos(|| steam_runs);
+        assert!(running.undo.is_empty());
+        undo.into_iter().map(|prep| prep.undo).collect::<Vec<_>>()
+    };
+    assert_eq!(undos(true), ["\"steam://close/bigpicture\"", "exit 0"]);
+    assert_eq!(undos(false), ["exit 0"]);
 }

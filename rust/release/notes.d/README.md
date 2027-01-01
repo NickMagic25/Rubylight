@@ -2,7 +2,7 @@
 
 Don't edit `rust/RELEASE_NOTES.md` on a topic branch. Write `rust/release/notes.d/<topic>.md` instead, one file per topic, so parallel branches never conflict on the notes.
 
-A fragment is a list of user-facing bullets in the style of `RELEASE_NOTES.md`: what changes for the user, measured numbers only, without the card, device or driver they were measured with, and no "Experimental" label (what our devices can't prove is marked in the status table and the hardware matrix only). An optional `# Topic` title line and HTML comments are dropped; anything else that isn't a `- ` bullet or an indented continuation line fails the assembly.
+A fragment is a list of user-facing bullets in the style of `RELEASE_NOTES.md`: what changes for the user, measured numbers only, without the card, device or driver they were measured with, and no "Experimental" label (what our devices can't prove is marked in the status table and the hardware matrix only). An optional `# Topic` title line groups the bullets on the beta’s page (**Windows**, **Linux**, **Mac**, **Network**). It, an optional `## en` heading and HTML comments are dropped in the release notes; anything else that isn't a `- ` bullet or an indented continuation line fails the assembly.
 
 ```markdown
 # Encoder focus
@@ -15,4 +15,6 @@ A merged pull request from a contributor (anyone but RamazanKara) always gets a 
 - **Dual screen.** ... Thanks to **Umberto Marotta** (@umbertomarotta, #75).
 ```
 
-At release time `python rust/release/bump.py X.Y.Z` moves every fragment, in file name order, under `## Unreleased` and from there into `## New in X.Y.Z`, then deletes the fragments. `python rust/release/fragments.py` does the first step alone (to collect them between releases). When polishing `## New in X.Y.Z`, put a `#### Thank you!` section right after the summary (contributors, reporters and testers), then group fragments into **What's new**, **Fixes**, and a collapsed `<details><summary>Under the hood</summary>` block so users can skim notable changes quickly while keeping contributor credits visible above the fold. This README stays.
+**The next beta** shows every fragment that is new or changed since the beta before it, with the sentence `Thanks to …` at a bullet's end moved into its **Thank you!** section. So write a fragment with each change players notice, and reword an older one only if players should read it again. `headline.md` is optional and no fragment: free text that opens the beta's page, in one bold sentence and a few highlights. It counts for one beta only, until it changes again.
+
+At release time `python rust/release/bump.py X.Y.Z` moves every fragment, in file name order, under `## Unreleased` and from there into `## New in X.Y.Z`, then deletes the fragments and the headline. `python rust/release/fragments.py` does the first step alone (to collect them between releases). When polishing `## New in X.Y.Z`, put a `#### Thank you!` section right after the summary (contributors, reporters and testers), then group fragments into **What's new**, **Fixes**, and a collapsed `<details><summary>Under the hood</summary>` block so users can skim notable changes quickly while keeping contributor credits visible above the fold. This README stays.

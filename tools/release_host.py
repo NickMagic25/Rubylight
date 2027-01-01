@@ -237,8 +237,14 @@ def signing_queue(get):
     return _check('signing_queue', 'passed', 'No active login workflow observed. Recheck before signing.')
 
 
+def macos_files(version):
+    """Optional independent upload from the notarized macOS host workflow."""
+    image = f'rubylight-{version}-macos-arm64.dmg'
+    return {image, image + '.sha256'}
+
+
 def published_files(version):
-    return {'SHA256SUMS', 'SHA256SUMS-linux', f'rubylight-setup-{version}.exe',
+    return {'SHA256SUMS', 'SHA256SUMS-linux', 'rubylight-decky.zip', f'rubylight-setup-{version}.exe',
             f'rubylight-{version}-windows-x64.zip',
             *(f'rubylight-{version}-linux-x86_64.{ext}' for ext in ('deb', 'rpm', 'pkg.tar.zst'))}
 

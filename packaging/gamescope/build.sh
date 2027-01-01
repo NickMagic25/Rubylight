@@ -15,11 +15,11 @@ git fetch --depth 1 origin "$pin"
 git checkout -q --detach "$pin"
 git submodule update --init --depth 1 -- src/reshade thirdparty/SPIRV-Headers \
     subprojects/{libdisplay-info,libliftoff,vkroots,wlroots}
-for patch in "$here"/patches/*.patch "$here"/patches/session/*.patch; do
+for patch in "$here"/patches/*.patch "$here"/patches/{session,window}/*.patch; do
     git apply --index --unidiff-zero "$patch"
 done
 # Check the whole patched source tree, including the exact location of each insertion.
-[[ $(git write-tree) == 4b7ebdec1bdd788a55dbc838e7cffd5e2b9fb7ad ]]
+[[ $(git write-tree) == 0e54eeee5b0eeddd838bc1e0e6f8a2d6b65a0139 ]]
 cp "$here/wayland-protocols.wrap" subprojects/
 meson setup build --buildtype=release --prefix="$prefix" --libdir=lib \
     -Dforce_fallback_for=libliftoff,vkroots,wlroots,libdisplay-info,wayland-protocols \

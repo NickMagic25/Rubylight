@@ -54,6 +54,30 @@ fn device_secrets_never_leave_in_the_client_list_and_cannot_be_planted() {
 }
 
 #[test]
+fn the_device_list_says_which_devices_follow_keyboard_and_mouse_for_usb() {
+    let f = Fixture::new();
+    f.client(PERM);
+    let own = || {
+        let listed = handle(&f.host, "GET", "/api/clients/list", &json!({})).unwrap();
+        listed["clients"][0]["own_device"].clone()
+    };
+    assert_eq!(own(), json!(true));
+    // Came by an invite.
+    let invited = butterpollo_session::invites::MARKER;
+    let with = |change: &dyn Fn(&mut butterpollo_session::state::Client)| {
+        change(&mut f.host.paired.write().unwrap().clients[0]);
+    };
+    with(&|c| drop(c.extra.insert(invited.into(), json!("guest"))));
+    assert_eq!(own(), json!(false));
+    // A browser has no certificate.
+    with(&|c| {
+        c.extra.remove(invited);
+        c.cert.clear();
+    });
+    assert_eq!(own(), json!(false));
+}
+
+#[test]
 fn turning_a_device_off_gives_up_its_radeon_settings_but_removing_a_permission_does_not() {
     let f = Fixture::new();
     let client = f.client(PERM);
@@ -234,7 +258,8 @@ fn taking_away_usb_join_co_op_or_a_folder_grant_disconnects_the_device() {
     assert!(disconnects(json!({"allow_usb": false})));
     assert!(!disconnects(json!({"allow_usb": false})));
     assert!(!disconnects(json!({"allow_usb": true})));
-    assert!(disconnects(json!({"allow_usb": null})));
+    // No answer of its own: the device follows its Keyboard and Mouse, so USB goes with them.
+    assert!(!disconnects(json!({"allow_usb": null})));
     // Join co-op too: a co-op player loses its stream and cannot rejoin.
     assert!(!disconnects(json!({"coop_join": true})));
     assert!(disconnects(json!({"coop_join": false})));
@@ -730,7 +755,7 @@ fn the_console_pin_carries_the_chosen_access_to_moonlight_requests_only() {
                 request_id: uuid::Uuid::new_v4(),
                 name: id.into(),
                 certificate: certificate.into(),
-                address: [192, 168, 4, 20].into(),
+                address: [192, 168, 6, 20].into(),
                 created: std::time::Instant::now(),
                 sender,
             },

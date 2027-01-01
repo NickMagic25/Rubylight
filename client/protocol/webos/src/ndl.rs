@@ -12,11 +12,11 @@
 
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
-use std::sync::{Mutex, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Condvar, Mutex, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use libloading::Library;
 
-use crate::logf;
+use crate::{logf, vdec_guard};
 
 pub const VIDEO_H264: i32 = 1;
 pub const VIDEO_H265: i32 = 2;
@@ -25,6 +25,10 @@ pub const VIDEO_AV1: i32 = 4;
 const AUDIO_PCM: i32 = 1;
 const AUDIO_OPUS: i32 = 3;
 const PCM_RATE_48KHZ: i32 = 1;
+
+/// At 120 Hz, normal timing jitter can queue two frames. Ask NDL v2 to drop stale
+/// frames at three so brief two-frame queues don't cause drops (Rubylight #448).
+const FRAME_DROP_THRESHOLD: c_int = 3;
 
 /// Silent 6-channel Opus packet (4 streams, 2 coupled — standard 5.1 layout) used to prime NDL's
 /// hardware Opus pipeline on load and conceal lost packets (matches ss4s `opus_empty_frame_642`).
@@ -138,6 +142,8 @@ struct Api {
     video_play: unsafe extern "C" fn(*mut c_void, u32, i64) -> c_int,
     audio_play: unsafe extern "C" fn(*mut c_void, u32, i64) -> c_int,
     set_hdr_info: Option<unsafe extern "C" fn(HdrInfo) -> c_int>,
+    /// Caps how many decoded frames NDL's video render queue holds before dropping late frames.
+    set_frame_drop_threshold: Option<unsafe extern "C" fn(c_int) -> c_int>,
     /// How many decoded pictures wait in NDL's render buffer for their time (as ss4s reads it).
     render_buffer_length: Option<unsafe extern "C" fn(*mut c_int) -> c_int>,
     audio_support_multichannel: Option<unsafe extern "C" fn(*mut c_int) -> c_int>,
@@ -160,7 +166,17 @@ struct State {
     hdr: Mutex<Option<HdrInfo>>,
 }
 
+/// Only one render-depth IPC may be in flight, even when stale samples
+/// restore the ordinary every-30th-frame probe. Never hold this mutex in IPC.
+#[derive(Default)]
+struct QueueRead {
+    active: Option<u64>,
+    unload_when_done: bool,
+}
+
 pub struct Ndl {
+    queue_read: Mutex<QueueRead>,
+    queue_idle: Condvar,
     api: Api,
     state: RwLock<State>,
     /// Serializes calls to `NDL_DirectMediaGetError` until the returned C string is copied,
@@ -244,11 +260,14 @@ pub fn legacy() -> Option<&'static LegacyNdl> {
 
 /// Unloads and quits NDL if it was opened and initialised. Called on process exit before SDL tears
 /// down.
-pub fn shutdown() {
+pub fn shutdown() -> bool {
     match OPENED.get() {
         Some(Opened::DirectMedia(ndl)) => ndl.quit(),
-        Some(Opened::Legacy(legacy)) => legacy.close_video(),
-        _ => {}
+        Some(Opened::Legacy(legacy)) => {
+            legacy.close_video();
+            true
+        }
+        _ => true,
     }
 }
 
@@ -341,6 +360,10 @@ impl Ndl {
                 video_play: need!(b"NDL_DirectVideoPlay\0"),
                 audio_play: need!(b"NDL_DirectAudioPlay\0"),
                 set_hdr_info: lib.get(b"NDL_DirectVideoSetHDRInfo\0").ok().map(|f| *f),
+                set_frame_drop_threshold: lib
+                    .get(b"NDL_DirectVideoSetFrameDropThreshold\0")
+                    .ok()
+                    .map(|f| *f),
                 render_buffer_length: lib
                     .get(b"NDL_DirectVideoGetRenderBufferLength\0")
                     .ok()
@@ -360,6 +383,8 @@ impl Ndl {
     fn from_api(api: Api) -> Self {
         Self {
             api,
+            queue_read: Mutex::default(),
+            queue_idle: Condvar::new(),
             state: RwLock::new(State {
                 initialized: false,
                 app_id: CString::default(),
@@ -396,6 +421,25 @@ impl Ndl {
 
     fn write(&self) -> RwLockWriteGuard<'_, State> {
         self.state.write().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Never queue a writer behind a stuck sampler. A queued writer would also
+    /// block new audio and video readers, including during session teardown.
+    fn write_for_load(&self) -> Result<RwLockWriteGuard<'_, State>, String> {
+        let query = self.queue_read.lock().unwrap_or_else(|p| p.into_inner());
+        let (query, _) = self
+            .queue_idle
+            .wait_timeout_while(query, std::time::Duration::from_millis(100), |q| {
+                q.active.is_some() && !q.unload_when_done
+            })
+            .unwrap_or_else(|p| p.into_inner());
+        if query.active.is_some() {
+            return Err("TV is still finishing the previous video query".to_owned());
+        }
+        // Exclude the next sample until the write lock is ours.
+        let state = self.write();
+        drop(query);
+        Ok(state)
     }
 
     /// `NDL_DirectMediaInit` with the app id webOS gives the process (`APPID`).
@@ -448,6 +492,11 @@ impl Ndl {
         self.api.has_register_callback
     }
 
+    /// Whether the TV's NDL library exports `NDL_DirectVideoSetHDRInfo` for HDR10 signaling.
+    pub fn supports_hdr_info(&self) -> bool {
+        self.api.set_hdr_info.is_some()
+    }
+
     /// Whether the TV can negotiate 5.1 surround sound (webOS 5+ NDL v2).
     ///
     /// Matches `ss4s/ndl-webos5`: do NOT gate 5.1 on `NDL_DirectAudioSupportMultiChannel == 3`
@@ -475,7 +524,7 @@ impl Ndl {
     /// Loads (or reloads) the media for a picture of this size and codec and `channels` of 48 kHz
     /// audio. Returns the monotonic load generation for [`Self::unload_generation`].
     pub fn load(&self, width: i32, height: i32, codec: i32, channels: u8) -> Result<u64, String> {
-        let mut state = self.write();
+        let mut state = self.write_for_load()?;
         // Clear any HDR10 metadata left over from a previous stream before reloading.
         *state.hdr.get_mut().unwrap_or_else(|p| p.into_inner()) = None;
         state.video = VideoInfo {
@@ -544,6 +593,18 @@ impl Ndl {
     fn load_once(&self, info: &mut DataInfo) -> c_int {
         LOAD_CONFIRMED.store(false, Ordering::Release);
         LAST_ERROR.store(NO_ERROR, Ordering::Release);
+        if let Some(set) = self.api.set_frame_drop_threshold {
+            // `NDL_DirectMediaUnload` clears the stored threshold and `restart` creates a fresh
+            // player instance, so set it right before each load; refusal is non-fatal.
+            // SAFETY: NDL was initialised before load; plain C call taking an integer threshold.
+            let rc = unsafe { set(FRAME_DROP_THRESHOLD) };
+            if rc != 0 {
+                logf!(
+                    "ndl: frame drop threshold {FRAME_DROP_THRESHOLD} refused ({rc}): {}",
+                    self.error()
+                );
+            }
+        }
         // SAFETY: `info` is a complete DataInfo; all pointers are 'static or null.
         unsafe { (self.api.load)(info, Some(load_callback)) }
     }
@@ -648,7 +709,7 @@ impl Ndl {
     /// app had the decoder. After an `Err` nothing is loaded and the next call tries again; `Ok(false)` when
     /// the stream of `generation` is over.
     pub fn load_again(&self, generation: u64, on_loaded: impl FnOnce()) -> Result<bool, String> {
-        let mut state = self.write();
+        let mut state = self.write_for_load()?;
         if generation == 0 || state.load_gen != generation {
             return Ok(false);
         }
@@ -685,7 +746,7 @@ impl Ndl {
         channels: u8,
         on_reloaded: impl FnOnce(),
     ) -> Result<bool, String> {
-        let mut state = self.write();
+        let mut state = self.write_for_load()?;
         if !state.loaded
             || generation == 0
             || state.load_gen != generation
@@ -708,7 +769,7 @@ impl Ndl {
         mode: AudioMode,
         on_reloaded: impl FnOnce(),
     ) -> Result<bool, String> {
-        let mut state = self.write();
+        let mut state = self.write_for_load()?;
         if !state.loaded
             || generation == 0
             || state.load_gen != generation
@@ -756,16 +817,63 @@ impl Ndl {
         Ok(true)
     }
 
-    /// The pictures waiting in NDL's render buffer, where this NDL tells.
+    /// Whether this NDL runtime exposes `NDL_DirectVideoGetRenderBufferLength`.
+    pub fn has_render_buffer(&self) -> bool {
+        self.api.render_buffer_length.is_some()
+    }
+
+    /// The original statistics probe for streams without a phase sampler.
     pub fn render_buffer(&self) -> Option<i32> {
+        self.query_render_buffer(&self.read())
+    }
+
+    fn query_render_buffer(&self, state: &RwLockReadGuard<'_, State>) -> Option<i32> {
         let get = self.api.render_buffer_length?;
-        let state = self.read();
         if !state.loaded {
             return None;
         }
         let mut length: c_int = 0;
         // SAFETY: NDL writes one int while the load stays pinned by the read lock.
         (unsafe { get(&mut length) } == 0).then_some(length.max(0))
+    }
+
+    /// The fallback probe and phase sampler never wait for each other.
+    pub fn render_buffer_for(&self, generation: u64) -> Option<i32> {
+        let mut query = self.queue_read.try_lock().ok()?;
+        if query.active.is_some() {
+            return None;
+        }
+        let state = self.state.try_read().ok()?;
+        if !state.loaded || generation != state.load_gen {
+            return None;
+        }
+        let id = state.load_gen;
+        query.active = Some(id);
+        drop(query);
+        let result = self.query_render_buffer(&state);
+        drop(state);
+        let mut query = self.queue_read.lock().unwrap_or_else(|p| p.into_inner());
+        query.active = None;
+        self.queue_idle.notify_all();
+        if std::mem::take(&mut query.unload_when_done) {
+            drop(query);
+            self.unload_generation(id);
+            return None;
+        }
+        result
+    }
+
+    /// The sampler can be inside an uninterruptible TV call when stop times out.
+    /// Leave that load pinned. Its last reader unloads it on return, unless superseded.
+    pub fn unload_after_query(&self, generation: u64) {
+        let mut query = self.queue_read.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(active) = query.active {
+            if active == generation {
+                query.unload_when_done = true;
+            }
+            return;
+        }
+        self.unload_generation(generation);
     }
 
     pub fn play_audio(&self, pcm: &[i16]) -> Result<(), String> {
@@ -809,6 +917,19 @@ impl Ndl {
         let _ = self.set_hdr_generation_then(generation, hdr, || {});
     }
 
+    /// As [`Self::set_hdr_generation`] for a picture that is nothing without HDR10: `Err` when the TV
+    /// did not take the metadata for this load.
+    pub fn start_hdr(&self, generation: u64, hdr: HdrInfo) -> Result<(), String> {
+        self.set_hdr_generation(generation, Some(hdr));
+        let state = self.read();
+        let taken = *state.hdr.lock().unwrap_or_else(|p| p.into_inner());
+        if self.supports_hdr_info() && state.load_gen == generation && taken == Some(hdr) {
+            Ok(())
+        } else {
+            Err("the TV did not take the HDR10 metadata".to_owned())
+        }
+    }
+
     /// Applies HDR10 metadata (`Some`) under the shared read lock so `play_video`/`play_audio`
     /// never stall behind metadata updates. Leaving HDR (`None`) reloads NDL under the write lock
     /// and invokes `on_reloaded` before unlocking so `need_idr` is published atomically. `Err` when
@@ -838,7 +959,7 @@ impl Ndl {
             *current = Some(info);
             return Ok(());
         }
-        let mut state = self.write();
+        let mut state = self.write_for_load()?;
         if generation == 0 || state.load_gen != generation {
             return Ok(());
         }
@@ -876,8 +997,11 @@ impl Ndl {
     }
 
     /// Unloads any active media load and calls `NDL_DirectMediaQuit` if NDL was initialised.
-    pub fn quit(&self) {
-        let mut state = self.write();
+    pub fn quit(&self) -> bool {
+        // Process exit must never tear down SDL beneath an in-flight NDL call.
+        let Ok(mut state) = self.state.try_write() else {
+            return false;
+        };
         state.load_gen = state.load_gen.wrapping_add(1).max(1);
         *state.hdr.get_mut().unwrap_or_else(|p| p.into_inner()) = None;
         if state.loaded {
@@ -892,6 +1016,7 @@ impl Ndl {
             }
             state.initialized = false;
         }
+        true
     }
 }
 
@@ -914,6 +1039,8 @@ pub struct LegacyNdl {
     video_play: unsafe extern "C" fn(*mut c_void, u32) -> c_int,
     /// Play that reports each picture back, as SS4S plays on webOS 4 (`webos4/ndl_video.c`).
     reports: Option<PictureReports>,
+    /// Runs between NDL's start and each open of the video plane ([`vdec_guard::open`]).
+    before_open: fn(Option<&Library>),
     state: Mutex<LegacyState>,
 }
 
@@ -1000,6 +1127,7 @@ impl LegacyNdl {
                         set_callback: *set_callback,
                         play: *play,
                     }),
+                before_open: vdec_guard::open,
                 state: Mutex::new(LegacyState::default()),
                 _lib: None,
             })
@@ -1106,6 +1234,7 @@ impl LegacyNdl {
             // SAFETY: plain call; 0 is the foreground state the fork streams with.
             unsafe { set_state(0) };
         }
+        (self.before_open)(self._lib.as_ref());
         let mut info = LegacyVideoInfo {
             width: picture.width,
             height: picture.height,
@@ -1207,11 +1336,19 @@ pub(crate) mod test_support {
     pub static UNLOAD_CALLS: AtomicUsize = AtomicUsize::new(0);
     pub static QUIT_CALLS: AtomicUsize = AtomicUsize::new(0);
     pub static HDR_CALLS: AtomicUsize = AtomicUsize::new(0);
+    pub static REJECT_HDR: AtomicBool = AtomicBool::new(false);
+    pub static FRAME_DROP_THRESHOLD_CALLS: AtomicUsize = AtomicUsize::new(0);
+    pub static LAST_FRAME_DROP_THRESHOLD: AtomicI32 = AtomicI32::new(0);
+    pub static LOADS_WITH_THRESHOLD: AtomicUsize = AtomicUsize::new(0);
+    pub static REJECT_FRAME_DROP_THRESHOLD: AtomicBool = AtomicBool::new(false);
     pub static VIDEO_PLAY_CALLS: AtomicUsize = AtomicUsize::new(0);
     pub static VIDEO_FAIL: AtomicBool = AtomicBool::new(false);
     pub static VIDEO_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
     pub static UNLOAD_SAW_VIDEO_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
     pub static BLOCK_VIDEO: AtomicBool = AtomicBool::new(false);
+    pub static RENDER_BUFFER_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
+    pub static UNLOAD_SAW_RENDER_BUFFER_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+    pub static BLOCK_RENDER_BUFFER: AtomicBool = AtomicBool::new(false);
     pub static TIMED_PLAY: AtomicBool = AtomicBool::new(false);
 
     // Serialize tests that touch the static fake-NDL counters.
@@ -1221,6 +1358,7 @@ pub(crate) mod test_support {
         0
     }
     unsafe extern "C" fn fake_quit() -> c_int {
+        LAST_FRAME_DROP_THRESHOLD.store(0, Ordering::SeqCst);
         QUIT_CALLS.fetch_add(1, Ordering::SeqCst);
         0
     }
@@ -1236,6 +1374,10 @@ pub(crate) mod test_support {
 
     unsafe extern "C" fn fake_load(info: *mut DataInfo, cb: Option<LoadCallback>) -> c_int {
         LOAD_CALLS.fetch_add(1, Ordering::SeqCst);
+        // Consume the setting so a missed call can't hide behind an earlier load.
+        if LAST_FRAME_DROP_THRESHOLD.swap(0, Ordering::SeqCst) == 3 {
+            LOADS_WITH_THRESHOLD.fetch_add(1, Ordering::SeqCst);
+        }
         *CALLBACK.lock().unwrap_or_else(|p| p.into_inner()) = cb;
         // SAFETY: `info` is a live `DataInfo` passed by `Ndl::try_load`.
         let audio_kind = unsafe { (*info).audio.kind };
@@ -1262,6 +1404,11 @@ pub(crate) mod test_support {
         if VIDEO_IN_FLIGHT.load(Ordering::SeqCst) > 0 {
             UNLOAD_SAW_VIDEO_IN_FLIGHT.store(true, Ordering::SeqCst);
         }
+        if RENDER_BUFFER_IN_FLIGHT.load(Ordering::SeqCst) > 0 {
+            UNLOAD_SAW_RENDER_BUFFER_IN_FLIGHT.store(true, Ordering::SeqCst);
+        }
+        // Real NDL's `DMPlayer::Unload` clears the stored frame-drop threshold.
+        LAST_FRAME_DROP_THRESHOLD.store(0, Ordering::SeqCst);
         UNLOAD_CALLS.fetch_add(1, Ordering::SeqCst);
         0
     }
@@ -1285,9 +1432,26 @@ pub(crate) mod test_support {
     }
     unsafe extern "C" fn fake_set_hdr(_hdr: HdrInfo) -> c_int {
         HDR_CALLS.fetch_add(1, Ordering::SeqCst);
+        if REJECT_HDR.load(Ordering::SeqCst) {
+            -1
+        } else {
+            0
+        }
+    }
+    unsafe extern "C" fn fake_set_frame_drop_threshold(threshold: c_int) -> c_int {
+        FRAME_DROP_THRESHOLD_CALLS.fetch_add(1, Ordering::SeqCst);
+        if REJECT_FRAME_DROP_THRESHOLD.load(Ordering::SeqCst) {
+            return -1;
+        }
+        LAST_FRAME_DROP_THRESHOLD.store(threshold, Ordering::SeqCst);
         0
     }
     unsafe extern "C" fn fake_render_buffer(out: *mut c_int) -> c_int {
+        RENDER_BUFFER_IN_FLIGHT.fetch_add(1, Ordering::SeqCst);
+        while BLOCK_RENDER_BUFFER.load(Ordering::SeqCst) {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        RENDER_BUFFER_IN_FLIGHT.fetch_sub(1, Ordering::SeqCst);
         // SAFETY: `out` points to a valid `c_int`.
         unsafe { *out = 2 };
         0
@@ -1353,6 +1517,7 @@ pub(crate) mod test_support {
                 set_callback: legacy_set_callback,
                 play: legacy_reported_play,
             }),
+            before_open: |_| {},
             state: Mutex::new(LegacyState::default()),
         }
     }
@@ -1366,11 +1531,19 @@ pub(crate) mod test_support {
         UNLOAD_CALLS.store(0, Ordering::SeqCst);
         QUIT_CALLS.store(0, Ordering::SeqCst);
         HDR_CALLS.store(0, Ordering::SeqCst);
+        REJECT_HDR.store(false, Ordering::SeqCst);
+        FRAME_DROP_THRESHOLD_CALLS.store(0, Ordering::SeqCst);
+        LAST_FRAME_DROP_THRESHOLD.store(0, Ordering::SeqCst);
+        LOADS_WITH_THRESHOLD.store(0, Ordering::SeqCst);
+        REJECT_FRAME_DROP_THRESHOLD.store(false, Ordering::SeqCst);
         VIDEO_PLAY_CALLS.store(0, Ordering::SeqCst);
         VIDEO_FAIL.store(false, Ordering::SeqCst);
         VIDEO_IN_FLIGHT.store(0, Ordering::SeqCst);
         UNLOAD_SAW_VIDEO_IN_FLIGHT.store(false, Ordering::SeqCst);
         BLOCK_VIDEO.store(false, Ordering::SeqCst);
+        RENDER_BUFFER_IN_FLIGHT.store(0, Ordering::SeqCst);
+        UNLOAD_SAW_RENDER_BUFFER_IN_FLIGHT.store(false, Ordering::SeqCst);
+        BLOCK_RENDER_BUFFER.store(false, Ordering::SeqCst);
         TIMED_PLAY.store(false, Ordering::SeqCst);
         Ndl::from_api(Api {
             _lib: None,
@@ -1382,6 +1555,7 @@ pub(crate) mod test_support {
             video_play: fake_video_play,
             audio_play: fake_audio_play,
             set_hdr_info: Some(fake_set_hdr),
+            set_frame_drop_threshold: Some(fake_set_frame_drop_threshold),
             render_buffer_length: Some(fake_render_buffer),
             audio_support_multichannel: None,
             has_register_callback: false,
@@ -1414,6 +1588,41 @@ mod tests {
         ndl.load(1920, 1080, VIDEO_H265, 2).expect("load");
         assert!(!ndl.load_confirmed());
         assert_eq!(ndl.take_player_error(), None);
+    }
+
+    #[test]
+    fn stuck_query_defers_unload_and_cannot_reach_a_new_or_closed_load() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let ndl = std::sync::Arc::new(fake_ndl());
+        ndl.init("test").unwrap();
+        let id = ndl.load(1920, 1080, VIDEO_H265, 2).unwrap();
+        BLOCK_RENDER_BUFFER.store(true, Ordering::SeqCst);
+        let reader = ndl.clone();
+        let worker = std::thread::spawn(move || reader.render_buffer_for(id));
+        let start = std::time::Instant::now();
+        while RENDER_BUFFER_IN_FLIGHT.load(Ordering::SeqCst) == 0 {
+            assert!(start.elapsed() < std::time::Duration::from_secs(2));
+            std::thread::yield_now();
+        }
+        assert_eq!(ndl.render_buffer_for(id), None);
+        let before = std::time::Instant::now();
+        assert!(
+            ndl.load_again(id, || panic!("reloaded while pinned"))
+                .is_err()
+        );
+        assert!(before.elapsed() < std::time::Duration::from_secs(2));
+        ndl.unload_after_query(id);
+        assert!(!ndl.quit());
+        assert!(ndl.load(1920, 1080, VIDEO_H265, 2).is_err());
+        assert_eq!(UNLOAD_CALLS.load(Ordering::SeqCst), 0);
+        BLOCK_RENDER_BUFFER.store(false, Ordering::SeqCst);
+        assert_eq!(worker.join().unwrap(), None);
+        assert_eq!(UNLOAD_CALLS.load(Ordering::SeqCst), 1);
+        let next = ndl.load(1920, 1080, VIDEO_H265, 2).unwrap();
+        assert_eq!(ndl.render_buffer_for(id), None);
+        assert_eq!(ndl.render_buffer_for(next), Some(2));
+        assert!(ndl.quit());
+        assert_eq!(ndl.render_buffer_for(next), None);
     }
 
     #[test]
@@ -1665,6 +1874,45 @@ mod tests {
     }
 
     #[test]
+    fn frame_drop_threshold_is_applied_before_every_load_and_reload() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let ndl = fake_ndl();
+
+        let generation = ndl.load(3840, 2160, VIDEO_H265, 2).expect("initial load");
+        assert_eq!(ndl.load_again(generation, || {}), Ok(true));
+        assert_eq!(UNLOAD_CALLS.load(Ordering::SeqCst), 1);
+        ndl.set_hdr_generation(generation, Some(HdrInfo::default()));
+        ndl.set_hdr_generation_then(generation, None, || {})
+            .unwrap();
+        assert_eq!(LOAD_CALLS.load(Ordering::SeqCst), 3);
+
+        // Opus load, restart retry, then PCM fallback.
+        REJECT_OPUS_LOAD.store(true, Ordering::SeqCst);
+        ndl.load(3840, 2160, VIDEO_H265, 6)
+            .expect("fallback to pcm");
+        assert_eq!(LOAD_CALLS.load(Ordering::SeqCst), 6);
+        assert_eq!(FRAME_DROP_THRESHOLD_CALLS.load(Ordering::SeqCst), 6);
+        assert_eq!(LOADS_WITH_THRESHOLD.load(Ordering::SeqCst), 6);
+
+        // Refusing the threshold must neither fail nor retry the load.
+        REJECT_OPUS_LOAD.store(false, Ordering::SeqCst);
+        REJECT_FRAME_DROP_THRESHOLD.store(true, Ordering::SeqCst);
+        ndl.load(3840, 2160, VIDEO_H265, 2)
+            .expect("load tolerates threshold refusal");
+        assert_eq!(LOAD_CALLS.load(Ordering::SeqCst), 7);
+        assert_eq!(FRAME_DROP_THRESHOLD_CALLS.load(Ordering::SeqCst), 7);
+        assert_eq!(LOADS_WITH_THRESHOLD.load(Ordering::SeqCst), 6);
+
+        // A library without the optional symbol still loads cleanly.
+        let mut without_sym = fake_ndl();
+        without_sym.api.set_frame_drop_threshold = None;
+        without_sym
+            .load(3840, 2160, VIDEO_H265, 2)
+            .expect("load without optional symbol");
+        assert_eq!(FRAME_DROP_THRESHOLD_CALLS.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
     fn error_calls_serialize_shared_get_error_buffer_access() {
         static IN_FLIGHT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         static MAX_IN_FLIGHT: std::sync::atomic::AtomicUsize =
@@ -1785,6 +2033,54 @@ mod tests {
         ));
     }
 
+    /// The decoder library is there once NDL has started, and the open already runs its code.
+    #[test]
+    fn the_decoder_is_looked_at_between_every_start_and_open() {
+        static STEPS: Mutex<Vec<&str>> = Mutex::new(Vec::new());
+        fn step(name: &'static str) {
+            STEPS.lock().unwrap().push(name);
+        }
+        fn steps() -> Vec<&'static str> {
+            std::mem::take(&mut STEPS.lock().unwrap())
+        }
+        unsafe extern "C" fn init(
+            _: *const c_char,
+            _: Option<extern "C" fn(*const c_char)>,
+        ) -> c_int {
+            step("init");
+            0
+        }
+        unsafe extern "C" fn no_init(
+            _: *const c_char,
+            _: Option<extern "C" fn(*const c_char)>,
+        ) -> c_int {
+            -1
+        }
+        unsafe extern "C" fn open(_: *mut LegacyVideoInfo) -> c_int {
+            step("open");
+            0
+        }
+
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let mut legacy = LegacyNdl {
+            init,
+            video_open: open,
+            before_open: |_| step("look"),
+            ..fake_legacy(1920)
+        };
+        let area = (0, 0, 1920, 1080);
+        let owner = legacy.open_video("app", 1920, 1080, area, true).unwrap();
+        assert_eq!(steps(), ["init", "look", "open"]);
+        legacy.reopen_video(owner, "app").unwrap().unwrap();
+        assert_eq!(steps(), ["init", "look", "open"]);
+        assert!(legacy.opens_1080p("app"));
+        assert_eq!(steps(), ["init", "look", "open"]);
+
+        legacy.init = no_init;
+        assert!(legacy.open_video("app", 1920, 1080, area, true).is_err());
+        assert!(steps().is_empty());
+    }
+
     #[test]
     fn legacy_ownership_prevents_stale_close_or_submit_and_tracks_resource_loss() {
         use std::sync::atomic::AtomicUsize;
@@ -1856,6 +2152,7 @@ mod tests {
                 set_callback: ok_set_callback,
                 play: ok_reported_play,
             }),
+            before_open: |_| {},
             state: Mutex::new(LegacyState::default()),
         };
         assert!(legacy.reports_pictures());

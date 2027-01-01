@@ -370,7 +370,7 @@ impl StreamMagnifier {
         &mut self,
         event: &SDL_Event,
         kind: SDL_EventType,
-        scale: Scale,
+        scale: impl FnOnce() -> Scale,
         relative: bool,
     ) -> bool {
         if kind == SDL_EVENT_WINDOW_FOCUS_LOST {
@@ -380,21 +380,19 @@ impl StreamMagnifier {
         if self.placed.is_none() && !self.holds() {
             return false;
         }
-        contact(event, kind, scale).is_some_and(|contact| self.route(contact, relative))
+        contact(event, kind, scale()).is_some_and(|contact| self.route(contact, relative))
     }
 
-    /// `takes` while the Control Center covers `panel` (pixels): what is pressed there is its own.
+    /// `takes` while the Control Center is open: what is pressed where it is `covered` (pixels) is its own.
     pub(crate) fn takes_beside(
         &mut self,
         event: &SDL_Event,
         kind: SDL_EventType,
         scale: Scale,
-        panel: egui::Rect,
+        covered: impl Fn(f32, f32) -> bool,
     ) -> bool {
         contact(event, kind, scale).is_some_and(|contact| {
-            let covered = contact
-                .begins_at()
-                .is_some_and(|(x, y)| panel.contains(egui::pos2(x, y)));
+            let covered = contact.begins_at().is_some_and(|(x, y)| covered(x, y));
             !covered && self.route(contact, false)
         })
     }
@@ -531,6 +529,17 @@ mod tests {
     }
 
     const GAME: (f32, f32) = (100.0, 900.0);
+
+    #[test]
+    fn closed_lens_skips_window_scale_queries() {
+        let event = SDL_Event { motion: SDL_MouseMotionEvent::default() };
+        assert!(!StreamMagnifier::default().takes(
+            &event,
+            SDL_EVENT_MOUSE_MOTION,
+            || panic!("idle pointer asked for the window scale"),
+            false,
+        ));
+    }
 
     #[test]
     fn closed_nothing_is_the_lenss() {

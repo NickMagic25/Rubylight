@@ -53,7 +53,7 @@ public class DualScreenTest {
     }
 
     @Test
-    public void aPresentationDisplayNeverTakesTheSecondStream() {
+    public void anAttachedDisplayNeverTakesTheSecondStream() {
         int presentation = android.view.Display.FLAG_PRESENTATION;
         int priv = android.view.Display.FLAG_PRIVATE;
         // Without built-in data, the flag rules alone decide.
@@ -61,10 +61,36 @@ public class DualScreenTest {
         assertFalse(DualScreen.usableSecondDisplay(priv, true, false, false));
         assertFalse(DualScreen.usableSecondDisplay(0, false, false, false));
         assertTrue(DualScreen.usableSecondDisplay(0, true, false, false));
+        // The device's own panel qualifies even where Android lists it as a presentation display too (nightjar#539).
+        assertTrue(DualScreen.usableSecondDisplay(presentation, true, false, true));
+        assertFalse(DualScreen.usableSecondDisplay(presentation | priv, true, false, true));
+        assertFalse(DualScreen.usableSecondDisplay(presentation, false, false, true));
         // With built-in data, only built-ins qualify, presentation or not.
         assertFalse(DualScreen.usableSecondDisplay(0, true, true, false));
         assertTrue(DualScreen.usableSecondDisplay(0, true, true, true));
-        assertFalse(DualScreen.usableSecondDisplay(presentation, true, true, true));
+        assertTrue(DualScreen.usableSecondDisplay(presentation, true, true, true));
+        assertFalse(DualScreen.usableSecondDisplay(presentation, true, true, false));
+    }
+
+    private static int attach(int type, int flags) {
+        int id = org.robolectric.shadows.ShadowDisplayManager.addDisplay("w1240dp-h1080dp", type);
+        Shadows.shadowOf(RuntimeEnvironment.getApplication().getSystemService(android.hardware.display.DisplayManager.class)
+                .getDisplay(id)).setFlags(flags);
+        return id;
+    }
+
+    /** A handheld's lower screen carries the flag of a TV; Android's type for it tells them apart (nightjar#539). */
+    @Test
+    @Config(sdk = {28, 33, 36})
+    public void aPanelOfTheDeviceIsTheSecondScreenAndNothingAttachedEverIs() {
+        int presentation = android.view.Display.FLAG_PRESENTATION;
+        Context app = RuntimeEnvironment.getApplication();
+        // HDMI, Miracast, overlay and virtual, as Display.TYPE_* count them.
+        for (int type = 2; type <= 5; type++) attach(type, presentation);
+        attach(0, presentation);
+        assertNull(DualScreen.secondDisplay(app, 0));
+        int lower = attach(1, presentation);
+        assertEquals(lower, DualScreen.secondDisplay(app, 0).getDisplayId());
     }
 
     @Test
@@ -253,7 +279,9 @@ public class DualScreenTest {
     @Test
     public void theStreamWritesSettingsOnlyThroughTheGuard() throws IOException {
         Path sources = Paths.get("src/main/java/com/limelight");
-        Pattern edit = Pattern.compile("(\\w+)\\s*\\)?\\s*\\.edit\\(\\)");
+        // Check the call itself so a receiver such as store() cannot escape the guard.
+        Pattern edit = Pattern.compile("\\.\\s*edit\\s*\\(\\s*\\)");
+        Pattern crashRecord = Pattern.compile("\\btombstonePrefs\\s*$");
         int files = 0;
         try (DirectoryStream<Path> stream = Files.newDirectoryStream(sources, "Game*.java")) {
             for (Path file : stream) {
@@ -262,7 +290,8 @@ public class DualScreenTest {
                 Matcher m = edit.matcher(text);
                 while (m.find()) {
                     // The crash counter is the process's own bookkeeping, not a setting.
-                    assertEquals(file + " writes settings past DualScreen.saveSettings", "tombstonePrefs", m.group(1));
+                    assertTrue(file + " writes settings past DualScreen.saveSettings at " + m.start(),
+                            crashRecord.matcher(text).region(0, m.start()).find());
                 }
             }
         }

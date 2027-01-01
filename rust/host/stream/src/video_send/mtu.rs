@@ -21,9 +21,12 @@ const OUTER_OVERHEAD_BASE: usize = 38;
 /// fragment it onward.
 const TUNNEL_MTU_BUDGET: usize = 1400;
 
-// Keep virtual UDP payloads within Tailscale's 1280-byte interface MTU.
-fn tunnel_budget(outer: Option<SocketAddr>) -> usize {
-    if outer.is_some_and(rubylight_traverse::overlay::is_virtual) {
+// Keep UDP payloads within Tailscale's 1280-byte interface MTU, in a tunnel over it or without
+// one. There the sealing that is counted in stands for Tailscale's own.
+fn tunnel_budget(peer: IpAddr, outer: Option<SocketAddr>) -> usize {
+    if outer.is_some_and(rubylight_traverse::overlay::is_virtual)
+        || rubylight_traverse::peers::on_tailnet(peer)
+    {
         1280
     } else {
         TUNNEL_MTU_BUDGET
@@ -32,13 +35,13 @@ fn tunnel_budget(outer: Option<SocketAddr>) -> usize {
 
 #[test]
 fn only_provider_paths_reduce_the_tunnel_budget() {
-    assert_eq!(tunnel_budget(None), 1400);
-    assert_eq!(
-        tunnel_budget(Some("[2001:db8::1]:99".parse().unwrap())),
-        1400
-    );
-    assert_eq!(tunnel_budget(Some("192.0.2.1:99".parse().unwrap())), 1400);
-    assert_eq!(tunnel_budget(Some("[100::1]:99".parse().unwrap())), 1280);
+    let punched = "127.77.1.2".parse().unwrap();
+    let budget = |outer: &str| tunnel_budget(punched, Some(outer.parse().unwrap()));
+    assert_eq!(tunnel_budget(punched, None), 1400);
+    assert_eq!(budget("[2001:db8::1]:99"), 1400);
+    assert_eq!(budget("192.0.2.1:99"), 1400);
+    assert_eq!(budget("[100::1]:99"), 1280);
+    assert_eq!(tunnel_budget("127.78.1.2".parse().unwrap(), None), 1280);
 }
 
 /// Whether `peer` uses IPv6 headers on the outer wire, accounting for
@@ -63,7 +66,7 @@ pub(crate) fn tunnel_capped_packet_size_with_outer(
     let outer = butterpollo_media_policy::network_pacing::overhead(
         outer_ipv6 || peer.to_canonical().is_ipv6(),
     ) - OUTER_OVERHEAD_BASE;
-    let room = tunnel_budget(crate::internet_play::peer_outer_endpoint(peer))
+    let room = tunnel_budget(peer, crate::internet_play::peer_outer_endpoint(peer))
         .saturating_sub(outer + TUNNEL_OVERHEAD + 16 + envelope);
     packet_size.min(room & !15)
 }
@@ -211,7 +214,7 @@ mod tests {
     /// encrypted and unencrypted streams.
     #[test]
     fn an_ipv4_tunnel_with_an_ipv6_socket_reserves_ipv6_roam_headroom() {
-        let tunnel: IpAddr = "127.78.1.2".parse().unwrap();
+        let tunnel: IpAddr = "127.77.1.2".parse().unwrap();
         for encrypted in [false, true] {
             let envelope = if encrypted { 32 } else { 0 };
             let ipv4_cap =

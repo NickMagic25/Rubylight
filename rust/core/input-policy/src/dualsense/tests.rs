@@ -203,6 +203,30 @@ fn hid_input_presses_guide_touchpad_click_and_mute_from_the_extended_flags() {
 }
 
 #[test]
+fn touch_tracking_wrap_skips_the_other_held_contact() {
+    let mut pad = DualSense::new(0, 0);
+    let touch = |pointer, event| Input::ControllerTouch {
+        id: 0,
+        touchpad: 0,
+        event,
+        pointer,
+        x: 0.5,
+        y: 0.5,
+        pressure: 1.,
+    };
+    pad.apply(&touch(0, 1));
+    let held = pad.input_report()[33];
+    for _ in 0..128 {
+        pad.apply(&touch(1, 1));
+        let report = pad.input_report();
+        assert_eq!(report[33], held);
+        assert_eq!(report[37] & 0x80, 0);
+        assert_ne!(report[37], held);
+        pad.apply(&touch(1, 2));
+    }
+}
+
+#[test]
 fn hid_input_keeps_center_motion_and_both_touch_contacts() {
     let mut pad = DualSense::new(0, 0);
     pad.apply(&Input::Controller {
@@ -552,4 +576,47 @@ fn sensor_timestamp_advances_at_3_mhz() {
         "expected ~3 ticks/us ({} us elapsed), got {delta_ticks} ticks",
         elapsed_us
     );
+}
+
+#[test]
+fn hid_only_is_one_low_power_interface_without_audio() {
+    let mut pad = DualSense::new(0, 0);
+    pad.hid_only();
+    assert_eq!(pad.describe().interfaces, [(3, 0, 0)]);
+    for kind in [2, 7] {
+        let config = pad
+            .control(&request(0x80, 6, kind << 8, 0, 255), &[])
+            .unwrap();
+        assert_eq!(config.len(), 41);
+        assert_eq!(config[..9], [9, kind as u8, 41, 0, 1, 1, 0, 0xc0, 50]);
+        // Interface 0 is HID with both interrupt endpoints.
+        assert_eq!(config[9..18], [9, 4, 0, 0, 2, 3, 0, 0, 0]);
+        assert_eq!((config[29], config[36]), (0x84, 0x03));
+    }
+    assert!(!pad.enumerated());
+    let report = pad.control(&request(0x81, 6, 0x2200, 0, 272), &[]);
+    assert_eq!(report.unwrap().len(), 272);
+    assert!(pad.enumerated());
+    assert_eq!(
+        pad.control(&request(0xa1, 1, 0x0309, 0, 20), &[])
+            .unwrap()
+            .len(),
+        20
+    );
+    // Nothing answers for the audio interfaces, their units or their endpoints.
+    assert_eq!(pad.control(&request(0x81, 6, 0x2200, 3, 272), &[]), None);
+    assert_eq!(
+        pad.control(&request(0xa1, 0x81, 0x0100, 0x0200, 1), &[]),
+        None
+    );
+    assert_eq!(pad.control(&request(0xa2, 0x81, 0x0100, 1, 3), &[]), None);
+    assert_eq!(pad.control(&request(1, 11, 1, 1, 0), &[]), None);
+    // Rumble still arrives on the interrupt OUT endpoint.
+    let mut out = [0u8; 48];
+    out[0] = 2;
+    out[1] = 3;
+    out[3] = 9;
+    out[4] = 7;
+    assert!(pad.output(3, &out));
+    assert!(pad.take_feedback().iter().any(|(kind, _)| *kind == 0x010b));
 }

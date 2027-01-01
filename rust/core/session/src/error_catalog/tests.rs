@@ -170,9 +170,9 @@ fn the_callers_own_words_win() {
 
 #[test]
 fn a_detail_is_redacted_and_cut() {
-    let text = detail(r"open C:\Users\Alice\AppData\Local\x.json failed from 192.168.4.20");
+    let text = detail(r"open C:\Users\Alice\AppData\Local\x.json failed from 192.168.6.20");
     assert!(!text.contains("Alice"), "{text}");
-    assert!(!text.contains("192.168.4.20"), "{text}");
+    assert!(!text.contains("192.168.6.20"), "{text}");
     let long = detail(&"x".repeat(DETAIL_CHARS * 2));
     assert_eq!(long.chars().count(), DETAIL_CHARS + 1);
     assert!(long.ends_with('…'));

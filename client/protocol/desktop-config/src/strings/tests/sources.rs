@@ -1,7 +1,7 @@
 //! Source inventories for the desktop localization table tests (`SOURCES` and `MARKED_ONLY`).
 
 /// The UI sources, up to their test modules.
-pub(super) const SOURCES: [(&str, &str); 184] = [
+pub(super) const SOURCES: [(&str, &str); 219] = [
     (
         "ui/settings/private_networks.rs",
         include_str!("../../../../desktop-ui/src/ui/settings/private_networks.rs"),
@@ -30,6 +30,10 @@ pub(super) const SOURCES: [(&str, &str); 184] = [
     (
         "open_play.rs",
         include_str!("../../../../desktop/src/open_play.rs"),
+    ),
+    (
+        "desktop-ui/open_play.rs",
+        include_str!("../../../../desktop-ui/src/open_play.rs"),
     ),
     (
         "pictures.rs",
@@ -77,6 +81,10 @@ pub(super) const SOURCES: [(&str, &str); 184] = [
         include_str!("../../../../desktop/src/app/split.rs"),
     ),
     (
+        "app/usb_plugged.rs",
+        include_str!("../../../../desktop/src/app/usb_plugged.rs"),
+    ),
+    (
         "ui/files.rs",
         include_str!("../../../../desktop-ui/src/ui/files.rs"),
     ),
@@ -99,6 +107,10 @@ pub(super) const SOURCES: [(&str, &str); 184] = [
     (
         "ui/chrome/back.rs",
         include_str!("../../../../desktop-ui/src/ui/chrome/back.rs"),
+    ),
+    (
+        "ui/usb_devices.rs",
+        include_str!("../../../../desktop-ui/src/ui/usb_devices.rs"),
     ),
     (
         "ui/chrome/head.rs",
@@ -193,6 +205,10 @@ pub(super) const SOURCES: [(&str, &str); 184] = [
         include_str!("../../../../desktop-ui/src/ui/game/about.rs"),
     ),
     (
+        "ui/game/monitor.rs",
+        include_str!("../../../../desktop-ui/src/ui/game/monitor.rs"),
+    ),
+    (
         "ui/game/rows.rs",
         include_str!("../../../../desktop-ui/src/ui/game/rows.rs"),
     ),
@@ -229,6 +245,26 @@ pub(super) const SOURCES: [(&str, &str); 184] = [
         include_str!("../../../../desktop-ui/src/ui/settings/choices.rs"),
     ),
     (
+        "ui/settings/controller_card.rs",
+        include_str!("../../../../desktop-ui/src/ui/settings/controller_card.rs"),
+    ),
+    (
+        "ui/settings/pacing_stops.rs",
+        include_str!("../../../../desktop-ui/src/ui/settings/pacing_stops.rs"),
+    ),
+    (
+        "ui/settings/pointer_pad.rs",
+        include_str!("../../../../desktop-ui/src/ui/settings/pointer_pad.rs"),
+    ),
+    (
+        "ui/settings/preset_cards.rs",
+        include_str!("../../../../desktop-ui/src/ui/settings/preset_cards.rs"),
+    ),
+    (
+        "ui/settings/wheel_places.rs",
+        include_str!("../../../../desktop-ui/src/ui/settings/wheel_places.rs"),
+    ),
+    (
         "ui/settings/controller_section.rs",
         include_str!("../../../../desktop-ui/src/ui/settings/controller_section.rs"),
     ),
@@ -251,6 +287,26 @@ pub(super) const SOURCES: [(&str, &str); 184] = [
     (
         "ui/controller_studio.rs",
         include_str!("../../../../desktop-ui/src/ui/controller_studio.rs"),
+    ),
+    (
+        "ui/controller_studio/card.rs",
+        include_str!("../../../../desktop-ui/src/ui/controller_studio/card.rs"),
+    ),
+    (
+        "ui/controller_studio/dial.rs",
+        include_str!("../../../../desktop-ui/src/ui/controller_studio/dial.rs"),
+    ),
+    (
+        "ui/controller_studio/feel.rs",
+        include_str!("../../../../desktop-ui/src/ui/controller_studio/feel.rs"),
+    ),
+    (
+        "ui/controller_studio/holds.rs",
+        include_str!("../../../../desktop-ui/src/ui/controller_studio/holds.rs"),
+    ),
+    (
+        "ui/controller_studio/parts.rs",
+        include_str!("../../../../desktop-ui/src/ui/controller_studio/parts.rs"),
     ),
     (
         "ui/controller_studio/input.rs",
@@ -283,6 +339,10 @@ pub(super) const SOURCES: [(&str, &str); 184] = [
     (
         "ui/settings/scope.rs",
         include_str!("../../../../desktop-ui/src/ui/settings/scope.rs"),
+    ),
+    (
+        "ui/macro_editor.rs",
+        include_str!("../../../../desktop-ui/src/ui/macro_editor.rs"),
     ),
     (
         "ui/settings/shortcut_pages.rs",
@@ -319,6 +379,10 @@ pub(super) const SOURCES: [(&str, &str); 184] = [
     (
         "ui/dialogs/menus.rs",
         include_str!("../../../../desktop-ui/src/ui/dialogs/menus.rs"),
+    ),
+    (
+        "ui/dialogs/monitor_menu.rs",
+        include_str!("../../../../desktop-ui/src/ui/dialogs/monitor_menu.rs"),
     ),
     (
         "ui/dialogs/pair_dialogs.rs",
@@ -399,6 +463,10 @@ pub(super) const SOURCES: [(&str, &str); 184] = [
         include_str!("../../../../desktop/src/app/launch/wake.rs"),
     ),
     (
+        "app/win_renderer.rs",
+        include_str!("../../../../desktop/src/app/win_renderer.rs"),
+    ),
+    (
         "app/session.rs",
         include_str!("../../../../desktop/src/app/session.rs"),
     ),
@@ -413,6 +481,10 @@ pub(super) const SOURCES: [(&str, &str); 184] = [
     (
         "app/control_center/pages.rs",
         include_str!("../../../../desktop/src/app/control_center/pages.rs"),
+    ),
+    (
+        "app/control_center/tuning.rs",
+        include_str!("../../../../desktop/src/app/control_center/tuning.rs"),
     ),
     (
         "stream_overlay_widgets.rs",
@@ -480,6 +552,14 @@ pub(super) const SOURCES: [(&str, &str); 184] = [
     (
         "usb/auto.rs",
         include_str!("../../../../desktop-media/src/usb/auto.rs"),
+    ),
+    (
+        "usb/ahead.rs",
+        include_str!("../../../../desktop-media/src/usb/ahead.rs"),
+    ),
+    (
+        "usb/plugged.rs",
+        include_str!("../../../../desktop-media/src/usb/plugged.rs"),
     ),
     (
         "usb_linux.rs",
@@ -566,6 +646,26 @@ pub(super) const SOURCES: [(&str, &str); 184] = [
         include_str!("../../../../desktop-ui/src/ui/control_center.rs"),
     ),
     (
+        "ui/control_center/line.rs",
+        include_str!("../../../../desktop-ui/src/ui/control_center/line.rs"),
+    ),
+    (
+        "ui/control_center/modules.rs",
+        include_str!("../../../../desktop-ui/src/ui/control_center/modules.rs"),
+    ),
+    (
+        "ui/control_center/pill.rs",
+        include_str!("../../../../desktop-ui/src/ui/control_center/pill.rs"),
+    ),
+    (
+        "ui/control_center/row.rs",
+        include_str!("../../../../desktop-ui/src/ui/control_center/row.rs"),
+    ),
+    (
+        "ui/control_center/tile.rs",
+        include_str!("../../../../desktop-ui/src/ui/control_center/tile.rs"),
+    ),
+    (
         "ui/stream_hud.rs",
         include_str!("../../../../desktop-ui/src/ui/stream_hud.rs"),
     ),
@@ -608,6 +708,46 @@ pub(super) const SOURCES: [(&str, &str); 184] = [
     (
         "ui/pc_keyboard.rs",
         include_str!("../../../../desktop-ui/src/ui/pc_keyboard.rs"),
+    ),
+    (
+        "steam_layout.rs",
+        include_str!("../../../../desktop/src/steam_layout.rs"),
+    ),
+    (
+        "stream_menu/favorites.rs",
+        include_str!("../../../../desktop-ui/src/stream_menu/favorites.rs"),
+    ),
+    (
+        "ui/game/blocks.rs",
+        include_str!("../../../../desktop-ui/src/ui/game/blocks.rs"),
+    ),
+    (
+        "ui/plugins.rs",
+        include_str!("../../../../desktop-ui/src/ui/plugins.rs"),
+    ),
+    (
+        "ui/plugins/catalog.rs",
+        include_str!("../../../../desktop-ui/src/ui/plugins/catalog.rs"),
+    ),
+    (
+        "ui/popover.rs",
+        include_str!("../../../../desktop-ui/src/ui/popover.rs"),
+    ),
+    (
+        "ui/settings/profile_values.rs",
+        include_str!("../../../../desktop-ui/src/ui/settings/profile_values.rs"),
+    ),
+    (
+        "app/session/runtime.rs",
+        include_str!("../../../../desktop/src/app/session/runtime.rs"),
+    ),
+    (
+        "iphone.rs",
+        include_str!("../../../../desktop/src/iphone.rs"),
+    ),
+    (
+        "stream/split.rs",
+        include_str!("../../../../desktop-media/src/stream/split.rs"),
     ),
     ("tray.rs", include_str!("../../../../desktop/src/tray.rs")),
     (
@@ -702,7 +842,8 @@ pub(super) const SOURCES: [(&str, &str); 184] = [
 ];
 
 /// Read for its marked texts and its toasts only. The desktop HUD belongs in SOURCES.
-pub(super) const MARKED_ONLY: [(&str, &str); 84] = [
+pub(super) const MARKED_ONLY: [(&str, &str); 85] = [
+    ("plugin_text.rs", include_str!("../../plugin_text.rs")),
     (
         "sdl.rs",
         include_str!("../../../../desktop-media/src/sdl.rs"),
@@ -759,10 +900,6 @@ pub(super) const MARKED_ONLY: [(&str, &str); 84] = [
     (
         "stream/steamos_vrr/overlay_warning.rs",
         include_str!("../../../../desktop-media/src/stream/steamos_vrr/overlay_warning.rs"),
-    ),
-    (
-        "stream/steamos_vrr/gr10_recovery.rs",
-        include_str!("../../../../desktop-media/src/stream/steamos_vrr/gr10_recovery.rs"),
     ),
     (
         "glyphs.rs",
@@ -1019,6 +1156,10 @@ pub(super) const MARKED_ONLY: [(&str, &str); 84] = [
     (
         "webos/stream.rs",
         include_str!("../../../../webos/src/stream.rs"),
+    ),
+    (
+        "webos/telemetry.rs",
+        include_str!("../../../../webos/src/telemetry.rs"),
     ),
     (
         "webos/trouble.rs",

@@ -50,6 +50,7 @@
   import { droppedControls, HOW_TO_PLAY, MAY_NOT_START, UNKNOWN_ACCESS } from '../lib/webrtc/access';
   import { CODECS, codecName, defaultChoice, fitChoice, hardwareCodecs, inTheWay, optionFor, receivableCodecs, streamOptions, type AppEntry, type Choice, type StreamOption } from '../lib/webrtc/client';
   import { CursorController, overlayPosition } from '../lib/webrtc/cursor';
+  import { pauseRumble } from '../lib/webrtc/gamepad';
   import { countConnectedPads, PadReads } from '../lib/webrtc/gamepad-loop';
   import { CachedRect, chordMessages, cropPadding, exitPointerLock, lockKeyboard, requestPointerLock, shownSize } from '../lib/webrtc/input';
   import { savedScreenPad, saveScreenPad } from '../lib/webrtc/screen-pad';
@@ -174,6 +175,10 @@
       unmute();
     },
     onPointerDown: () => unmute(),
+  });
+  $effect(() => {
+    void menu;
+    syncRumble();
   });
   $effect(() => {
     videoRect.setElement(video);
@@ -1030,8 +1035,14 @@
     syncAudio();
   }
 
+  /** The pads rumble only in the game: not in the menu, behind another window or in a hidden tab. */
+  function syncRumble() {
+    pauseRumble(menu || isPlayGamepadPaused(document.hidden, windowFocused));
+  }
+
   function blurred() {
     windowFocused = false;
+    syncRumble();
     surfaceFocused = false;
     menuKeys.clear();
     surfaceInput.resetButtons();
@@ -1058,6 +1069,7 @@
 
   function focused() {
     windowFocused = !document.hidden;
+    syncRumble();
     syncLoop();
   }
 
@@ -1082,6 +1094,7 @@
     void canSharpen().then((can) => (canSharper = can));
     source = firstSource(agent, matchMedia('(pointer: coarse)').matches);
     windowFocused = initialWindowFocused();
+    syncRumble();
     connectedPads = countConnectedPads();
     syncLoop();
     void connect();
@@ -1151,6 +1164,7 @@
     if (document.hidden) blurred();
     else {
       windowFocused = initialWindowFocused();
+      syncRumble();
       syncLoop();
     }
   }}
@@ -1487,7 +1501,13 @@
     box-shadow: var(--media-shadow);
   }
   .handle:hover, .handle:focus-visible, .handle.peek { opacity: 1; }
-  @media (max-width: 600px) { .chip-label { display: none; } }
+  @media (max-width: 600px) {
+    .chip-label { display: none; }
+    /* The PC keeps its name: the picture goes under it when both do not fit on one line. */
+    .top { flex-wrap: wrap; }
+    .host { flex-basis: min-content; overflow-wrap: anywhere; white-space: normal; }
+    .top:has(.chip) .host { flex-basis: calc(100% - 40px - 0.75em); }
+  }
   @media (prefers-reduced-motion: reduce) {
     .pulse { animation: none; }
     .handle { transition: none; }

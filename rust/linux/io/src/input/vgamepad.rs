@@ -131,7 +131,7 @@ pub(super) fn check_profile(profile: u16) -> anyhow::Result<()> {
     match profile {
         0 | VHF_AUTO => (),
         VHF_XBOX_ONE | VHF_XBOX_SERIES | VIGEM_X360 | XINPUT_X360 => anyhow::ensure!(
-            super::uinput::available(),
+            super::uinput::controllers_available(),
             "Xbox controllers need write access to /dev/uinput. Load uinput and check the host user's device permissions"
         ),
         _ => anyhow::ensure!(
@@ -146,11 +146,11 @@ pub(super) fn hid_available() -> bool {
 }
 /// Whether this user may make any virtual controller.
 pub(super) fn available() -> bool {
-    super::uinput::available() || uhid::available()
+    super::uinput::controllers_available() || uhid::available()
 }
 /// The profiles this user may make, as a bit for each.
 fn available_profiles() -> u32 {
-    let (uinput, uhid) = (super::uinput::available(), uhid::available());
+    let (uinput, uhid) = (super::uinput::controllers_available(), uhid::available());
     (1..=32)
         .filter_map(Profile::from_raw)
         .filter(|profile| profiles::find_profile(*profile).is_some())

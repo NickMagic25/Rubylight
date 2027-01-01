@@ -233,8 +233,15 @@ function Invoke-AsSystem([string[]] $opens = @(), [object[]] $runs = @()) {
 function Install-UsbDriver {
     '== installing the USB driver'
     $script = Join-Path $install 'drivers\usbip\install.ps1'
-    $run = (Invoke-AsSystem -runs @(@{ Program = 'powershell.exe'; Arguments = @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', $script) })).Runs[0]
+    $runs = @(@{ Program = 'powershell.exe'; Arguments = @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', $script) })
+    $run = (Invoke-AsSystem -runs $runs).Runs[0]
     $run.Output
+    # The driver's own installer crashes now and then. Releases up to 8.3.0 don't try again by themselves.
+    if ($From -and $run.Output -match 'installer failed with exit code -') {
+        '== installing the USB driver once more'
+        $run = (Invoke-AsSystem -runs $runs).Runs[0]
+        $run.Output
+    }
     if ($run.ExitCode -notin 0, 3010) {
         Get-ChildItem "$env:ProgramData\Butterpollo\config\logs\Rubylight-usbip-install-*.log" | ForEach-Object {
             "== end of $($_.Name)"

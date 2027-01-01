@@ -9,8 +9,9 @@ import { settings as library } from './schema/library';
 import { settings as extensions } from './schema/extensions';
 import { ALWAYS_ON, DIAGNOSTICS, TRAILING_GROUPS, DEBUG_GROUP, asDebugSwitch, asDiagnostic } from './schema/main';
 import { AUTOMATIC_KEYS, GAMES_PAGE_KEY_SET, tierOf } from './schema/tiers';
-import { linuxHost } from './platform';
-import { linuxSettings } from './schema/linux';
+import { linuxHost, macHost } from './platform';
+import { linuxOnly, linuxSettings } from './schema/linux';
+import { macSettings } from './schema/macos';
 
 // Topics for search: a setting is found by its topic's name too. What people
 // see is the settings tabs below, which gather these topics.
@@ -78,7 +79,7 @@ const basicKeys = new Set([
 ]);
 
 const catalog = [...basics, ...video, ...display, ...library, ...extensions];
-const available = linuxHost ? linuxSettings(catalog) : catalog.filter(({ key }) => !key.startsWith('gamescope'));
+const available = macHost ? macSettings(catalog) : linuxHost ? linuxSettings(catalog) : catalog.filter(({ key }) => !linuxOnly(key));
 
 /** A known setting in a profile moved from the other host is never a custom key. */
 export const otherPlatform = new Set(catalog.map(({ key }) => key));
@@ -91,6 +92,10 @@ export const schema: Schema = {
     .filter(setting => !setting.pending || ALWAYS_ON.includes(setting.key))
     .map(setting => (ALWAYS_ON.includes(setting.key) ? asDebugSwitch(setting) : setting))
     .map(setting => (DIAGNOSTICS.includes(setting.key) ? asDiagnostic(setting) : setting))
+    .map(setting => !linuxHost && setting.key === 'virtual_sink' ? {
+      ...setting,
+      details: 'PC playback requests bypass the virtual device. Background streams use it even when PC playback is requested.',
+    } : setting)
     .map(setting => ({ ...setting, advanced: !basicKeys.has(setting.key) })),
 };
 
@@ -164,7 +169,7 @@ const GROUP_ORDER: Record<TabId, readonly string[]> = {
     'Mouse, pen and touch', 'Controllers', 'Couch menu', 'Steam Deck and back grips', 'USB devices',
   ],
   games: [
-    'App behavior', 'Game sources', 'Library sync', 'Game list limits', 'Steam options', 'Epic Games options', 'Battle.net options', 'Microsoft Store and Xbox options',
+    'App behavior', 'Game sources', 'Library sync', 'Steam options', 'Epic Games options', 'Battle.net options', 'Microsoft Store and Xbox options',
     'EA app options', 'Ubisoft Connect options', 'GOG options', 'Playnite', 'Playnite launch focus', 'Game folders', 'ROM folders',
     'Covers', 'Play together', 'Lossless Scaling', 'Commands around every app', 'Commands from devices',
   ],
@@ -237,7 +242,7 @@ export interface TabLayout {
 export interface LayoutInput {
   /** Changed from the default, saved or not: such a setting always shows in its topic tab. */
   changed: (setting: Setting) => boolean;
-  /** Whether the current choices make a setting apply; the ones that do not stay out of the page. */
+  /** Whether to list a setting at its default. Customized and pending rows stay reachable. */
   visible?: (setting: Setting) => boolean;
   /** A direct link can open an automatic setting without changing it. */
   requested?: string;
@@ -256,6 +261,10 @@ function grouped(list: readonly Setting[], tab: TabId, name: (setting: Setting) 
     if (AUTOMATIC_KEYS.has(setting.key) && setting.key !== input.requested && (input.automaticOpen?.[key] || !input.changed(setting))) {
       (group.automatic ??= []).push(setting);
     } else {
+      // Pair the physical display with its action, after the virtual display choices.
+      if (!linuxHost && setting.key === 'dd_configuration_option' && group.settings[0]?.key === 'output_name') {
+        group.settings.push(group.settings.shift()!);
+      }
       group.settings.push(setting);
     }
   }
@@ -270,7 +279,7 @@ function grouped(list: readonly Setting[], tab: TabId, name: (setting: Setting) 
  * inside another row (partOf).
  */
 export function tabLayout(tab: TabId, settings: readonly Setting[], input: LayoutInput): TabLayout {
-  const visible = (setting: Setting) => input.visible?.(setting) ?? true;
+  const visible = (setting: Setting) => (input.visible?.(setting) ?? true) || input.changed(setting);
   const revealed = input.revealed ?? new Set<string>();
   if (tab === 'advanced') {
     const own = settings.filter((setting) => {

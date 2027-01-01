@@ -16,8 +16,8 @@
     <string name="stream_keep_bitrate">Manter minha taxa de bits</string>
     <string name="stream_keep_bitrate_off">O PC decide a partir da próxima transmissão; esta mantém sua taxa de bits.</string>
     <string name="overlay_health_good">Transmissão boa</string>
-    <string name="overlay_health_fair">Transmissão instável</string>
-    <string name="overlay_health_poor">Transmissão ruim</string>
+    <string name="overlay_health_fair">Transmissão regular</string>
+    <string name="overlay_health_poor">Transmissão instável</string>
     <string name="overlay_health_unknown">Iniciando transmissão</string>
     <string name="stream_section_input">Entrada</string>
     <string name="stream_section_display">Tela</string>
@@ -38,8 +38,8 @@
     <string name="stream_choice_not_selected">Não selecionado</string>
     <string name="stream_web_ui_leaves">Abrir o navegador sai da transmissão; o jogo continua em execução no PC.</string>
     <string name="stream_menu_hint">Para abrir a Central de controle, %1$s.</string>
-    <string name="stream_menu_hint_swipe">faça o gesto de voltar na borda da tela</string>
-    <string name="stream_menu_hint_buttons">deslize de baixo para cima e toque em Voltar</string>
+    <string name="stream_menu_hint_swipe">faça o gesto de voltar duas vezes na borda da tela</string>
+    <string name="stream_menu_hint_buttons">deslize de cima para baixo e toque em Voltar</string>
     <string name="stream_menu_hint_back">pressione Voltar</string>
     <string name="stream_menu_hint_controller">pressione %1$s no controle</string>
     <string name="stream_menu_hint_keyboard">pressione %1$s</string>
@@ -59,8 +59,8 @@
     <string name="stream_menu_button_show">Mostrar botão do menu</string>
     <string name="stream_menu_button_hide">Ocultar botão do menu</string>
     <string name="stream_menu_settings">Central de controle</string>
-    <string name="title_floating_menu_button">Botão de menu flutuante</string>
-    <string name="summary_floating_menu_button">Mostra um botão arrastável na tela que abre a Central de controle com um toque.</string>
+    <string name="title_floating_menu_button">Botão de menu na tela</string>
+    <string name="summary_floating_menu_button">Mostra um botão redondo sobre a transmissão. Toque nele para abrir a Central de controle; arraste para movê-lo.</string>
     <string name="stream_tile_keyboard">Teclado</string>
     <string name="stream_tile_pc_keyboard">Teclado de PC</string>
     <string name="stream_tile_mouse">Mouse</string>
@@ -170,4 +170,15 @@
     <string name="stream_tile_system_keys">Teclas do sistema</string>
     <string name="stream_system_keys_to_pc">Teclas do sistema como Alt+Tab agora vão para o PC.</string>
     <string name="stream_system_keys_here">Teclas do sistema como Alt+Tab agora ficam neste dispositivo.</string>
+    <string name="frame_generation_menu_title">Geração de quadros</string>
+    <string name="frame_generation_source_device">Este dispositivo</string>
+    <string name="frame_generation_source_pc">O PC</string>
+    <string name="stream_privacy_curtain_count">Monitores cobertos %1$d/%2$d</string>
+    <string name="title_control_center_favorites">Editar Central de Controle</string>
+    <string name="summary_control_center_favorites">Escolha até sete ações e um layout compacto. As ações indisponíveis ficam salvas para a próxima transmissão.</string>
+    <string name="stream_privacy_curtain_dismissed">Desativada no PC.</string>
+    <string name="stream_privacy_curtain_unconfirmed">Cobertura não confirmada</string>
+    <string name="stream_programs_keep_running">Seus programas abertos continuam em execução no PC.</string>
+    <string name="stream_end_session_desktop_confirm">Sair e restaurar o PC?\nO PC recupera a tela e o som. Seus programas abertos continuam em execução nele.</string>
+    <string name="stream_menu_hint_first">Para abrir o menu ou sair, %1$s.</string>
 </resources>

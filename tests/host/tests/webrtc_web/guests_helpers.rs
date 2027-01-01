@@ -13,7 +13,7 @@ pub(super) fn with_webrtc(f: &Fixture) -> Shared {
 }
 
 /// A peer on the LAN and one on the internet.
-pub(super) const LAN: &str = "192.168.4.20:50000";
+pub(super) const LAN: &str = "192.168.6.20:50000";
 pub(super) const WAN: &str = "203.0.113.7:50000";
 
 /// The PC's Tailscale address, where Tailscale peers arrive.
@@ -28,7 +28,7 @@ pub(super) fn connection(peer: &str) -> Connection {
         if tailscale {
             TAILNET_HOST
         } else {
-            "192.168.4.69:47990"
+            "192.168.6.69:47990"
         },
     )
 }

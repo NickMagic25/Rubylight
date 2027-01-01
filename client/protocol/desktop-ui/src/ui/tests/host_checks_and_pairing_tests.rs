@@ -304,7 +304,8 @@ fn every_cover_has_its_games_name_under_it() {
     let first = slot(&f);
     assert_eq!(
         first.height(),
-        super::covers::cover_height(first.width()) + super::covers::Caption::NAME.height(),
+        super::covers::cover_height(first.width())
+            + super::covers::Caption::name(first.width()).height(),
         "a 2:3 cover and its name"
     );
     assert_eq!(count(&f, "Game 01"), 1, "not focused: {:?}", f.drawn);
@@ -559,9 +560,9 @@ fn settings_scroll_beside_their_column_on_a_wide_window() {
     let top = |f: &Frames| {
         f.placed
             .iter()
-            .find(|(t, ..)| t == "Frame Warp")
+            .find(|(t, ..)| t == "Bitrate")
             .map(|p| p.1.top())
-            .expect("the Frame Warp row")
+            .expect("the Bitrate row")
     };
     let before = top(&f);
     let beside = Pos2::new(1500.0, 600.0);
@@ -1148,6 +1149,24 @@ fn a_card_whose_pc_was_set_up_again_offers_pair_again_and_remove() {
         f.l.dialog = Dialog::None;
         f.settle();
     }
+
+    // Unpair lets go of it on this device alone, and says so before.
+    let menu = |f: &Frames| HostMenuPage::Manage.options(&f.hosts.list[0]);
+    assert!(menu(&f).contains(&HostOption::Unpair));
+    f.l.dialog = Dialog::ConfirmUnpair {
+        host: id,
+        name: "Den".into(),
+    };
+    f.settle();
+    assert!(
+        f.drawn
+            .iter()
+            .any(|t| t.contains("only this device forgets"))
+    );
+    f.l.dialog = Dialog::None;
+    f.hosts.list[0].error = Some("The PC did not answer.".into());
+    assert!(!menu(&f).contains(&HostOption::Unpair), "it may only sleep");
+    f.hosts.list[0].error = Some(crate::hosts::ANOTHER_PC_ANSWERS.into());
 
     // One that was known but never paired is no different.
     f.hosts.list[0].record.server_certificate = None;

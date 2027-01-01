@@ -26,21 +26,13 @@ const alts: Record<string, Text> = {
     en: 'Nightjar on a phone: the last game, Racing Game, fills the upper half of Home with a Resume button. The recently played games are below.',
     de: 'Nightjar auf dem Handy: Das letzte Spiel, Racing Game, füllt die obere Hälfte der Startseite, mit dem Knopf „Fortsetzen“. Darunter stehen die zuletzt gespielten Spiele.',
   },
-  'handheld-center': {
-    en: 'The Control Center over a game on a handheld, with keyboard, mouse and overlay shortcuts above the buttons for returning to the stream or leaving the game.',
-    de: 'Das Kontrollzentrum über einem Spiel auf einem Handheld. Unter den Kürzeln für Tastatur, Maus und Overlay kannst du zum Stream zurückkehren oder das Spiel verlassen.',
-  },
   'tv-home': {
     en: 'Nightjar on a TV: the last game, Racing Game, fills the whole screen. The Resume button is selected, and the recently played games are in a row below.',
     de: 'Nightjar auf dem Fernseher: Das letzte Spiel, Racing Game, füllt den ganzen Bildschirm. Der Knopf „Fortsetzen“ ist ausgewählt, darunter stehen die zuletzt gespielten Spiele in einer Reihe.',
   },
-  'desktop-home': {
-    en: 'Nightjar on a computer: Racing Game fills Home with a Resume button, and the recently played games are below.',
-    de: 'Nightjar am Computer: Racing Game füllt die Startseite, mit dem Knopf „Fortsetzen“, darunter stehen die zuletzt gespielten Spiele.',
-  },
   'desktop-controllers': {
-    en: 'The Controller Studio on a computer: a drawing of the connected PlayStation controller shows the pressed button, the right stick and the trigger, and a curve beside it shows how the stick responds.',
-    de: 'Das Controller-Studio am Computer: Eine Zeichnung des angeschlossenen PlayStation-Controllers zeigt die gedrückte Taste, den rechten Stick und den Trigger, daneben steht die Kennlinie des Sticks.',
+    en: 'The controller settings on a computer: on a drawing of the connected PlayStation controller, everything lights up that is pressed, and around it are its triggers, sticks, touchpad, buttons, motion, vibration and shortcuts. A circle below shows where the left stick stands, and two bars how much of it reaches the game.',
+    de: 'Die Controller-Einstellungen am Computer: Auf einer Zeichnung des angeschlossenen PlayStation-Controllers leuchtet, was gedrückt ist, und ringsum stehen Trigger, Analogsticks, Touchpad, Tasten, Bewegung, Vibration und Kürzel. Darunter zeigt ein Kreis, wo der linke Stick steht, und zwei Balken, wie viel davon im Spiel ankommt.',
   },
   'console-home': {
     en: 'Rubylight Home shows Racing Game on the living room TV in 4K at 60 fps. The controls to leave, pause or quit the game sit above the library.',

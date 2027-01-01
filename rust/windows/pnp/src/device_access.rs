@@ -144,8 +144,17 @@ pub fn record_each(
 
 /// The instance IDs of the devices that offer `interface`, running or not.
 pub fn instance_ids(interface: &GUID) -> Result<Vec<String>> {
+    ids(interface, DIGCF_DEVICEINTERFACE)
+}
+
+/// The instance IDs of the devices that offer `interface` now: none that is gone or disabled.
+pub fn running_ids(interface: &GUID) -> Result<Vec<String>> {
+    ids(interface, DIGCF_DEVICEINTERFACE | DIGCF_PRESENT)
+}
+
+fn ids(interface: &GUID, which: SETUP_DI_GET_CLASS_DEVS_FLAGS) -> Result<Vec<String>> {
     let mut ids = Vec::new();
-    each(interface, DIGCF_DEVICEINTERFACE, |set, _, device| {
+    each(interface, which, |set, _, device| {
         let id = instance_id(set, device)?;
         if !ids.contains(&id) {
             ids.push(id);

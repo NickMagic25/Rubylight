@@ -71,6 +71,11 @@ OLD = {
     '8.1.4': '3fa37698db07238be9370fe183d249a397105dbed9e2d37a1f59b9f8aeb41da2',
     '8.1.5': '219a32fe01aded75cdfb6c08535bdf70366b147b259c8ca1b07328d62d396e24',
     '8.1.6': '905c2d3568b63be8b4e46b92a095f5d8c948743039fc3b938660e388852e4add',
+    '8.1.7': '7000e40029108d662c4c09c09b205b2dd1a7541c40bfcf8d16fb06d70ab9be0d',
+    '8.2.0': '10d38e39a4aa218f1e2010d4bff62e8fda22e370337312f970187adedd61d2a1',
+    '8.2.1': '0034f5a30205c4db2c827151c331d66a4b613713013be4638c6525cb9f5ec702',
+    '8.3.0': '833ced755cc2af44ff65c6e7590c834ec87e0f3da14b6ab3eee700be0996dd49',
+    '8.3.1': '2908bd2280a75c8e6e2bc80a8724b768aa2d31e896abe85e7271052fef554ce9',
 }
 # The workflow's jobs. All of them have to pass.
 PARTS = {'fresh', *(f'update from {old}' for old in OLD)}
@@ -91,6 +96,9 @@ EXPECTED_HOST_LOG = (
     r'no graphics adapter yet',
     # Said only when Windows names no graphics card. 7.9.7 left Intel out of the sentence, so its log does not cover it.
     r'and Windows lists no graphics card with a working driver on this PC\.',
+    # True of a runner, which is a Windows Server, with the type SETTINGS chooses. The sentence for an old gamepad driver
+    # ends differently and stays a fault.
+    r"games can't see it\. Windows Server comes without that driver\. code=",
 )
 # 7.9.7's display driver bears the driver kit's version, 10.0.28000, above every Rubylight version.
 KIT_VERSION = {('7.9.7', 'display')}
@@ -581,7 +589,7 @@ class Test:
         with zipfile.ZipFile(package) as archive:
             archive.extractall(report.folder.parent / 'package')
         [self.package] = (report.folder.parent / 'package').iterdir()
-        # Not from the file's name: a pre-release's says -rc.N, its programs may not.
+        # Not from the file's name, which says nothing about its programs.
         self.version = locked_version((self.package / 'licenses' / 'Cargo.lock').read_text(encoding='utf-8'))
         # Beside the package's DLLs, which it needs as the host does.
         self.probe = self.package / PROBE

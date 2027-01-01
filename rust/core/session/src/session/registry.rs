@@ -143,6 +143,16 @@ impl<P, A> Sessions<P, A> {
         self.wake();
         Ok(canceled)
     }
+    /// Whether a client at `peer` has a launch or a stream, so its media may come.
+    pub fn expects_media(&self, peer: IpAddr) -> bool {
+        let peer = peer.to_canonical();
+        let launched = |launch: &Launch<P, A>| launch.peer.to_canonical() == peer;
+        self.pending.values().any(launched)
+            || self
+                .active
+                .values()
+                .any(|s| s.client_ip() == peer || launched(&s.launch))
+    }
     /// Authentication and negotiation snapshots only. `start` consumes the
     /// stored pending launch, including its platform preparation, at PLAY.
     pub fn rtsp_for_peer(&self, peer: IpAddr) -> Vec<Launch<P, A>> {
@@ -518,6 +528,7 @@ mod tests {
             host_audio: false,
             requested_rate: 60_000,
             options: Default::default(),
+            curtain: Default::default(),
             audio_preparation: Default::default(),
             preparing: Default::default(),
             transport: Transport::GameStream,

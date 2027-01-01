@@ -1,6 +1,8 @@
 <script lang="ts">
+  import { APP_PAGE } from '../devices/app-qr';
   import Button from '../Button.svelte';
   import CopyButton from '../CopyButton.svelte';
+  import HostAddress from '../HostAddress.svelte';
   import type { Metadata } from '../../lib/api';
 
   let { metadata }: { metadata: Metadata | null } = $props();
@@ -12,7 +14,10 @@
   <ol>
     <li>
       <span class="step num" aria-hidden="true">1</span>
-      <span>Open Nightjar, Moonlight or Artemis on your device{#if metadata}{' '}and select <strong>{metadata.host_name}</strong>{/if}.</span>
+      <span>
+        Open Nightjar, Moonlight or Artemis on your device{#if metadata}{' '}and select <strong>{metadata.host_name}</strong>{/if}.
+        <span class="others">No app on it yet? Get Nightjar at <a href="https://{APP_PAGE}" target="_blank" rel="noreferrer">{APP_PAGE}</a>.</span>
+      </span>
     </li>
     <li>
       <span class="step num" aria-hidden="true">2</span>
@@ -23,7 +28,7 @@
           {#if others.length}
             <span class="others">
               Other addresses
-              {#each others as address, index}{index ? ', ' : ''}<code>{address}</code>{/each}
+              {#each others as address (address)}<HostAddress {address} />{/each}
             </span>
           {/if}
         {:else}

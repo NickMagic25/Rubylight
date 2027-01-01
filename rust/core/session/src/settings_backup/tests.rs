@@ -663,7 +663,7 @@ fn non_secret_backup_does_not_leak_or_overwrite_device_grants_or_invites() {
     let source = profile();
     write(
         &source.path().join(PAIRED),
-        r#"{"root":{"named_devices":[{"name":"Phone","cert":"PEM","uuid":"d1","perm":7,"enabled":true,"host_control":true,"pairing_approve":true,"allow_sleep":true,"allow_restart_shutdown":true,"allow_usb":true,"coop_join":true,"shared_folders":["s"],"allow_client_commands":true,"invited_guest":{"until":999,"permission":"view"},"display_mode":"1920x1080x60"}]}}"#,
+        r#"{"root":{"named_devices":[{"name":"Phone","cert":"PEM","uuid":"d1","perm":7,"enabled":true,"host_control":true,"pairing_approve":true,"allow_sleep":true,"allow_restart_shutdown":true,"allow_usb":true,"usb_models":["046d:c24f"],"coop_join":true,"shared_folders":["s"],"allow_client_commands":true,"invited_guest":{"until":999,"permission":"view"},"display_mode":"1920x1080x60"}]}}"#,
     );
     let bytes = backup(source.path(), false);
     let archive = read(Cursor::new(&bytes)).unwrap();
@@ -676,6 +676,7 @@ fn non_secret_backup_does_not_leak_or_overwrite_device_grants_or_invites() {
         "allow_sleep",
         "allow_restart_shutdown",
         "allow_usb",
+        "usb_models",
         "coop_join",
         "shared_folders",
         "allow_client_commands",

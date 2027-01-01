@@ -14,26 +14,32 @@ import pathlib, re, sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 NOTES_D = 'rust/release/notes.d'
+HEADLINE = 'headline.md'  # The opening of the next beta's text (beta.py), no fragment.
+
+
+def parse(text, name):
+    """The topic of one fragment, '' without one, and the lines of its bullets."""
+    text = re.sub(r'(?s)<!--.*?-->', '', text)
+    lines = [line.rstrip() for line in text.strip().split('\n')]
+    topic = ''
+    # An optional "# Topic" title line.
+    if lines and lines[0].startswith('# '):
+        topic, lines = lines[0][2:].strip(), lines[1:]
+    lines = [line for line in lines if line.strip()]
+    if lines[:1] == ['## en']:
+        lines = lines[1:]
+    if not lines or not lines[0].startswith('- '):
+        raise SystemExit(f'{name}: a fragment is a list of "- " bullets, and it has none')
+    stray = [line for line in lines if not line.startswith('- ') and not line[:1].isspace()]
+    if stray:
+        raise SystemExit(f'{name}: only "- " bullets and their indented continuation lines, not {stray[0]!r}')
+    return topic, lines
 
 
 def read(directory):
-    """The bullets of every fragment in directory, in file name order, and the files."""
+    """The bullets of every fragment in directory, in file name order, and the files, the headline too."""
     files = sorted(p for p in pathlib.Path(directory).glob('*.md') if p.name.lower() != 'readme.md')
-    bullets = []
-    for path in files:
-        text = re.sub(r'(?s)<!--.*?-->', '', path.read_text(encoding='utf-8'))
-        lines = [line.rstrip() for line in text.strip().split('\n')]
-        # An optional "# Topic" title line.
-        if lines and lines[0].startswith('# '):
-            lines = lines[1:]
-        lines = [line for line in lines if line.strip()]
-        if not lines or not lines[0].startswith('- '):
-            raise SystemExit(f'{path}: a fragment is a list of "- " bullets, and it has none')
-        stray = [line for line in lines if not line.startswith('- ') and not line[:1].isspace()]
-        if stray:
-            raise SystemExit(f'{path}: only "- " bullets and their indented continuation lines, not {stray[0]!r}')
-        bullets += lines
-    return bullets, files
+    return [line for path in files if path.name != HEADLINE for line in parse(path.read_text(encoding='utf-8'), path)[1]], files
 
 
 def merge(lines, bullets):

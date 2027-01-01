@@ -4,7 +4,7 @@
 use super::super::*;
 use std::sync::{
     Arc, Mutex, PoisonError, Weak,
-    atomic::{AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
 #[derive(Debug, PartialEq, Eq, Hash)]
@@ -15,7 +15,12 @@ pub(in crate::stream) struct CaptureKey {
     /// may move to Desktop Duplication. An explicit method never shares its
     /// capture, or the fallback would move it behind the user's back.
     automatic: bool,
+    /// WGC and driver push follow the display's colour. Explicit
+    /// duplication still opens with the viewer's requested format order.
     hdr: bool,
+    // A viewer needing full chroma must never inherit another viewer's subsampling.
+    #[cfg(target_os = "macos")]
+    yuv: Option<butterpollo_win_graphics::capture::Yuv420>,
     adapter: String,
     adapter_id: String,
     /// A session following an app window (`capture_window = window`) or targeting a specific
@@ -59,7 +64,9 @@ impl CaptureKey {
             automatic: butterpollo_media_policy::capture_policy::automatic_capture(
                 config::capture_setting(config),
             ),
-            hdr,
+            hdr: hdr && !(cfg!(windows) && matches!(kind, "idd-push" | "wgc")),
+            #[cfg(target_os = "macos")]
+            yuv: None,
             adapter: config::adapter_name(config).into(),
             adapter_id: config::adapter_pnp_id(config).into(),
             capture_window,
@@ -85,6 +92,16 @@ impl CaptureKey {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    pub(super) fn with_native(
+        mut self,
+        request: Option<butterpollo_win_graphics::capture::Yuv420>,
+        display: Option<(u32, u32)>,
+    ) -> Self {
+        self.yuv = request.filter(|y| display.is_some_and(|size| y.matches(size)));
+        self
+    }
+
     pub(in crate::stream) fn with_switch_scope(mut self, scope: Option<String>) -> Self {
         self.switch_scope = scope;
         self
@@ -95,6 +112,9 @@ impl CaptureKey {
 /// [`super::Source`]. Holding weak refs ensures the capture worker never pins an exited
 /// stream's display lease alive while another consumer stays attached.
 pub(super) struct Targets {
+    /// A later HDR viewer needs HDR precision if the shared source falls
+    /// back to duplication. Keep it until teardown to avoid a second reopen.
+    pub(super) hdr_joined: AtomicBool,
     inner: Mutex<TargetsState>,
     attach_rev: AtomicU64,
 }
@@ -109,6 +129,9 @@ pub(super) struct TargetWatch {
 }
 
 struct TargetsState {
+    /// The first one alive says what the capture shows. Guests of a game on the PC's own monitor
+    /// come first: their displays follow the player, and stay on the monitor it left from, while
+    /// the player's own, kept for its return, is the one that stream starts on again.
     attached: Vec<Weak<crate::display_session::Ready>>,
     last_capture: (String, u64),
     last_display: (String, u64),
@@ -117,6 +140,7 @@ struct TargetsState {
 impl Targets {
     pub(super) fn new(prepared: &Arc<crate::display_session::Ready>) -> Self {
         Self {
+            hdr_joined: AtomicBool::new(false),
             inner: Mutex::new(TargetsState {
                 attached: vec![Arc::downgrade(prepared)],
                 last_capture: prepared.capture_target(),
@@ -146,7 +170,12 @@ impl Targets {
         let mut state = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         state.attached.retain(|entry| entry.strong_count() > 0);
         if !state.attached.iter().any(|entry| entry.ptr_eq(&weak)) {
-            state.attached.push(weak);
+            let at = if prepared.follows_a_monitor() {
+                0
+            } else {
+                state.attached.len()
+            };
+            state.attached.insert(at, weak);
         }
         state.last_capture = capture;
         state.last_display = display;
@@ -214,6 +243,15 @@ impl Targets {
             .unwrap_or_else(PoisonError::into_inner)
             .last_capture = target.clone();
         (target, is_override)
+    }
+
+    /// Whether only guests are left, whose player is away.
+    pub(super) fn wait_for_their_player(&self) -> bool {
+        let live = {
+            let state = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            state.attached.iter().find_map(Weak::upgrade)
+        };
+        live.is_some_and(|ready| ready.waits_for_its_player())
     }
 
     pub(super) fn clear_monitor_override_if(&self, output: &str) -> bool {
@@ -469,6 +507,60 @@ impl CursorPolicyTracker {
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn native_capture_key_separates_matching_sizes_but_shares_scaled_bgra() {
+        let config = Config::default();
+        let key = |size: (u32, u32), display, csc_mode| {
+            let stream = butterpollo_media_policy::rtsp::Negotiated {
+                width: size.0,
+                height: size.1,
+                csc_mode,
+                fps: 120,
+                bitrate_kbps: 20000,
+                codec: 1,
+                ..Default::default()
+            };
+            let request = butterpollo_win_graphics::encoder::native_capture(&stream, &config);
+            CaptureKey::new("wgc", "display-1", false, &config, "")
+                .with_native(request, Some(display))
+        };
+        let small = (1280, 720);
+        let full = (1920, 1080);
+        let large = (2560, 1440);
+        assert_eq!(key(full, full, 2), key(full, full, 2));
+        assert_ne!(key(full, full, 2), key(large, large, 2));
+        assert_ne!(key(full, full, 2), key(full, full, 0));
+        assert_ne!(key(full, full, 2), key(small, full, 2));
+        assert_eq!(key(full, large, 2), key(small, large, 2));
+        assert_eq!(key(full, large, 2), key(large, large, 0));
+    }
+
+    #[test]
+    fn mixed_hdr_viewers_share_native_windows_capture_only() {
+        let config = Config::default();
+        let key = |kind, hdr| CaptureKey::new(kind, "DISPLAY1", hdr, &config, "");
+        for kind in ["ddx", "dxgi", "dda"] {
+            assert_ne!(key(kind, true), key(kind, false));
+        }
+        for kind in ["idd-push", "wgc"] {
+            let sdr = key(kind, false);
+            assert_eq!(key(kind, true) == sdr, cfg!(windows));
+            assert!(!sdr.hdr);
+        }
+        // A driver channel can be armed but not disarmed while capturing.
+        for (kind, setting) in [
+            ("idd-push", "client_cursor=false"),
+            ("wgc", "wgc_cursor_capture=false"),
+        ] {
+            let other = Config::parse(setting).unwrap();
+            assert_ne!(
+                key(kind, true),
+                CaptureKey::new(kind, "DISPLAY1", false, &other, "")
+            );
+        }
+    }
+
     #[test]
     fn capture_key_separates_window_capture_and_window_targets_from_shared_display_streams() {
         let display_cfg = Config::default();
@@ -692,6 +784,63 @@ mod tests {
         assert_eq!(watch.revision(&targets), 0);
         targets.prune();
         assert!(targets.inner.lock().unwrap().attached.is_empty());
+    }
+
+    /// The player's display is kept for its return and was there first. What the capture shows is
+    /// still the guests' to say: the monitor the player left from, not the one it launched on.
+    #[test]
+    fn a_shared_capture_stays_where_the_player_left_its_guests() {
+        use crate::display_session::test_support::stream_on_monitor;
+        const LAUNCHED: &str = r"\\.\DISPLAY2";
+        const SWITCHED: &str = r"\\.\DISPLAY1";
+        let fixture = crate::state::test_support::Fixture::new();
+        let cfg = Config::default();
+        let scope = Arc::new(crate::display_session::MonitorOverride::default());
+        let player = stream_on_monitor(&fixture.host, &cfg, LAUNCHED, false);
+        player.display.bind_monitor_override(scope.clone(), true);
+        let targets = Targets::new(&player.display);
+        let guest = stream_on_monitor(&fixture.host, &cfg, LAUNCHED, true);
+        guest.display.bind_monitor_override(scope.clone(), false);
+        targets.attach(&guest.display);
+        assert_eq!(targets.capture_target().0, LAUNCHED);
+
+        player.display.set_monitor_override(Some(SWITCHED.into()));
+        let mut watch = targets.watch();
+        let shown = targets.capture_target();
+        assert_eq!(shown.0, SWITCHED);
+        assert!(!targets.wait_for_their_player());
+
+        let kept = player.display.clone();
+        drop(player);
+        assert_eq!(targets.capture_target(), shown);
+        assert_eq!(targets.display_target(), shown);
+        assert_eq!(targets.capture_target_with_override(), (shown, false));
+        // Should that monitor go off, no other one takes its place.
+        assert!(targets.wait_for_their_player());
+
+        let before = watch.revision(&targets);
+        let back = kept
+            .resume(&fixture.host.directory, &cfg, Default::default())
+            .unwrap();
+        assert_eq!(targets.capture_target().0, SWITCHED, "not streaming yet");
+        assert!(targets.wait_for_their_player(), "nor is it back");
+        back.display.bind_monitor_override(scope, true);
+        assert_ne!(watch.revision(&targets), before);
+        assert_eq!(targets.capture_target().0, LAUNCHED);
+        assert!(!targets.wait_for_their_player());
+
+        // The same for a player who left without a switch.
+        let kept = back.display.clone();
+        drop(back);
+        assert!(targets.wait_for_their_player());
+        let pending = kept
+            .clone()
+            .resume(&fixture.host.directory, &cfg, Default::default())
+            .unwrap();
+        assert!(targets.wait_for_their_player(), "not streaming yet");
+        drop(pending);
+        assert!(targets.wait_for_their_player(), "and it gave up");
+        assert_eq!(targets.capture_target().0, LAUNCHED);
     }
 
     #[test]

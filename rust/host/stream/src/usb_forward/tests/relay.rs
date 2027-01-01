@@ -178,7 +178,7 @@ async fn turning_usb_forwarding_off_detaches_every_device_now() {
         served,
     } = attached().await;
     // Another client's device still waits for its tunnel.
-    forwarding.on_message("other", &client(true), true, 4, request(1, BUSID));
+    forwarding.on_message("other", &client(true), 2, rules(4), request(1, BUSID));
     token(&forwarding.take("other", Instant::now()));
     assert_eq!(forwarding.disable(), 2);
     tokio::time::timeout(Duration::from_secs(5), served)
@@ -311,7 +311,7 @@ async fn a_client_serving_another_device_is_refused() {
     let (tunnel, mut client) = tokio::io::duplex(1 << 16);
     let served = tokio::spawn({
         let forwarding = forwarding.clone();
-        async move { forwarding.serve(opened, tunnel).await }
+        async move { forwarding.serve(opened, tunnel, |_| ()).await }
     });
     serve_import(&mut client, 0x046d).await;
     tokio::time::timeout(Duration::from_secs(5), served)
@@ -430,9 +430,9 @@ async fn a_failed_attach_after_the_import_stops_the_driver() {
     let (tunnel, mut client) = tokio::io::duplex(1 << 16);
     let served = tokio::spawn({
         let forwarding = forwarding.clone();
-        async move { forwarding.serve(opened, tunnel).await }
+        async move { forwarding.serve(opened, tunnel, |_| ()).await }
     });
-    serve_import(&mut client, VID).await;
+    serve_flash_drive(&mut client).await;
     tokio::time::timeout(Duration::from_secs(5), served)
         .await
         .unwrap()
@@ -457,6 +457,42 @@ async fn a_failed_attach_after_the_import_stops_the_driver() {
         0,
         "the relay dropped the driver's connection"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_attach_names_the_restart_first_until_windows_restarted() {
+    for (restart_may_help, reason) in [(true, UsbReason::Restart), (false, UsbReason::Driver)] {
+        let script = Script {
+            attach_fails: true,
+            ..Script::default()
+        };
+        let (vhci, _connections) = FakeVhci::scripted(true, script);
+        vhci.restart_may_help
+            .store(restart_may_help, Ordering::Relaxed);
+        let forwarding = forwarding(vhci);
+        let token = asked(&forwarding, 6);
+        let opened = forwarding
+            .claim(&token, "cert-phone", Instant::now())
+            .unwrap();
+        let (tunnel, mut client) = tokio::io::duplex(1 << 16);
+        let served = tokio::spawn({
+            let forwarding = forwarding.clone();
+            async move { forwarding.serve(opened, tunnel, |_| ()).await }
+        });
+        serve_flash_drive(&mut client).await;
+        tokio::time::timeout(Duration::from_secs(5), served)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            forwarding.take(SESSION, Instant::now()),
+            [UsbMessage::Status {
+                request_id: 6,
+                state: UsbState::Failed,
+                reason
+            }]
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -499,7 +535,7 @@ async fn a_device_the_driver_keeps_stays_listed_until_the_console_detaches_it() 
             .contains("detach --port 3")
     );
     // It holds a hub port, so it counts against the limit; its token stays spent.
-    forwarding.on_message("session-b", &client(true), true, 1, request(1, BUSID));
+    forwarding.on_message("session-b", &client(true), 2, rules(1), request(1, BUSID));
     assert_eq!(
         refusal(&forwarding.take("session-b", Instant::now())),
         Some(UsbReason::Limit)
@@ -566,9 +602,9 @@ async fn stopping_while_opening_waits_for_attach_and_tracks_failed_detach() {
     let (tunnel, mut client) = tokio::io::duplex(1 << 16);
     let served = tokio::spawn({
         let forwarding = forwarding.clone();
-        async move { forwarding.serve(opened, tunnel).await }
+        async move { forwarding.serve(opened, tunnel, |_| ()).await }
     });
-    serve_import(&mut client, VID).await;
+    serve_flash_drive(&mut client).await;
     // Wait until the driver completed its import exchange and is now finishing `attach`.
     let _driver = connections.recv_timeout(Duration::from_secs(5)).unwrap();
     assert!(forwarding.detach(id).unwrap());
@@ -589,4 +625,38 @@ async fn stopping_while_opening_waits_for_attach_and_tracks_failed_detach() {
     // Retrying from the console succeeds and clears the entry.
     assert!(forwarding.detach(id).unwrap());
     assert!(forwarding.list().is_empty());
+}
+
+/// The driver has a device before Windows has read it, and a game that looks for its wheel once
+/// would miss it: the client hears of it only then, and the transfers go on meanwhile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_client_hears_of_a_device_once_programs_can_use_it() {
+    let mut relay = opened_with(Script::default(), true).await;
+    let (driver, client) = (&mut relay.driver, &mut relay.client);
+    assert!(relay_flight_is_empty(driver, client, 1).await, "it is read");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(relay.forwarding.take(SESSION, Instant::now()).is_empty());
+    assert_eq!(relay.forwarding.list()[0].state, "opening");
+    relay.vhci.starting.store(false, Ordering::Relaxed);
+    relay.hears_attached().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_device_the_pc_never_starts_holds_up_nobody_for_long() {
+    let began = Instant::now();
+    let mut relay = opened_with(Script::default(), true).await;
+    relay.hears_attached().await;
+    assert!(began.elapsed() >= Duration::from_secs(2));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_device_that_goes_while_the_pc_starts_it_was_never_there() {
+    let relay = opened_with(Script::default(), true).await;
+    drop(relay.forwarding.end_session(SESSION));
+    tokio::time::timeout(Duration::from_secs(1), relay.served)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(relay.vhci.detached(), [(3, BUSID.to_owned())]);
+    assert!(relay.forwarding.take(SESSION, Instant::now()).is_empty());
 }

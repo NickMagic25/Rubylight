@@ -373,6 +373,7 @@ pub struct Encoder {
     pending_hdr_idr: bool,
     repeat: bool,
     repeat_cache: Option<CachedRepeat>,
+    readbacks: u64,
     repairs: Repairs,
     /// The couch menu's panel, drawn into GPU frames by the conversion.
     pub(crate) overlay: Option<crate::overlay::Overlay>,
@@ -483,6 +484,7 @@ impl Encoder {
             pending_hdr_idr: false,
             repeat: false,
             repeat_cache: None,
+            readbacks: 0,
             repairs,
             overlay: None,
         })
@@ -714,6 +716,7 @@ impl Encoder {
                 self.shape,
                 format,
             )?;
+            self.readbacks += 1;
             (index, dispatched)
         };
         if first && began.elapsed() >= SLOW_CONVERSION {
@@ -733,12 +736,29 @@ impl Encoder {
         Ok(slot_index)
     }
 
+    pub(crate) fn take_readbacks(&mut self) -> u64 {
+        std::mem::take(&mut self.readbacks)
+    }
+
     pub fn encode_gpu(
         &mut self,
         image: &GpuImage,
         idr: bool,
         bitrate: u32,
     ) -> Result<Vec<Encoded>> {
+        let mut output = Vec::new();
+        self.encode_gpu_into(image, idr, bitrate, &mut output)?;
+        Ok(output)
+    }
+
+    /// Append completed units in delivery order. Discard new units on failure.
+    pub fn encode_gpu_into(
+        &mut self,
+        image: &GpuImage,
+        idr: bool,
+        bitrate: u32,
+        output: &mut Vec<Encoded>,
+    ) -> Result<()> {
         if let Some(lost) = self.device_removed() {
             return Err(anyhow::Error::new(lost).context("Intel Quick Sync device lost"));
         }
@@ -752,8 +772,12 @@ impl Encoder {
         let started = Instant::now();
         self.session.ready()?;
         // A lost picture, as far as the encoder can tell.
-        if idr && self.session.frame_index() > 0 {
+        let picture = self.session.frame_index();
+        if idr && picture > 0 {
             self.session.line_trouble();
+            if self.repairs.unseen(picture, &self.coded) {
+                self.keep_none(bitrate);
+            }
         }
         let force_idr = consume_idr_request(idr, &mut self.pending_hdr_idr);
         self.session.set_repeat(self.repeat);
@@ -819,7 +843,21 @@ impl Encoder {
         if encoded.idr {
             ensure_static_hdr_frame(&self.config, &self.hdr_metadata, &mut encoded);
         }
-        Ok(vec![encoded])
+        output.push(encoded);
+        Ok(())
+    }
+
+    /// The device shows nothing of a stream whose encoder keeps older pictures: opens one that keeps
+    /// none, as for the codecs without repairs. If that fails, the stream goes on as it was.
+    fn keep_none(&mut self, bitrate: u32) {
+        let why = anyhow::anyhow!("the device asks for one keyframe after another");
+        self.coded.references = 1;
+        let refused = self.session.refused().clone();
+        let opened = self.open_again(bitrate, refused, &why);
+        tracing::warn!(
+            opened = %opened.map_or_else(|error| format!("{error:#}"), |()| "yes".into()),
+            "the device asks for one keyframe after another and reports no lost picture; Intel Quick Sync keeps no older pictures for it any more"
+        );
     }
 
     /// Whether another encoder may do better after `error`.
@@ -863,7 +901,12 @@ impl Encoder {
                 self.session.first_picture(slot)?;
             }
             match self.repairs.take(ask, &mut raw, headroom) {
-                Ok(role) => return Ok((raw, role)),
+                Ok(role) => {
+                    if first && self.coded.codec == 1 {
+                        usage::hevc_start(&raw.bytes, &self.config);
+                    }
+                    return Ok((raw, role));
+                }
                 // Once at most: a keyframe is taken as it is.
                 Err(NeedsKeyframe) => {
                     ensure!(!idr, "Intel Quick Sync made a keyframe that is none");

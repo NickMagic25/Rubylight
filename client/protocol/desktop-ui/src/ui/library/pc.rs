@@ -53,7 +53,7 @@ impl Launcher {
             apps,
             &library,
             self.show_hidden_apps,
-            console::Sort::of(&self.settings),
+            self.home_sort(),
             &self.hidden_games,
         )
     }
@@ -68,6 +68,14 @@ impl Launcher {
             )
     }
 
+    pub(in crate::ui) fn focused_app(&self) -> Option<i32> {
+        self.focused_key
+            .as_deref()?
+            .strip_prefix("app:")?
+            .parse()
+            .ok()
+    }
+
     /// What a TV's head says of a PC's list: how many covers it has, and the one that has the focus with the
     /// word that would stand under it.
     pub(in crate::ui) fn apps_named(&self, view: &View<'_>, id: u64) -> (usize, Option<Named>) {
@@ -79,10 +87,7 @@ impl Launcher {
         };
         let count = self.pc_list(view, host, apps).indices.len();
         let focused = self
-            .focused_key
-            .as_deref()
-            .and_then(|key| key.strip_prefix("app:"))
-            .and_then(|id| id.parse::<i32>().ok())
+            .focused_app()
             .and_then(|id| apps.iter().find(|app| app.id == id))
             .map(|app| {
                 let running = running_app_id(host) == Some(app.id);
@@ -111,7 +116,10 @@ impl Launcher {
         if self.tv {
             let above = ui.cursor().top() - ui.max_rect().top();
             let caption = Caption { lines: 2 };
-            let room = frame::page_rect(ui.ctx()).height() - above - caption.height() - space::S;
+            // The temporary trial bar shortens the scroll area, never the grid.
+            let height = (ui.ctx().content_rect().height() - frame::foot(ui.ctx())).max(1.);
+            let room =
+                height - above - caption.height() - crate::theme::plugin_metrics::gap(space::S);
             if cover_height(grid.width) > room {
                 let width = (ui.available_width() - POSTER_GAP * grid.columns as f32)
                     / (grid.columns + 1) as f32;
@@ -153,7 +161,7 @@ impl Launcher {
         }
         let caption = |row: usize| {
             let badges = standings[grid.row(row, shown.len())].iter();
-            Caption::for_row(badges.map(|(badge, _)| *badge))
+            Caption::for_row(badges.map(|(badge, _)| *badge), grid.width)
         };
         ui.spacing_mut().item_spacing.y = grid.row_gap;
         draw_culled_rows(
@@ -293,8 +301,9 @@ impl Launcher {
             let title = chrome::measure(ui, host.display_name(), bold(text::LARGE_TITLE))
                 + chrome::measure(ui, " 000", regular(text::LARGE_TITLE));
             let title = title.max(if self.tv { 300.0 } else { 0.0 });
-            let wanted = running.width(ui) + space::XL;
-            self.tools_below = title + space::L + wanted + tools > whole;
+            let wanted = running.width(ui) + crate::theme::plugin_metrics::gap(space::XL);
+            self.tools_below =
+                title + crate::theme::plugin_metrics::gap(space::L) + wanted + tools > whole;
             if !self.tools_below {
                 width += wanted;
                 let at = pos2(end - width, row.center().y - height / 2.0);
@@ -333,12 +342,15 @@ impl Launcher {
         let bottom = self.running_game(ui, host, &running, page.min, page.width(), commands);
         ui.advance_cursor_after_rect(Rect::from_min_max(
             page.min,
-            pos2(page.right(), bottom + space::XL),
+            pos2(
+                page.right(),
+                bottom + crate::theme::plugin_metrics::gap(space::XL),
+            ),
         ));
     }
 
-    /// The name of the running game with Resume and Quit game after it, from `at` on. With less `room` than
-    /// that takes the buttons go under the name. Returns where it ends.
+    /// The name of the running game from `at` on, with Resume and Quit game after it where this device
+    /// may. With less `room` than that takes the buttons go under the name. Returns where it ends.
     fn running_game(
         &mut self,
         ui: &mut Ui,
@@ -357,10 +369,17 @@ impl Launcher {
         );
         let under = running.width(ui) > room;
         // The icon alone says Quit game where its words do not fit.
-        let quit = quit_face(!under || go_w + quit_face(true).width(ui) <= room);
+        let said = running.quit;
+        let quit = quit_face(
+            said,
+            !under || go_w + quit_face(said, true).width(ui) <= room,
+        );
         let quit_w = quit.width(ui);
         let (words, buttons) = if under {
-            (at, at + vec2(0.0, size.y + space::M))
+            (
+                at,
+                at + vec2(0.0, size.y + crate::theme::plugin_metrics::gap(space::M)),
+            )
         } else {
             (
                 at + vec2(0.0, (height - size.y) / 2.0),
@@ -373,13 +392,16 @@ impl Launcher {
                 let said = Badge::Running.said(&running.name);
                 egui::WidgetInfo::labeled(egui::Role::Label, true, said)
             });
-        paint_line(ui, words, &running.line, running.words.clone());
+        paint_line(ui.painter(), words, &running.line, running.words.clone());
         let mut left = buttons.x;
         if let Some(app) = running.resume {
             // A phone's buttons share its width.
             let shares = under && frame::Form::of(ui.ctx()) == frame::Form::Phone;
-            let taken = if shares { room - quit_w } else { go_w };
-            let width = taken - ACTION_GAP;
+            let width = match (shares, running.quits) {
+                (true, true) => room - quit_w - ACTION_GAP,
+                (true, false) => room,
+                (false, _) => go_w - ACTION_GAP,
+            };
             let rect = Rect::from_min_size(pos2(left, buttons.y), vec2(width, height));
             let said = trf("Resume {}", &[&running.name]);
             let face = resume_face().said(&said);
@@ -389,6 +411,13 @@ impl Launcher {
                 commands.push(PcAction::Resume(app).command(host.id));
             }
             left = rect.right() + ACTION_GAP;
+        }
+        if !running.quits {
+            return if under && running.resume.is_none() {
+                words.y + size.y
+            } else {
+                buttons.y + height
+            };
         }
         let rect = Rect::from_min_size(pos2(left, buttons.y), vec2(quit_w, height));
         let r = button_in(ui, rect, Id::unique(("apps-quit", host.id)), quit, true);
@@ -418,6 +447,10 @@ struct RunningGame {
     words: Arc<egui::Galley>,
     /// The app Resume goes back into, unless the list contradicts it.
     resume: Option<i32>,
+    /// Whether this device may quit it.
+    quits: bool,
+    /// The words for quitting it (`Host::quit_label`).
+    quit: &'static str,
 }
 
 impl RunningGame {
@@ -431,6 +464,8 @@ impl RunningGame {
             line,
             words,
             resume: resume_target(host),
+            quits: host.can_quit_running(),
+            quit: tr(host.quit_label()),
         })
     }
 
@@ -443,7 +478,12 @@ impl RunningGame {
     /// The name and the buttons side by side.
     fn width(&self, ui: &Ui) -> f32 {
         let name = line_width(&self.line, &self.words) + NAME_GAP;
-        name + self.resume_width(ui) + quit_face(true).width(ui)
+        let quit = if self.quits {
+            quit_face(self.quit, true).width(ui)
+        } else {
+            0.0
+        };
+        name + self.resume_width(ui) + quit
     }
 }
 
@@ -451,8 +491,7 @@ fn resume_face<'a>() -> Face<'a> {
     Face::new(Some(Icon::Play), tr("Resume"), Tone::Primary, Size::CONTROL)
 }
 
-fn quit_face(words: bool) -> Face<'static> {
-    let said = tr("Quit game");
+fn quit_face(said: &'static str, words: bool) -> Face<'static> {
     let shown = if words { said } else { "" };
     Face::new(Some(Icon::Power), shown, Tone::Quiet, Size::CONTROL).said(said)
 }
@@ -476,7 +515,7 @@ fn standing(host: &Host, app: &App, running: bool, hidden: bool) -> (Badge, &'st
     }
     match app.control {
         AppControl::DisconnectMonitor | AppControl::DisconnectInput => says(tr("Leave")),
-        AppControl::Terminate => says(tr("Quit game")),
+        AppControl::Terminate => says(tr(host.quit_label())),
         _ if app.role(false) == AppRole::RemoteMonitor => says(tr("View only")),
         AppControl::Input => says(tr("Input-only")),
         AppControl::Resume | AppControl::RunningGame => (Badge::Says(tr("Resume")), en("Resume")),

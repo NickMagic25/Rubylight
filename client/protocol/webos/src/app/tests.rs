@@ -5,11 +5,12 @@ use std::time::{Duration, Instant};
 
 use egui::Pos2;
 use nightjar_desktop_config::config::{MouseMode, Settings};
+use nightjar_desktop_ui::input_source::InputSource;
 
 use crate::keyboard::Keyboard;
 
 use super::events::tv_decoder_behind_tick;
-use super::input::{StreamInputMode, apply_text_input, background_after};
+use super::input::{StreamInputMode, apply_text_input, background_after, focused_after};
 use super::render::{WaitSchedule, duration_to_wait_ms, should_draw_frame};
 use super::session::{leaving_quits, server_command_payload, stream_controls_hint};
 use super::{Event, LaunchSpec, host_record_from_entry};
@@ -346,25 +347,48 @@ fn waking_a_pc_goes_on_until_it_answers_and_offers_to_retry() {
     );
 }
 
+/// The page then says "The stream could not start" and offers to try again, as on the other devices.
+#[test]
+fn an_end_without_a_picture_is_a_start_that_failed() {
+    use super::session::end_failure;
+    use nightjar_core::http::AppRole;
+    use nightjar_desktop_ui::ui::Failure;
+    assert!(end_failure(0, AppRole::Stream, false) == Failure::Start);
+    assert!(end_failure(1, AppRole::Stream, false) == Failure::Stream);
+    assert!(
+        end_failure(0, AppRole::Stream, true) == Failure::Stream,
+        "a reconnect that failed ends a game that ran"
+    );
+    assert!(
+        end_failure(0, AppRole::InputOnly, false) == Failure::Stream,
+        "Remote Input shows no picture at all"
+    );
+}
+
 #[test]
 fn stream_controls_hint_names_start_plus_back_not_quit_combo() {
+    use nightjar_desktop_ui::glyphs::Style;
+    let pad = InputSource::Pad(Style::Xbox);
     for capture in [false, true] {
-        let with_pad = stream_controls_hint(1, capture);
+        let with_pad = stream_controls_hint(pad, 1, capture);
         assert!(
-            with_pad.contains("Start + Back"),
-            "hint must name Start + Back: {with_pad}"
+            with_pad.contains("Start+Back"),
+            "hint must name Start+Back: {with_pad}"
         );
         assert!(
             !with_pad.contains("LB") && !with_pad.contains("RB"),
             "hint must never tell users to press the Quit combo: {with_pad}"
         );
-        let remote_only = stream_controls_hint(0, capture);
-        assert!(remote_only.contains("BACK"));
-        assert!(!remote_only.contains("LB"));
+        // One way, the one in the hand: a controller on the table, or without the two buttons, is not it.
+        for remote in [
+            stream_controls_hint(InputSource::Remote, 1, capture),
+            stream_controls_hint(pad, 0, capture),
+        ] {
+            assert!(remote.contains("BACK on the remote") && !remote.contains("Start"));
+        }
     }
-    assert!(stream_controls_hint(0, true).contains("Hold BACK"));
-    assert!(stream_controls_hint(0, true).contains("Ctrl+Alt+Shift+Tab"));
-    assert!(!stream_controls_hint(0, false).contains("Hold BACK"));
+    assert!(stream_controls_hint(InputSource::Remote, 0, true).contains("Hold BACK"));
+    assert!(!stream_controls_hint(InputSource::Remote, 0, false).contains("Hold BACK"));
 }
 
 #[test]
@@ -385,36 +409,256 @@ fn a_player_with_only_the_remote_hears_that_games_need_a_controller() {
 fn stream_input_mode_hides_cursor_and_tracks_mouse_and_meta_capture() {
     // Inactive (menu, Control Center, curtain, on-screen keyboard, or exit) restores all.
     assert_eq!(
-        StreamInputMode::for_state(false, MouseMode::Capture, true),
+        StreamInputMode::for_state(false, MouseMode::Capture, true, false),
+        StreamInputMode::default()
+    );
+    assert_eq!(
+        StreamInputMode::for_state(false, MouseMode::Capture, true, true),
         StreamInputMode::default()
     );
     // Active stream in Captured mode hides cursor, enables relative mode, and captures Meta.
     assert_eq!(
-        StreamInputMode::for_state(true, MouseMode::Capture, true),
+        StreamInputMode::for_state(true, MouseMode::Capture, true, false),
         StreamInputMode {
             cursor_hidden: true,
+            pointer_hidden: true,
             relative_mouse: true,
             capture_meta: true,
         }
     );
     // Active stream in Desktop pointer (Absolute) mode still hides TV cursor without relative warp.
     assert_eq!(
-        StreamInputMode::for_state(true, MouseMode::Absolute, false),
+        StreamInputMode::for_state(true, MouseMode::Absolute, false, false),
         StreamInputMode {
             cursor_hidden: true,
+            pointer_hidden: true,
             relative_mouse: false,
             capture_meta: false,
         }
     );
     // Automatic mode (no host cursor-shape surface on webOS) falls back to Captured (relative).
     assert_eq!(
-        StreamInputMode::for_state(true, MouseMode::Automatic, true),
+        StreamInputMode::for_state(true, MouseMode::Automatic, true, false),
         StreamInputMode {
             cursor_hidden: true,
+            pointer_hidden: true,
             relative_mouse: true,
             capture_meta: true,
         }
     );
+    // On webOS 9+ (webOS 24+), skip SDL_ShowCursor(false) while still sleeping the Magic Remote
+    // pointer and keeping relative mouse deltas enabled so the TV's system pointer never freezes.
+    assert_eq!(
+        StreamInputMode::for_state(true, MouseMode::Capture, true, true),
+        StreamInputMode {
+            cursor_hidden: false,
+            pointer_hidden: true,
+            relative_mouse: true,
+            capture_meta: true,
+        }
+    );
+    assert_eq!(
+        StreamInputMode::for_state(true, MouseMode::Absolute, false, true),
+        StreamInputMode {
+            cursor_hidden: false,
+            pointer_hidden: true,
+            relative_mouse: false,
+            capture_meta: false,
+        }
+    );
+}
+
+#[test]
+fn webos_24_rehides_the_pointer_after_sdl_redraws_the_normal_cursor() {
+    let menu = StreamInputMode::default();
+    let captured = StreamInputMode::for_state(true, MouseMode::Capture, true, true);
+    let absolute = StreamInputMode::for_state(true, MouseMode::Absolute, true, true);
+    let older = StreamInputMode::for_state(true, MouseMode::Capture, true, false);
+    assert!(captured.needs_pointer_hide(menu));
+    assert!(absolute.needs_pointer_hide(captured));
+    assert!(captured.needs_pointer_hide(absolute));
+    assert!(captured.rehide_on_enter());
+    assert!(absolute.rehide_on_enter());
+    assert!(!captured.needs_pointer_hide(captured));
+    assert!(!menu.rehide_on_enter());
+    assert!(!older.rehide_on_enter());
+}
+
+#[test]
+fn lg_pointer_hides_on_mode_change_and_focus_but_never_puts_a_moving_remote_to_sleep() {
+    use crate::sdl;
+    let pointer = super::input::PointerHide::default();
+    let menu = StreamInputMode::default();
+    let active = StreamInputMode::for_state(true, MouseMode::Capture, true, true);
+    use super::input::PointerAction::{Hide, Relative};
+    let mut actions = Vec::new();
+    active.apply_pointer(menu, |action| actions.push(action));
+    assert_eq!(actions, [Relative(true), Hide]);
+    actions.clear();
+    menu.apply_pointer(active, |action| actions.push(action));
+    active.apply_pointer(menu, |action| actions.push(action));
+    assert_eq!(actions, [Relative(false), Relative(true), Hide]);
+    // Motion is what woke the remote, also the first one after a pause.
+    let mut motion = sdl::Event::default();
+    motion.bytes[..4].copy_from_slice(&sdl::MOUSEMOTION.to_ne_bytes());
+    assert!(!pointer.rehide(active, &motion));
+    let mut focus = sdl::Event::default();
+    focus.bytes[..4].copy_from_slice(&sdl::WINDOWEVENT.to_ne_bytes());
+    for id in [
+        sdl::WINDOWEVENT_ENTER,
+        sdl::WINDOWEVENT_RESTORED,
+        sdl::WINDOWEVENT_FOCUS_GAINED,
+    ] {
+        focus.bytes[12] = id;
+        assert!(pointer.rehide(active, &focus));
+        assert!(!pointer.rehide(menu, &focus));
+    }
+    focus.bytes[..4].copy_from_slice(&sdl::APP_DID_ENTER_FOREGROUND.to_ne_bytes());
+    assert!(pointer.rehide(active, &focus));
+}
+
+#[test]
+fn a_usb_mouse_is_taken_only_while_a_stream_captures_it_on_webos_24() {
+    let mode = |active, mouse, newer| StreamInputMode::for_state(active, mouse, true, newer);
+    assert!(mode(true, MouseMode::Capture, true).takes_usb_mouse());
+    assert!(mode(true, MouseMode::Automatic, true).takes_usb_mouse());
+    // The Control Center, the TV's keyboard and the end of a stream give it back.
+    assert!(!mode(false, MouseMode::Capture, true).takes_usb_mouse());
+    assert!(!mode(true, MouseMode::Absolute, true).takes_usb_mouse());
+    // Older TVs hide the pointer with SDL's empty cursor.
+    assert!(!mode(true, MouseMode::Capture, false).takes_usb_mouse());
+}
+
+#[test]
+fn a_page_of_the_tv_over_the_stream_gets_the_mouse_until_nightjar_is_back() {
+    use crate::sdl;
+    let event = |kind: u32, window: u8| {
+        let mut e = sdl::Event::default();
+        e.bytes[..4].copy_from_slice(&kind.to_ne_bytes());
+        e.bytes[12] = window;
+        e
+    };
+    let lost = event(sdl::WINDOWEVENT, sdl::WINDOWEVENT_FOCUS_LOST);
+    assert!(!focused_after(true, &lost));
+    // Nothing but a loss takes the focus away, nor does movement bring it back.
+    assert!(focused_after(true, &event(sdl::MOUSEMOTION, 0)));
+    assert!(!focused_after(false, &event(sdl::MOUSEMOTION, 0)));
+    assert!(!focused_after(false, &event(sdl::WINDOWEVENT, sdl::WINDOWEVENT_ENTER)));
+    for back in [
+        event(sdl::WINDOWEVENT, sdl::WINDOWEVENT_FOCUS_GAINED),
+        event(sdl::WINDOWEVENT, sdl::WINDOWEVENT_SHOWN),
+        event(sdl::WINDOWEVENT, sdl::WINDOWEVENT_RESTORED),
+        event(sdl::KEYDOWN, 0),
+        event(sdl::MOUSEBUTTONDOWN, 0),
+    ] {
+        assert!(focused_after(false, &back));
+    }
+    // A click of the mouse Nightjar held says nothing of who is in front.
+    assert!(!focused_after(false, &sdl::Event::of_taken_button(1, 1, true)));
+}
+
+#[test]
+fn losing_the_focus_ends_the_capture_and_gives_the_mouse_back_until_it_returns() {
+    use super::input::{PointerAction, StreamInput, StreamInputTarget};
+    use crate::sdl;
+    use PointerAction::{Hide, Relative};
+    use std::rc::Rc;
+
+    /// Counts the mice held, and keeps what the TV was asked for.
+    #[derive(Default)]
+    struct Tv {
+        mice: Rc<()>,
+        asked: Vec<PointerAction>,
+        meta: bool,
+    }
+    impl StreamInputTarget for Tv {
+        type Mouse = Rc<()>;
+        fn pointer(&mut self, _: StreamInputMode, action: PointerAction) {
+            self.asked.push(action);
+        }
+        fn capture_meta(&mut self, on: bool) {
+            self.meta = on;
+        }
+        fn take_mouse(&mut self) -> Option<Rc<()>> {
+            Some(self.mice.clone())
+        }
+    }
+    let event = |kind: u32, window: u8| {
+        let mut e = sdl::Event::default();
+        e.bytes[..4].copy_from_slice(&kind.to_ne_bytes());
+        e.bytes[12] = window;
+        e
+    };
+    let lost = event(sdl::WINDOWEVENT, sdl::WINDOWEVENT_FOCUS_LOST);
+    let captured = StreamInputMode::for_state(true, MouseMode::Capture, true, true);
+
+    let mut tv = Tv::default();
+    let mut input = StreamInput::default();
+    // No TV has to say that Nightjar has the focus at the start.
+    assert!(input.want(captured, &mut tv));
+    assert_eq!((input.mode, Rc::strong_count(&tv.mice)), (captured, 2));
+    for back in [
+        event(sdl::WINDOWEVENT, sdl::WINDOWEVENT_FOCUS_GAINED),
+        event(sdl::WINDOWEVENT, sdl::WINDOWEVENT_SHOWN),
+        event(sdl::KEYDOWN, 0),
+        event(sdl::MOUSEBUTTONDOWN, 0),
+    ] {
+        tv.asked.clear();
+        assert!(input.event(&lost, &mut tv));
+        assert!(input.covered());
+        assert_eq!(input.mode, StreamInputMode::default());
+        assert_eq!(Rc::strong_count(&tv.mice), 1, "the TV has the mouse");
+        assert_eq!(tv.asked, [Relative(false)]);
+        assert!(!tv.meta);
+        // The stream asks again on every turn of the main loop.
+        assert!(!input.want(captured, &mut tv));
+        assert!(!input.event(&event(sdl::MOUSEMOTION, 0), &mut tv));
+        assert_eq!(Rc::strong_count(&tv.mice), 1);
+
+        tv.asked.clear();
+        assert!(input.event(&back, &mut tv));
+        assert!(!input.covered());
+        assert_eq!((input.mode, Rc::strong_count(&tv.mice)), (captured, 2));
+        assert_eq!(tv.asked, [Relative(true), Hide]);
+        assert!(tv.meta);
+    }
+    // A stream that ended meanwhile is not captured again.
+    input.event(&lost, &mut tv);
+    input.want(StreamInputMode::default(), &mut tv);
+    input.event(&event(sdl::KEYDOWN, 0), &mut tv);
+    assert_eq!(input.mode, StreamInputMode::default());
+    assert_eq!(Rc::strong_count(&tv.mice), 1);
+    // The Desktop pointer and older TVs go on as before.
+    for other in [
+        StreamInputMode::for_state(true, MouseMode::Absolute, true, true),
+        StreamInputMode::for_state(true, MouseMode::Capture, true, false),
+    ] {
+        input.want(other, &mut tv);
+        assert!(!input.event(&lost, &mut tv));
+        assert!(!input.covered());
+        assert_eq!(input.mode, other);
+    }
+}
+
+#[test]
+fn a_mouse_given_back_lets_go_only_what_nobody_else_holds() {
+    use crate::input::{ButtonSource, release_mouse};
+    let mut held = Default::default();
+    ButtonSource::Mouse.changed(&mut held, 1, true);
+    ButtonSource::Mouse.changed(&mut held, 3, true);
+    ButtonSource::Remote.changed(&mut held, 3, true);
+    assert_eq!(release_mouse(&mut held), [1]);
+    assert_eq!(held.into_keys().collect::<Vec<_>>(), [3]);
+}
+
+#[test]
+fn pointer_hides_are_logged_ten_times_then_once_a_minute() {
+    let mut pointer = super::input::PointerHide::default();
+    let start = Instant::now();
+    let logged = (0..180)
+        .filter(|s| pointer.logs(start + Duration::from_secs(*s)))
+        .collect::<Vec<_>>();
+    assert_eq!(logged, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 69, 129]);
 }
 
 #[test]
@@ -641,6 +885,34 @@ fn tv_decoder_behind_tick_detects_throughput_buffer_and_submit_stalls() {
 }
 
 #[test]
+fn background_parks_pc_polls_even_after_the_stream_stops() {
+    use super::events::pause_host_polling;
+    assert!(pause_host_polling(true, false, false));
+    assert!(pause_host_polling(false, true, false));
+    assert!(pause_host_polling(false, false, true));
+    assert!(!pause_host_polling(false, false, false));
+}
+
+#[test]
+fn background_defers_dirty_frames_and_input_without_spinning() {
+    let now = Instant::now();
+    let mut dirty = true;
+    let mut repaint = Some(now);
+    let hidden = WaitSchedule {
+        background: true,
+        has_waker: true,
+        dirty,
+        has_input: true,
+        repaint_at: repaint,
+        ..Default::default()
+    };
+    assert!(!should_draw_frame(true, &mut dirty, true, &mut repaint, false, now));
+    assert_eq!(hidden.wait_ms(now), 200);
+    assert!(should_draw_frame(false, &mut dirty, false, &mut repaint, false, now));
+    assert!(!dirty);
+}
+
+#[test]
 fn wait_schedule_and_needs_frame_wake_while_in_controller_test() {
     let now = Instant::now();
     let idle = WaitSchedule {
@@ -651,6 +923,7 @@ fn wait_schedule_and_needs_frame_wake_while_in_controller_test() {
     let mut dirty = false;
     let mut repaint_at = None;
     assert!(!should_draw_frame(
+        false,
         &mut dirty,
         false,
         &mut repaint_at,
@@ -679,6 +952,7 @@ fn wait_schedule_and_needs_frame_wake_while_in_controller_test() {
     };
     assert_eq!(held.wait_ms(now), 75);
     assert!(should_draw_frame(
+        false,
         &mut dirty,
         false,
         &mut repaint_at,
@@ -701,6 +975,7 @@ fn wait_schedule_and_needs_frame_wake_while_in_controller_test() {
     assert_eq!(scheduled.wait_ms(now), 12);
     repaint_at = Some(now + Duration::from_millis(12));
     assert!(!should_draw_frame(
+        false,
         &mut dirty,
         false,
         &mut repaint_at,
@@ -708,6 +983,7 @@ fn wait_schedule_and_needs_frame_wake_while_in_controller_test() {
         now
     ));
     assert!(should_draw_frame(
+        false,
         &mut dirty,
         false,
         &mut repaint_at,
@@ -715,6 +991,45 @@ fn wait_schedule_and_needs_frame_wake_while_in_controller_test() {
         now + Duration::from_millis(12)
     ));
     assert!(repaint_at.is_none());
+
+    // Controller mouse wakes on its exact 250 Hz deadline while streaming input is active,
+    // and stays asleep when inactive or when the Control Center owns input.
+    let streaming_mouse = WaitSchedule {
+        streaming: true,
+        streaming_input: true,
+        mouse_tick_in: Some(Duration::from_millis(3)),
+        ..idle
+    };
+    assert_eq!(streaming_mouse.wait_ms(now), 3);
+    let almost_four = WaitSchedule {
+        mouse_tick_in: Some(Duration::from_micros(3990)),
+        ..streaming_mouse
+    };
+    assert_eq!(almost_four.wait_ms(now), 4);
+    assert_eq!(
+        WaitSchedule {
+            mouse_tick_in: Some(Duration::ZERO),
+            ..streaming_mouse
+        }
+        .wait_ms(now),
+        0
+    );
+    assert_eq!(
+        WaitSchedule {
+            streaming_input: false,
+            ..streaming_mouse
+        }
+        .wait_ms(now),
+        200
+    );
+    assert_eq!(
+        WaitSchedule {
+            mouse_tick_in: None,
+            ..streaming_mouse
+        }
+        .wait_ms(now),
+        200
+    );
 }
 
 #[test]
@@ -750,6 +1065,31 @@ fn host_record_from_entry_preserves_shared_and_extra_fields() {
     assert_eq!(
         record.extra.get("custom_flag"),
         Some(&serde_json::json!(true))
+    );
+}
+
+/// The PC list turns these words into "Pair again" and what happened to the PC.
+#[test]
+fn another_certificate_at_a_pcs_address_is_not_just_offline() {
+    use nightjar_core::hosts::{EndpointSlot, HostEntry, manager::HostManager};
+    let dir = std::env::temp_dir().join(format!("nightjar-webos-reason-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create dir");
+    let manager = HostManager::open(&dir, None).expect("open");
+    let mut entry = HostEntry::default();
+    entry.shared.unique_id = "pc".into();
+    entry.local_endpoint = EndpointSlot::new("192.0.2.5", 47989);
+    entry.sync_shared_from_slots();
+    manager.upsert_tuple(entry);
+    let mut pc = manager.get_snapshot("pc").expect("known");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(super::offline_reason(&pc), None);
+    pc.unreachable = Some("No path over the internet.".into());
+    assert_eq!(super::offline_reason(&pc), pc.unreachable);
+    pc.another_certificate = true;
+    assert_eq!(
+        super::offline_reason(&pc).as_deref(),
+        Some(nightjar_desktop_config::failure_text::ANOTHER_PC_ANSWERS)
     );
 }
 
@@ -919,6 +1259,7 @@ fn pc_that_moves_streams(features: &str) -> super::UiHost {
         uuid: String::new(),
         host_index: None,
         art_version: String::new(),
+        desktop: false,
         control,
         monitor_resume: false,
     };
@@ -1150,12 +1491,17 @@ fn webos_stream_warnings_and_hints_are_suppressed_by_default_and_available_on_op
     assert!(should_show_poor_connection_toast(true, false));
     assert!(!should_show_poor_connection_toast(false, false));
 
+    let every = || "every start".to_owned();
     assert_eq!(
-        stream_start_controls_toast(defaults.hide_connection_warnings, 1, false),
+        stream_start_controls_toast(defaults.hide_connection_warnings, None, every),
         None
     );
-    assert!(
-        stream_start_controls_toast(false, 1, false).is_some_and(|s| s.contains("Start + Back"))
+    assert!(stream_start_controls_toast(false, None, every).is_some());
+    // The first game says it whatever the switch: nobody knows the way yet.
+    let first = Some("Hold BACK on the remote for the menu or to leave".to_owned());
+    assert_eq!(
+        stream_start_controls_toast(true, first.clone(), every),
+        first
     );
 
     assert_eq!(
@@ -1179,6 +1525,41 @@ fn webos_stream_warnings_and_hints_are_suppressed_by_default_and_available_on_op
     );
     assert!(pre_stream_warning_toast(false, &notices).is_some_and(|s| s.contains("1080p")));
     assert_eq!(pre_stream_warning_toast(false, &[]), None);
+}
+
+#[test]
+fn stream_editor_back_dismisses_the_numpad_before_leaving_the_draft() {
+    use super::overlay::{MenuPage, Overlay};
+    use nightjar_desktop_ui::ui::numpad;
+
+    let ctx = egui::Context::default();
+    let owner = egui::Id::unique("wait");
+    let mut overlay = Overlay {
+        open: true,
+        page: MenuPage::Editor,
+        focus_first: false,
+        ..Default::default()
+    };
+    overlay.draft.name = "Copy".into();
+    overlay.draft.toggle("C");
+    let draft = overlay.draft.clone();
+    numpad::open(&ctx, owner, 100., 0., 10000., 1., false);
+    assert!(overlay.back(&ctx));
+    assert_eq!(overlay.page, MenuPage::Editor);
+    assert_eq!(overlay.draft, draft);
+    assert!(overlay.open && !overlay.focus_first);
+    assert!(!numpad::is_open(&ctx));
+    assert_eq!(numpad::take_committed(&ctx, owner), None);
+    assert_eq!(ctx.memory(|m| m.focused()), Some(owner));
+    assert!(overlay.back(&ctx));
+    assert_eq!(overlay.page, MenuPage::Shortcuts);
+    assert!(overlay.focus_first);
+
+    overlay.page = MenuPage::Editor;
+    numpad::open(&ctx, owner, 100., 0., 10000., 1., false);
+    overlay.close(&ctx);
+    assert!(!overlay.open && !numpad::is_open(&ctx));
+    assert_eq!(overlay.page, MenuPage::Grid);
 }
 
 #[test]
@@ -1207,4 +1588,101 @@ fn an_absolute_pointer_is_measured_against_the_legacy_picture() {
     // The pointer's pixels need not be the plane's, and 16:9 fills the screen as before.
     assert_eq!(on_picture((160, 0), (1280, 720), narrow), (0, 0, 960, 720));
     assert_eq!(on_picture((120, 340), tv, None), (120, 340, 1920, 1080));
+}
+
+#[test]
+fn saved_macro_schedules_each_tv_key_edge_and_skips_physical_keys() {
+    use nightjar_core::input::{InputQueue, shortcuts::Playback};
+    use nightjar_policy::shortcuts::Shortcuts;
+
+    let saved = Shortcuts::parse(r#"{"data":[{"id":"a","name":"A","steps":[{"keys":["CTRL","C"],"delay_ms":65},{"keys":["V"],"hold_ms":25}]}]}"#).unwrap();
+    let mut q = InputQueue::new(&Default::default());
+    let mut playback = Playback::new(&saved.data[0], Instant::now()).unwrap();
+    let physical = std::collections::BTreeSet::from([0xA2]);
+    for wait in [40, 65, 25] {
+        let now = playback.deadline();
+        let before = q.len();
+        playback.advance(now, false, &physical, &mut q).unwrap();
+        assert_eq!(q.len(), before + 1);
+        let schedule = WaitSchedule {
+            has_waker: true,
+            shortcut_at: Some(playback.deadline()),
+            ..WaitSchedule::default()
+        };
+        assert_eq!(schedule.wait_ms(now), wait);
+    }
+    playback.advance(playback.deadline(), true, &physical, &mut q).unwrap();
+    assert!(playback.finished());
+}
+
+#[test]
+fn queued_library_results_expire_on_refresh_and_close_even_after_reopening() {
+    use nightjar_core::hosts::library::Library;
+    let mut library = Library::default();
+    let first = library.begin();
+    let refresh = library.begin();
+    drop(library);
+    let mut reopened = Library::default();
+    let current = reopened.begin();
+    for result in [Ok("apps"), Err("offline")] {
+        assert_eq!(super::events::current_library(&first.cancel, result), None);
+        assert_eq!(
+            super::events::current_library(&refresh.cancel, result),
+            None
+        );
+        assert_eq!(
+            super::events::current_library(&current.cancel, result),
+            Some(result)
+        );
+    }
+}
+
+#[test]
+fn hdr_calibration_wait_schedule_and_keyboard_shortcuts() {
+    use egui::Key;
+
+    let now = Instant::now();
+    let schedule = WaitSchedule {
+        has_waker: true,
+        hdr_cal_flush_at: Some(now + Duration::from_millis(12)),
+        ..WaitSchedule::default()
+    };
+    assert_eq!(schedule.wait_ms(now), 12);
+
+    let key = |scancode, modifiers| crate::sdl::Key {
+        scancode,
+        keycode: 0,
+        modifiers,
+        repeat: false,
+    };
+    assert_eq!(
+        super::input::hdr_calibration_keyboard_key(&key(75, 0)),
+        Some((Key::PageUp, false))
+    );
+    assert_eq!(
+        super::input::hdr_calibration_keyboard_key(&key(78, 0)),
+        Some((Key::PageDown, false))
+    );
+    assert_eq!(
+        super::input::hdr_calibration_keyboard_key(&key(21, 0)),
+        Some((Key::R, false))
+    );
+    assert_eq!(
+        super::input::hdr_calibration_keyboard_key(&key(80, crate::sdl::KMOD_SHIFT)),
+        Some((Key::ArrowLeft, true))
+    );
+    assert_eq!(
+        super::input::hdr_calibration_keyboard_key(&key(80, 0)),
+        None
+    );
+}
+
+#[test]
+fn the_calibration_page_says_why_a_tv_shows_only_the_preview() {
+    use nightjar_desktop_ui::ui::HdrCalibrationNotice as Notice;
+    let notice = super::events::tv_calibration_notice;
+    // Waiting for the decoder is no failure.
+    assert_eq!(notice(true, false), Notice::None);
+    assert_eq!(notice(true, true), Notice::TvHdrFailed);
+    assert_eq!(notice(false, false), Notice::TvWithoutHdr);
 }

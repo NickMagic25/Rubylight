@@ -690,10 +690,14 @@ pub fn amf(config: &Config, stream: &Negotiated) -> Result<Vec<Property>> {
             add(format!("{prefix}EnableVBAQ"), Value::Boolean(on), required);
         }
     }
+    // AMF uses different numeric CBR values for AVC and HEVC/AV1. HQ CBR
+    // also needs HRD, except where ten-bit input selected peak VBR above.
+    let constant = rc == Some(if codec == 0 { 1 } else { 3 }) || rc == Some(6);
+    let hrd = tristate(config, "amd_enforce_hrd", None);
     add(
         format!("{prefix}EnforceHRD"),
-        Value::Boolean(config.boolean("amd_enforce_hrd", false)),
-        config.values.contains_key("amd_enforce_hrd"),
+        Value::Boolean(hrd.unwrap_or(constant)),
+        hrd.is_some(),
     );
     // Rate control must not drop a frame to stay on budget: a VRR client
     // shows a dropped frame as a held picture. Vibepollo sets it off too.
@@ -730,11 +734,6 @@ pub fn amf(config: &Config, stream: &Negotiated) -> Result<Vec<Property>> {
     // / Adrenalin 26.5 (foundation-sunshine#666).
     if codec == 0 {
         add("Profile".into(), Value::Integer(100), true);
-        match unquote(config.get("amd_coder", "auto")) {
-            "cabac" | "ac" => add("CABACEnable".into(), Value::Integer(1), true),
-            "cavlc" | "vlc" => add("CABACEnable".into(), Value::Integer(2), true),
-            other => butterpollo_config::config::fallback("amd_coder", other, "auto"),
-        }
     }
     if codec == 2 {
         if let Some(on) = tristate(config, "amd_av1_screen_content", None) {

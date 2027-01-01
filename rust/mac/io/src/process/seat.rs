@@ -1,0 +1,334 @@
+//! Whether this login has the Mac's screen, and whether it is locked, from the window server's
+//! session record. Reading it asks the user for no permission.
+use anyhow::{Context, Result};
+use std::{
+    ffi::{CStr, c_void},
+    sync::{Mutex, mpsc},
+    time::{Duration, Instant},
+};
+
+mod notifications;
+
+type Ref = *const c_void;
+
+#[link(name = "CoreFoundation", kind = "framework")]
+unsafe extern "C" {
+    fn CFStringCreateWithCString(allocator: Ref, text: *const libc::c_char, encoding: u32) -> Ref;
+    fn CFDictionaryGetValue(dictionary: Ref, key: Ref) -> Ref;
+    fn CFGetTypeID(value: Ref) -> usize;
+    fn CFBooleanGetTypeID() -> usize;
+    fn CFBooleanGetValue(value: Ref) -> u8;
+    fn CFRelease(value: Ref);
+}
+#[link(name = "CoreGraphics", kind = "framework")]
+unsafe extern "C" {
+    fn CGSessionCopyCurrentDictionary() -> Ref;
+}
+const UTF8: u32 = 0x0800_0100;
+
+/// A Core Foundation object this module created.
+struct Owned(Ref);
+impl Owned {
+    fn new(value: Ref) -> Option<Self> {
+        // Lazily: an `Owned` made from null would release it.
+        (!value.is_null()).then(|| Self(value))
+    }
+}
+impl Drop for Owned {
+    fn drop(&mut self) {
+        // SAFETY: the object came from a create or copy call and is released once.
+        unsafe { CFRelease(self.0) };
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Login {
+    on_console: bool,
+    locked: bool,
+}
+/// None without a graphical login, as in a host started over SSH.
+fn login() -> Option<Login> {
+    // SAFETY: the dictionary and key outlive their use, and only a boolean is read as one.
+    unsafe {
+        let session = Owned::new(CGSessionCopyCurrentDictionary())?;
+        let flag = |name: &CStr| -> Option<bool> {
+            let key = Owned::new(CFStringCreateWithCString(
+                std::ptr::null(),
+                name.as_ptr(),
+                UTF8,
+            ))?;
+            let value = CFDictionaryGetValue(session.0, key.0);
+            (!value.is_null() && CFGetTypeID(value) == CFBooleanGetTypeID())
+                .then(|| CFBooleanGetValue(value) != 0)
+        };
+        Some(Login {
+            on_console: flag(c"kCGSSessionOnConsoleKey").unwrap_or(false),
+            // The key is only there while the screen is locked.
+            locked: flag(c"CGSSessionScreenIsLocked").unwrap_or(false),
+        })
+    }
+}
+
+pub(super) fn locked() -> Result<bool> {
+    Ok(login()
+        .context("this process has no graphical login")?
+        .locked)
+}
+
+/// The stream's workers ask on every turn, so an answer serves for a moment.
+fn recent(refresh: bool) -> Option<Login> {
+    const FRESH: Duration = Duration::from_millis(500);
+    static LAST: Mutex<Option<(Instant, Option<Login>)>> = Mutex::new(None);
+    let mut last = LAST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !refresh
+        && let Some((at, login)) = *last
+        && at.elapsed() < FRESH
+    {
+        return login;
+    }
+    let now = login();
+    *last = Some((Instant::now(), now));
+    now
+}
+
+/// Another user was switched to. A host without a graphical login has none to lose.
+pub fn console_moved_on() -> bool {
+    recent(false).is_some_and(|login| !login.on_console)
+}
+pub fn is_console_session_for_virtual_hid_quiet() -> bool {
+    recent(false).is_some_and(|login| login.on_console)
+}
+
+enum Event {
+    Changed,
+    Stop,
+}
+
+/// Tells when another user is switched to, until it is dropped. A locked screen is not one.
+pub struct SeatWatch(mpsc::Sender<Event>, Option<std::thread::JoinHandle<()>>);
+
+impl SeatWatch {
+    pub fn start(on_leave: impl Fn() + Send + 'static) -> Result<Self> {
+        let (sender, events) = mpsc::channel();
+        let subscribe = sender.clone();
+        let thread = std::thread::Builder::new()
+            .name("login-seat".into())
+            .spawn(move || {
+                let subscription = notifications::subscribe(subscribe);
+                if subscription.is_none() {
+                    tracing::warn!(
+                        "console notifications unavailable, polling login state every 500 ms"
+                    );
+                }
+                watch(
+                    &events,
+                    subscription.is_some(),
+                    Duration::from_millis(500),
+                    || recent(true),
+                    on_leave,
+                );
+            })?;
+        Ok(Self(sender, Some(thread)))
+    }
+}
+
+/// Ten seconds of the 500 ms looks that [`SeatWatch::start`] takes.
+const LOOKS_AFTER_CHANGE: u32 = 20;
+
+fn watch(
+    events: &mpsc::Receiver<Event>,
+    subscribed: bool,
+    every: Duration,
+    login: impl Fn() -> Option<Login>,
+    on_leave: impl Fn(),
+) {
+    let active = || login().is_some_and(|session| session.on_console);
+    let mut was_active = active();
+    // Console ownership and the WindowServer session dictionary can change in either
+    // order, the latter late behind the switch animation or on a busy Mac. Look again
+    // for a while after each notification, then sleep indefinitely.
+    let mut looks = 0;
+    loop {
+        let event = if subscribed && looks == 0 {
+            events
+                .recv()
+                .map_err(|_| mpsc::RecvTimeoutError::Disconnected)
+        } else {
+            events.recv_timeout(every)
+        };
+        looks = match event {
+            Ok(Event::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => return,
+            Ok(Event::Changed) => LOOKS_AFTER_CHANGE,
+            Err(mpsc::RecvTimeoutError::Timeout) => looks.saturating_sub(1),
+        };
+        let now_active = active();
+        if was_active && !now_active {
+            on_leave();
+        }
+        was_active = now_active;
+    }
+}
+
+impl Drop for SeatWatch {
+    fn drop(&mut self) {
+        let _ = self.0.send(Event::Stop);
+        if let Some(thread) = self.1.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    #[test]
+    fn each_switch_to_another_user_is_told_once() {
+        const TICK: Duration = Duration::from_millis(5);
+        let away = Arc::new(AtomicBool::new(false));
+        let (told, left) = mpsc::channel();
+        let reads = away.clone();
+        let (stop, events) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            watch(
+                &events,
+                false,
+                TICK,
+                move || {
+                    Some(Login {
+                        on_console: !reads.load(Ordering::Acquire),
+                        locked: false,
+                    })
+                },
+                move || told.send(()).unwrap(),
+            )
+        });
+        let watch = SeatWatch(stop, Some(worker));
+        for _ in 0..2 {
+            assert!(left.recv_timeout(TICK * 10).is_err());
+            away.store(true, Ordering::Release);
+            left.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert!(left.recv_timeout(TICK * 10).is_err());
+            away.store(false, Ordering::Release);
+        }
+        drop(watch);
+        assert_eq!(left.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+    }
+
+    #[test]
+    fn notifications_wake_an_idle_watch_and_confirm_a_late_session_change() {
+        let (sender, events) = mpsc::channel();
+        let (seen, reads) = mpsc::channel();
+        let (left, exits) = mpsc::channel();
+        let away = Arc::new(AtomicBool::new(false));
+        let state = away.clone();
+        let worker = std::thread::spawn(move || {
+            watch(
+                &events,
+                true,
+                Duration::from_millis(50),
+                || {
+                    let value = state.load(Ordering::Acquire);
+                    seen.send(value).unwrap();
+                    Some(Login {
+                        on_console: !value,
+                        locked: false,
+                    })
+                },
+                || left.send(()).unwrap(),
+            )
+        });
+        let _watch = SeatWatch(sender.clone(), Some(worker));
+        let next = || reads.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert!(!next());
+        assert!(reads.recv_timeout(Duration::from_millis(120)).is_err());
+        sender.send(Event::Changed).unwrap();
+        assert!(!next());
+        away.store(true, Ordering::Release);
+        assert!(next());
+        exits.recv_timeout(Duration::from_secs(3)).unwrap();
+        sender.send(Event::Changed).unwrap();
+        assert!(next());
+        assert!(next());
+        assert!(exits.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_session_that_changes_long_after_its_notification_is_told_once() {
+        // Six looks are three seconds of the real watch.
+        const LATE: u32 = 6;
+        let (sender, events) = mpsc::channel();
+        let (seen, reads) = mpsc::channel();
+        let (left, exits) = mpsc::channel();
+        let count = std::cell::Cell::new(0);
+        let worker = std::thread::spawn(move || {
+            watch(
+                &events,
+                true,
+                Duration::from_millis(5),
+                || {
+                    count.set(count.get() + 1);
+                    seen.send(()).unwrap();
+                    Some(Login {
+                        on_console: count.get() <= 2 + LATE,
+                        locked: false,
+                    })
+                },
+                || left.send(()).unwrap(),
+            )
+        });
+        let _watch = SeatWatch(sender.clone(), Some(worker));
+        sender.send(Event::Changed).unwrap();
+        // At the start, at the notification and for ten seconds after it. Then it sleeps.
+        for _ in 0..2 + LOOKS_AFTER_CHANGE {
+            reads.recv_timeout(Duration::from_secs(3)).unwrap();
+        }
+        assert!(reads.recv_timeout(Duration::from_millis(120)).is_err());
+        assert!(exits.try_recv().is_ok());
+        assert!(exits.try_recv().is_err());
+    }
+
+    #[test]
+    fn switching_to_the_login_window_ends_streams_once_but_locking_does_not() {
+        let (sender, events) = mpsc::channel();
+        let here = Some(Login {
+            on_console: true,
+            locked: false,
+        });
+        let locked = Some(Login {
+            on_console: true,
+            locked: true,
+        });
+        let away = Some(Login {
+            on_console: false,
+            locked: false,
+        });
+        let (send, states) = mpsc::channel();
+        for state in [None, here, locked, None, away, here, away] {
+            send.send(state).unwrap();
+            sender.send(Event::Changed).unwrap();
+        }
+        send.send(away).unwrap();
+        sender.send(Event::Stop).unwrap();
+        let exits = std::cell::Cell::new(0);
+        watch(
+            &events,
+            true,
+            Duration::from_secs(5),
+            || states.try_recv().unwrap(),
+            || exits.set(exits.get() + 1),
+        );
+        assert_eq!(exits.get(), 2);
+    }
+
+    #[test]
+    fn a_missing_session_record_is_none_and_releases_nothing() {
+        assert!(Owned::new(std::ptr::null()).is_none());
+    }
+}

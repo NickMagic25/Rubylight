@@ -38,11 +38,17 @@ pub(super) fn draw_controls_sections(
         links,
         style,
         commands,
+        ctx.studio,
+        ctx.saved_shortcuts,
         ctx.controller_test,
         &mut open_controllers,
         &mut open_page,
     );
     rows.section(ui, en("Mouse & keyboard"));
+    // An Apple TV takes no mouse.
+    if open == en("Mouse & keyboard") && !rows.listing() && !rows.apple_tv {
+        super::pointer_pad::draw(ui, s, rows, links);
+    }
     if rows.ios {
         setting_row(
             ui,
@@ -181,6 +187,27 @@ pub(super) fn draw_controls_sections(
                 5.0,
                 percent,
                 |rail| rail,
+                |field| field.suffix("%"),
+            )
+        },
+    );
+    setting_row(
+        ui,
+        s,
+        rows,
+        &["scroll_speed"],
+        "Scroll speed",
+        "How far the PC scrolls for a mouse wheel or a trackpad, not for fingers on the screen. Lower it if scrolling is too fast.",
+        |ui, s| {
+            // An iPad's trackpad turns far more than a wheel's notches, so its speeds are the low ones:
+            // the rail runs in ratios, which gives them room.
+            log_slider(
+                ui,
+                &mut s.scroll_speed,
+                1..=300,
+                1.0,
+                percent,
+                |rail| rail.logarithmic(true).step_by(1.0),
                 |field| field.suffix("%"),
             )
         },
@@ -799,6 +826,26 @@ pub(super) fn draw_controls_sections(
             )
         },
     );
+    if (crate::platform_hooks::hooks().sound_period)() {
+        rows.applies(!s.mute_audio, || not_used_with(tr("Mute audio")));
+        setting_row(
+            ui,
+            s,
+            rows,
+            &["sound_period"],
+            "Sound output delay",
+            "Short brings the sound about 5 ms sooner. Normal helps if it crackles. Automatic picks what suits this system. Applies to the next stream.",
+            |ui, s| {
+                widgets::choice(
+                    ui,
+                    "sound-period",
+                    &mut s.sound_period,
+                    crate::config::SoundPeriod::ALL,
+                    |v| tr(v.label()),
+                )
+            },
+        );
+    }
 
     rows.section(ui, en("Streaming"));
     let modes = super::tv::overlay_modes(tv);
@@ -878,6 +925,7 @@ pub(super) fn draw_controls_sections(
             },
         );
     }
+    super::tv::rooted_rows(ui, s, rows);
     if rows.commands_offered {
         rows.group(en("Commands"));
         let command_field = |ui: &mut Ui, id: Id, value: &mut String| {
@@ -1028,7 +1076,7 @@ pub(super) fn draw_controls_sections(
         rows,
         &["internet_play"],
         "Play over the internet",
-        "Connect to your PC from outside your home network without port forwarding. First connect once at home or through a VPN.",
+        "Connect to your PC from outside your home network without port forwarding.",
         |ui, s| toggle(ui, &mut s.internet_play),
     );
     rows.always();
@@ -1125,13 +1173,29 @@ pub(super) fn draw_controls_sections(
     rows.always();
     let compact =
         super::tv::overlay_mode(rows.tv, s.overlay_mode) == crate::config::OverlayMode::Compact;
-    rows.applies(s.overlay && compact || s.dual_screen, || {
-        if s.overlay {
-            not_used_with(tr(s.overlay_mode.label()))
+    let (shown, used, mode) = (
+        s.overlay,
+        s.overlay && compact || s.dual_screen,
+        s.overlay_mode,
+    );
+    let unused = move || {
+        if shown {
+            not_used_with(tr(mode.label()))
         } else {
             trf("Not used without {}", &[&tr("Performance overlay")])
         }
-    });
+    };
+    rows.applies(used, unused);
+    setting_row(
+        ui,
+        s,
+        rows,
+        &["compact_overlay_metrics"],
+        "Visible metrics",
+        "What the compact performance overlay shows. More values explain more but cover more of the game.",
+        |ui, s| overlay_metrics_list(ui, "overlay-metrics", None, &mut s.compact_overlay_metrics),
+    );
+    rows.applies(used, unused);
     setting_row(
         ui,
         s,
@@ -1147,8 +1211,8 @@ pub(super) fn draw_controls_sections(
         s,
         rows,
         &["floating_stream_button"],
-        "Floating Control Center button",
-        "Shows a draggable translucent ruby button inside the stream window to open the Control Center on click. Auto-hides in Captured mouse mode or when unfocused.",
+        "On-screen menu button",
+        "Puts a round button over the stream. Press it to open the Control Center; drag it to move it. It hides while a game has the mouse or another window is in front.",
         |ui, s| toggle(ui, &mut s.floating_stream_button),
     );
     setting_row(
@@ -1223,6 +1287,23 @@ pub(super) fn draw_controls_sections(
                 })
             },
         );
+        rows.action("plugins");
+        setting_row(
+            ui,
+            s,
+            rows,
+            &[],
+            crate::ui::plugins::TITLE,
+            nightjar_desktop_config::plugin_text::SUBTITLE,
+            |ui, _| {
+                let button = quiet_button(ui, "Open");
+                if button.clicked() {
+                    open_page = Some(Screen::Plugins);
+                }
+                links.push(("plugins-link", button.clone()));
+                button
+            },
+        );
         setting_row(
             ui,
             s,
@@ -1251,13 +1332,9 @@ pub(super) fn draw_controls_sections(
             rows,
             &["open_on_start", "console_home"],
             "Startup screen",
-            if super::tv::starts_games(tv) {
-                en(
-                    "Choose what opens at launch: Home, PC list, or a cancelable 3-second countdown to launch your last or favorite game.",
-                )
-            } else {
-                en("Choose what opens at launch: Home with your games, or the list of your PCs.")
-            },
+            en(
+                "Choose what opens at launch: Home, PC list, or a cancelable 3-second countdown to launch your last or favorite game.",
+            ),
             |ui, s| {
                 let current = start_screen(s);
                 let mut choice = current;
@@ -1267,9 +1344,7 @@ pub(super) fn draw_controls_sections(
                     .show_ui(ui, |ui| {
                         // A chosen game is on the list once a game was chosen.
                         for each in StartScreen::ALL.into_iter().filter(|each| match each {
-                            StartScreen::Home | StartScreen::Pcs => true,
-                            _ if !super::tv::starts_games(tv) => false,
-                            StartScreen::Last => true,
+                            StartScreen::Home | StartScreen::Pcs | StartScreen::Last => true,
                             StartScreen::Chosen => {
                                 open_game.is_some() || current == StartScreen::Chosen
                             }
@@ -1432,6 +1507,15 @@ pub(super) fn draw_controls_sections(
                 "Check for updates automatically at startup without installing anything on its own.",
                 |ui, s| toggle(ui, &mut s.check_updates),
             );
+            setting_row(
+                ui,
+                s,
+                rows,
+                &["beta_releases"],
+                "Beta releases",
+                "Get new versions sooner, about every day. They can have bugs.",
+                |ui, s| toggle(ui, &mut s.beta_releases),
+            );
         }
         if let Some(on) = ctx.sign_in {
             rows.action("sign_in");
@@ -1506,7 +1590,15 @@ pub(super) fn draw_controls_sections(
             rows,
             &["games_outside"],
             "Show games outside Nightjar",
-            "Your PCs’ games appear in this device’s own search, where a tap opens its page. Their names stay on this device. A PIN lock turns this off.",
+            if cfg!(target_os = "tvos") {
+                en(
+                    "The games you played last show at the top of the Home Screen while Nightjar is selected in the top row. Selecting one opens its page. Their names and covers stay on this device.",
+                )
+            } else {
+                en(
+                    "Your PCs’ games appear in this device’s own search, where a tap opens its page. Their names stay on this device. A PIN lock turns this off.",
+                )
+            },
             |ui, s| toggle(ui, &mut s.games_outside),
         );
         // iPhone Duo only: folded, the bar fills the strip beside the camera and has no choice of side.
@@ -1521,7 +1613,7 @@ pub(super) fn draw_controls_sections(
                 |ui, s| {
                     // Both choices in the open, sized as the page's other buttons: no list to
                     // open over the row above.
-                    let gap = space::S;
+                    let gap = crate::theme::plugin_metrics::gap(space::S);
                     let words = |name: &str| {
                         ui.painter()
                             .layout_no_wrap(
@@ -1757,10 +1849,10 @@ fn wake_relay_status_note(status: &WakeRelayView) -> Option<(String, bool)> {
         if let Some(last) = &status.last_wake {
             parts.push(trf("Last wake: {}.", &[&last]));
         }
-        if status.symmetric_nat {
+        if status.hard_to_reach {
             warn = true;
             parts.push(
-                tr("Symmetric NAT: only devices behind a cone NAT can reach this relay.")
+                tr("Devices on mobile data may not reach this relay through your router. Turning on IPv6 in the router can help.")
                     .to_owned(),
             );
         }
@@ -1808,7 +1900,7 @@ fn draw_wake_relay_row(
                     .font(regular(text::LABEL))
                     .color(ON_SURFACE_VARIANT),
             );
-            ui.add_space(space::S);
+            ui.add_space(crate::theme::plugin_metrics::gap(space::S));
             ui.add_enabled_ui(!status.busy, |ui| {
                 if can_reenroll && quiet_button(ui, "Re-enroll").clicked() {
                     commands.push(Command::WakeRelayReenroll);

@@ -42,7 +42,7 @@ pub(super) fn mcp_max_actions_per_sec<'de, D: serde::Deserializer<'de>>(
 impl Settings {
     /// What every load does to settings saved by an earlier version. Idempotent.
     pub(crate) fn migrate(&mut self) {
-        self.settings_version = self.settings_version.max(6);
+        self.settings_version = self.settings_version.max(8);
         normalize_values(&mut SettingsValues(self));
     }
 }
@@ -53,9 +53,9 @@ impl Settings {
 /// 8.1.1 (`overlay_opacity` -> `overlay_panel_opacity`), runs one-time default
 /// transitions (`auto_reconnect`, `ui_zoom` 100% -> Auto, `mouse_mode` Capture -> Automatic, and
 /// `hide_connection_warnings` false -> true, `wifi_keepawake` true -> false, and on a Mac with Apple
-/// silicon `pyrowave_decoder` Cpu -> Gpu) using `settings_version`, notes a Low latency frame pacing
-/// that may only be the old default, and drops retired keys so old files load cleanly without
-/// `.bad` backups.
+/// silicon `pyrowave_decoder` Cpu -> Gpu, and on an Apple TV `games_outside` false -> true) using
+/// `settings_version`, notes a Low latency frame pacing that may only be the old default, and drops
+/// retired keys so old files load cleanly without `.bad` backups.
 pub(super) fn migrate_raw_settings(values: &mut serde_json::Map<String, serde_json::Value>) {
     let version = values
         .get("settings_version")
@@ -133,8 +133,24 @@ pub(super) fn migrate_raw_settings(values: &mut serde_json::Map<String, serde_js
         }
         values.insert("settings_version".to_owned(), 6.into());
     }
-    // A saved Off may be a deliberate opt-out. Only a missing choice gets the new default.
+    if version < 7 {
+        if cfg!(target_os = "tvos") {
+            games_on_the_top_shelf(values);
+        }
+        values.insert("settings_version".to_owned(), 7.into());
+    }
+    if version < 8 {
+        values.insert("settings_version".to_owned(), 8.into());
+    }
+    // Every save wrote the switch, so an "off" beside an empty list is only the old default.
+    if values
+        .get("usb_auto")
+        .is_none_or(|marked| marked == &serde_json::json!([]))
+    {
+        values.remove("usb_forwarding");
+    }
     fold_earlier_keys(values);
+    // A saved Off may be a deliberate opt-out. Only a missing choice gets the new default.
     let new_default = !values.contains_key("native_decoding");
     values
         .entry("native_decoding")
@@ -164,6 +180,14 @@ fn fold_native_decoders(values: &mut serde_json::Map<String, serde_json::Value>)
 pub(super) fn pyrowave_on_the_gpu(values: &mut serde_json::Map<String, serde_json::Value>) {
     if let Some(decoder) = values.get_mut("pyrowave_decoder").filter(|d| *d == "Cpu") {
         *decoder = "Gpu".into();
+    }
+}
+
+/// An Apple TV had no row for `games_outside` before the Top Shelf, but every save wrote it with all
+/// settings, so a saved off was never chosen and becomes on once.
+pub(super) fn games_on_the_top_shelf(values: &mut serde_json::Map<String, serde_json::Value>) {
+    if let Some(shown) = values.get_mut("games_outside") {
+        *shown = true.into();
     }
 }
 
@@ -201,7 +225,58 @@ pub(super) fn fold_earlier_keys(values: &mut serde_json::Map<String, serde_json:
     fold_overlay_opacity(values);
     fold_ultra(values);
     fold_native_decoders(values);
+    fold_disable_rumble(values);
+    fold_usb_forwarding(values);
+    fold_siri_remote_pointer(values);
     drop_retired_keys(values);
+}
+
+/// `usb_forwarding` went with 8.3.1: the PC's Set up decides. Where it was off, the devices marked
+/// Automatic go on staying here; a PC or game that turned it on goes on taking them.
+fn fold_usb_forwarding(values: &mut serde_json::Map<String, serde_json::Value>) {
+    match values
+        .remove("usb_forwarding")
+        .and_then(|value| value.as_bool())
+    {
+        Some(false) => {
+            values.insert("usb_auto_forwarding".to_owned(), false.into());
+        }
+        Some(true) => {
+            values.entry("usb_auto_forwarding").or_insert(true.into());
+        }
+        None => {}
+    }
+}
+
+/// Folds retired `disable_rumble` into `rumble_feel` across every layer (matching Android's
+/// `FoldedChoice.VIBRATION`). `disable_rumble: true` sets `rumble_feel = "off"`;
+/// `disable_rumble: false` preserves any saved `rumble_feel` in the layer or defaults to
+/// `"standard"` so an override re-enabling vibration overrides a global `Off`.
+fn fold_disable_rumble(values: &mut serde_json::Map<String, serde_json::Value>) {
+    match values
+        .remove("disable_rumble")
+        .and_then(|value| value.as_bool())
+    {
+        Some(true) => {
+            values.insert("rumble_feel".to_owned(), serde_json::Value::from("off"));
+        }
+        Some(false) if !values.contains_key("rumble_feel") => {
+            values.insert(
+                "rumble_feel".to_owned(),
+                serde_json::Value::from("standard"),
+            );
+        }
+        _ => {}
+    }
+}
+
+/// "Remote as mouse" was a switch before the remote had more than one use.
+fn fold_siri_remote_pointer(values: &mut serde_json::Map<String, serde_json::Value>) {
+    if values.remove("siri_remote_pointer") == Some(true.into()) {
+        values
+            .entry("siri_remote_use")
+            .or_insert_with(|| "mouse".into());
+    }
 }
 
 /// Beside a frame pacing of "Latency" in the files: it is Ultra low latency.

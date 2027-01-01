@@ -447,17 +447,17 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarPolicyJni_display
     handle: jlong,
     a: jlong,
     b: jlong,
-    flag: jboolean,
+    c: jlong,
 ) -> jlong {
     DISPLAY_WATCH_SLAB
         .with(handle, |slot| match op {
             0 => {
-                slot.inner.configure_mode(flag != JNI_FALSE, a, b != 0);
+                slot.inner.configure_mode(c != 0, a, b != 0);
                 slot.sync_event();
                 jlong::from(slot.pending_event.is_some())
             }
             1 => {
-                slot.inner.on_rendered(a, b);
+                slot.inner.on_rendered_waits(a, b, c);
                 slot.sync_event();
                 jlong::from(slot.pending_event.is_some())
             }
@@ -511,11 +511,22 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarPolicyJni_composi
                 0
             }
             3 => jlong::from(w.poll(a.max(0) as u64, flag != JNI_FALSE, b != 0) as i32),
+            // Above the refresh rate: its interval, negative while the player keeps the layer on.
+            8 => {
+                let interval = Some(b.unsigned_abs());
+                let overlay = flag != JNI_FALSE;
+                jlong::from(w.poll_for_refresh(a.max(0) as u64, overlay, b < 0, interval) as i32)
+            }
             4 => i64::from(w.is_locked_on()),
             5 => i64::from(w.start_remembered_probe(a.max(0) as u64)),
             6 => i64::from(w.is_callback_recovery_locked()),
             7 => {
                 w.on_untimed_callback(a.max(0) as u64);
+                0
+            }
+            9 => i64::from(w.remembered_probe_failed()),
+            10 => {
+                w.keep_from_start();
                 0
             }
             _ => 0,

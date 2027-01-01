@@ -173,7 +173,7 @@ async fn one_time_pin_refuses_an_address_after_five_wrong_attempts() {
     let mut wrong = right.clone();
     wrong.insert("otpauth".into(), "wrong".into());
     // LAN-classified peers: legacy pairing initiation is refused from Wan peers.
-    let guesser: std::net::IpAddr = "192.168.4.9".parse().unwrap();
+    let guesser: std::net::IpAddr = "192.168.6.9".parse().unwrap();
     for _ in 0..5 {
         assert!(do_pair(f.host.clone(), &wrong, guesser).await.is_ok());
     }
@@ -182,7 +182,7 @@ async fn one_time_pin_refuses_an_address_after_five_wrong_attempts() {
     assert!(refused.to_string().contains("this address"), "{refused}");
     assert!(f.host.paired.read().unwrap().clients.is_empty());
     // ...and has not used up the invitation for the device it was made for.
-    let device = "192.168.4.10".parse().unwrap();
+    let device = "192.168.6.10".parse().unwrap();
     let start = do_pair(f.host.clone(), &right, device).await.unwrap();
     assert_eq!(start[0], ("paired".into(), "1".into()));
     assert!(f.host.otp.lock().unwrap().typed.is_none());
@@ -196,7 +196,7 @@ async fn one_time_pin_is_spent_after_wrong_attempts_from_many_addresses() {
     let mut wrong = otp_request(&f);
     wrong.insert("otpauth".into(), hex::encode([0u8; 32]));
     for i in 0..OtpMisses::TOTAL {
-        let peer = std::net::IpAddr::from([192, 168, 4, 100 + i]);
+        let peer = std::net::IpAddr::from([192, 168, 6, 100 + i]);
         assert!(do_pair(f.host.clone(), &wrong, peer).await.is_ok());
     }
     assert!(f.host.otp.lock().unwrap().typed.is_none());
@@ -204,7 +204,7 @@ async fn one_time_pin_is_spent_after_wrong_attempts_from_many_addresses() {
         do_pair(
             f.host.clone(),
             &otp_request(&f),
-            "192.168.4.10".parse().unwrap()
+            "192.168.6.10".parse().unwrap()
         )
         .await
         .is_err()
@@ -544,8 +544,8 @@ async fn pairing_ids_are_scoped_to_the_peer_and_pending_requests_are_bounded() {
     let f = Fixture::new();
     let mut args = otp_request(&f);
     args.remove("otpauth");
-    let peer = "192.168.4.1".parse().unwrap();
-    let other = "192.168.4.2".parse().unwrap();
+    let peer = "192.168.6.1".parse().unwrap();
+    let other = "192.168.6.2".parse().unwrap();
     let id = pairing_id(&args["uniqueid"], peer);
     let (sender, _receiver) = tokio::sync::oneshot::channel();
     f.host.pins.lock().unwrap().insert(
@@ -594,7 +594,7 @@ async fn a_device_asking_again_replaces_its_own_waiting_pin_request() {
     let f = Fixture::new();
     let mut args = otp_request(&f);
     args.remove("otpauth");
-    let peer = "192.168.4.1".parse().unwrap();
+    let peer = "192.168.6.1".parse().unwrap();
     let id = pairing_id(&args["uniqueid"], peer);
     let (sender, mut old) = tokio::sync::oneshot::channel();
     f.host.pins.lock().unwrap().insert(

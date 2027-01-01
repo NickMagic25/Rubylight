@@ -28,6 +28,27 @@ pub(super) use machine::{
     resumed_profile,
 };
 
+/// A joined SDR viewer of a Windows virtual display takes the owner's
+/// picture as it is. With automatic HDR the converter supplies SDR, so the
+/// guest never asks Windows to turn HDR off. Still report an explicit mode
+/// that could not be applied or missing highlights for an HDR viewer.
+pub(super) fn joined_hdr_request(
+    config: &Config,
+    virtual_display: bool,
+    stream_hdr: bool,
+    requested: Option<bool>,
+) -> Option<bool> {
+    if cfg!(windows)
+        && virtual_display
+        && !stream_hdr
+        && config.get(butterpollo_config::config::HDR_OPTION, "auto") == "auto"
+    {
+        None
+    } else {
+        requested
+    }
+}
+
 /// Set on a WebRTC launch whose browser runs on this PC.
 pub(crate) const BROWSER_ON_THIS_PC: &str = "rlBrowserOnThisPc";
 /// Set on a launch that asks for the running game (`/resume`, the prompt's Stream
@@ -60,16 +81,34 @@ fn session_transport(transport: Transport) -> machine::SessionTransport {
     }
 }
 
+/// The virtual display mode of a stream. `config` is the stream's effective one, and `app` the one
+/// laid over with its block for the device.
+///
+/// What the game's `config-overrides` set wins over the device's own choice, as for every other
+/// setting. The device's choice wins over the app's `virtual-display-mode`.
 pub(crate) fn virtual_display_mode<'a>(
     config: &'a Config,
     client: &'a butterpollo_session::state::Client,
     app: Option<&'a butterpollo_session::state::App>,
     windows_11: bool,
 ) -> &'a str {
+    use butterpollo_config::config as settings;
     if butterpollo_session::background::enabled(config) {
         return "per_client";
     }
-    client
+    let configured = config.virtual_display_mode(windows_11);
+    let overrides = app
+        .and_then(|app| app.extra.get("config-overrides"))
+        .and_then(serde_json::Value::as_object);
+    // One the host could not use never reached `config`.
+    if overrides
+        .and_then(|own| own.get(settings::VIRTUAL_DISPLAY_MODE))
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|own| own.trim().eq_ignore_ascii_case(configured))
+    {
+        return configured;
+    }
+    let chosen = client
         .extra
         .get("virtual_display_mode")
         .and_then(serde_json::Value::as_str)
@@ -79,8 +118,21 @@ pub(crate) fn virtual_display_mode<'a>(
             app.and_then(|app| app.extra.get("virtual-display-mode"))
                 .and_then(serde_json::Value::as_str)
                 .filter(|s| !s.is_empty())
-        })
-        .unwrap_or(config.virtual_display_mode(windows_11))
+        });
+    let Some(chosen) = chosen else {
+        return configured;
+    };
+    // The force switch of an earlier release, which a game still holds while its layer alone does
+    // not say which display it meant.
+    let forced = overrides
+        .and_then(|own| own.get(settings::DD_ACTIVATE_VIRTUAL_DISPLAY))
+        .map(|value| {
+            value
+                .as_str()
+                .map_or_else(|| value.to_string(), str::to_owned)
+        });
+    settings::folded_activate_virtual_display_below(forced.as_deref(), Some(chosen), None)
+        .unwrap_or(chosen)
 }
 
 /// What deciding on a join needs of the stream ([`joined_display`]).
@@ -218,6 +270,48 @@ pub(super) fn joining_physical_game(
     )
 }
 
+/// The PC's monitor a guest's launch shows: the one the device that plays streams now, a switch
+/// during the stream included, else the one it streamed last. `None` for any other launch, and while
+/// no stream has shown the game on a monitor, as after a start from the console.
+pub(super) fn guests_monitor(h: &Shared, launch: &Launch) -> Option<String> {
+    launch.guest()?;
+    let (owner, last) = h
+        .current_app
+        .lock()
+        .unwrap()
+        .as_ref()
+        .filter(|app| !app.background && app.display.is_none())
+        .map(|app| (app.owner.clone(), app.monitor.clone()))?;
+    let streamed = h
+        .app_display
+        .lock()
+        .unwrap()
+        .get(butterpollo_session::state::device_uuid(&owner))
+        .and_then(|(lease, _)| lease.own_monitor());
+    [streamed, last]
+        .into_iter()
+        .flatten()
+        .find_map(|monitor| monitor.output())
+}
+
+/// The output a stream of the PC's own monitor is prepared on, unless its launch names another
+/// ([`super::launch_monitor`]).
+pub(super) fn physical_output(
+    h: &Shared,
+    launch: &Launch,
+    config: &Config,
+    output_override: Option<&str>,
+) -> String {
+    // A guest sees what the player sees. The settings of the PC, the app and the guest's own device
+    // may name another monitor, which the player never showed anyone.
+    guests_monitor(h, launch).unwrap_or_else(|| {
+        output_override
+            .unwrap_or(config.get("output_name", ""))
+            .trim()
+            .to_owned()
+    })
+}
+
 /// Whether Steam alone arranges the PC's one display, as in SteamOS' Game Mode: a stream takes it
 /// as it is, whatever the settings ask of a desktop's. Background streaming refuses it like any
 /// monitor.
@@ -294,6 +388,8 @@ pub(crate) fn take_retained_display(
     } else {
         Some(identity)
     };
+    let monitor = super::launch_monitor::Wanted::of(h, launch, app, config);
+    let guests_monitor = guests_monitor(h, launch);
     crate::state::take_retained(
         &mut h.app_display.lock().unwrap(),
         &launch.client.uuid,
@@ -302,6 +398,13 @@ pub(crate) fn take_retained_display(
                 !joining_physical && (virtual_requested || lease.is_headless_fallback());
             !super::window_capture(config)
                 && !lease.is_game_window()
+                && (wants_virtual
+                    || joining_physical
+                    || monitor.takes(&lease.launch_monitor))
+                // The player went on with another monitor while this guest was away.
+                && guests_monitor.as_deref().is_none_or(|shown| {
+                    lease.display_target().0.eq_ignore_ascii_case(shown)
+                })
                 && serves(lease)
                 && machine::retained_display_matches(
                     lease.display_identity(),
@@ -313,6 +416,12 @@ pub(crate) fn take_retained_display(
                 )
         },
     )
+    .inspect(|lease| {
+        // On a virtual display no monitor was asked for.
+        if lease.display_identity().is_none() {
+            monitor.report(launch, &lease.launch_monitor);
+        }
+    })
 }
 
 /// Where the running game is once the stream of a press that ended without it came
@@ -353,14 +462,20 @@ pub(crate) fn record_game_display(h: &Shared, launch: &Launch, display: &Ready) 
         .as_mut()
         .filter(|app| app.id == launch.app_id)
     {
+        let plays = app.owner == launch.client.uuid;
         app.display = game_display_after(
             app.display.as_deref(),
             current_live,
-            app.owner == launch.client.uuid,
+            plays,
             display.joined,
             display.identity.as_deref(),
         );
+        if plays && !display.joined {
+            app.monitor = display.own_monitor();
+        }
     }
+    #[cfg(windows)]
+    let _ = super::game_windows::resume(h, launch, display);
 }
 
 pub(super) fn virtual_display_identity(
@@ -678,10 +793,10 @@ pub(crate) fn frame_policy(
         virtual_mode,
         generation,
         generation_enabled,
-    )?;
+    )?
+    .with_nominal(config, Rate(stream.fps_millihz()));
     if !virtual_mode {
         // A monitor lists the stream's rate, not what the device's own display was measured at.
-        // The two only differ on Linux, see `game_rate`.
         framegen.display_rate = Rate(stream.fps_millihz());
     }
     if let Some((_, _, rate)) = device_mode {
@@ -708,11 +823,15 @@ pub(crate) fn frame_policy(
         .and_then(|a| lossless_rate_millihz(&a, config, stream.generated_fps_millihz(), stream.hdr))
     {
         framegen.rate = Rate(rate_millihz.min(1_000_000));
+        framegen.nominal = framegen.rate;
         framegen.enabled = true;
         framegen.follows_display = false;
         framegen.multiplied = true;
     }
-    let stream_card = framegen.enabled.then(|| stream_vendor(config)).flatten();
+    let stream_card = framegen
+        .enabled
+        .then(|| stream_vendor(config, virtual_mode))
+        .flatten();
     framegen = framegen.with_driver(nvidia_holds_games(
         butterpollo_win_io::limiter::driver_usable(),
         stream_card,
@@ -771,11 +890,14 @@ fn lossless_rate_millihz(
 
 /// The maker of the GPU this host streams with, for RTSS's Reflex mode and the driver's limit.
 #[cfg(not(any(test, feature = "test-support")))]
-fn stream_vendor(config: &Config) -> Option<u32> {
-    butterpollo_win_graphics::capture::stream_gpu_vendor(config)
+fn stream_vendor(config: &Config, virtual_mode: bool) -> Option<u32> {
+    butterpollo_win_graphics::capture::stream_gpu_vendor(&crate::win_bridge::probe_config(
+        config,
+        Some(virtual_mode),
+    ))
 }
 /// Tests stream on no known GPU.
 #[cfg(any(test, feature = "test-support"))]
-fn stream_vendor(_: &Config) -> Option<u32> {
+fn stream_vendor(_: &Config, _: bool) -> Option<u32> {
     None
 }

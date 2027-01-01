@@ -343,13 +343,41 @@ pub(super) fn encoder_progress(
     Ok(())
 }
 
+// All polls, submissions and routing run on the stream thread. Take ownership
+// across recovery and callbacks so no borrow survives a driver call.
+type OutputUnits = Vec<butterpollo_win_graphics::encoder::Encoded>;
+thread_local! {
+    static OUTPUT_UNITS: std::cell::Cell<OutputUnits> = const { std::cell::Cell::new(Vec::new()) };
+}
+
+fn collect_units(fill: impl FnOnce(&mut OutputUnits) -> Result<()>) -> Result<OutputUnits> {
+    let mut output = OUTPUT_UNITS.take();
+    if let Err(error) = fill(&mut output) {
+        output.clear();
+        OUTPUT_UNITS.set(output);
+        return Err(error);
+    }
+    Ok(output)
+}
+
 // Keep recovery testable without constructing a GPU or an AMF runtime.
 pub(super) trait EncoderOutput {
-    fn poll(&mut self) -> Result<Vec<butterpollo_win_graphics::encoder::Encoded>>;
+    fn poll_into(
+        &mut self,
+        output: &mut Vec<butterpollo_win_graphics::encoder::Encoded>,
+    ) -> Result<()>;
     fn pending(&self) -> bool;
     fn backlog(&self) -> usize;
     fn backlog_limit(&self) -> usize;
     fn log_stall(&self);
+    /// A Linux driver can abort the process on a video ring reset. Never
+    /// start another hardware encoder beside one that has stopped answering.
+    #[cfg(target_os = "linux")]
+    fn amd_video(&self) -> bool {
+        false
+    }
+    #[cfg(target_os = "linux")]
+    fn stop_on_timeout(&self) {}
     fn input_pending(&self) -> bool {
         false
     }
@@ -375,8 +403,11 @@ pub(super) trait EncoderOutput {
 }
 
 impl EncoderOutput for Encoder {
-    fn poll(&mut self) -> Result<Vec<butterpollo_win_graphics::encoder::Encoded>> {
-        self.poll()
+    fn poll_into(
+        &mut self,
+        output: &mut Vec<butterpollo_win_graphics::encoder::Encoded>,
+    ) -> Result<()> {
+        self.poll_into(output)
     }
     fn pending(&self) -> bool {
         self.pending()
@@ -389,6 +420,14 @@ impl EncoderOutput for Encoder {
     }
     fn log_stall(&self) {
         self.log_stall();
+    }
+    #[cfg(target_os = "linux")]
+    fn amd_video(&self) -> bool {
+        self.backend() == "amf"
+    }
+    #[cfg(target_os = "linux")]
+    fn stop_on_timeout(&self) {
+        self.pause_amd();
     }
     fn input_pending(&self) -> bool {
         self.input_pending()
@@ -438,6 +477,8 @@ pub(super) struct EncoderRecovery {
     /// and fails again has two epochs even though `failing` never cleared.
     pub(super) failure_epoch: u64,
     pub(super) full_backlog: Option<encoder_backlog::StallTimer>,
+    #[cfg(target_os = "linux")]
+    pub(super) last_amd_poll: Option<Instant>,
     pub(super) recreations: u32,
     /// Encoding failed again before a picture came out: the next encoder waits its turn.
     pub(super) failed_again: bool,
@@ -687,7 +728,7 @@ impl EncoderRecovery {
             progress.mark(crate::stall_watch::Phase::Output);
         }
         let started = self.queries.as_ref().map(|_| Instant::now());
-        let polled = active.poll();
+        let polled = collect_units(|output| active.poll_into(output));
         if let (Some(queries), Some(started)) = (self.queries.as_mut(), started)
             && queries.len() < TRACED_QUERIES
         {
@@ -749,6 +790,17 @@ impl EncoderRecovery {
             return Ok(None);
         };
         let at = now();
+        // A process pause says nothing about an encoder. Count only
+        // continuous polling, even across a suspend or debugger stop.
+        #[cfg(target_os = "linux")]
+        if active.amd_video()
+            && self
+                .last_amd_poll
+                .replace(at)
+                .is_some_and(|last| at.saturating_duration_since(last) > Duration::from_millis(500))
+        {
+            timer = encoder_backlog::StallTimer::new(at);
+        }
         // A removed device can never complete its conversion. Keep its
         // recovery ahead of any allowance for waiting on that fence.
         if timer.elapsed(at)
@@ -761,6 +813,22 @@ impl EncoderRecovery {
             return Ok(None);
         }
         if timer.expired(at, self.recreations, || active.input_pending()) {
+            #[cfg(target_os = "linux")]
+            if active.amd_video() {
+                // A cold shader can exceed the first recovery interval. Give
+                // the same encoder the full existing allowance, once.
+                if timer.elapsed(at)
+                    < butterpollo_media_policy::stream_policy::encoder_stall_limit(u32::MAX)
+                {
+                    self.full_backlog = Some(timer);
+                    return Ok(Some(output));
+                }
+                active.stop_on_timeout();
+                active.log_stall();
+                let reason = butterpollo_win_graphics::encoder::interrupted::messages::STOPPED;
+                warnings.set("encoder_recovery", reason);
+                return Err(EncoderFailure(reason).into());
+            }
             if self.card_silent() {
                 active.log_stall();
                 self.hold(at);
@@ -1060,14 +1128,15 @@ impl Media {
                     let Some(display) = taken? else {
                         return Ok(());
                     };
-                    leases.privacy_curtain = Some(timeline.step("curtain", || {
-                        h.privacy_curtain.begin_stream(
-                            s.launch.id.clone(),
-                            &config.c,
-                            Some(display.output.clone()),
-                            &h.directory,
-                        )
-                    }));
+                    let Some(curtain) = timeline.step("curtain", || {
+                        h.privacy_curtain.before_capture(&h, &s, &config.c, display.output.clone())
+                    }) else {
+                        return Ok(());
+                    };
+                    leases.privacy_curtain = Some(curtain);
+                    if s.stopping() || h.stop.load(Ordering::Acquire) {
+                        return Ok(());
+                    }
                     leases.app_window = timeline.step("app window", || {
                         session.start_app_window(&config.c, &display.prepared)
                     })?;

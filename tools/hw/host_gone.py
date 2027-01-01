@@ -29,8 +29,8 @@ import fec_wifi_ab as fec
 fec.OWNER = 'nj-host-gone'
 fec.OUT = fec.REL / 'unified' / 'nj-host-gone'
 OUT = fec.OUT
-DEVICE_IP = '192.168.4.107'
-UNUSED_ON_LINK = '192.168.4.250'
+DEVICE_IP = '192.168.6.107'
+UNUSED_ON_LINK = '192.168.6.250'
 HTTPS_PORT = fec.PORT - 5
 
 

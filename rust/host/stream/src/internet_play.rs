@@ -711,6 +711,14 @@ pub fn networks(h: &Shared, change: Option<&Value>) -> Result<Value> {
     if let Some(data) = change {
         if let Some(id) = data["login"].as_str() {
             overlay::login_again(id).map_err(anyhow::Error::msg)?;
+        } else if let Some(id) = data["routes"].as_str() {
+            overlay::set_routes(
+                id,
+                data["acceptRoutes"]
+                    .as_bool()
+                    .context("Cannot save network")?,
+            )
+            .map_err(anyhow::Error::msg)?;
         } else if let Some(id) = data["remove"].as_str() {
             overlay::remove(id).map_err(anyhow::Error::msg)?;
         } else {
@@ -727,8 +735,14 @@ pub fn networks(h: &Shared, change: Option<&Value>) -> Result<Value> {
         }
     }
     let profiles: Value = serde_json::from_str(&overlay::status())?;
+    let bind = *BIND.lock().unwrap();
     let mut answer = json!({
         "profiles": profiles,
+        // start() runs before the console listens. It leaves BIND empty
+        // for loopback, including a command-line listen address.
+        "loopbackOnly": bind.is_none(),
+        // The built-in Tailscale hands devices on over IPv4 only (tsnet/pairing.go).
+        "ipv6Only": bind.is_some_and(|bind| !crate::network::listens_ipv4(bind)),
         "enabled": enabled(&h.config_snapshot()),
         "tailscale": overlay::available("tailscale"),
         "zerotier": overlay::available("zerotier"),
@@ -823,10 +837,34 @@ pub fn start(h: Shared, bind: IpAddr) -> Option<InternetPlay> {
         traverse::overlay::set_enabled(false);
         return None;
     }
+    if let Ok(ports) = ports(&h.config_snapshot()) {
+        let host = std::sync::Arc::downgrade(&h);
+        let (address, _) = own_address(bind, crate::network::listens_ipv4(bind));
+        if address.is_ipv6() {
+            tracing::info!(
+                "this PC listens on IPv6 only: devices can't reach it at the address of the built-in Tailscale"
+            );
+        }
+        traverse::overlay::host_ports(address, ports, move |device| {
+            host.upgrade()
+                .is_some_and(|h| h.sessions.lock().unwrap().expects_media(device))
+        });
+    }
     *BIND.lock().unwrap() = Some(bind);
     refresh_networks(&h);
     ensure(&h);
     Some(InternetPlay(()))
+}
+
+/// Where tunnels reach the host's own ports, and whether each device gets a source address of its
+/// own there: on loopback from 127.77.x.y. IPv6 has one loopback address, so a host that listens
+/// on IPv6 only shares it, as one that is bound to a single address shares that.
+fn own_address(bind: IpAddr, ipv4: bool) -> (IpAddr, bool) {
+    match bind {
+        _ if !bind.is_unspecified() => (bind, false),
+        _ if ipv4 => (Ipv4Addr::LOCALHOST.into(), true),
+        _ => (std::net::Ipv6Addr::LOCALHOST.into(), false),
+    }
 }
 
 /// Starts the rendezvous when it is needed and not running.
@@ -848,13 +886,8 @@ pub(crate) fn ensure(h: &Shared) {
             return;
         }
     };
-    // Tunnels connect to the host's own ports on loopback, from an address per device; a host
-    // bound to one address is reached there instead.
-    let (service_address, per_device_source) = if bind.is_unspecified() {
-        (IpAddr::V4(Ipv4Addr::LOCALHOST), true)
-    } else {
-        (bind, false)
-    };
+    let (service_address, per_device_source) =
+        own_address(bind, crate::network::listens_ipv4(bind));
     let node_bind = match bind {
         IpAddr::V4(ip) if !ip.is_unspecified() => SocketAddr::new(bind, 0),
         IpAddr::V6(ip) if !ip.is_unspecified() => SocketAddr::new(bind, 0),

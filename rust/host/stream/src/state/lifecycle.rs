@@ -9,23 +9,17 @@ use crate::library::legacy_cleanup::{
 #[cfg(test)]
 type AfterAttemptHook = Arc<dyn Fn(usize) + Send + Sync>;
 
-/// Per-host background legacy cleanup retry state keyed by `Host` allocation
-/// address (with pointer-identity validation and fresh atomics per host
-/// registration so dropped hosts and reused addresses never collide).
-struct LegacyCleanupRetrySlot {
+/// A worker must never keep the host alive between attempts.
+#[derive(Default)]
+pub(super) struct LegacyCleanupRetry {
     host: std::sync::Weak<Host>,
-    running: Arc<std::sync::atomic::AtomicBool>,
-    pending_generation: Arc<std::sync::atomic::AtomicU64>,
+    running: std::sync::atomic::AtomicBool,
+    pending_generation: std::sync::atomic::AtomicU64,
     #[cfg(test)]
-    retry_interval: Duration,
+    policy: Mutex<Option<(Duration, usize)>>,
     #[cfg(test)]
-    retry_max_attempts: usize,
-    #[cfg(test)]
-    after_attempt_hook: Option<AfterAttemptHook>,
+    after_attempt_hook: Mutex<Option<AfterAttemptHook>>,
 }
-
-static LEGACY_CLEANUP_RETRY: std::sync::LazyLock<Mutex<HashMap<usize, LegacyCleanupRetrySlot>>> =
-    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// RAII guard clearing the host's `legacy_cleanup_retry_running` flag when a
 /// retry worker exits, and respawning once if entries arrived during a clean
@@ -33,27 +27,27 @@ static LEGACY_CLEANUP_RETRY: std::sync::LazyLock<Mutex<HashMap<usize, LegacyClea
 /// `running` (SeqCst-paired with `bump_legacy_cleanup_pending_generation`).
 struct LegacyCleanupRetryGuard {
     host: std::sync::Weak<Host>,
-    running: Arc<std::sync::atomic::AtomicBool>,
-    pending_generation: Arc<std::sync::atomic::AtomicU64>,
     seen_generation: u64,
     interval: Duration,
     max_attempts: usize,
     recheck_on_drop: bool,
 }
 
+/// A Mac's programs stay on the output they had, which the stream only mutes. Unmuting it costs a
+/// paused game nothing, and somebody at the Mac hears it again.
+fn holds_sink_while_paused(config: &butterpollo_config::config::Config) -> bool {
+    config.boolean("hold_sink_while_paused", !cfg!(target_os = "macos"))
+}
+
 impl Drop for LegacyCleanupRetryGuard {
     fn drop(&mut self) {
-        self.running
+        let Some(host) = self.host.upgrade() else {
+            return;
+        };
+        host.legacy_cleanup_retry
+            .running
             .store(false, std::sync::atomic::Ordering::SeqCst);
-        let generation_changed = self
-            .pending_generation
-            .load(std::sync::atomic::Ordering::SeqCst)
-            != self.seen_generation;
-        if (self.recheck_on_drop || generation_changed)
-            && let Some(host) = self.host.upgrade()
-            && !host.stop.load(std::sync::atomic::Ordering::Acquire)
-            && crate::library::legacy_cleanup::has_pending(&host.app_document.read().unwrap())
-        {
+        if self.recheck_on_drop || host.legacy_cleanup_generation() != self.seen_generation {
             host.ensure_legacy_cleanup_retry_with(self.interval, self.max_attempts);
         }
     }
@@ -289,12 +283,17 @@ impl Host {
             return true;
         }
         self.end_app(app, why);
+        let failed = why == AppStop::LaunchFailed;
+        let keeps_sound = crate::quick_suspend::switch::keeps_sound(self, failed);
         drop_displays_then_audio(
             || std::mem::take(&mut *self.app_display.lock().unwrap()),
-            || self.app_audio.lock().unwrap().take(),
+            || {
+                let mut route = self.app_audio.lock().unwrap();
+                if keeps_sound { None } else { route.take() }
+            },
         );
         drop(teardown);
-        crate::quick_suspend::switch::restore(self, why == AppStop::LaunchFailed);
+        crate::quick_suspend::switch::restore(self, failed);
         self.device_guests.wake_sweeper();
         true
     }
@@ -333,6 +332,7 @@ impl Host {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .is_empty()
             || !self.monitors_creating.is_empty()
+            || self.monitors_ending.any()
     }
 
     /// Releases retained stream displays and remote monitors outside locks so
@@ -347,6 +347,17 @@ impl Host {
         );
         drop(displays);
         crate::remote_display::disconnect(self, None);
+        // Also what a stream that just ended still does: Windows would keep the scales as they are.
+        #[cfg(windows)]
+        butterpollo_win_display::display_recovery::join_pending_restore();
+        // macOS removes a virtual display some time after its last user let go, and one the host
+        // leaves behind stays until the next wake.
+        #[cfg(target_os = "macos")]
+        if !butterpollo_win_display::display::shutdown_virtual_displays() {
+            tracing::warn!(
+                "a virtual display was not removed in time; macOS removes it when the screen next turns on"
+            );
+        }
     }
 
     /// Stops `app`, taken out of `current_app`: logs why, waits for it to
@@ -405,8 +416,9 @@ impl Host {
     pub(super) fn reap_idle_audio_at(&self, now: Instant) {
         // With `hold_sink_while_paused` (on by default, nightjar#7) a game left
         // running keeps the virtual speakers as the default until a device
-        // returns, End session or the game stops, avoiding Windows endpoint
-        // churn across reconnects and keeping PC speakers silent meanwhile.
+        // returns, somebody uses the PC itself, End session or the game stops,
+        // avoiding Windows endpoint churn across reconnects and keeping PC
+        // speakers silent while nobody is there.
         // When not held, wait out `dd_config_revert_delay` before tearing down
         // so a rapid disconnect/reconnect reuses the active route in <1 ms.
         // Desktop never stops, so it holds them only for a program that plays
@@ -414,19 +426,19 @@ impl Host {
         let (hold, revert_delay) = {
             let config = self.config.read().unwrap();
             (
-                config.boolean("hold_sink_while_paused", true),
+                holds_sink_while_paused(&config),
                 config.dd_config_revert_delay(),
             )
         };
         let app = self.current_app.lock().unwrap();
-        let held_for_game = hold && app.as_ref().is_some_and(|app| !app.is_desktop());
-        let on_desktop = hold && app.is_some() && !held_for_game;
+        let held_for_app = hold && app.is_some();
+        let on_desktop = app.as_ref().is_some_and(|app| app.is_desktop());
         drop(app);
         let idle = {
             let audio = self.app_audio.lock().unwrap();
             let mut idle_since = self.app_audio_idle_since.lock().unwrap();
             match audio.as_ref() {
-                Some(route) if !held_for_game && Arc::strong_count(route) == 1 => {
+                Some(route) if Arc::strong_count(route) == 1 => {
                     let started = match idle_since.as_ref() {
                         Some((prev, since))
                             if prev.strong_count() > 0
@@ -456,10 +468,10 @@ impl Host {
             drop(ended);
             return;
         };
-        if on_desktop && sound.person(&*self.lost_connections.pc()) {
+        if held_for_app && sound.person(&*self.lost_connections.pc()) {
             tracing::info!("somebody uses the PC; it gets its own speakers back");
         } else {
-            let held = on_desktop && sound.holds(now, idle, revert_delay);
+            let held = held_for_app && (!on_desktop || sound.holds(now, idle, revert_delay));
             if held || idle < revert_delay {
                 return;
             }
@@ -501,7 +513,7 @@ impl Host {
     ) {
         let delay = {
             let config = self.config.read().unwrap();
-            if !config.boolean("hold_sink_while_paused", true) {
+            if !holds_sink_while_paused(&config) {
                 return;
             }
             config.dd_config_revert_delay()
@@ -764,6 +776,14 @@ impl Host {
                 );
             }
         }
+        // Once per host: your own devices follow Keyboard and Mouse for USB, except where USB
+        // was on and you had chosen who may use it.
+        if paired.keep_usb_answers(config.usb_forwarding()) {
+            tracing::info!(
+                was_on = config.usb_forwarding(),
+                "USB devices: every pairing keeps what it had"
+            );
+        }
         paired.save(&paired_path)?;
         let identity = Identity::load(&certificate, &key)?;
         let console =
@@ -829,7 +849,7 @@ impl Host {
         butterpollo_win_io::workstation::session_rate::recover(&directory);
         if let Some(journal) = butterpollo_session::steam_big_picture::Journal::read(&directory) {
             let _ = butterpollo_session::steam_big_picture::Journal::clear(&directory);
-            let steam_running = butterpollo_win_io::steam::is_running();
+            let steam_running = crate::process::steam_runs();
             match butterpollo_session::steam_big_picture::State::on_startup_recovery(
                 true,
                 steam_running,
@@ -872,7 +892,8 @@ impl Host {
                 guest_wake();
             }
         });
-        let host = Arc::new(Self {
+        let webhooks = crate::webhooks::Webhooks::new(crate::webhooks::Policy::DEFAULT)?;
+        let host = Arc::new_cyclic(|weak| Self {
             #[cfg(any(test, feature = "test-support"))]
             reconnect_fixture: std::sync::OnceLock::new(),
             #[cfg(any(test, feature = "test-support"))]
@@ -888,7 +909,7 @@ impl Host {
             started_config: config.clone(),
             config: RwLock::new(config),
             config_snapshot: Mutex::new(None),
-            config_version: std::sync::atomic::AtomicU64::new(0),
+            config_version: Default::default(),
             config_save: Mutex::new(()),
             port_override: port,
             identity,
@@ -901,6 +922,10 @@ impl Host {
             app_document: RwLock::new(app_document),
             apps: RwLock::new(apps),
             apps_stamp: Mutex::new(apps_stamp),
+            legacy_cleanup_retry: LegacyCleanupRetry {
+                host: weak.clone(),
+                ..Default::default()
+            },
             sessions: Mutex::new(sessions),
             controller_sessions: Default::default(),
             hardware_metrics: Mutex::new(None),
@@ -931,12 +956,16 @@ impl Host {
             packed_publish: Mutex::new(()),
             packed_probe_pending: std::sync::atomic::AtomicU8::new(0),
             packed_session_waits: std::sync::atomic::AtomicU8::new(0),
+            packed_failures: Default::default(),
+            packed_requested: Default::default(),
             packed_codec_missing: std::sync::atomic::AtomicU8::new(0),
             pyrowave_gate: codec_probe::new_pyrowave_gate(),
             pyrowave_retrying: Default::default(),
             pyrowave_crashes: Default::default(),
             packed_reprobing: std::sync::atomic::AtomicBool::new(false),
             optional_probe: Mutex::new(()),
+            #[cfg(windows)]
+            display_codecs: Default::default(),
             focus_support: Mutex::new(std::array::from_fn(|_| {
                 butterpollo_media_policy::encoder_focus::Support::NotProbed
             })),
@@ -951,11 +980,13 @@ impl Host {
             launch_cancel: Mutex::new(None),
             power: Default::default(),
             bandwidth_probes: Default::default(),
+            auto_rate: Default::default(),
             pyrowave_probes: Mutex::new(butterpollo_media_policy::bandwidth_probe::Limiter::new(
                 butterpollo_media_policy::bandwidth_probe::PYROWAVE,
             )),
             file_transfers: Default::default(),
             usb: Default::default(),
+            usb_setup: Default::default(),
             quick_suspend: Default::default(),
             curtain: Default::default(),
             frame_generation: Default::default(),
@@ -983,6 +1014,7 @@ impl Host {
             monitor_overrides: Mutex::new(HashMap::new()),
             monitors: Mutex::new(BTreeMap::new()),
             monitors_creating: Default::default(),
+            monitors_ending: Default::default(),
             updates: Mutex::new(
                 json!({"status":true,"checking":false,"check_failed":false,"checked_at":0,"releases":[]}),
             ),
@@ -1003,7 +1035,7 @@ impl Host {
             steam_account,
             moves: crate::continue_here::Moves::default(),
             wake: Default::default(),
-            webhooks: crate::webhooks::Webhooks::new(crate::webhooks::Policy::DEFAULT)?,
+            webhooks,
             nucleus: crate::nucleus::Registry::on_pc(),
             nvidia_component: Default::default(),
             #[cfg(windows)]
@@ -1012,54 +1044,25 @@ impl Host {
         });
         // An offline change to stream tips must undo any pending Auto limit too.
         crate::stream_tips::settings_saved(&host);
-        Self::register_legacy_cleanup_retry(&host);
         if pending_legacy_cleanup {
             host.ensure_legacy_cleanup_retry();
         }
         Ok(host)
     }
 
-    fn register_legacy_cleanup_retry(host: &Arc<Self>) {
-        let key = Arc::as_ptr(host) as usize;
-        let mut slots = LEGACY_CLEANUP_RETRY
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        slots.retain(|_, slot| {
-            slot.host.strong_count() > 0 || slot.running.load(std::sync::atomic::Ordering::Acquire)
-        });
-        slots.insert(
-            key,
-            LegacyCleanupRetrySlot {
-                host: Arc::downgrade(host),
-                running: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-                pending_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-                #[cfg(test)]
-                retry_interval: crate::library::legacy_cleanup::RETRY_INTERVAL,
-                #[cfg(test)]
-                retry_max_attempts: crate::library::legacy_cleanup::RETRY_MAX_ATTEMPTS,
-                #[cfg(test)]
-                after_attempt_hook: None,
-            },
-        );
+    fn legacy_cleanup_generation(&self) -> u64 {
+        self.legacy_cleanup_retry
+            .pending_generation
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Advance this host's monotonic pending-cleanup generation so an already
     /// running background retry worker (even on its final attempt) knows newly
     /// arrived unresolved entries need a fresh retry budget.
     pub(super) fn bump_legacy_cleanup_pending_generation(&self) {
-        let key = std::ptr::from_ref(self) as usize;
-        let generation = {
-            let slots = LEGACY_CLEANUP_RETRY
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            slots
-                .get(&key)
-                .filter(|slot| slot.host.as_ptr() == std::ptr::from_ref(self))
-                .map(|slot| slot.pending_generation.clone())
-        };
-        if let Some(generation) = generation {
-            generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        }
+        self.legacy_cleanup_retry
+            .pending_generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Idempotently ensure a bounded background legacy cleanup retry worker is
@@ -1069,21 +1072,9 @@ impl Host {
     /// drained and exited.
     pub(crate) fn ensure_legacy_cleanup_retry(&self) -> bool {
         #[cfg(test)]
-        let (interval, max_attempts) = {
-            let key = std::ptr::from_ref(self) as usize;
-            let slots = LEGACY_CLEANUP_RETRY
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            slots
-                .get(&key)
-                .filter(|slot| slot.host.as_ptr() == std::ptr::from_ref(self))
-                .map(|slot| (slot.retry_interval, slot.retry_max_attempts))
-                .unwrap_or((
-                    crate::library::legacy_cleanup::RETRY_INTERVAL,
-                    crate::library::legacy_cleanup::RETRY_MAX_ATTEMPTS,
-                ))
-        };
-        #[cfg(not(test))]
+        if let Some((interval, max_attempts)) = *self.legacy_cleanup_retry.policy.lock().unwrap() {
+            return self.ensure_legacy_cleanup_retry_with(interval, max_attempts);
+        }
         let (interval, max_attempts) = (
             crate::library::legacy_cleanup::RETRY_INTERVAL,
             crate::library::legacy_cleanup::RETRY_MAX_ATTEMPTS,
@@ -1102,25 +1093,9 @@ impl Host {
         if !crate::library::legacy_cleanup::has_pending(&self.app_document.read().unwrap()) {
             return false;
         }
-        let key = std::ptr::from_ref(self) as usize;
-        let Some((weak, running, pending_generation)) = ({
-            let slots = LEGACY_CLEANUP_RETRY
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            slots
-                .get(&key)
-                .filter(|slot| slot.host.as_ptr() == std::ptr::from_ref(self))
-                .map(|slot| {
-                    (
-                        slot.host.clone(),
-                        slot.running.clone(),
-                        slot.pending_generation.clone(),
-                    )
-                })
-        }) else {
-            return false;
-        };
-        if running
+        let retry = &self.legacy_cleanup_retry;
+        if retry
+            .running
             .compare_exchange(
                 false,
                 true,
@@ -1131,60 +1106,70 @@ impl Host {
         {
             return false;
         }
-        Self::spawn_legacy_cleanup_retry(weak, running, pending_generation, interval, max_attempts)
+        let host = retry.host.clone();
+        let seen_generation = self.legacy_cleanup_generation();
+        let guard = move |host| LegacyCleanupRetryGuard {
+            host,
+            seen_generation,
+            interval,
+            max_attempts,
+            recheck_on_drop: false,
+        };
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(Self::run_legacy_cleanup_retry_async_inner(
+                host.clone(),
+                interval,
+                max_attempts,
+                guard(host),
+            ));
+            true
+        } else {
+            match std::thread::Builder::new()
+                .name("legacy-cleanup-retry".into())
+                .spawn(move || {
+                    Self::run_legacy_cleanup_retry_blocking_inner(
+                        host.clone(),
+                        interval,
+                        max_attempts,
+                        Some(guard(host)),
+                    )
+                }) {
+                Ok(_) => true,
+                Err(error) => {
+                    retry
+                        .running
+                        .store(false, std::sync::atomic::Ordering::SeqCst);
+                    tracing::warn!(%error, "could not start legacy game-folder cleanup retry thread");
+                    false
+                }
+            }
+        }
     }
 
     #[cfg(test)]
     pub(crate) fn set_legacy_cleanup_retry_policy(&self, interval: Duration, max_attempts: usize) {
-        let key = std::ptr::from_ref(self) as usize;
-        let mut slots = LEGACY_CLEANUP_RETRY
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(slot) = slots
-            .get_mut(&key)
-            .filter(|slot| slot.host.as_ptr() == std::ptr::from_ref(self))
-        {
-            slot.retry_interval = interval;
-            slot.retry_max_attempts = max_attempts;
-        }
+        *self.legacy_cleanup_retry.policy.lock().unwrap() = Some((interval, max_attempts));
     }
 
     #[cfg(test)]
     pub(crate) fn set_legacy_cleanup_after_attempt_hook(&self, hook: Option<AfterAttemptHook>) {
-        let key = std::ptr::from_ref(self) as usize;
-        let mut slots = LEGACY_CLEANUP_RETRY
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(slot) = slots
-            .get_mut(&key)
-            .filter(|slot| slot.host.as_ptr() == std::ptr::from_ref(self))
-        {
-            slot.after_attempt_hook = hook;
-        }
+        *self.legacy_cleanup_retry.after_attempt_hook.lock().unwrap() = hook;
     }
 
     #[cfg(test)]
     fn legacy_cleanup_after_attempt_hook(&self) -> Option<AfterAttemptHook> {
-        let key = std::ptr::from_ref(self) as usize;
-        let slots = LEGACY_CLEANUP_RETRY
+        self.legacy_cleanup_retry
+            .after_attempt_hook
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        slots
-            .get(&key)
-            .filter(|slot| slot.host.as_ptr() == std::ptr::from_ref(self))
-            .and_then(|slot| slot.after_attempt_hook.clone())
+            .unwrap()
+            .clone()
     }
 
     #[cfg(test)]
     pub(crate) fn legacy_cleanup_retry_running(&self) -> bool {
-        let key = std::ptr::from_ref(self) as usize;
-        let slots = LEGACY_CLEANUP_RETRY
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        slots
-            .get(&key)
-            .filter(|slot| slot.host.as_ptr() == std::ptr::from_ref(self))
-            .is_some_and(|slot| slot.running.load(std::sync::atomic::Ordering::Acquire))
+        self.legacy_cleanup_retry
+            .running
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Run one unlocked pass over pending legacy game-folder removals and
@@ -1356,74 +1341,11 @@ impl Host {
         }
     }
 
-    fn spawn_legacy_cleanup_retry(
-        host: std::sync::Weak<Self>,
-        running: Arc<std::sync::atomic::AtomicBool>,
-        pending_generation: Arc<std::sync::atomic::AtomicU64>,
-        interval: Duration,
-        max_attempts: usize,
-    ) -> bool {
-        let seen_generation = pending_generation.load(std::sync::atomic::Ordering::SeqCst);
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            let guard = LegacyCleanupRetryGuard {
-                host: host.clone(),
-                running,
-                pending_generation: pending_generation.clone(),
-                seen_generation,
-                interval,
-                max_attempts,
-                recheck_on_drop: false,
-            };
-            handle.spawn(Self::run_legacy_cleanup_retry_async_inner(
-                host,
-                pending_generation,
-                interval,
-                max_attempts,
-                Some(guard),
-            ));
-            true
-        } else {
-            let thread_running = running.clone();
-            let thread_generation = pending_generation.clone();
-            match std::thread::Builder::new()
-                .name("legacy-cleanup-retry".into())
-                .spawn(move || {
-                    let guard = LegacyCleanupRetryGuard {
-                        host: host.clone(),
-                        running: thread_running,
-                        pending_generation: thread_generation.clone(),
-                        seen_generation,
-                        interval,
-                        max_attempts,
-                        recheck_on_drop: false,
-                    };
-                    Self::run_legacy_cleanup_retry_blocking_inner(
-                        host,
-                        thread_generation,
-                        interval,
-                        max_attempts,
-                        Some(guard),
-                    );
-                }) {
-                Ok(_) => true,
-                Err(error) => {
-                    running.store(false, std::sync::atomic::Ordering::SeqCst);
-                    tracing::warn!(
-                        %error,
-                        "could not start legacy game-folder cleanup retry thread"
-                    );
-                    false
-                }
-            }
-        }
-    }
-
     async fn run_legacy_cleanup_retry_async_inner(
         host: std::sync::Weak<Self>,
-        pending_generation: Arc<std::sync::atomic::AtomicU64>,
         interval: Duration,
         max_attempts: usize,
-        mut guard: Option<LegacyCleanupRetryGuard>,
+        mut guard: LegacyCleanupRetryGuard,
     ) {
         use crate::library::legacy_cleanup::{self, RetryOutcome};
         use std::sync::atomic::Ordering;
@@ -1432,10 +1354,10 @@ impl Host {
         #[cfg(test)]
         let mut total_attempts = 0usize;
         loop {
-            let seen_gen = pending_generation.load(Ordering::SeqCst);
-            if let Some(g) = guard.as_mut() {
-                g.seen_generation = seen_gen;
-            }
+            let Some(seen_gen) = host.upgrade().map(|h| h.legacy_cleanup_generation()) else {
+                return;
+            };
+            guard.seen_generation = seen_gen;
             for attempt in 1..=max_attempts {
                 let mut slept = Duration::ZERO;
                 while slept < interval {
@@ -1444,9 +1366,7 @@ impl Host {
                         return;
                     }
                     if !legacy_cleanup::has_pending(&h.app_document.read().unwrap()) {
-                        if let Some(g) = guard.as_mut() {
-                            g.recheck_on_drop = true;
-                        }
+                        guard.recheck_on_drop = true;
                         return;
                     }
                     drop(h);
@@ -1479,9 +1399,7 @@ impl Host {
                 match outcome {
                     RetryOutcome::Drained => {
                         tracing::info!(attempt, "pending legacy game-folder cleanup drained");
-                        if let Some(g) = guard.as_mut() {
-                            g.recheck_on_drop = true;
-                        }
+                        guard.recheck_on_drop = true;
                         return;
                     }
                     RetryOutcome::Stopped => return,
@@ -1492,12 +1410,12 @@ impl Host {
             if h.stop.load(Ordering::Acquire) {
                 return;
             }
-            if pending_generation.load(Ordering::SeqCst) == seen_gen {
+            if h.legacy_cleanup_generation() == seen_gen {
                 let reload_host = Arc::clone(&h);
                 let _ =
                     tokio::task::spawn_blocking(move || reload_host.reload_apps_checked()).await;
             }
-            let current_gen = pending_generation.load(Ordering::SeqCst);
+            let current_gen = h.legacy_cleanup_generation();
             if current_gen != seen_gen
                 && legacy_cleanup::has_pending(&h.app_document.read().unwrap())
             {
@@ -1522,31 +1440,11 @@ impl Host {
         interval: Duration,
         max_attempts: usize,
     ) {
-        let pending_generation = host
-            .upgrade()
-            .and_then(|h| {
-                let key = std::ptr::from_ref(h.as_ref()) as usize;
-                let slots = LEGACY_CLEANUP_RETRY
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                slots
-                    .get(&key)
-                    .filter(|slot| slot.host.as_ptr() == std::ptr::from_ref(h.as_ref()))
-                    .map(|slot| slot.pending_generation.clone())
-            })
-            .unwrap_or_else(|| Arc::new(std::sync::atomic::AtomicU64::new(0)));
-        Self::run_legacy_cleanup_retry_blocking_inner(
-            host,
-            pending_generation,
-            interval,
-            max_attempts,
-            None,
-        );
+        Self::run_legacy_cleanup_retry_blocking_inner(host, interval, max_attempts, None);
     }
 
     fn run_legacy_cleanup_retry_blocking_inner(
         host: std::sync::Weak<Self>,
-        pending_generation: Arc<std::sync::atomic::AtomicU64>,
         interval: Duration,
         max_attempts: usize,
         mut guard: Option<LegacyCleanupRetryGuard>,
@@ -1558,7 +1456,9 @@ impl Host {
         #[cfg(test)]
         let mut total_attempts = 0usize;
         loop {
-            let seen_gen = pending_generation.load(Ordering::SeqCst);
+            let Some(seen_gen) = host.upgrade().map(|h| h.legacy_cleanup_generation()) else {
+                return;
+            };
             if let Some(g) = guard.as_mut() {
                 g.seen_generation = seen_gen;
             }
@@ -1611,10 +1511,10 @@ impl Host {
             if h.stop.load(Ordering::Acquire) {
                 return;
             }
-            if pending_generation.load(Ordering::SeqCst) == seen_gen {
+            if h.legacy_cleanup_generation() == seen_gen {
                 let _ = h.reload_apps_checked();
             }
-            let current_gen = pending_generation.load(Ordering::SeqCst);
+            let current_gen = h.legacy_cleanup_generation();
             if current_gen != seen_gen
                 && legacy_cleanup::has_pending(&h.app_document.read().unwrap())
             {
@@ -1742,9 +1642,12 @@ mod drop_outside_lock_tests {
             !launch_steps.contains("*h.app_audio.lock().unwrap() = Some("),
             "nvhttp/launch_steps.rs must replace app_audio and drop previous outside the lock"
         );
+        let retain = &launch_steps[launch_steps.find("fn retain_display(").unwrap()..];
+        let retain = &retain[..retain.find("\n}\n").unwrap()];
         assert!(
-            launch_steps.contains("let previous = h\n                .app_display")
-                && launch_steps.contains("drop(previous);"),
+            retain.contains("let previous = h\n        .app_display")
+                && retain.contains("drop(previous);")
+                && launch_steps.matches(".insert(launch.client.uuid").count() == 1,
             "nvhttp/launch_steps.rs must bind app_display.insert return value and drop outside the lock"
         );
 

@@ -28,6 +28,8 @@ Add a test for the behavior you want, then rerun the focused command before and 
 
 Search the existing issues first, then use the bug or crash form. Attach the support bundle from the console (**Logs → Download support bundle**); it holds the logs and diagnostics needed to reproduce most problems. [Troubleshooting](../docs/troubleshooting.md) covers the common cases.
 
+Issues are for faults only. Wishes for Rubylight and Nightjar go to [Ideas](https://github.com/RamazanKara/Rubylight/discussions/categories/ideas), where players vote on them. New features and options are decided before each release, and an idea with votes comes first. So post yours there and wait for a yes before you build it, or your work may be for nothing. Fixing a fault never needs that.
+
 ## Layout
 
 | Path | What it is |
@@ -74,4 +76,6 @@ AI-assisted changes are welcome on the same terms: you understand every line, an
 
 ## Pull requests
 
-Keep each pull request to one change with a clear description of what a user would notice, link the issue it fixes, and include screenshots for console changes. Contributions are GPL-3.0-only, like the rest of the project.
+Keep each pull request to one change with a clear description of what a user would notice, link the issue it fixes, and include screenshots for console changes. Contributions are GPL-3.0-only, like the rest of the project. For your own code in `client/`, the pull request form also asks for the [App Store Distribution Exception](../client/APP-STORE-EXCEPTION.md). It lets Nightjar be offered in app stores while its source stays available under the GPL. It is up to you: without it the change can still be merged, but its code stays out of Nightjar in Apple's App Store. Name any code you took from another project, because only its own authors can give this permission for it.
+
+Each push runs the checks that Linux can do. The maintainer starts the ones that need Windows or a Mac, and the build of the Android app, with the label `full checks`, usually once the change is ready to merge, so a pull request without them is not stuck.

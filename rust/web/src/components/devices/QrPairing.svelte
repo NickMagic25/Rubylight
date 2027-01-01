@@ -7,7 +7,9 @@
   import { onDestroy, onMount, untrack, type Snippet } from 'svelte';
   import Button from '../Button.svelte';
   import CopyButton from '../CopyButton.svelte';
-  import { api, type PairingAccess, type PairingCode } from '../../lib/api';
+  import type { PairingAccess } from '../../lib/api';
+  import { loopback } from '../../lib/guests';
+  import { QrRequest } from './qr-request.svelte';
   import { SAMPLE_QR } from './sample-qr';
 
   let {
@@ -31,16 +33,11 @@
   let root = $state<HTMLElement>();
   let inView = $state(false);
   let pageShown = $state(true);
-  let codes = $state<PairingCode[]>([]);
-  let chosen = $state('');
-  let expires = $state(0);
+  const request = new QrRequest();
   let now = $state(Date.now());
-  let busy = $state(false);
-  let error = $state('');
-
-  const code = $derived(codes.find(c => c.address === chosen) ?? codes[0]);
-  const left = $derived(code ? Math.max(0, Math.ceil((expires - now) / 1000)) : 0);
-  const expired = $derived(Boolean(code) && left === 0);
+  const { codes, busy, error, code } = $derived(request);
+  const left = $derived(code ? Math.max(0, Math.ceil((request.expires - now) / 1000)) : 0);
+  const expired = $derived(request.expired(now));
   const countdown = $derived(`${Math.floor(left / 60)}:${String(left % 60).padStart(2, '0')}`);
   // The host renders the code; showing it as an image keeps its markup inert.
   const image = $derived(code ? `data:image/svg+xml;charset=utf-8,${encodeURIComponent(code.svg)}` : '');
@@ -51,38 +48,10 @@
     return () => clearInterval(timer);
   });
 
-  // A choice made while a request is out is sent once it returns.
-  let alive = true;
-  let again = false;
-  onDestroy(() => {
-    alive = false;
-    again = false;
-  });
+  onDestroy(() => request.dispose());
   async function create() {
-    if (!alive) return;
-    if (busy) {
-      again = true;
-      return;
-    }
-    busy = true;
-    error = '';
-    try {
-      const result = await api.clients.pairingQr(chosen, access);
-      if (!alive) return;
-      now = Date.now();
-      codes = result.codes;
-      chosen = result.codes[0]?.address ?? '';
-      expires = now + result.expires_in_seconds * 1000;
-    } catch (failure) {
-      if (!alive) return;
-      error = failure instanceof Error ? failure.message : String(failure);
-    } finally {
-      if (alive) busy = false;
-    }
-    if (alive && again) {
-      again = false;
-      await create();
-    }
+    await request.create(access);
+    now = Date.now();
   }
   onMount(() => {
     if (typeof IntersectionObserver === 'undefined') {
@@ -143,12 +112,13 @@
       </div>
       <div class="actions">
         <CopyButton value={code.uri} label="Copy pairing link" what="the pairing link" showLabel />
-        <Button size="sm" href={code.uri}>Open in Nightjar</Button>
+        <!-- On this PC nothing opens it: the app is on the device that plays. -->
+        {#if !loopback(location.hostname)}<Button size="sm" href={code.uri}>Open in Nightjar</Button>{/if}
       </div>
     {/if}
     {#if codes.length > 1 && !lock}
       <label for="{uid}-address">Address your device reaches</label>
-      <select id="{uid}-address" class="select" bind:value={chosen}>
+      <select id="{uid}-address" class="select" bind:value={request.chosen}>
         {#each codes as option (option.address)}<option value={option.address}>{option.address}</option>{/each}
       </select>
     {/if}

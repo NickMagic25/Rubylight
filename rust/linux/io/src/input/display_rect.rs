@@ -254,6 +254,19 @@ impl Injector {
             clip: None,
         })
     }
+    /// Whether the cursor is off the stream's display. A capture sees no difference between a
+    /// cursor on another output and one hidden by a game on this one: None for both, and while
+    /// somebody uses the PC's own mouse or keyboard.
+    pub fn pointer_elsewhere(&mut self) -> Option<bool> {
+        use butterpollo_input_policy::local_use::RECENT;
+        let reading = self.os_cursor()?;
+        match reading.position {
+            Some(_) => reading.showing.then_some(false),
+            None => crate::local_input::last_input()
+                .is_none_or(|at| at.elapsed() >= RECENT)
+                .then_some(true),
+        }
+    }
     /// Map absolute input onto `output` from now on: the stream's display can
     /// be created, recreated or renamed after input began.
     pub fn set_output(&mut self, output: &str) {

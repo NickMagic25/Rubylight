@@ -682,3 +682,67 @@ fn failed_duplication_rearms_after_leaving_fullscreen() {
     assert!(fullscreen_attempt_ended(&mut tried, Duration::from_secs(2)));
     assert!(!tried);
 }
+
+/// The times in milliseconds a capture opens once more, asked every 10 ms from `from` to `to`
+/// while its last picture came at `picture`.
+fn opened_again(
+    quiet: &mut QuietAfterChange,
+    start: Instant,
+    backend: &str,
+    picture: u64,
+    (from, to): (u64, u64),
+) -> Vec<u64> {
+    (from..to)
+        .step_by(10)
+        .filter(|&ms| {
+            let idle = Duration::from_millis(ms - picture);
+            quiet.open_again(idle, backend, start + Duration::from_millis(ms))
+        })
+        .collect()
+}
+
+/// A capture that went quiet after a display change opens once more, a still desktop only so
+/// often, and one whose display nobody touched never.
+#[test]
+fn a_capture_quiet_after_a_display_change_opens_again_at_most_twice() {
+    let start = Instant::now();
+    let mut quiet = QuietAfterChange::default();
+    assert!(opened_again(&mut quiet, start, "wgc", 0, (0, 3000)).is_empty());
+
+    quiet.changed(start + Duration::from_secs(3));
+    assert!(opened_again(&mut quiet, start, "ddx", 3000, (3000, 3800)).is_empty());
+    assert_eq!(
+        opened_again(&mut quiet, start, "wgc", 3800, (3800, 4310)),
+        [4300]
+    );
+    // It took 300 ms to open, and the desktop is still: the second one, and no third.
+    assert_eq!(
+        opened_again(&mut quiet, start, "wgc", 4600, (4600, 5110)),
+        [5100]
+    );
+    assert!(opened_again(&mut quiet, start, "wgc", 5400, (5400, 9000)).is_empty());
+
+    // The next change starts over; long after it a quiet capture is a still desktop.
+    quiet.changed(start + Duration::from_secs(10));
+    assert_eq!(
+        opened_again(&mut quiet, start, "wgc", 10_100, (10_100, 10_610)),
+        [10_600]
+    );
+    assert!(opened_again(&mut quiet, start, "wgc", 15_000, (15_000, 20_000)).is_empty());
+}
+
+/// Windows held the worker up for 1.1 s after a monitor left (#482). The pictures go on by
+/// themselves then, and opening the capture once more only made the pause longer.
+#[test]
+fn a_worker_that_was_held_up_does_not_take_its_capture_for_quiet() {
+    let start = Instant::now();
+    let mut quiet = QuietAfterChange::default();
+    quiet.changed(start);
+    assert!(opened_again(&mut quiet, start, "wgc", 990, (990, 1010)).is_empty());
+    assert!(opened_again(&mut quiet, start, "wgc", 990, (2100, 2590)).is_empty());
+    // Really quiet: half a second after the worker went on.
+    assert_eq!(
+        opened_again(&mut quiet, start, "wgc", 990, (2590, 2610)),
+        [2600]
+    );
+}

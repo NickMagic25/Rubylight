@@ -14,7 +14,7 @@ pub(crate) use buttons::{
 };
 pub(super) use buttons::{cover_page, link_button, quiet_icon, quiet_icon_inset, text_button};
 pub(crate) use rows::{Sharing, WordLine, name_width, row, words_and_control};
-pub(super) use words::cut_after_a_word;
+pub(super) use words::{cut_after_a_word, fitting, longest_word};
 
 /// A switch, ruby when on; returns whether it changed.
 pub(crate) fn toggle(ui: &mut Ui, on: &mut bool) -> Response {
@@ -107,7 +107,8 @@ pub(crate) fn focus_ring_around(ui: &Ui, rect: Rect, radius: u8) {
 
 pub(crate) fn paint_focus_ring(painter: &egui::Painter, rect: Rect, radius: u8) {
     let mut shapes = Vec::new();
-    glass::focus(&mut shapes, painter.ctx(), rect, f32::from(radius), false);
+    let r = f32::from(radius);
+    glass::focus(&mut shapes, painter.ctx(), rect, r, false);
     painter.extend(shapes);
 }
 
@@ -120,7 +121,11 @@ pub(crate) fn focus_ring_inside(painter: &egui::Painter, rect: Rect, radius: u8)
         &mut shapes,
         painter.ctx(),
         rect.shrink(inset),
-        (f32::from(radius) - inset).max(4.0),
+        if crate::theme::plugin::active().is_some() {
+            (f32::from(radius).min(rect.height() * 0.5) - inset).max(0.0)
+        } else {
+            (f32::from(radius) - inset).max(4.0)
+        },
         false,
     );
     painter.extend(shapes);
@@ -178,13 +183,14 @@ pub(crate) fn dialog_scrim() -> Color32 {
 pub(crate) fn modal(ctx: &egui::Context, name: &str, add: impl FnOnce(&mut Ui)) {
     let id = egui::Id::unique(name);
     let mut dialog = egui::Modal::new(id);
-    if super::safe_area::duo(ctx).is_some() {
+    let mobile = super::safe_area::mobile_context(ctx);
+    if mobile.touch_device || mobile.duo.is_some() {
         // Where it was drawn last, for its size; a dialog's first pass is not shown.
         let size = ctx
             .memory(|m| m.area_rect(id))
             .map_or(Vec2::ZERO, |r| r.size());
         let middle =
-            super::safe_area::duo_dialog_room(ctx, size).center() - ctx.content_rect().center();
+            super::safe_area::mobile_dialog_room(ctx, size).center() - ctx.content_rect().center();
         dialog =
             dialog.area(egui::Modal::default_area(id).anchor(egui::Align2::CENTER_CENTER, middle));
     }
@@ -195,18 +201,19 @@ pub(crate) fn modal(ctx: &egui::Context, name: &str, add: impl FnOnce(&mut Ui)) 
             glass_behind(
                 ui,
                 glass::Material::Panel,
-                design_tokens::RADIUS_SHEET,
+                crate::theme::plugin_metrics::surface(design_tokens::RADIUS_SHEET),
                 DIALOG_MARGIN,
                 add,
             )
         });
 }
 
-/// Makes a dialog `width` wide. iPhone Duo's outer screen is narrower than most dialogs: there one
-/// is as wide as the screen leaves room for, so its text and its buttons stay on it.
+/// Keep the dialog frame and its outer margin inside the current mobile safe area.
 pub(crate) fn dialog_width(ui: &mut Ui, width: f32) {
-    let width = if super::safe_area::duo(ui.ctx()).is_some() {
-        width.min(ui.ctx().content_rect().width() - 2.0 * (DIALOG_MARGIN + space::M))
+    let mobile = super::safe_area::mobile_context(ui.ctx());
+    let width = if mobile.touch_device || mobile.duo.is_some() {
+        let room = mobile.safe.inset_rect(ui.ctx().content_rect());
+        width.min((room.width() - 2.0 * (DIALOG_MARGIN + space::M)).max(1.0))
     } else {
         width
     };
@@ -257,7 +264,7 @@ pub(crate) fn pin_slots(
     let (row, response) = ui.allocate_exact_size(vec2(room, size.y), Sense::hover());
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, said));
     let left = row.center().x - (width * count as f32 + gaps) / 2.0;
-    let r = f32::from(radius::CONTROL);
+    let r = f32::from(crate::theme::plugin_metrics::control_u8(radius::CONTROL));
     let mut out = Vec::new();
     let ctx = ui.ctx();
     for n in 0..count {
@@ -551,7 +558,7 @@ pub(super) fn scroll_area(
                 ui.add_space(if frame::take_names_end(ui.ctx()) {
                     frame::NAMES_AIR
                 } else {
-                    space::XXL + safe
+                    crate::theme::plugin_metrics::gap(space::XXL) + safe
                 });
             });
             super::coast::stop_under_finger(ui);
@@ -564,7 +571,7 @@ pub(super) fn scroll_area(
         if frame::runs_under_hints(ui.ctx()) {
             hints_shade(ui, &list, frame::canvas(ui.ctx()));
         } else if frame::hints_at(ui.ctx()).is_some() {
-            scroll_bottom_fade(ui, &list, frame::canvas(ui.ctx()), frame::HINTS_FADE);
+            scroll_bottom_fade(ui, &list, frame::canvas(ui.ctx()), frame::FOOT_FADE);
         }
         list.state.clamped_offset().y
     })
@@ -721,14 +728,14 @@ pub(crate) fn section(ui: &mut Ui, title: &str) {
 /// A section heading, a group's distance from what stands above it; scrolls itself to the top when
 /// `jump` names it (a section chip was used).
 pub(super) fn section_at(ui: &mut Ui, title: &str, jump: &mut Option<&'static str>) {
-    let below = frame::bar_end(ui.ctx()) + space::S;
+    let below = frame::bar_end(ui.ctx()) + crate::theme::plugin_metrics::gap(space::S);
     section_below(ui, title, jump, below);
 }
 
 /// [`section_at`] for a page that keeps `below` of the window's top over its rows (the chrome, and
 /// what the page pins under it): a jump lands the heading there.
 pub(super) fn section_below(ui: &mut Ui, title: &str, jump: &mut Option<&'static str>, below: f32) {
-    ui.add_space(space::XL);
+    ui.add_space(crate::theme::plugin_metrics::gap(space::XL));
     if jump.is_some_and(|j| j == title) {
         // It lands below the chrome, not beneath it.
         let at = ui.cursor().top() - below;
@@ -743,7 +750,7 @@ pub(super) fn section_below(ui: &mut Ui, title: &str, jump: &mut Option<&'static
             .font(bold(text::SECTION))
             .color(ON_SURFACE),
     );
-    ui.add_space(space::XS);
+    ui.add_space(crate::theme::plugin_metrics::gap(space::XS));
 }
 
 /// The fill of a surface: a group of rows, a card.
@@ -788,7 +795,7 @@ fn paint_row_run(ctx: &egui::Context, run: RowRun) {
         &mut shapes,
         ctx,
         group,
-        f32::from(radius::PANEL),
+        f32::from(crate::theme::plugin_metrics::surface_u8(radius::PANEL)),
         group_fill(),
     );
     ctx.layer_painter(run.layer)
@@ -981,12 +988,28 @@ impl<'a> Combo<'a> {
         Self(self.0.width(width))
     }
 
+    /// The button never grows past the width it has: a longer choice ends in "…" there.
+    pub fn truncate(self) -> Self {
+        Self(self.0.truncate())
+    }
+
     pub fn show_ui<R>(
         self,
         ui: &mut Ui,
         add: impl FnOnce(&mut Ui) -> R,
     ) -> egui::InnerResponse<Option<R>> {
-        self.show(ui, None, add)
+        self.show(ui, None, false, add)
+    }
+
+    /// [`Self::show_ui`] for a list to choose several options from ([`many_option`]): a pick, by pointer,
+    /// key, controller or remote, leaves it open and the focus where it is, until Escape or B.
+    pub fn show_many_ui<R>(
+        self,
+        ui: &mut Ui,
+        add: impl FnOnce(&mut Ui) -> R,
+    ) -> egui::InnerResponse<Option<R>> {
+        let outside = egui::PopupCloseBehavior::CloseOnClickOutside;
+        Self(self.0.close_behavior(outside)).show(ui, None, true, add)
     }
 
     /// [`Self::show_ui`] with a search over its options: `add` lists those that `words` finds, and closes
@@ -999,14 +1022,16 @@ impl<'a> Combo<'a> {
     ) -> egui::InnerResponse<Option<R>> {
         let typed = std::cell::RefCell::new(words);
         let outside = egui::PopupCloseBehavior::CloseOnClickOutside;
-        Self(self.0.close_behavior(outside))
-            .show(ui, Some(&typed), |ui| add(ui, typed.borrow().as_str()))
+        Self(self.0.close_behavior(outside)).show(ui, Some(&typed), false, |ui| {
+            add(ui, typed.borrow().as_str())
+        })
     }
 
     fn show<R>(
         self,
         ui: &mut Ui,
         search: Option<&std::cell::RefCell<&mut String>>,
+        many: bool,
         add: impl FnOnce(&mut Ui) -> R,
     ) -> egui::InnerResponse<Option<R>> {
         let under = ui.painter().add(egui::Shape::Noop);
@@ -1072,11 +1097,16 @@ impl<'a> Combo<'a> {
                         .filter(|r| r.layer_id == ui.layer_id())
                 });
                 if let Some(option) = focused {
-                    focus_ring_inside(ui.painter(), option.rect, radius::CONTROL);
+                    focus_ring_inside(
+                        ui.painter(),
+                        option.rect,
+                        crate::theme::plugin_metrics::control_u8(radius::CONTROL),
+                    );
                     // egui closes the list only on the pointer's click. Enter (a controller's A) and
                     // Space pick an option too. Close only when it was pressed inside the list, so
                     // the same key on the button can still open it.
-                    if ui.input(|i| i.key_pressed(Key::Enter) || i.key_pressed(Key::Space))
+                    if !many
+                        && ui.input(|i| i.key_pressed(Key::Enter) || i.key_pressed(Key::Space))
                         && option.clicked()
                     {
                         ui.close();
@@ -1086,7 +1116,7 @@ impl<'a> Combo<'a> {
             })
         });
         let response = &shown.inner.response;
-        combo_focus(ui, response, first_option, typing);
+        combo_focus(ui, response, first_option, typing, many);
         if super::safe_area::duo(ui.ctx()).is_some()
             && ui.layer_id().order == egui::Order::Background
             && egui::ComboBox::is_open(ui.ctx(), response.id)
@@ -1101,7 +1131,7 @@ impl<'a> Combo<'a> {
                     ui.allocate_exact_size(screen.size(), Sense::click());
                 });
         }
-        let round = f32::from(radius::CONTROL);
+        let round = f32::from(crate::theme::plugin_metrics::control_u8(radius::CONTROL));
         let mut shapes = Vec::new();
         glass::control(&mut shapes, ui.ctx(), response.rect, round);
         let feel = glass::feel(ui.ctx(), response, 1.0, 1.0);
@@ -1112,9 +1142,27 @@ impl<'a> Combo<'a> {
         };
         paint_lift(&mut shapes, ui.ctx(), response.rect, round, lift);
         ui.painter().set(under, egui::Shape::Vec(shapes));
-        focus_ring(ui, response.rect, response, radius::CONTROL);
+        focus_ring(
+            ui,
+            response.rect,
+            response,
+            crate::theme::plugin_metrics::control_u8(radius::CONTROL),
+        );
         shown.inner
     }
+}
+
+/// An option of a list to choose several from ([`Combo::show_many_ui`]), with a check mark while it is on.
+pub(super) fn many_option(ui: &mut Ui, on: bool, name: &str) -> Response {
+    const MARK: f32 = 18.0;
+    let mark = egui::IdSalt::new("chosen");
+    let atoms = (egui::Atom::custom(mark, Vec2::splat(MARK)), name);
+    let drawn = egui::Button::selectable(on, atoms).atom_ui(ui);
+    if let Some(rect) = drawn.rect(mark).filter(|_| on) {
+        let ink = ui.style().visuals.selection.stroke.color;
+        icons::paint(ui.painter(), Icon::Check, rect, ink);
+    }
+    drawn.response
 }
 
 /// egui's options in a drop-down's list as rows of the menu: tall enough for a finger, the current
@@ -1136,12 +1184,25 @@ fn combo_list_style(ui: &mut Ui) {
     }
 }
 
+/// Whether the list open now is one of [`Combo::show_many_ui`], which no choice closes.
+pub(super) fn list_of_many_open(ctx: &egui::Context) -> bool {
+    let drawn = ctx.data(|d| d.get_temp::<u64>(Id::unique("list-of-many")));
+    drawn == Some(ctx.cumulative_frame_nr())
+}
+
 /// egui leaves focus on the combo button when its list opens, so a controller or the keyboard has
 /// to press Down once before the first option is highlighted, as if an empty option sat above it.
 /// When the list opens from a key press (not a pointer click), move focus onto its first option at
 /// once. On Escape or acceptance, return to the button before the focused option disappears.
-/// `typing`: the keys were for the search over the options.
-fn combo_focus(ui: &Ui, button: &Response, first_option: Option<egui::Id>, typing: bool) {
+/// `typing`: the keys were for the search over the options. `many`: accepting an option keeps the list
+/// and the focus in it.
+fn combo_focus(
+    ui: &Ui,
+    button: &Response,
+    first_option: Option<egui::Id>,
+    typing: bool,
+    many: bool,
+) {
     let open = egui::ComboBox::is_open(ui.ctx(), button.id);
     let was_open = ui.data_mut(|d| {
         let key = button.id.with("combo-was-open");
@@ -1149,6 +1210,10 @@ fn combo_focus(ui: &Ui, button: &Response, first_option: Option<egui::Id>, typin
         d.insert_temp(key, open);
         was
     });
+    if many && open {
+        let frame = ui.ctx().cumulative_frame_nr();
+        ui.data_mut(|d| d.insert_temp(Id::unique("list-of-many"), frame));
+    }
     let Some(first) = first_option.filter(|_| !(open && typing)) else {
         return;
     };
@@ -1156,9 +1221,9 @@ fn combo_focus(ui: &Ui, button: &Response, first_option: Option<egui::Id>, typin
     if open && !was_open && by_key {
         ui.ctx().memory_mut(|m| m.request_focus(first));
         ui.ctx().request_repaint();
-    } else if was_open && (by_key || ui.input(|i| {
+    } else if was_open && (by_key && !many || ui.input(|i| {
         i.key_pressed(Key::Escape)
-            || i.events.iter().any(|e| matches!(e, egui::Event::AccessKitActionRequest(r) if r.action == egui::accesskit::Action::Click))
+            || !many && i.events.iter().any(|e| matches!(e, egui::Event::AccessKitActionRequest(r) if r.action == egui::accesskit::Action::Click))
     })) {
         // Escape clears egui focus. Enter and a screen reader's click close the popup after
         // the page draws. Return to this control so the next D-pad press carries on here.
@@ -1203,6 +1268,79 @@ pub(crate) fn name_for_readers(ui: &Ui, response: &Response, label: &str, descri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mobile_dialog_and_cover_grid_follow_each_window_change() {
+        use crate::ui::{covers::CoverGrid, frame, safe_area::*};
+        use nightjar_policy::viewport_scale::FormFactor;
+        let ctx = egui::Context::default();
+        for (w, h, foldable, columns, form) in [
+            (390., 844., false, 2, FormFactor::Phone),
+            (320., 850., false, 2, FormFactor::Phone),
+            // The same narrow window beside another app needs room for the Duo's rail.
+            (320., 850., true, 1, FormFactor::Phone),
+            (469., 669., true, 2, FormFactor::Phone),
+            (780., 840., true, 4, FormFactor::Desktop),
+            (840., 780., true, 5, FormFactor::Desktop),
+            (850., 320., true, 5, FormFactor::Phone),
+            (320., 850., true, 1, FormFactor::Phone),
+            (320., 850., false, 2, FormFactor::Phone),
+        ] {
+            let size = vec2(w, h);
+            let mobile = MobileContext {
+                safe: SafeAreaInsets {
+                    top: 24.,
+                    bottom: 20.,
+                    left: if h < 400. { 60. } else { 0. },
+                    right: 0.,
+                },
+                keyboard_bottom: 130.,
+                touch_device: true,
+                form: classify_form_factor(true, false, w, h),
+                duo: foldable.then(Duo::default),
+                ..Default::default()
+            }
+            .with_rail_room(size, false);
+            set_mobile_context(&ctx, mobile);
+            let screen = Rect::from_min_size(Pos2::ZERO, size);
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            };
+            ctx.run_ui(input, |ui| {
+                assert_eq!(form_factor(&ctx), form);
+                let center =
+                    crate::ui::control_center::geometry_for(screen, form, mobile.safe, None);
+                assert!(mobile.safe.inset_rect(screen).contains_rect(center.panel));
+                assert_eq!(
+                    center.placement == nightjar_policy::control_center::Placement::Sheet,
+                    w < 560.
+                );
+                let (left, right) = frame::margins(&ctx);
+                if let Some(duo) = mobile.duo {
+                    let rail = nav_rail_rect(screen, mobile.safe, duo, 4);
+                    assert!(left >= rail.right(), "{size:?}: rail covers the grid");
+                }
+                let width = w - left - right;
+                let grid = CoverGrid::of(frame::Form::of(&ctx), width, 128.);
+                assert_eq!(grid.columns, columns, "{size:?}");
+                assert!(grid.width >= 128., "{size:?}");
+                assert!(
+                    grid.width * columns as f32 + grid.gap * (columns - 1) as f32 <= width + 0.01
+                );
+                let room = mobile_dialog_room(&ctx, Vec2::ZERO);
+                assert_eq!(room.left(), mobile.safe.left);
+                assert_eq!(room.bottom(), h - 130.);
+                dialog_width(ui, 800.);
+                assert!(
+                    (ui.available_width() + 2. * (DIALOG_MARGIN + space::M) - room.width()).abs()
+                        < 0.01
+                );
+            })
+            .textures_delta
+            .clear();
+        }
+    }
 
     #[test]
     fn a_spinner_turns_as_evenly_after_a_month_as_at_the_start() {

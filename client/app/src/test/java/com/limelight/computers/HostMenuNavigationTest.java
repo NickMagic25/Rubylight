@@ -12,12 +12,16 @@ import static org.junit.Assert.assertTrue;
 import static org.robolectric.Shadows.shadowOf;
 
 import android.app.Application;
+import android.app.Dialog;
+import android.content.pm.PackageManager;
 import android.os.Looper;
 import android.util.DisplayMetrics;
 import android.view.KeyEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.TextView;
+
+import androidx.appcompat.app.AlertDialog;
 
 import com.google.android.material.button.MaterialButton;
 import com.limelight.R;
@@ -39,6 +43,7 @@ import org.robolectric.RobolectricTestRunner;
 import org.robolectric.RuntimeEnvironment;
 import org.robolectric.annotation.Config;
 import org.robolectric.annotation.GraphicsMode;
+import org.robolectric.shadows.ShadowDialog;
 
 import java.io.File;
 import java.io.IOException;
@@ -58,12 +63,17 @@ public class HostMenuNavigationTest {
     }
 
     private ActionSheet show(AppThemeTest.Screen screen, boolean powerAllowed) throws Exception {
+        return show(screen, powerAllowed, null);
+    }
+
+    private ActionSheet show(AppThemeTest.Screen screen, boolean powerAllowed, String usb) throws Exception {
         ComputerDetails pc = NativeApiFixtures.nativeHost("desk", "Studio PC", true);
         String envelope = NativeApiFixtures.ok("{\"api_version\":1,\"host\":{\"version\":\"3.6.0\","
                 + "\"name\":\"PC\",\"unique_id\":\"U\"},\"features\":[\"power.hibernate\",\"power.restart\","
                 + "\"power.shutdown\",\"session.mic_only\",\"pairing.approve\"],\"permissions\":{\"list\":true,"
                 + "\"view\":true,\"launch\":true,\"pairing_approve\":true,\"host_control\":false,"
-                + "\"restart_shutdown\":" + powerAllowed + ",\"sleep\":" + powerAllowed + "}}");
+                + "\"restart_shutdown\":" + powerAllowed + ",\"sleep\":" + powerAllowed + "}"
+                + (usb == null ? "" : ",\"usb\":{\"version\":2,\"state\":\"" + usb + "\"}") + "}");
         new NativeApiClient((host, op, argument) -> envelope,
                 new HostEndpoint(pc.uuid, "127.0.0.1", 47989, 47984, "pem", "unique", new byte[1], new byte[1]))
                 .capabilities();
@@ -78,7 +88,7 @@ public class HostMenuNavigationTest {
         shadowOf(Looper.getMainLooper()).idleFor(400, TimeUnit.MILLISECONDS);
     }
 
-    private static void capture(AppThemeTest.Screen screen, ActionSheet sheet, String name) throws IOException {
+    private static void capture(AppThemeTest.Screen screen, Dialog sheet, String name) throws IOException {
         if (System.getenv("NIGHTJAR_PREVIEW_OUTPUT") == null) return;
         DisplayMetrics display = screen.getResources().getDisplayMetrics();
         ScreenShots.capture(screen, sheet, display.widthPixels, display.heightPixels,
@@ -109,6 +119,12 @@ public class HostMenuNavigationTest {
             }
         }
         return false;
+    }
+
+    /** Whether the menu has the row "USB devices" with this second line; 0 for none. */
+    private static boolean usbRow(ActionSheet sheet, AppThemeTest.Screen screen, int note) {
+        String words = screen.getString(R.string.stream_usb_devices);
+        return containsText(sheet.findViewById(android.R.id.content), note == 0 ? words : words + "\n" + screen.getString(note));
     }
 
     @Test public void pagesKeepTheSameComputerAndReturnToTheOriginalActions() throws Exception {
@@ -149,6 +165,32 @@ public class HostMenuNavigationTest {
             button(sheet, R.string.host_administration_menu).performClick();
             assertEquals(List.of(HostMenu.WEB_UI), chosen);
             assertFalse(sheet.isShowing());
+        }
+    }
+
+    @Test @Config(qualifiers = "w393dp-h852dp-port-night-mdpi")
+    public void usbDevicesAreInThePcsMenuAndSayWhatIsMissing() throws Exception {
+        try (var controller = Robolectric.buildActivity(AppThemeTest.Screen.class).setup().visible()) {
+            AppThemeTest.Screen screen = controller.get();
+            shadowOf(screen.getPackageManager()).setSystemFeature(PackageManager.FEATURE_USB_HOST, true);
+            ActionSheet sheet = show(screen, true, null);
+            assertFalse(usbRow(sheet, screen, 0));
+            sheet.dismiss();
+            for (Object[] said : new Object[][] {{"needs_setup", 0}, {"needs_restart", R.string.usb_setup_note_restart},
+                    {"ready", 0}}) {
+                sheet = show(screen, true, (String) said[0]);
+                capture(screen, sheet, "usb-" + said[0] + "-night");
+                assertTrue((String) said[0], usbRow(sheet, screen, (int) said[1]));
+                sheet.dismiss();
+            }
+
+            ComputerDetails pc = NativeApiFixtures.nativeHost("desk", "Studio PC", true);
+            new HostActions(screen, new UsbSetupFlowTest.NoPairing()).confirmUsbSetup(pc, () -> { });
+            settle();
+            AlertDialog ask = (AlertDialog) ShadowDialog.getLatestDialog();
+            assertTrue(ask.isShowing());
+            capture(screen, ask, "usb-ask-night");
+            ask.dismiss();
         }
     }
 

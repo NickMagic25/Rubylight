@@ -461,6 +461,7 @@ pub(super) unsafe fn inject_pointer(
     device: HSYNTHETICPOINTERDEVICE,
     info: &[POINTER_TYPE_INFO],
 ) -> Result<()> {
+    butterpollo_input_policy::local_use::sent();
     // SAFETY: The caller keeps the synthetic device alive and supplies initialized frames of its pointer type for both synchronous attempts.
     unsafe {
         match InjectSyntheticPointerInput(device, info) {

@@ -64,11 +64,18 @@ pub enum Icon {
     Touch,
     Exit,
     Download,
+    Camera,
+    Guests,
+    SpeakerOff,
+    Usb,
     Picture,
+    Wheel,
+    Stick,
+    FlashDrive,
 }
 
 /// How many icons there are: one place in [`flat`]'s cache for each.
-const COUNT: usize = Icon::Picture as usize + 1;
+const COUNT: usize = Icon::FlashDrive as usize + 1;
 
 /// The line's weight on the grid, a chevron's, and the thinnest a line gets on screen.
 const LINE: f32 = 1.75;
@@ -262,6 +269,33 @@ const fn drawing(icon: Icon) -> Drawing {
         Icon::Exit => lines("M10 4H7a3 3 0 0 0-3 3v10a3 3 0 0 0 3 3h3M15.5 8l4 4-4 4M19.2 12H10"),
         Icon::Download => lines(
             "M12 4v10.6M7.6 10.4l4.4 4.4 4.4-4.4M4.6 16.4v1.4a2 2 0 0 0 2 2h10.8a2 2 0 0 0 2-2v-1.4",
+        ),
+        Icon::Camera => lines(
+            "M4 8.4A1.9 1.9 0 0 1 5.9 6.5h2l1.4-2.1h5.4l1.4 2.1h2A1.9 1.9 0 0 1 20 8.4v8.7a1.9 1.9 0 0 1-1.9 \
+             1.9H5.9A1.9 1.9 0 0 1 4 17.1ZM15.2 12.6a3.2 3.2 0 1 1-6.4 0a3.2 3.2 0 1 1 6.4 0Z",
+        ),
+        Icon::Guests => lines(
+            "M12.2 8a3.2 3.2 0 1 1-6.4 0a3.2 3.2 0 1 1 6.4 0ZM3 19.2c0-3 2.5-5 6-5c3.5 0 6 2 6 5M15.2 5.4a2.7 2.7 0 0 1 \
+             0 5.3M17.4 14.5c2.2.6 3.6 2.3 3.6 4.7",
+        ),
+        Icon::SpeakerOff => {
+            lines("M4 9.6h3.2L12 5.6v12.8l-4.8-4H4ZM15.4 9.6l4.8 4.8M20.2 9.6l-4.8 4.8")
+        }
+        // Android's ic_usb.
+        Icon::Usb => lines(
+            "M12 3v15M9.5 5.5 12 3l2.5 2.5M12 15 7 12v-1.5M12 13l5-3V8M15.5 5h3v3h-3ZM5.5 9a1.5 1.5 0 1 0 3 0a1.5 1.5 0 1 0-3 0M10.5 19.5a1.5 1.5 0 1 0 3 0a1.5 1.5 0 1 0-3 0",
+        ),
+        Icon::Wheel => lines(
+            "M20.2 12a8.2 8.2 0 1 1-16.4 0a8.2 8.2 0 1 1 16.4 0ZM14.4 12a2.4 2.4 0 1 1-4.8 0a2.4 2.4 0 1 1 4.8 \
+             0ZM3.9 11.1h5.8M14.3 11.1h5.8M12 14.4v5.8",
+        ),
+        Icon::Stick => lines(
+            "M5 20h14M7 20v-2.4A1.6 1.6 0 0 1 8.6 16h6.8a1.6 1.6 0 0 1 1.6 1.6V20M12 16v-5M9.8 11V6a2.2 2.2 0 0 1 \
+             4.4 0v5ZM14.2 6.8h1.8",
+        ),
+        Icon::FlashDrive => lines(
+            "M8.9 9h6.2a1.9 1.9 0 0 1 1.9 1.9v7.2a1.9 1.9 0 0 1-1.9 1.9H8.9A1.9 1.9 0 0 1 7 18.1v-7.2A1.9 1.9 0 0 1 \
+             8.9 9ZM9.2 9V4h5.6v5",
         ),
         Icon::Picture => with_dots(
             "M6 4h12a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2ZM4.4 16.6l4.6-4.6 4 4 2.4-2.4 \
@@ -497,7 +531,11 @@ fn flatten(data: &str) -> Vec<Line> {
                 to(&arc(at, end, r, large, sweep));
                 at = end;
             }
-            _ => {
+            letter => {
+                debug_assert_eq!(
+                    letter, b'Z',
+                    "an icon's path has a letter this does not draw"
+                );
                 if let Some(line) = out.last_mut() {
                     line.closed = true;
                     // The outline is closed by its flag; its start is there already.
@@ -634,7 +672,14 @@ mod tests {
         Icon::Touch,
         Icon::Exit,
         Icon::Download,
+        Icon::Camera,
+        Icon::Guests,
+        Icon::SpeakerOff,
+        Icon::Usb,
         Icon::Picture,
+        Icon::Wheel,
+        Icon::Stick,
+        Icon::FlashDrive,
     ];
 
     #[test]

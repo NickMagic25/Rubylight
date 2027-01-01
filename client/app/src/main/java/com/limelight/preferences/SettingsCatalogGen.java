@@ -14,6 +14,7 @@ public class SettingsCatalogGen {
     static final String BITRATE_PREF_STRING = "seekbar_bitrate_kbps";
     static final String BITRATE_USER_SET_PREF_STRING = "bitrate_user_set";
     static final String MOBILE_BITRATE_PREF_STRING = "list_mobile_bitrate_kbps";
+    static final String SCREEN_TIMEOUT_PREF_STRING = "screen_timeout_minutes";
     static final String PREFS_VERSION_PREF_STRING = "prefs_version";
     static final int NATIVE_DEFAULTS_VERSION = 2;
     static final int FOLLOW_SCREEN_VERSION = 3;
@@ -46,6 +47,7 @@ public class SettingsCatalogGen {
     static final String RETIRED_OSC_STYLE_PREF_STRING = "list_osc_style";
     public static final String OSC_STICK_MODE_PREF_STRING = "list_osc_stick_mode";
     public static final String OSC_STICK_DEADZONE_PREF_STRING = "seekbar_osc_stick_deadzone";
+    public static final String OSC_BELOW_PREF_STRING = "checkbox_osc_below";
     public static final String OSC_AUTO_HIDE_PREF_STRING = "checkbox_osc_auto_hide";
     public static final String OSC_STICK_FLOATING = "floating";
     public static final String OSC_STICK_FIXED = "fixed";
@@ -75,7 +77,6 @@ public class SettingsCatalogGen {
     static final String USB_SWITCH_PRO_PREF_STRING = "checkbox_usb_switch_pro";
     static final String SPATIAL_SOUND_PREF_STRING = "checkbox_spatial_sound";
     static final String SOUND_AS_MEDIA_PREF_STRING = "checkbox_sound_as_media";
-    static final String USB_FORWARDING_PREF_STRING = "checkbox_usb_forwarding";
     static final String USB_AUTO_FORWARDING_PREF_STRING = "checkbox_usb_auto_forwarding";
     static final String VIDEO_FORMAT_PREF_STRING = "video_format";
     static final String ONSCREEN_CONTROLLER_PREF_STRING = "checkbox_show_onscreen_controls";
@@ -87,6 +88,7 @@ public class SettingsCatalogGen {
     static final String LEGACY_DISABLE_FRAME_DROP_PREF_STRING = "checkbox_disable_frame_drop";
     static final String ENABLE_HDR_PREF_STRING = "checkbox_enable_hdr";
     static final String HDR_MAX_BRIGHTNESS_PREF_STRING = "checkbox_hdr_max_brightness";
+    static final String HDR_WINDOW_COLOR_MODE_PREF_STRING = "checkbox_hdr_window_color_mode";
     static final String THERMAL_PROTECTION_PREF_STRING = "checkbox_thermal_protection";
     static final String ENABLE_SDR10_PREF_STRING = "checkbox_enable_sdr_10bit";
     static final String ENABLE_PIP_PREF_STRING = "checkbox_enable_pip";
@@ -101,6 +103,7 @@ public class SettingsCatalogGen {
     static final String BIND_ALL_USB_STRING = "checkbox_usb_bind_all";
     static final String MOUSE_EMULATION_STRING = "checkbox_mouse_emulation";
     static final String GAMEPAD_RADIAL_WHEEL_PREF_STRING = "gamepad_radial_wheel";
+    static final String GAMEPAD_RADIAL_WHEEL_BUTTON_PREF_STRING = "list_gamepad_radial_wheel_button";
     static final String MOUSE_EMULATION_FIXED_STEP_STRING = "checkbox_mouse_emulation_fixed_step";
     static final String MOUSE_EMULATION_SENSITIVITY_PREF_STRING = "seekbar_mouse_emulation_sensitivity";
     static final String BACK_AS_META_PREF_STRING = "checkbox_back_as_meta";
@@ -158,7 +161,6 @@ public class SettingsCatalogGen {
     static final String FRAME_PACING_PREF_STRING = "frame_pacing";
     static final String ABSOLUTE_MOUSE_MODE_PREF_STRING = "checkbox_absolute_mouse_mode";
     static final String ENABLE_AUDIO_FX_PREF_STRING = "checkbox_enable_audiofx";
-    static final String AUDIO_PASSTHROUGH_PREF_STRING = "checkbox_audio_passthrough";
     static final String AUDIO_PASSTHROUGH_FORMAT_PREF_STRING = "list_audio_passthrough_format";
     static final String MUTE_AUDIO_PREF_STRING = "checkbox_mute_audio";
     static final String SOUND_BUFFER_PREF_STRING = "list_sound_buffer";
@@ -299,6 +301,8 @@ public class SettingsCatalogGen {
             "keep_bitrate",
             "checkbox_trackpad_acceleration",
             "checkbox_disable_rumble",
+            "conntest_auto",
+            "checkbox_audio_passthrough",
             "checkbox_trackpad_acceleration_v2",
             "checkbox_trackpad_momentum",
             "checkbox_always_dark",
@@ -339,6 +343,7 @@ public class SettingsCatalogGen {
             "receive_decode_priority_default_on",
             "submit_hint_default_on",
             "codec_low_latency_corruption_off",
+            "checkbox_usb_forwarding",
     };
     /** Words a settings search ignores as long as another word is left. */
     static final String[] SEARCH_FILLER = {
@@ -395,6 +400,7 @@ public class SettingsCatalogGen {
             {"seekbar_bitrate_kbps", "blocky picture", "blurry", "bandwidth", "mbps", "automatic bitrate", "adaptive bitrate"},
             {"list_mobile_bitrate_kbps", "data usage", "5g", "lte", "cellular", "roaming"},
             {"video_format", "h265", "h264", "hevc", "av1", "pyrowave"},
+            {"checkbox_hdr_window_color_mode", "hdr washed out", "hdr dim", "color mode", "hdr window"},
             {"hdr_calibration", "hdr too dark", "washed out colors", "nits", "brightness", "tone mapping"},
             {"checkbox_hdr_max_brightness", "hdr too dark", "dim screen"},
             {"sharp_color", "blurry text", "chroma", "yuv444", "remote desktop", "text clarity"},
@@ -403,6 +409,7 @@ public class SettingsCatalogGen {
             {"checkbox_thermal_protection", "overheating", "hot phone", "throttling"},
             {"video_scaling", "black bars", "stretch", "letterbox", "crop", "aspect ratio", "fill screen"},
             {"stream_orientation", "portrait", "landscape", "rotate screen"},
+            {"screen_timeout_minutes", "screen off", "screensaver", "sleep", "screen timeout", "burn in", "keep awake"},
             {"checkbox_vrr", "gsync", "freesync", "screen tearing", "adaptive sync"},
             {"frame_pacing", "vsync", "input lag", "stutter", "screen tearing", "judder", "lowest latency"},
             {"checkbox_reduce_refresh_rate", "battery life", "power saving", "60 hz"},
@@ -416,6 +423,7 @@ public class SettingsCatalogGen {
             {"checkbox_absolute_mouse_mode", "relative mouse", "captured mouse", "mouse stuck", "camera spins", "remote desktop"},
             {"controllers", "gamepad", "multiplayer", "second player", "local coop"},
             {"controller_button_mapping", "remap", "rebind", "back buttons", "paddles", "swap buttons"},
+            {"cover_controls", "rear triggers", "foldable", "back buttons"},
             {"controller_test", "controller not working", "button test"},
             {"checkbox_show_onscreen_controls", "virtual gamepad", "touch controls", "virtual controller", "onscreen buttons"},
             {"checkbox_keyboard_follows_text_fields", "soft keyboard", "virtual keyboard", "typing"},
@@ -433,7 +441,9 @@ public class SettingsCatalogGen {
             {"list_emulated_controller", "ps5 controller", "ps4 controller", "xinput", "controller type", "vigem"},
             {"list_gamepad_menu_combo", "button combo"},
             {"controller_shortcut_combos", "button combo", "key combo", "windows key"},
+            {"control_center_favorites", "pins", "compact", "favorites"},
             {"list_guide_menu_hold", "button combo", "ps button"},
+            {"checkbox_floating_menu_button", "floating button", "overlay button"},
             {"seekbar_mouse_speed", "mouse sensitivity", "cursor speed", "pointer speed", "dpi"},
             {"checkbox_local_mouse_cursor", "mouse lag", "invisible cursor", "two cursors"},
             {"checkbox_pinch_to_zoom", "magnify", "small text", "zoom in"},
@@ -442,8 +452,8 @@ public class SettingsCatalogGen {
             {"list_work_shortcut_mode", "alt tab", "ctrl c"},
             {"checkbox_usb_dualsense", "ps5 controller", "adaptive triggers", "wired controller"},
             {"checkbox_usb_dualsense_haptics", "ps5 controller", "adaptive triggers", "controller speaker"},
-            {"checkbox_usb_forwarding", "steering wheel", "racing wheel", "flight stick", "usb passthrough"},
-            {"checkbox_usb_auto_forwarding", "auto attach"},
+            {"checkbox_usb_ask", "steering wheel", "racing wheel", "flight stick", "usb passthrough"},
+            {"checkbox_usb_auto_forwarding", "steering wheel", "racing wheel", "flight stick", "usb passthrough", "auto attach"},
             {"list_audio_config", "surround sound", "5.1", "7.1", "stereo", "home theater"},
             {"checkbox_spatial_sound", "3d sound", "3d audio", "head tracking", "virtual surround", "airpods", "galaxy buds"},
             {"checkbox_host_audio", "no sound on pc", "mute pc", "pc speakers", "sound on both"},
@@ -452,7 +462,7 @@ public class SettingsCatalogGen {
             {"list_mic_echo_cancel", "hear myself", "feedback"},
             {"checkbox_mic_noise_suppression", "background noise", "fan noise", "keyboard noise"},
             {"audio_output_device", "headphones", "speakers", "wrong speaker", "bluetooth audio"},
-            {"checkbox_audio_passthrough", "dolby", "dts", "atmos", "av receiver", "soundbar"},
+            {"list_audio_passthrough_format", "dolby", "dts", "atmos", "av receiver", "soundbar"},
             {"list_sound_buffer", "sound buffer", "crackle", "stutter", "audio delay"},
             {"checkbox_enable_perf_overlay", "fps counter", "ping", "stats", "latency", "frame time"},
             {"performance_overlay_size", "smaller overlay", "overlay too large", "text size"},
@@ -474,10 +484,12 @@ public class SettingsCatalogGen {
             {"list_open_on_start", "autostart", "skip home", "open game directly", "console mode"},
             {"pin_lock", "password", "parental control", "kids", "child lock"},
             {"backup_and_sync", "export settings", "new phone", "import"},
+            {"checkbox_beta_releases", "prerelease", "preview", "nightly", "release candidate"},
             {"list_ui_scale", "small text", "font size", "text size", "bigger"},
             {"list_reduce_motion", "animations", "motion sickness"},
             {"gpu_driver", "turnip", "adreno", "mesa"},
             {"list_direct_to_screen", "front buffer", "tearing"},
+            {"custom_decoder_flags", "mediaformat", "vendor keys", "decoder options", "codec flags"},
             {"list_fec_choice", "packet loss", "glitches", "artifacts", "lost packets"},
             {"latency_benchmark", "input lag", "measure delay"},
     };

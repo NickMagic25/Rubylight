@@ -141,10 +141,10 @@ final class GameMagnifier implements MagnifierView.Host {
 
     @Override
     public void settled() {
-        float[] saved = model.saved();
-        SharedPreferences.Editor editor = store().edit();
-        for (int i = 0; i < KEYS.length; i++) editor.putFloat(KEYS[i], saved[i]);
-        editor.apply();
+        DualScreen.saveSettings(store(), game.getIntent(), editor -> {
+            float[] saved = model.saved();
+            for (int i = 0; i < KEYS.length; i++) editor.putFloat(KEYS[i], saved[i]);
+        });
     }
 
     @Override
@@ -185,7 +185,7 @@ final class GameMagnifier implements MagnifierView.Host {
     /** Before each frame of the interface: pinch zoom, rotation, a keyboard or a new video size move the picture. */
     private void followPicture() {
         View parent = (View) view.getParent();
-        View video = game.streamView.getTextureView() != null ? game.streamView.getTextureView() : game.streamView.getSurfaceView();
+        View video = game.streamView.getSurfaceView();
         if (parent == null || video == null) return;
         float scale = 1, x = game.streamView.getX(), y = game.streamView.getY();
         if (game.desktopGestures != null) {

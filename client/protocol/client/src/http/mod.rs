@@ -35,12 +35,13 @@ mod pairing;
 mod pc_power;
 mod power;
 mod probe;
+mod rate_check;
 mod remote_check;
 mod session_guests;
 pub mod transfers;
 pub(crate) mod transport;
 mod upgrade;
-mod usb;
+pub mod usb;
 pub(crate) mod wire;
 
 #[cfg(test)]
@@ -96,9 +97,9 @@ pub use probe::{
 pub use remote_check::{ConnectionTestStats, REMOTE_CHECK_PROBES, RemoteCheck, RemoteOutcome};
 pub use session_guests::{
     FEATURE_GUEST_INVITES, FEATURE_SESSION_GUESTS, GUEST_CONTROLLER, GUEST_KEYBOARD_MOUSE,
-    GUEST_PERMISSIONS, GUEST_VIEW, GUESTS_POLL_MS, GuestAction, GuestNotice, GuestRequest,
-    INVITED_JOINS_ONLY, InviteCreate, InviteCreated, SessionGuest, SessionGuests, guest_ended,
-    guest_notice,
+    GUEST_PERMISSIONS, GUEST_VIEW, GUESTS_POLL_MS, GuestAction, GuestNotice, GuestReader,
+    GuestRequest, GuestsAnswer, INVITED_JOINS_ONLY, InviteCreate, InviteCreated, SessionGuest,
+    SessionGuests, guest_ended, guest_notice,
 };
 pub use transport::{HostClientCanceller, set_app_version};
 pub use usb::{
@@ -222,6 +223,8 @@ struct State {
     tls: Option<Arc<rustls::ClientConfig>>,
     /// [`HostClient::take_pairing_refusal`].
     pairing_refusal: Option<String>,
+    /// [`HostClient::pair_only_by_pake`].
+    only_pake: bool,
     /// The library this PC sent last, for a request that only asks whether it changed.
     library: Option<native::KeptLibrary>,
 }
@@ -237,6 +240,8 @@ pub struct HostClient {
     state: Mutex<State>,
     /// The connection a launch's requests share, with a host that keeps it open.
     kept: Kept,
+    /// Guest GETs span separate Android native calls. Keep these apart from a launch.
+    guest_connection: std::sync::OnceLock<Box<Kept>>,
     pub(super) cancel: Arc<Cancel>,
 }
 
@@ -263,6 +268,7 @@ impl HostClient {
             second_screen: false,
             state: Mutex::new(State::default()),
             kept: Kept::default(),
+            guest_connection: Default::default(),
             cancel: Arc::new(Cancel::default()),
         })
     }
@@ -282,6 +288,7 @@ impl HostClient {
             second_screen: false,
             state: Mutex::new(State::default()),
             kept: Kept::default(),
+            guest_connection: Default::default(),
             cancel: Arc::new(Cancel::default()),
         })
     }
@@ -382,9 +389,11 @@ impl HostClient {
                 server_certificate: state.server_certificate.clone(),
                 tls: state.tls.clone(),
                 pairing_refusal: None,
+                only_pake: false,
                 library: None,
             }),
             kept: Kept::default(),
+            guest_connection: Default::default(),
             cancel: Arc::new(Cancel::default()),
         }
     }
@@ -535,7 +544,7 @@ impl HostClient {
         Ok((response, peer))
     }
 
-    /// Closes the connection kept for the next request, for a client that is put away.
+    /// Closes the launch connection. A guest read may follow on the same pooled client.
     pub(crate) fn close_kept(&self) {
         self.kept.clear();
     }

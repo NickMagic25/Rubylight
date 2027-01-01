@@ -7,7 +7,8 @@
 //! Parts are ported from Foundation Sunshine (AlkaidLab/foundation-sunshine, commit
 //! 880f1ef): `video_hdr_metadata.h`, `video_hdr_metadata.cpp` and `video_hdr_bitstream.cpp`.
 //! Copyright (c) Foundation Sunshine authors, GPL-3.0.
-//! Histogram and OBU writing modified 2026-12-21 by RamazanKara
+//! Histogram, scene cuts, smoothing and OBU writing modified 2026-12-21, 2026-12-30 and
+//! 2026-12-31 by RamazanKara
 //! (<https://github.com/RamazanKara/Rubylight>).
 
 use crate::bitstream::rbsp::Writer as BitWriter;
@@ -17,6 +18,7 @@ use std::time::{Duration, Instant};
 pub const PERCENTAGES: [u8; 9] = [1, 5, 10, 25, 50, 75, 90, 95, 99];
 const P10: usize = 2;
 const P90: usize = 6;
+const P99: usize = 8;
 /// ST 2094-40 8.5.4 reserves the 5% and 10% slots in application version 1 at
 /// V1 = 0.00000 and V2 = 0.00255. A consumer that finds a nonzero V1 reads it as the frame
 /// peak (ST 2094-50, libplacebo), so a real 5th percentile there would report the darkest
@@ -95,7 +97,11 @@ impl FrameStats {
     /// Statistics from a histogram of PQ(maxRGB) in equal bins over 0..=1 (the GPU pass
     /// uses 1024) and the minimum and maximum of the same samples. The GPU pass samples a
     /// grid (one pixel per cell, at most 240x135), so both are the grid's, not the frame's
-    /// exact extremes: a highlight between the samples is missed. Means come from bin
+    /// exact extremes. For Dolby Vision and Vivid discard the outer 0.01% at
+    /// either end when reporting extrema (up to three grid points). A glint
+    /// moving on and off the grid would otherwise change the tone mapping
+    /// of the whole picture. All samples still contribute to both means and
+    /// the HDR10+ distribution, including its P99 peak. Means come from bin
     /// centres, percentiles from the upper edge of the bin that reaches them, all kept
     /// inside the minimum and maximum. `None` for an empty histogram or bounds outside 0..=1.
     pub fn from_histogram(bins: &[u32], min_pq: f32, max_pq: f32) -> Option<Self> {
@@ -122,18 +128,28 @@ impl FrameStats {
         }
         let mut percentiles_pq = [0.; 9];
         let (mut bin, mut below) = (0, 0u64);
-        for (slot, &percentage) in PERCENTAGES.iter().enumerate() {
-            let rank = (total * u64::from(percentage)).div_ceil(100);
+        let mut bin_at = |rank| {
             while below + u64::from(bins[bin]) < rank {
                 below += u64::from(bins[bin]);
                 bin += 1;
             }
-            percentiles_pq[slot] = (((bin + 1) as f64 * width) as f32).clamp(min_pq, max_pq);
+            bin
+        };
+        let trim = total / 10_000;
+        let low = bin_at(trim + 1);
+        for (slot, &percentage) in PERCENTAGES.iter().enumerate() {
+            let rank = (total * u64::from(percentage)).div_ceil(100);
+            percentiles_pq[slot] =
+                (((bin_at(rank) + 1) as f64 * width) as f32).clamp(min_pq, max_pq);
         }
+        let high = bin_at(total - trim);
+        // Keep sub-bin precision when the measured extreme is still in
+        // the retained bin. Never exclude the mean of a nearly flat frame.
+        let mean_pq = ((pq_sum / total as f64) as f32).clamp(min_pq, max_pq);
         Some(Self {
-            min_pq,
-            mean_pq: ((pq_sum / total as f64) as f32).clamp(min_pq, max_pq),
-            max_pq,
+            min_pq: ((low as f64 * width) as f32).clamp(min_pq, mean_pq),
+            mean_pq,
+            max_pq: (((high + 1) as f64 * width) as f32).clamp(mean_pq, max_pq),
             mean_nits: ((nits_sum / total as f64) as f32)
                 .clamp(pq_to_nits(min_pq), pq_to_nits(max_pq)),
             percentiles_pq,
@@ -563,7 +579,12 @@ impl Writer {
     /// Feed one new analysis sample, as [`StatsSmoother::update`]. Invalid statistics
     /// return `None` and keep the current units.
     pub fn sample(&mut self, raw: &FrameStats) -> Option<Smoothed> {
-        let smoothed = self.smoother.update(raw)?;
+        self.sample_at(raw, Instant::now())
+    }
+
+    /// [`Self::sample`] for a sample taken at `now`.
+    pub fn sample_at(&mut self, raw: &FrameStats, now: Instant) -> Option<Smoothed> {
+        let smoothed = self.smoother.update_at(raw, now)?;
         self.units = self.frame_units(&smoothed.stats)?;
         self.measured = true;
         Some(smoothed)
@@ -684,16 +705,31 @@ pub(crate) fn read_leb128(data: &[u8], at: &mut usize) -> Option<u64> {
     None
 }
 
-/// Smooths the statistics over time so dynamic metadata does not step at every analysis
+/// Limits how fast the statistics move, so dynamic metadata does not step at every analysis
 /// sample and make the picture pump, and snaps to a new scene at a cut. One per stream:
 /// a new stream starts fresh.
+///
+/// Within a scene every level goes straight to what was measured, quickly up and slowly
+/// down. The levels a small light can move alone ([`peaks`]) also stay for a while before
+/// they come down: a light that pulses would otherwise dim and brighten the whole picture
+/// with it (Nightjar #521). The speeds come from the replay in `tests/pulsing_light.rs`.
 #[derive(Clone, Debug, Default)]
 pub struct StatsSmoother {
-    smoothed: Option<FrameStats>,
-    last: Option<FrameStats>,
+    last: Option<Last>,
     /// When the last cut snapped, none before the first.
     last_cut: Option<Instant>,
+    /// When a jump was last smoothed instead of snapped to.
+    last_held: Option<Instant>,
     held_cuts: u64,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Last {
+    raw: FrameStats,
+    smoothed: FrameStats,
+    at: Instant,
+    /// [`peaks`] as sent, and when a sample last reached each.
+    peaks: [(f32, Instant); 3],
 }
 
 /// What [`StatsSmoother::update`] returns.
@@ -705,8 +741,14 @@ pub struct Smoothed {
 }
 
 impl StatsSmoother {
-    /// Weight of each new sample between cuts.
-    pub const ALPHA: f32 = 0.15;
+    /// How far a level may rise in a second, in PQ (0..=1), so a new highlight is not
+    /// clipped. After a jump that was not snapped to ([`Self::CUT_GAP`]) levels also fall
+    /// this fast: they belong to another scene.
+    pub const RISE: f32 = 4.;
+    /// How far a level may fall in a second.
+    pub const FALL: f32 = 0.4;
+    /// How long a peak stays before it falls: one period of a light pulsing at 0.5 Hz.
+    pub const HOLD: Duration = Duration::from_secs(2);
 
     /// How long after a cut another jump is smoothed instead of snapped to. A picture that
     /// keeps jumping would otherwise step the display's tone mapping with every jump, which
@@ -714,8 +756,8 @@ impl StatsSmoother {
     /// cuts stay as far apart as a fast one's.
     pub const CUT_GAP: Duration = Duration::from_secs(1);
 
-    /// Feed one new analysis sample, not one per encoded frame: repeating a sample would
-    /// speed the smoothing up. `None` for invalid statistics, which leave the state alone.
+    /// Feed one new analysis sample. `None` for invalid statistics, which leave the state
+    /// alone.
     pub fn update(&mut self, raw: &FrameStats) -> Option<Smoothed> {
         self.update_at(raw, Instant::now())
     }
@@ -725,23 +767,33 @@ impl StatsSmoother {
         if !raw.is_valid() {
             return None;
         }
-        let jump = self.last.is_some_and(|last| is_scene_cut(&last, raw));
-        let held = jump
-            && self
-                .last_cut
-                .is_some_and(|cut| now.duration_since(cut) < Self::CUT_GAP);
-        self.held_cuts += u64::from(held);
-        if jump && !held {
-            self.last_cut = Some(now);
-        }
-        let scene_cut = self.last.is_none() || (jump && !held);
-        let stats = match self.smoothed {
-            Some(previous) if !scene_cut => blend(&previous, raw, Self::ALPHA),
-            _ => *raw,
+        let within = |since: Option<Instant>| {
+            since.is_some_and(|since| now.duration_since(since) < Self::CUT_GAP)
         };
-        self.last = Some(*raw);
-        self.smoothed = Some(stats);
-        Some(Smoothed { stats, scene_cut })
+        let jump = self.last.is_some_and(|last| is_scene_cut(&last.raw, raw));
+        let held = jump && within(self.last_cut);
+        self.held_cuts += u64::from(held);
+        if held {
+            self.last_held = Some(now);
+        } else if jump {
+            self.last_cut = Some(now);
+            self.last_held = None;
+        }
+        let next = match self.last {
+            Some(last) if held || !jump => last.follow(raw, now, within(self.last_held)),
+            _ => Last {
+                raw: *raw,
+                smoothed: *raw,
+                at: now,
+                peaks: peaks(raw).map(|peak| (peak, now)),
+            },
+        };
+        let scene_cut = self.last.is_none() || (jump && !held);
+        self.last = Some(next);
+        Some(Smoothed {
+            stats: next.smoothed,
+            scene_cut,
+        })
     }
 
     /// Jumps smoothed because a cut had just happened ([`Self::CUT_GAP`]).
@@ -766,21 +818,55 @@ fn is_scene_cut(previous: &FrameStats, current: &FrameStats) -> bool {
         .fold((0f32, 0f32), |(sum, largest), d| (sum + d, largest.max(d)));
     let spread = sum / PERCENTAGES.len() as f32;
     mean >= 0.10
-        || ends >= 0.18
+        // One edge moving past a rank can flip P10 or P90 by hundreds
+        // of codes with almost no change in the picture (Nightjar #521).
+        || (ends >= 0.18 && mean >= 0.01)
         || (spread >= 0.10 && largest >= 0.14)
         || (mean >= 0.06 && spread >= 0.06)
 }
 
-fn blend(previous: &FrameStats, raw: &FrameStats, alpha: f32) -> FrameStats {
-    let mix = |old: f32, new: f32| old + alpha * (new - old);
-    FrameStats {
-        min_pq: mix(previous.min_pq, raw.min_pq),
-        mean_pq: mix(previous.mean_pq, raw.mean_pq),
-        max_pq: mix(previous.max_pq, raw.max_pq),
-        mean_nits: mix(previous.mean_nits, raw.mean_nits),
-        percentiles_pq: std::array::from_fn(|slot| {
-            mix(previous.percentiles_pq[slot], raw.percentiles_pq[slot])
-        }),
+/// The levels a small light can move alone, in PQ: the peak, the 99th percentile that
+/// HDR10+ takes as its peak, and the mean in linear light.
+fn peaks(stats: &FrameStats) -> [f32; 3] {
+    [
+        stats.max_pq,
+        stats.percentiles_pq[P99],
+        nits_to_pq(stats.mean_nits),
+    ]
+}
+
+impl Last {
+    /// The next state after `raw`; `jumped` lets go of the old scene at once.
+    fn follow(mut self, raw: &FrameStats, now: Instant, jumped: bool) -> Self {
+        use StatsSmoother as S;
+        let passed = now.duration_since(self.at);
+        let fall = if jumped { S::RISE } else { S::FALL };
+        let level = |old: f32, new: f32, falling: Duration| {
+            new.clamp(
+                old - fall * falling.as_secs_f32(),
+                old + S::RISE * passed.as_secs_f32(),
+            )
+        };
+        for ((old, reached), new) in self.peaks.iter_mut().zip(peaks(raw)) {
+            if new >= *old {
+                *reached = now;
+            }
+            let held = if jumped { Duration::ZERO } else { S::HOLD };
+            let falling = now.duration_since(*reached).saturating_sub(held);
+            *old = level(*old, new, passed.min(falling));
+        }
+        let sent = &mut self.smoothed;
+        sent.min_pq = level(sent.min_pq, raw.min_pq, passed);
+        sent.mean_pq = level(sent.mean_pq, raw.mean_pq, passed);
+        for (old, &new) in sent.percentiles_pq.iter_mut().zip(&raw.percentiles_pq) {
+            *old = level(*old, new, passed);
+        }
+        sent.max_pq = self.peaks[0].0;
+        sent.percentiles_pq[P99] = self.peaks[1].0;
+        sent.mean_nits = pq_to_nits(self.peaks[2].0);
+        self.raw = *raw;
+        self.at = now;
+        self
     }
 }
 

@@ -46,7 +46,6 @@ public final class NightjarHostsJni {
 
     public static native boolean metaClaimNotice(long handle, String uuid, String noticeName);
     public static native void metaResetNotice(long handle, String uuid, String noticeName);
-    public static native void metaResetNoticeEverywhere(long handle, String noticeName);
     public static native void metaForgetNotices(long handle, String uuid);
 
     public static native int metaPackedCached(long handle, String uuid);
@@ -69,13 +68,21 @@ public final class NightjarHostsJni {
     public static native String metaPinnedGet(long handle, String uuid);
     public static native void metaPinnedSet(long handle, String uuid, String address, int port);
 
+    // What a PC's streams settled on for their sound (`host_meta.json`), one handle per stream
+    public static native long soundMemoryOpen(long metaHandle, String uuid, int network, int usualMs);
+    public static native void soundMemoryClose(long handle);
+    public static native int soundMemoryLevelMs(long handle, String output, long nowSeconds);
+    public static native boolean soundMemorySecond(long handle, int levelMs, boolean longPause, long nowSeconds);
+    public static native boolean soundMemorySave(long handle);
+
     // Client pairing identity (`identity.json`)
     public static native String identityLoadOrCreate(
             String dirPath, String legacyUniqueId, String legacyCertPem, byte[] legacyKeyPkcs8);
 
     // Unified HostManager + HostClientPool + ApplistPollerHandle + RNG pairing + Host flows
+    /** {@code settingsKeys}: the keys of what the player set for PCs, each with its PC's ID in it ({@code OwnPcSettings}). */
     public static native long hostManagerOpen(
-            String configDir, String uniqueId, String certPem, String keyPem);
+            String configDir, String uniqueId, String certPem, String keyPem, String[] settingsKeys);
     public static native void hostManagerDestroy(long handle);
     public static native void hostManagerResetForTests();
     public static native void hostManagerStartPolling(long handle);
@@ -111,8 +118,9 @@ public final class NightjarHostsJni {
             long handle, String dtoJson, String state, String activeAddress, int activePort);
 
     public static native long applistPollerStart(
-            long hostManagerHandle, String address, int httpPort, int httpsPort, byte[] certDer);
+            long hostManagerHandle, String uuid, String address, int httpPort, int httpsPort, byte[] certDer);
     public static native void applistPollerPollNow(long handle);
+    public static native boolean applistPollerBusy(long handle);
     public static native String applistPollerNextUpdate(long handle);
     public static native void applistPollerStop(long handle);
 
@@ -163,5 +171,7 @@ public final class NightjarHostsJni {
             FlowSleeper sleeper,
             FlowStepListener listener);
     public static native void hostFlowUpdateRun(
+            FlowTransport transport, FlowSleeper sleeper, FlowStepListener listener);
+    public static native void hostFlowUsbSetupRun(
             FlowTransport transport, FlowSleeper sleeper, FlowStepListener listener);
 }

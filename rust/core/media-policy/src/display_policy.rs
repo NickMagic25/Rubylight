@@ -4,16 +4,45 @@
 use anyhow::{Result, bail};
 
 mod arrangement;
+mod drop_watch;
 mod watch;
 
 pub use arrangement::{
     Arrangement, HostDisplay, OnNow, beside_the_users, chosen_layout, layout_mismatch,
     recalled_over, switched_back_on, switched_back_on_at,
 };
+pub use drop_watch::{DropAction, DropWatch};
 pub use watch::{
     HeartbeatThrottle, LayoutAction, LayoutWatch, PrimaryAction, PrimaryChange, PrimaryWatch,
     primary_moved,
 };
+
+/// Which display should constrain Automatic's encoder choice before capture
+/// opens? A virtual display renders on the ranked GPU, regardless of which
+/// GPU drives the primary monitor. A prepared launch already knows whether it
+/// got a virtual display, including device overrides and physical fallbacks.
+pub fn use_render_gpu(
+    config: &butterpollo_config::config::Config,
+    windows_11: bool,
+    prepared_virtual: Option<bool>,
+    driver_available: impl FnOnce() -> bool,
+) -> bool {
+    windows_11
+        && config.get("adapter_name", "").is_empty()
+        && config.get("adapter_pnp_id", "").is_empty()
+        && !crate::encoder_gpu::display_bound(config.get("capture", "auto"))
+        && prepared_virtual.unwrap_or_else(|| {
+            // The saved monitor is used for physical sessions. It does
+            // not override an enabled virtual display, and may itself name one.
+            VirtualDisplayRequest {
+                configured: config.virtual_display_mode(windows_11) != "disabled",
+                configured_output: config.get("output_name", ""),
+                ..Default::default()
+            }
+            .requested()
+                && driver_available()
+        })
+}
 
 /// A client request can enable a virtual display; an absent request leaves
 /// the host, app and device settings in control, as does `virtualDisplay=0`,
@@ -185,6 +214,9 @@ pub fn report_mode_keeping_hdr(
     );
 }
 
+/// Also for a codec without HDR, so it says nothing about the bits.
+pub const NO_HDR_ON_A_MAC: &str = "This display can't send HDR from a Mac, so this stream uses SDR. For HDR, choose a physical HDR display on a Mac with macOS 15 or later.";
+
 fn report_mode_with(
     warnings: &(impl crate::WarningSink + ?Sized),
     requested: (Option<(u32, u32)>, Option<u32>, Option<bool>),
@@ -200,10 +232,12 @@ fn report_mode_with(
     } else {
         warnings.clear("display_resolution");
     }
+    // A virtual display runs at the device's measured refresh, up to half a percent off nominal.
+    let slower = NOMINAL_RATE_TOLERANCE_MHZ.max(crate::client_refresh::farthest(stream_rate));
     if requested
         .1
         .is_some_and(|rate| !refresh_matches(rate, actual.2))
-        || actual.2.saturating_add(NOMINAL_RATE_TOLERANCE_MHZ) < stream_rate
+        || actual.2.saturating_add(slower) < stream_rate
     {
         let hertz = |rate: u32| f64::from(rate) / 1000.;
         if let Some(only) = only_virtual {
@@ -215,10 +249,60 @@ fn report_mode_with(
         warnings.clear("display_refresh");
     }
     if check_hdr {
-        if requested.2.is_some_and(|hdr| hdr != actual.3) {
+        if requested.2 == Some(true) && !actual.3 && cfg!(target_os = "macos") {
+            warnings.set("display_hdr", NO_HDR_ON_A_MAC);
+        } else if requested.2.is_some_and(|hdr| hdr != actual.3) {
             warnings.set("display_hdr", &format!("Requested display HDR state was not applied; capture source HDR is {}. The display may lack HDR or be shared. Check Windows HDR and the display settings, or reconnect with HDR disabled.", if actual.3 { "on" } else { "off" }));
         } else {
             warnings.clear("display_hdr");
+        }
+    }
+}
+
+/// Notices a virtual display that a game in exclusive fullscreen holds at the stream's own rate
+/// or below. Windows gives the display driver one picture per refresh, so game and display then
+/// drift against each other and dozens of pictures get lost at every crossing (#460).
+#[derive(Debug, Default)]
+pub struct HeldDisplay {
+    readings: u8,
+    shown: bool,
+}
+
+impl HeldDisplay {
+    /// Two in a row: a game that starts or ends changes the mode for a moment.
+    const READINGS: u8 = 2;
+
+    /// One look, every five seconds. `pushed`: the pictures come from the display driver.
+    /// `given`: the refresh the host gave the display itself, if it is the stream's own. Without
+    /// one, or where that was the stream's rate already, no game can be blamed for it.
+    pub fn look(
+        &mut self,
+        warnings: &(impl crate::WarningSink + ?Sized),
+        pushed: bool,
+        given: Option<u32>,
+        shown: Option<u32>,
+        stream_rate: u32,
+    ) {
+        // Below 1.1 refreshes per picture a crossing lasts for seconds.
+        let slow = |rate: u32| u64::from(rate) * 10 < u64::from(stream_rate) * 11;
+        let held = match (given, shown) {
+            (Some(given), Some(shown)) if pushed => (!slow(given) && slow(shown)).then_some(shown),
+            // The display could not be read: neither better nor worse.
+            (Some(_), None) if pushed => return,
+            _ => None,
+        };
+        let Some(shown) = held else {
+            self.readings = 0;
+            if std::mem::take(&mut self.shown) {
+                warnings.clear("display_held");
+            }
+            return;
+        };
+        self.readings = self.readings.saturating_add(1);
+        if self.readings >= Self::READINGS && !self.shown {
+            self.shown = true;
+            let hz = shown.saturating_add(500) / 1000;
+            warnings.set("display_held", &format!("The streamed display runs at only {hz} Hz, as a game in fullscreen can set it, so the picture can stutter every few seconds: choose borderless instead of fullscreen in the game, or Windows Graphics Capture under Capture method in this app's settings."));
         }
     }
 }

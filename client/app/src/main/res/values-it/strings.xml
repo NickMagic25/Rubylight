@@ -4,7 +4,7 @@
     <string name="title_frame_warp">Frame Warp</string>
     <string name="summary_frame_warp">Rende più reattivi i movimenti della telecamera. L’immagine si muove con il mouse o lo stick prima che arrivi il fotogramma successivo del PC. Rubylight impara prima ogni gioco, quindi inizia a funzionare dopo un po’ di gioco. Può sostituire l’upscaling. Richiede un PC compatibile.</string>
     <string name="title_motion_cover">Compensa i fotogrammi persi</string>
-    <string name="summary_motion_cover">Per connessioni Wi-Fi o mobili deboli. Quando si perde un fotogramma, l’immagine continua a muoversi con la telecamera invece di bloccarsi. I bordi possono apparire sfocati. Non fa nulla con una connessione stabile. Richiede un PC compatibile.</string>
+    <string name="summary_motion_cover">Con un PC compatibile, la telecamera continua a muoversi nelle brevi interruzioni. Anche con una buona connessione, Vulkan o OpenGL ES possono aumentare ritardo e consumi e sostituire il ridimensionamento o Dolby Vision.</string>
     <string name="motion_cover_unavailable">“Compensa i fotogrammi persi” è disattivato per questo streaming: %1$s</string>
     <string name="motion_cover_replaces_upscaling">“Compensa i fotogrammi persi” disegna l’immagine senza upscaling.</string>
     <string name="frame_warp_overlay_mouse">Frame Warp: agganciato %1$s px/unità, ritardo %2$s ms, spostamento %3$s px (picco %4$s)</string>
@@ -13,7 +13,7 @@
     <string name="frame_warp_overlay_not_offered">Frame Warp: non offerto dal PC</string>
     <string name="frame_warp_overlay_off">Frame Warp: disattivato per questo stream</string>
     <string name="frame_warp_unavailable">Frame Warp è disattivato per questo stream: %1$s</string>
-    <string name="frame_warp_reason_hdr">questo dispositivo mostra l’HDR solo direttamente dal decoder</string>
+    <string name="frame_warp_reason_hdr">questo formato colore richiede l’uscita diretta</string>
     <string name="frame_warp_reason_full_chroma">la crominanza completa è attiva</string>
     <string name="frame_warp_reason_renderer">il percorso GPU non è partito</string>
     <string name="frame_warp_replaces_upscaling">Frame Warp disegna l’immagine senza upscaling.</string>
@@ -35,7 +35,6 @@
     <string name="pair_pc_offline">Riattiva il PC e avvia la sua app di streaming.\nUsa la stessa rete, poi riprova.</string>
     <string name="pair_pc_ingame">Interrompi lo stream del PC, poi accoppia di nuovo.</string>
     <string name="pair_pairing_title">Accoppia con il PC</string>
-    <string name="pair_pairing_help">Sul PC, apri l’interfaccia web dell’app di streaming e cerca la richiesta di accoppiamento.</string>
     <string name="pair_incorrect_pin">PIN rifiutato. Riavvia l’accoppiamento e inserisci il nuovo PIN sul PC.</string>
     <string name="pair_fail">Il PC ha interrotto l’accoppiamento, ad esempio perché il PIN non è stato inserito in tempo. Avvia di nuovo l’accoppiamento e inserisci il nuovo PIN sul PC.</string>
     <string name="pair_already_in_progress">C’è un’altra richiesta di accoppiamento in sospeso. Completala sul PC o attendi che scada, poi riprova.</string>
@@ -57,12 +56,12 @@
     <string name="error_usb_prohibited">L’amministratore del dispositivo ha bloccato l’accesso USB.</string>
     <string name="unable_to_pin_shortcut">Il launcher non può aggiungere scorciatoie.</string>
     <string name="video_decoder_init_failed">Impossibile avviare il video su questo dispositivo.</string>
-    <string name="no_video_received_error">Il PC ha risposto, ma non è arrivato alcun video. Probabilmente un firewall blocca lo stream.</string>
-    <string name="no_frame_received_error">Non è arrivata alcuna immagine completa dal PC.</string>
+    <string name="no_video_received_error">Il PC ha risposto, ma non è arrivato alcun video. Probabilmente un firewall blocca lo stream.\nConsenti l’app di streaming nel firewall del PC, poi riprova.</string>
+    <string name="no_frame_received_error">Non è arrivata alcuna immagine completa dal PC.\nLa rete perde dati. Collega questo dispositivo o il PC via cavo, oppure avvicinati al router.</string>
     <string name="early_termination_error">Il PC mostra un video protetto, che non può essere trasmesso. Chiudilo sul PC, poi riavvia lo stream.</string>
     <string name="early_stop_error">Il PC ha terminato lo stream prima della prima immagine.\nIl gioco potrebbe essersi chiuso. Avvialo di nuovo.</string>
     <string name="host_failure_reason">Il PC segnala: %1$s</string>
-    <string name="frame_conversion_error">Il PC non è riuscito a preparare il video.</string>
+    <string name="frame_conversion_error">Il PC non è riuscito a preparare il video.\nRiprova. Se succede ancora, riavvia il PC e aggiorna il suo driver grafico.</string>
     <string name="check_ports_msg">Porte da consentire nel firewall del PC e da inoltrare sul router se giochi via Internet:</string>
     <string name="conn_establishing_title">Connessione</string>
     <string name="conn_establishing_msg">Avvio della connessione</string>
@@ -70,7 +69,7 @@
     <string name="conn_starting">Avvio in corso</string>
     <string name="conn_error_title">Connessione non riuscita</string>
     <string name="conn_terminated_title">Stream terminato</string>
-    <string name="ip_hint">Indirizzo IP o nome del PC</string>
+    <string name="ip_hint">Indirizzo o nome del PC</string>
     <string name="searching_pc">Ricerca dei PC…</string>
     <string name="yes">Sì</string>
     <string name="lost_connection">Connessione al PC persa</string>
@@ -101,13 +100,17 @@
     <string name="applist_menu_cancel">Annulla</string>
     <string name="applist_menu_details">Visualizza dettagli</string>
     <string name="applist_menu_scut">Crea scorciatoia</string>
+    <string name="hide_device">Nascondi dispositivo</string>
+    <string name="unhide_device">Mostra di nuovo il dispositivo</string>
+    <string name="show_hidden_devices">Mostra nascosti (%1$d)</string>
+    <string name="show_fewer_devices">Mostra meno (%1$d)</string>
     <string name="applist_menu_hide_app">Nascondi gioco</string>
     <string name="applist_quit_app">Chiusura</string>
     <string name="applist_quit_success">Chiusura completata</string>
     <string name="applist_quit_confirmation">Chiudere il gioco sul PC?\nI progressi non salvati del gioco in esecuzione vanno persi.</string>
     <string name="title_add_pc">Aggiungi PC</string>
     <string name="msg_add_pc">Connessione al PC…</string>
-    <string name="addpc_fail">Nightjar non ha raggiunto l’app di streaming sul PC.</string>
+    <string name="addpc_fail">Nessun PC ha risposto a questo indirizzo.\nControllalo e verifica che il PC sia acceso e la sua app di streaming in esecuzione.</string>
     <string name="addpc_success">PC aggiunto</string>
     <string name="addpc_unknown_host">Nightjar non ha trovato un PC a questo indirizzo.</string>
     <string name="addpc_enter_ip">Inserisci un indirizzo IP o il nome del PC</string>
@@ -279,7 +282,7 @@
     <string name="latency_csv_failed">Impossibile salvare il CSV della latenza.</string>
     <string name="latency_csv_lost">Righe CSV perse per arretrato: %1$d</string>
     <string name="title_phone_performance_hints">Suggerimenti prestazioni del telefono</string>
-    <string name="summary_phone_performance_hints">Invia i tempi di decodifica ad Android per aumentare il clock della CPU se resta indietro. Disattivo per impostazione predefinita; attiva per testare se la decodifica resta indietro.</string>
+    <string name="summary_phone_performance_hints">Comunica ad Android il tempo di decodifica. Per il rendering Vulkan, usa come obiettivo il tempo tra due fotogrammi invece di 2 ms.</string>
     <string name="title_fractional_vsync">V-Sync frazionario</string>
     <string name="summary_fractional_vsync">Mantiene ogni fotogramma in modo uniforme sui display a frequenza fissa da 2 a 4 volte gli fps dello stream (es. 60 fps su 120 Hz) per ridurre gli scatti con un lieve ritardo extra. Non ha effetto né ritardo su display 1:1, non multipli o VRR.</string>
     <string name="stream_menu">Stream</string>
@@ -397,6 +400,13 @@
     <string name="keyboard_shortcuts_save">Salva</string>
     <string name="keyboard_shortcuts_delete">Elimina</string>
     <string name="keyboard_shortcuts_name">Nome del pulsante</string>
+    <string name="macro_add">Aggiungi passaggio</string>
+    <string name="macro_remove">Rimuovi passaggio</string>
+    <string name="macro_step">Passaggio %1$d</string>
+    <string name="macro_hold">Pressione (ms)</string>
+    <string name="macro_wait">Attesa (ms)</string>
+    <string name="macro_limits">Usa 1–16 passaggi con pressione di 10–5000 ms e attesa di 0–10000 ms, per un massimo di 30 s in totale.</string>
+    <string name="macro_hotkeys">Ctrl + Alt + Maiusc + 1–9 esegue le prime nove macro in ordine di elenco. Usa 0 per interrompere.</string>
     <string name="keyboard_shortcuts_chord">Tasti, ad esempio CTRL + C</string>
     <string name="keyboard_shortcuts_invalid">Inserisci un nome e da 1 a 8 tasti supportati senza duplicati.</string>
     <string name="keyboard_shortcuts_import">Importa scorciatoie</string>
@@ -444,6 +454,7 @@
     <string name="scut_unreadable">Impossibile leggere questa scorciatoia. Avvia il gioco dai tuoi PC.</string>
     <string name="scut_which_pc">Quale PC?</string>
     <string name="pair_unverified">Il PC non ha superato il controllo d’identità, quindi non è stato accoppiato nulla. Un altro dispositivo su questa rete potrebbe fingersi il tuo PC: accoppia solo su una rete di cui ti fidi.</string>
+    <string name="pair_older_way">Aggiorna Rubylight su questo PC. Non offre più l’accoppiamento sicuro.</string>
     <string name="conn_stage_finding">Ricerca del PC</string>
     <string name="conn_stage_setup">Configurazione dello stream</string>
     <string name="conn_stage_stream">Avvio dello stream</string>
@@ -502,8 +513,7 @@
     <string name="settings_section_simple">Consigliato</string>
     <string name="settings_section_simple_summary">Fluidità, immagine, audio e comandi</string>
     <string name="summary_simple_hdr">Attiva alte luci più brillanti e colori più ricchi sui display HDR. Auto attiva l’HDR solo quando schermo, decoder e PC lo supportano.</string>
-    <string name="home_setup_title">Configurato per questo dispositivo e %1$s</string>
-    <string name="home_setup_codec_auto">codec scelto all’avvio dello stream</string>
+    <string name="home_setup_title">È tutto pronto</string>
     <string name="home_setup_dismiss">Ignora</string>
     <string name="help_loading_error">Impossibile aprire la guida senza WebView o un browser.</string>
     <string name="summary_hdr_shield_firmware_update">Aggiorna il firmware del tuo NVIDIA SHIELD Android TV per abilitare l’HDR</string>
@@ -521,6 +531,7 @@
     <string name="hdr_format_auto">Automatico</string>
     <string name="hdr_format_no_dolby_vision">Senza Dolby Vision</string>
     <string name="hdr_format_hdr10">Solo HDR10</string>
+    <string name="hdr_format_hdr10_plus">HDR10+ (più ritardo)</string>
     <string name="host_error_next_step">Cosa fare: %1$s</string>
     <string name="host_error_technical_detail">Dettagli tecnici: %1$s</string>
     <string name="stream_dvr_title">Replay istantaneo</string>
@@ -672,7 +683,6 @@
     <string name="widget_wake_sent">Pacchetto di riattivazione inviato a %1$s</string>
     <string name="widget_config_title">Configura widget PC</string>
     <string name="widget_config_empty">Abbina prima un PC in Nightjar prima di aggiungere questo widget.</string>
-    <string name="pc_list_not_seen_hint">Non vedi il PC? Verifica che i dispositivi siano sulla stessa rete o scegli Aggiungi PC.</string>
     <string name="widget_config_prompt">Scegli un PC accoppiato da aggiungere alla schermata Home:</string>
     <string name="widget_quick_app_none">Riprendi il gioco in corso o apri la libreria</string>
     <string name="widget_config_pick_app_title">Scegli azione di avvio rapido</string>
@@ -1105,7 +1115,7 @@
     <string name="low_latency_release_fast_vsync">V-Sync rapido</string>
     <string name="low_latency_release_immediate">Immediato</string>
     <string name="tag_unused_fast_vsync_rate">Richiede FPS dello stream e schermo uguali</string>
-    <string name="stream_ended_by_pc_error">Il PC ha interrotto la trasmissione.\n%1$s</string>
+    <string name="stream_ended_by_pc_error">Il PC ha interrotto la trasmissione in modo imprevisto.\nControlla l’app di streaming sul PC (%1$s).</string>
     <string name="library_unpaired">%1$s non riconosce più questo dispositivo. Accoppialo di nuovo per vedere i giochi.</string>
     <string name="backup_restore_not_saved">Non è stato possibile salvare alcune impostazioni su questo dispositivo, quindi il ripristino è incompleto. Libera spazio, poi ripristina di nuovo il backup.</string>
     <string name="applist_quit_other_device_confirm">Questo gioco è aperto su un altro dispositivo.\nChiuderlo sul PC? I progressi non salvati andranno persi.</string>
@@ -1177,7 +1187,7 @@
     <string name="frame_generation_reconnects">%1$s (riconnette lo stream)</string>
     <string name="frame_generation_both">Anche il PC genera fotogrammi. I piccoli errori si sommano, quindi di solito ne basta una delle due.</string>
     <string name="stream_auto_smoother">Bitrate ridotto a %1$.1f Mbps per un gioco più fluido.</string>
-    <string name="stream_video_safe">Il video si è interrotto e Nightjar si è riconnesso con impostazioni video più semplici.</string>
+    <string name="stream_video_safe">Il video si è interrotto, quindi questo stream usa un’immagine più semplice. Il prossimo userà di nuovo le tue impostazioni.</string>
     <string name="stream_video_restored">Dopo l’interruzione del video Nightjar ha annullato l’ultima modifica automatica.</string>
     <string name="ws_device_access">Accesso dispositivi · %1$s</string>
     <string name="ws_access_view">Visualizza</string>
@@ -1194,4 +1204,20 @@
     <string name="wake_relay_host_running">In esecuzione in background.</string>
     <string name="wake_relay_host_paused">In pausa durante lo streaming.</string>
     <string name="wake_relay_host_turn_off">Disattiva</string>
+    <string name="title_custom_decoder_flags">Flag decoder personalizzati</string>
+    <string name="summary_custom_decoder_flags">Invia chiavi Android MediaFormat aggiuntive al decoder video hardware prima della configurazione, sostituendo i flag integrati di bassa latenza e del produttore. Valori errati possono aumentare il ritardo, compromettere l’HDR o impedire la decodifica; lascia vuoto se non stai provando chiavi specifiche.</string>
+    <string name="custom_decoder_flags_dialog_help">Invia chiavi Android MediaFormat aggiuntive al decoder video hardware prima della configurazione, sostituendo i flag di bassa latenza e del produttore di Nightjar. Chiavi o valori errati possono aumentare il ritardo, compromettere l’HDR o impedire la decodifica; lascia vuoto se non stai provando chiavi specifiche.\n\nUna voce per riga (o separata da virgola/punto e virgola):\n• key=value (intero, decimale, long con L o testo)\n• -key per rimuovere un flag\n• # commento</string>
+    <string name="custom_decoder_flags_none">Disattivo</string>
+    <string name="custom_decoder_flags_count">%1$d flag</string>
+    <string name="custom_decoder_flags_with_invalid">%1$s (%2$d ignorati)</string>
+    <string name="custom_decoder_flags_clear">Cancella</string>
+    <string name="custom_decoder_flags_invalid">Voce non valida: %1$s</string>
+    <string name="custom_decoder_flags_dropped_notice">Il decoder ha rifiutato i flag personalizzati, quindi Nightjar è stato avviato senza di essi.</string>
+    <string name="perf_overlay_custom_decoder_flags">Flag decoder personalizzati: %1$s</string>
+    <string name="perf_overlay_custom_decoder_flags_dropped">Flag decoder personalizzati: ignorati (rifiutati dal decoder)</string>
+    <string name="title_hdr_window_color_mode">Modalità colore HDR della finestra</string>
+    <string name="summary_hdr_window_color_mode">Richiede ad Android 14+ una finestra HDR durante lo streaming HDR; può aumentare il carico di composizione GPU o influire sulla luminosità degli overlay. Lascia disattivato a meno che l’HDR non appaia slavato o spento.</string>
+    <string name="stream_video_safe_after_crash">L’ultima volta il video si è interrotto, quindi questo stream usa un’immagine più semplice. Il prossimo userà di nuovo le tue impostazioni.</string>
+    <string name="wake_relay_no_path">Da questa rete non si apre un percorso diretto verso il tuo relay di riattivazione (%1$s). Attiva IPv6 a casa se il tuo provider lo offre, oppure riprova da un’altra rete.</string>
+    <string name="wake_relay_host_hard_to_reach">I dispositivi con dati mobili potrebbero non raggiungere questo relay attraverso il tuo router. Attivare IPv6 nel router può aiutare.</string>
 </resources>

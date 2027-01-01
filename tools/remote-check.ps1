@@ -24,7 +24,7 @@ param(
     [switch]$Wait
 )
 $ErrorActionPreference = 'Stop'
-$machines = @{ laptop = 'ramaz@192.168.4.12' }
+$machines = @{ laptop = 'you@192.168.6.12' }
 if (-not $Ssh) {
     if (-not $machines.ContainsKey($Machine)) { throw "unknown host $Machine; pass -Ssh user@address" }
     $Ssh = $machines[$Machine]

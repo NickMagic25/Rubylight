@@ -8,11 +8,79 @@
 
 use crate::state::{atomic_write, remove_if_there};
 pub use butterpollo_config::config::PrivacyCurtainMode;
+
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     path::{Component, Path, PathBuf},
 };
+
+/// The two physical emergency chords tried in order on the host.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DismissKey {
+    Primary,
+    Alternate,
+}
+
+impl DismissKey {
+    pub fn choose(shared: bool, mut register: impl FnMut(Self) -> bool) -> Option<Self> {
+        if shared || register(Self::Primary) {
+            Some(Self::Primary)
+        } else {
+            register(Self::Alternate).then_some(Self::Alternate)
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Primary => "Ctrl+Alt+Esc",
+            Self::Alternate => "Ctrl+Alt+Shift+Esc",
+        }
+    }
+
+    pub fn hint(key: Option<Self>, (dismiss, end): (String, String)) -> String {
+        match key {
+            Some(key) => format!("{dismiss}   {}", key.label()),
+            None => end,
+        }
+    }
+
+    pub fn modifiers(self) -> u32 {
+        match self {
+            Self::Primary => 3,
+            Self::Alternate => 7,
+        }
+    }
+}
+
+/// Bottom strip for X11 and Wayland pixel buffers. The compositor owns
+/// the image after setup, so this is drawn only when the surface is sized.
+pub fn hint_strip(text: &str, width: u32, height: u32) -> Vec<u8> {
+    use butterpollo_input_policy::couch_menu::font::{Type, Weight};
+    let px = (height as f32 / 54.).clamp(16., 40.);
+    let rows = height.min((px * 2.4) as u32);
+    let font = Type::new(Weight::Semibold, px);
+    let text = font.fit(text, width.saturating_sub(12) as f32);
+    let mut buffer = vec![0; width as usize * rows as usize * 4];
+    let x = (width as f32 - font.width(&text)) / 2.;
+    font.draw(&text, [x, (rows as f32 + px * 0.7) / 2.], |x, y, alpha| {
+        if (x as u32) < width && (y as u32) < rows {
+            let at = (y as usize * width as usize + x as usize) * 4;
+            buffer[at..at + 3].fill((alpha * 255.) as u8);
+        }
+    });
+    buffer
+}
+
+#[test]
+fn poster_hint_names_only_the_registered_key() {
+    let labels = || ("Dismiss curtain".to_owned(), "End the stream".to_owned());
+    assert_eq!(DismissKey::hint(None, labels()), "End the stream");
+    let text = DismissKey::hint(Some(DismissKey::Alternate), labels());
+    assert_eq!(text, "Dismiss curtain   Ctrl+Alt+Shift+Esc");
+    let strip = hint_strip(&text, 1920, 1080);
+    assert!(strip.contains(&255) && strip.contains(&0));
+}
 
 /// Maximum poster image file size accepted (32 MiB).
 pub const MAX_IMAGE_BYTES: u64 = 32 * 1024 * 1024;
@@ -235,6 +303,62 @@ pub fn select_target_monitors(
         .collect()
 }
 
+/// One coherent observation. Count physical outputs *before* applying capture exclusions.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Coverage {
+    pub covered: u32,
+    pub total: u32,
+}
+
+impl Coverage {
+    pub fn complete(self) -> bool {
+        self.total > 0 && self.covered == self.total
+    }
+
+    pub fn physical(monitors: &[MonitorRect]) -> u32 {
+        monitors.iter().filter(|m| !m.is_virtual).count() as u32
+    }
+}
+
+/// One lease's uninterrupted gap. Changing counts or curtain styles cannot restart the grace.
+#[derive(Default)]
+pub struct CoverageWatch {
+    since: Option<std::time::Instant>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum CoverageAction {
+    Clear,
+    Warn,
+    Wait,
+    Stop,
+}
+
+impl CoverageWatch {
+    pub fn observe(
+        &mut self,
+        now: std::time::Instant,
+        requested: bool,
+        coverage: Coverage,
+        required: bool,
+    ) -> CoverageAction {
+        use CoverageAction::*;
+        if !requested || coverage.complete() {
+            self.since = None;
+            return Clear;
+        }
+        let Some(since) = self.since else {
+            self.since = Some(now);
+            return Warn;
+        };
+        if required && now.saturating_duration_since(since) >= std::time::Duration::from_secs(3) {
+            Stop
+        } else {
+            Wait
+        }
+    }
+}
+
 /// Windows 10 version 2004 (build 19041) introduced `WDA_EXCLUDEFROMCAPTURE`.
 pub const WDA_EXCLUDE_MIN_BUILD: u32 = 19041;
 
@@ -306,6 +430,13 @@ fn mode_rank(mode: PrivacyCurtainMode) -> u8 {
 }
 
 fn collect_captured_outputs(sessions: &BTreeMap<String, StreamEntry>) -> Option<String> {
+    if sessions.values().any(|s| {
+        s.captured_output
+            .as_deref()
+            .is_none_or(|out| out.trim().is_empty())
+    }) {
+        return None;
+    }
     let outputs: std::collections::BTreeSet<&str> = sessions
         .values()
         .filter_map(|s| s.captured_output.as_deref().map(str::trim))
@@ -319,6 +450,26 @@ fn collect_captured_outputs(sessions: &BTreeMap<String, StreamEntry>) -> Option<
 }
 
 impl CurtainState {
+    /// Emergency dismissal lowers windows but preserves each stream's intent.
+    pub fn requested(&self, id: &str) -> bool {
+        self.sessions
+            .get(id)
+            .is_some_and(|s| s.mode != PrivacyCurtainMode::Off)
+    }
+
+    /// Fast session tick check, without allocating a desired image path or output list.
+    pub fn raised(&self) -> bool {
+        !self.emergency_dismissed
+            && self.override_mode.map_or_else(
+                || {
+                    self.sessions
+                        .values()
+                        .any(|s| s.mode != PrivacyCurtainMode::Off)
+                },
+                |mode| mode != PrivacyCurtainMode::Off,
+            )
+    }
+
     pub fn active_session_count(&self) -> usize {
         self.sessions.len()
     }
@@ -347,6 +498,18 @@ impl CurtainState {
         self.desired()
     }
 
+    /// RTSP can negotiate a different output after the game is launched.
+    /// Keep a device's explicit override and the local dismissal latch.
+    pub fn retarget(&mut self, session_id: &str, output: String) -> bool {
+        if let Some(stream) = self.sessions.get_mut(session_id)
+            && stream.captured_output.as_ref() != Some(&output)
+        {
+            stream.captured_output = Some(output);
+            return self.raised();
+        }
+        false
+    }
+
     pub fn end_stream(&mut self, session_id: &str) -> DesiredCurtain {
         self.sessions.remove(session_id);
         if self.sessions.is_empty() {
@@ -356,11 +519,19 @@ impl CurtainState {
         self.desired()
     }
 
-    /// Live per-stream toggle from Web Console or Native API.
-    pub fn set_override(&mut self, mode: PrivacyCurtainMode) -> DesiredCurtain {
+    /// The PC shares the visual style. Only an attributed device request changes
+    /// that stream's own intent. Console changes never opt a stream in or out.
+    pub fn set_override(
+        &mut self,
+        requester: Option<&str>,
+        mode: PrivacyCurtainMode,
+    ) -> DesiredCurtain {
         if self.sessions.is_empty() {
             self.override_mode = None;
             return self.desired();
+        }
+        if let Some(stream) = requester.and_then(|id| self.sessions.get_mut(id)) {
+            stream.mode = mode;
         }
         self.override_mode = Some(mode);
         if mode != PrivacyCurtainMode::Off {
@@ -376,7 +547,6 @@ impl CurtainState {
         let was_active = self.desired().active;
         if !self.sessions.is_empty() {
             self.emergency_dismissed = true;
-            self.override_mode = Some(PrivacyCurtainMode::Off);
         }
         (was_active, self.desired())
     }
@@ -498,7 +668,7 @@ mod tests {
 
     #[test]
     fn image_file_validation_checks_existence_and_size() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir_in(crate::test_temp_dir()).unwrap();
         let valid = dir.path().join("poster.png");
         std::fs::write(&valid, b"\x89PNG\r\n\x1a\n").unwrap();
         let expected = std::fs::canonicalize(&valid).unwrap();
@@ -550,6 +720,7 @@ mod tests {
             },
         ];
 
+        assert_eq!(Coverage::physical(&monitors), 2);
         // With WDA_EXCLUDEFROMCAPTURE supported, both physical monitors are covered, never virtual.
         let targets = select_target_monitors(&monitors, Some(r"\\.\DISPLAY1"), true);
         assert_eq!(targets.len(), 2);
@@ -588,7 +759,7 @@ mod tests {
         assert!(d.emergency_dismissed);
 
         // User explicitly toggles Poster mode live -> clears dismiss latch.
-        let d = state.set_override(PrivacyCurtainMode::Poster);
+        let d = state.set_override(None, PrivacyCurtainMode::Poster);
         assert!(d.active);
         assert_eq!(d.mode, PrivacyCurtainMode::Poster);
         assert!(!d.emergency_dismissed);
@@ -664,8 +835,55 @@ mod tests {
     }
 
     #[test]
+    fn coverage_grace_follows_intent_and_continuous_loss() {
+        use CoverageAction::*;
+        let mut state = CurtainState::default();
+        state.begin_stream("off", PrivacyCurtainMode::Off, "", None);
+        state.begin_stream("on", PrivacyCurtainMode::Blank, "", None);
+        let mut w = CoverageWatch::default();
+        let start = std::time::Instant::now();
+        let at = |s| start + std::time::Duration::from_secs(s);
+        let none = Coverage::default();
+        let partial = Coverage {
+            covered: 1,
+            total: 2,
+        };
+        let full = Coverage {
+            covered: 2,
+            total: 2,
+        };
+        assert_eq!(w.observe(at(0), state.requested("off"), none, true), Clear);
+        assert_eq!(w.observe(at(0), true, partial, true), Warn);
+        assert_eq!(w.observe(at(2), true, none, true), Wait);
+        assert_eq!(w.observe(at(3), true, partial, true), Stop);
+        assert_eq!(w.observe(at(4), true, full, true), Clear);
+        assert_eq!(w.observe(at(5), true, partial, true), Warn);
+        assert_eq!(w.observe(at(6), true, full, true), Clear);
+        state.emergency_dismiss();
+        assert_eq!(w.observe(at(7), state.requested("on"), none, true), Warn);
+        assert_eq!(w.observe(at(10), state.requested("on"), none, false), Wait);
+        assert_eq!(w.observe(at(10), state.requested("on"), none, true), Stop);
+        assert!(!state.requested("off"));
+        state.set_override(Some("on"), PrivacyCurtainMode::Off);
+        assert_eq!(w.observe(at(11), state.requested("on"), none, true), Clear);
+    }
+
+    #[test]
+    fn console_style_does_not_change_stream_intent() {
+        let mut state = CurtainState::default();
+        state.begin_stream("a", PrivacyCurtainMode::Off, "", None);
+        state.set_override(None, PrivacyCurtainMode::Poster);
+        assert!(state.raised());
+        assert!(!state.requested("a"));
+        state.set_override(Some("a"), PrivacyCurtainMode::Blank);
+        state.set_override(None, PrivacyCurtainMode::Off);
+        assert!(!state.raised());
+        assert!(state.requested("a"));
+    }
+
+    #[test]
     fn journal_round_trips_and_clears_cleanly() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir_in(crate::test_temp_dir()).unwrap();
         assert_eq!(Journal::read(dir.path()), None);
         let j = Journal {
             mode: PrivacyCurtainMode::Poster,

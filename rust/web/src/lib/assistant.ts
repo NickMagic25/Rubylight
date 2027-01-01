@@ -1,6 +1,6 @@
 // AI troubleshooting as the console shows it: the types of `/api/assistant`,
 // the owner's clicks, and the assistant's calls in plain words.
-import { linuxHost } from './platform';
+import { posixHost } from './platform';
 
 export interface AssistantRequest {
   id: string;
@@ -145,7 +145,7 @@ export function assistantConfigSnippet(): string {
     {
       mcpServers: {
         'rubylight-troubleshoot': {
-          command: linuxHost ? 'rubylight-mcp' : 'C:\\Program Files\\Rubylight\\rubylight-mcp.exe',
+          command: posixHost ? 'rubylight-mcp' : 'C:\\Program Files\\Rubylight\\rubylight-mcp.exe',
           args: ['--troubleshoot'],
         },
       },

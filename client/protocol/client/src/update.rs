@@ -16,6 +16,9 @@ use net::{OpenError, Transport, Url, api_host, download_host, open};
 
 const NIGHTJAR_LATEST_URL: &str =
     "https://api.github.com/repos/RamazanKara/nightjar/releases/latest";
+/// Beta releases: the newest 30, pre-releases among them.
+const NIGHTJAR_RELEASES_URL: &str =
+    "https://api.github.com/repos/RamazanKara/nightjar/releases?per_page=30";
 const RUBYLIGHT_LATEST_URL: &str =
     "https://api.github.com/repos/RamazanKara/Rubylight/releases/latest";
 const MAX_RELEASE_BYTES: u64 = 4 << 20;
@@ -103,6 +106,26 @@ pub(crate) fn fetch_latest_with(
     url: &str,
     allow: fn(&Url) -> bool,
 ) -> Result<Release, UpdateError> {
+    Release::parse(&fetch_releases_text(net, url, allow)?).map_err(UpdateError::Malformed)
+}
+
+/// Beta releases on Android: the newest Nightjar release, pre-releases included, that has the APK
+/// (`root`: the root one) and its checksums ([`Release::newest`]). When none of the list has them,
+/// the latest full release.
+pub fn fetch_newest_android(net: &dyn Transport, root: bool) -> Result<Release, UpdateError> {
+    let text = fetch_releases_text(net, NIGHTJAR_RELEASES_URL, api_host)?;
+    let releases = Release::parse_list(&text).map_err(UpdateError::Malformed)?;
+    let newest = Release::newest(releases, false, |release| {
+        release.apk_asset(root).is_some() && release.checksum_asset().is_some()
+    });
+    newest.map_or_else(|| fetch_latest(net, UpdateTarget::Nightjar), Ok)
+}
+
+fn fetch_releases_text(
+    net: &dyn Transport,
+    url: &str,
+    allow: fn(&Url) -> bool,
+) -> Result<String, UpdateError> {
     let response = open(net, url, allow, true)?;
     let status = response.status;
     let mut body = Vec::new();
@@ -112,11 +135,8 @@ pub(crate) fn fetch_latest_with(
         .read_to_end(&mut body)
         .map_err(|e| UpdateError::Network(format!("read: {e}")))?;
     match status {
-        200 => {
-            let text = std::str::from_utf8(&body)
-                .map_err(|_| UpdateError::Malformed("the answer is not UTF-8".into()))?;
-            Release::parse(text).map_err(UpdateError::Malformed)
-        }
+        200 => String::from_utf8(body)
+            .map_err(|_| UpdateError::Malformed("the answer is not UTF-8".into())),
         403 | 429 => Err(UpdateError::RateLimited),
         _ => Err(UpdateError::Network(format!("GitHub answered {status}"))),
     }
@@ -275,10 +295,10 @@ pub(crate) fn download_android_apk_with(
         return Err(UpdateError::Malformed("unsafe asset name".into()));
     }
     let sums = release.checksum_asset().ok_or(UpdateError::NoChecksums)?;
-    if pin_urls
-        && (!release.is_pinned_download_url(apk) || !release.is_pinned_download_url(sums))
-    {
-        return Err(UpdateError::Address("unexpected release asset address".into()));
+    if pin_urls && (!release.is_pinned_download_url(apk) || !release.is_pinned_download_url(sums)) {
+        return Err(UpdateError::Address(
+            "unexpected release asset address".into(),
+        ));
     }
     if !apk.url.to_ascii_lowercase().starts_with("https://")
         || !sums.url.to_ascii_lowercase().starts_with("https://")

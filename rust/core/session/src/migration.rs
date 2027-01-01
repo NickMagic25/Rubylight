@@ -404,8 +404,7 @@ pub fn import(source: &Path, destination: &Path) -> Result<()> {
                     {
                         continue;
                     }
-                    app["image-path"] =
-                        serde_json::json!(destination.join(&target).to_string_lossy());
+                    app["image-path"] = serde_json::json!(plain(&destination.join(&target)));
                     changed = true;
                 }
             }
@@ -431,6 +430,39 @@ pub fn import(source: &Path, destination: &Path) -> Result<()> {
         let _ = std::fs::remove_dir_all(&stage);
     }
     result
+}
+/// `path` as the library stores it: a cover in a profile that `canonicalize` gave as `\\?\C:\...`
+/// on Windows is stored as `C:\...`, which the host opens ([`crate::network_path`]).
+fn plain(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    crate::network_path::without_verbatim_prefix(&text)
+        .map_or_else(|| text.to_string(), str::to_owned)
+}
+/// Repair a cover an earlier [`import`] stored as `\\?\C:\...\covers\<sha256>.png`, which the
+/// host refuses as a device path and replaces with the default cover: true when `app`'s
+/// `image-path` was such a path and is now `C:\...\covers\<sha256>.png`. Any other path stays as
+/// it is, also a `\\?\` one the user chose.
+pub fn repair_imported_cover(app: &mut serde_json::Map<String, Value>) -> bool {
+    let Some(image) = app.get("image-path").and_then(Value::as_str) else {
+        return false;
+    };
+    let Some(repaired) = crate::network_path::without_verbatim_prefix(image) else {
+        return false;
+    };
+    let mut components = repaired.rsplit('\\');
+    let file = components.next().unwrap_or("");
+    let imported = components
+        .next()
+        .is_some_and(|folder| folder.eq_ignore_ascii_case("covers"))
+        && file.strip_suffix(".png").is_some_and(|hash| {
+            hash.len() == 64 && hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        });
+    if !imported {
+        return false;
+    }
+    let repaired = repaired.to_owned();
+    app.insert("image-path".into(), json!(repaired));
+    true
 }
 /// Read a profile as the host does when it starts, without writing to it,
 /// so that a file the host would refuse fails the import instead.

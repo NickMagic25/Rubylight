@@ -50,9 +50,9 @@ impl Fake {
         let adapters = serde_json::from_value(json!([
             {
                 "index": 7, "guid": WIRED, "name": "Ethernet",
-                "mac": "02:7C:16:B4:13:4F", "permanent": "02:7C:16:B4:13:4F",
+                "mac": "02:3C:5A:B7:2D:6E", "permanent": "02:3C:5A:B7:2D:6E",
                 "hardware": true, "connector": true, "medium": "wired", "connected": true,
-                "metric": 20, "ipv4": [["192.168.4.20", 24]], "addresses": ["192.168.4.20"]
+                "metric": 20, "ipv4": [["192.168.6.20", 24]], "addresses": ["192.168.6.20"]
             },
             {
                 "index": 36, "guid": "{9EDBCD36-5287-4EAC-9C2D-BE5640B6FF4C}",
@@ -85,7 +85,7 @@ impl Fake {
         .unwrap();
         Arc::new(Self {
             adapters: Mutex::new(Ok(adapters)),
-            route: Mutex::new(Ok(Some([192, 168, 4, 20].into()))),
+            route: Mutex::new(Ok(Some([192, 168, 6, 20].into()))),
             nics: Mutex::new(Ok(nics)),
             facts: Mutex::new(Ok(SystemFacts {
                 s3: true,

@@ -13,7 +13,7 @@ const { t, file } = Astro.props
 const name = signer.split(' ')
 ---
 
-<Scene label={t.picture} hour={1}>
+<Scene label={t.picture}>
   <div class="desk" data-once>
     <div class="file">
       <svg viewBox="0 0 200 244"><path class="sheet" d="M14 4H138L192 58V230a10 10 0 0 1-10 10H18A10 10 0 0 1 8 230V10a6 6 0 0 1 6-6Z"></path><path class="fold" d="M138 4V50a8 8 0 0 0 8 8H192Z"></path></svg>
@@ -155,6 +155,27 @@ const name = signer.split(' ')
     font-size: clamp(14px, 1.3vw, 19px);
     font-weight: var(--weight-bold);
     letter-spacing: var(--tracking-tight);
+  }
+
+  /* On a phone the tag keeps to four lines and hangs higher, or it would lie over the file's name. */
+  @media (max-width: 420px) {
+    .desk {
+      gap: 24px;
+    }
+
+    .hanging > svg {
+      inline-size: 46%;
+    }
+
+    .tag {
+      inline-size: 90%;
+      margin-block-start: -22%;
+      padding: 10px 4px 12px 32px;
+    }
+
+    .tag::before {
+      inset-inline-start: 9px;
+    }
   }
 
   @media (prefers-reduced-motion: no-preference) {

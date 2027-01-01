@@ -58,10 +58,10 @@ content moved from the previous one (`rust/core/src/frame_warp/motion.rs`): row 
 profiles of a 3×3 grid of cells are correlated, refined to a tenth of a pixel by gradient steps,
 and the median cell wins.
 
-The GPU passes run on the compute queue that converts the capture, after its frame went to the
-encoder, so the next conversion can wait behind them. With `frame_warp_separate_analysis` (a
-[setting outside the console](configuration.md#settings-outside-the-console), off by default,
-Windows only) they run on a normal-priority queue beside it instead:
+On Windows, Frame Warp runs its GPU passes on a separate normal-priority queue by default.
+This lets the next color conversion start without waiting for analysis. Set
+`frame_warp_separate_analysis = false` in the [configuration file](configuration.md#settings-outside-the-console)
+to share the conversion queue. With separate queues:
 
 - The passes keep their capture until they have read it. Its release (a display driver's ring slot,
   a capture helper's keyed texture or a pooled copy) also waits for their queue's fence, on the GPU.
@@ -196,8 +196,21 @@ copy beside it. The strip the shift uncovers mirrors the picture back from its e
 up to 35% over the first 8% of the picture, so it reads as an edge rather than a smear of the
 outermost pixels.
 
-The same shift is drawn again on refreshes between pictures, so a 60 fps stream turns smoothly
-on a 120 Hz screen.
+On presenters that can redraw between pictures, Nightjar samples the turn again on each
+eligible refresh. With desktop V-Sync off or variable refresh active, an extra flip could
+split a turn across one scan or start a refresh the next picture needs. Nightjar then shifts
+only pictures it would present anyway. This also applies to “Smooth over lost frames” when
+both features are enabled. With V-Sync on, redraws still leave room for the next picture.
+On Android, Vulkan and PyroWave skip extra turns while drawing directly into the shared
+front buffer (“Fastest, may tear”). That setting can still tear on real pictures. Mailbox
+and the composited OpenGL ES path can still redraw between pictures.
+
+If a tag is late, Nightjar estimates the reflected input for up to four
+pictures. After that it stops adding input and fades the last turn to zero over about 67 ms.
+It blends back to the measured turn over the same time when tags return. A jump of more than
+four picture numbers between draws discards the old turn immediately. When the host updates
+a locked mouse or stick gain at the same picture size, Nightjar blends that gain over about
+67 ms and still uses the latest input on every draw.
 
 ## Frame Warp 2
 
@@ -244,7 +257,7 @@ When pictures are lost, the last whole one stands still until the stream recover
 keeps it moving instead: the host sends how the camera moved from each picture to the next, and the
 client draws the picture it holds where the one that is missing would be. It works with Frame Warp
 or without it, and like it is off until a client asks (`rlMotionCover=1` at launch, then a request
-on `0x5559`).
+on `0x5559`). See [Nightjar’s renderer and HDR requirements](../client/docs/video-and-latency.md#smooth-over-lost-frames) for the cost even on a clean link.
 
 - **Measuring.** The host fits one homography to each pair of thumbnails: from the nine cells'
   shifts, then refined on the brightness itself (Gauss-Newton), with the HUD left out and whatever

@@ -30,7 +30,11 @@
           : 'A layout is saved and matches the displays as they are now.',
   );
   const curtainText = $derived(
-    curtain?.active
+    curtain && curtain.mode !== 'off' && curtain.monitors_total !== undefined
+      ? curtain.monitors_total > 0
+        ? `Monitors covered ${curtain.monitors_covered}/${curtain.monitors_total}`
+        : 'Coverage unconfirmed'
+      : curtain?.active
       ? `Covers ${curtain.monitors_covered} physical ${curtain.monitors_covered === 1 ? 'display' : 'displays'} (${curtain.mode}).`
       : curtain?.emergency_dismissed
         ? 'Dismissed for the active stream. The physical displays are uncovered.'
@@ -221,6 +225,13 @@
   {#if curtain}
     <Topic title="Privacy curtain" state={curtain.active ? { status: 'warning', label: 'Up' } : null} text={curtainText}>
       {#snippet actions()}
+        {#if curtain && curtain.mode !== 'off' && curtain.dismiss_shortcut !== undefined}
+          {#if curtain.dismiss_shortcut}
+            <span>Dismiss curtain <kbd>{curtain.dismiss_shortcut}</kbd></span>
+          {:else}
+            <span>End the stream to dismiss the curtain.</span>
+          {/if}
+        {/if}
         <Button
           variant={curtain?.active ? 'danger' : 'secondary'}
           disabled={running !== null}

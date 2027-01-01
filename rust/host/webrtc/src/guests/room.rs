@@ -114,12 +114,12 @@ impl WebRtcVideoSink for FanoutVideoSink {
     fn submit(
         &self,
         session: &Session,
-        frames: Vec<Encoded>,
+        frames: std::vec::Drain<'_, Encoded>,
         call_latency: Duration,
         processing_started: Instant,
         claims: &mut Claims,
     ) -> Result<()> {
-        if frames.is_empty() {
+        if frames.len() == 0 {
             return Ok(());
         }
         let feeds = self.followers.snapshot();
@@ -500,7 +500,10 @@ pub(crate) fn capabilities_json(h: &Shared, username: Option<&str>) -> Value {
                 .is_none_or(|client| server::codec_refusal(h, client, codec, false).is_none())
         })
         .collect();
-    let caps = HostCapabilities::new(probe, offer).capabilities_for(&allowed);
+    let mut caps = HostCapabilities::new(probe, offer).capabilities_for(&allowed);
+    if cfg!(target_os = "macos") {
+        caps.extensions.audio_channels = vec![2];
+    }
     json!({
         "enabled": true,
         "capabilities": caps,
@@ -829,6 +832,7 @@ mod tests {
             host_audio: guest_room,
             requested_rate: 60_000,
             options,
+            curtain: Default::default(),
             audio_preparation: Default::default(),
             preparing: Default::default(),
             transport,

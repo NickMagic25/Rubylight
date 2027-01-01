@@ -495,7 +495,7 @@ fn a_tap_on_a_focused_field_nobody_told_of_tells_it() {
             // The test's windows are of this process, which the watcher passes over.
             watcher.process = 0;
             FOCUSED.set(window.window);
-            watcher.focus_moved(report);
+            watcher.focus_moved(window.at(), report);
             assert_eq!(told(), [NO_FIELD], "the window itself is no text field");
             let [left, top, ..] = window.at().unwrap().1;
             let (field, elsewhere) = ([left + 60, top + 30], [left + 300, top + 150]);
@@ -799,5 +799,90 @@ fn a_tapped_program_that_hangs_is_left_alone() {
         let second = tap();
         assert!(second < Duration::from_millis(500), "again: {second:?}");
         assert_eq!(told(), []);
+    });
+}
+
+/// What the focus watcher asks other programs always ends soon: one that hangs as the focus is
+/// read, or as the place of its field is, costs one wait and is left alone then (Rubylight#500).
+#[test]
+fn a_program_that_hangs_with_the_focus_is_left_alone() {
+    let _serial = serial();
+    let window = EditWindow::new(200);
+    let page = TestPage::new(window.window);
+    watching(window.edit, |watcher, report, told| {
+        watcher.focused = |automation, cache| {
+            // SAFETY: on the watcher's own thread, with COM initialized; a window of the test.
+            unsafe { automation.ElementFromHandleBuildCache(HWND(FOCUSED.get() as _), cache) }
+        };
+        FOCUSED.set(page.window);
+        page.tell(TestPage::HANG);
+        let mut read = || {
+            let began = Instant::now();
+            // SAFETY: on the watcher's own thread, with COM initialized.
+            unsafe { watcher.focus_moved(window.at(), report) };
+            began.elapsed()
+        };
+        let first = read();
+        assert!(first > Duration::from_secs(1), "it did not hang: {first:?}");
+        assert!(first < Duration::from_secs(5), "no limit: {first:?}");
+        let second = read();
+        assert!(second < Duration::from_millis(500), "again: {second:?}");
+        assert_eq!(told(), [], "a hanging program says nothing of the focus");
+    });
+}
+
+/// A game in borderless full screen has the focus on its bare window. Taps on it ask it nothing:
+/// a program that has text fields tells of the focus itself. In any other window, and once a
+/// field had the focus, a tap still asks.
+#[test]
+fn taps_on_a_full_screen_game_ask_it_nothing() {
+    use windows::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromWindow,
+    };
+    thread_local! {
+        static ASKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+    let _serial = serial();
+    let window = EditWindow::new(200);
+    let mut screen = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: a window of this test and a live local with its size set.
+    unsafe {
+        let monitor = MonitorFromWindow(HWND(window.window as _), MONITOR_DEFAULTTOPRIMARY);
+        GetMonitorInfoW(monitor, &mut screen).ok().unwrap();
+    }
+    let RECT {
+        left,
+        top,
+        right,
+        bottom,
+    } = screen.rcMonitor;
+    watching(window.edit, |watcher, report, _| {
+        watcher.focused = |automation, cache| {
+            ASKED.set(ASKED.get() + 1);
+            // SAFETY: on the watcher's own thread, with COM initialized; a window of the test.
+            unsafe { automation.ElementFromHandleBuildCache(HWND(FOCUSED.get() as _), cache) }
+        };
+        // The test's windows are of this process, which the watcher passes over.
+        watcher.process = 0;
+        watcher.listening = Some(Listening::new(watcher.thread));
+        let mut asked_by_a_tap = |focused, place| {
+            FOCUSED.set(focused);
+            EditWindow::place(window.window, place);
+            // SAFETY: on the watcher's own thread, with COM initialized.
+            unsafe {
+                watcher.focus_moved(window.at(), report);
+                watcher.held = None;
+                let before = ASKED.get();
+                watcher.tapped([-30_000; 2], window.at(), report);
+                ASKED.get() - before
+            }
+        };
+        let full = [left, top, right - left, bottom - top];
+        assert_eq!(asked_by_a_tap(window.window, full), 0, "a game");
+        assert_eq!(asked_by_a_tap(window.edit, full), 1, "a launcher's field");
+        assert_eq!(asked_by_a_tap(window.window, [100, 100, 400, 200]), 1);
     });
 }

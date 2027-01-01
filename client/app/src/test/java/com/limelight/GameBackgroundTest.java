@@ -37,6 +37,7 @@ public class GameBackgroundTest {
     private boolean announced;
     private boolean parked;
     private boolean prepared;
+    private boolean acceptHide = true;
     private boolean acceptReturn = true;
 
     @Before public void stream() {
@@ -72,6 +73,154 @@ public class GameBackgroundTest {
     private void back() {
         game.onStart();
         game.onResume();
+    }
+
+    @Test public void packetWriteCompletingAfterHomeWaitsForOneResumeOnlyHandoff() throws Exception {
+        game.getIntent().setClass(game, Game.class);
+        java.util.concurrent.CountDownLatch write = new java.util.concurrent.CountDownLatch(1);
+        Thread worker = new Thread(() -> {
+            try {
+                write.await();
+            } catch (InterruptedException stopped) {
+                Thread.currentThread().interrupt();
+                return;
+            }
+            game.runOnUiThread(() -> game.background.packetFinished(9, 1, g -> g == 9));
+        });
+        worker.start();
+        try {
+            away();
+        } finally {
+            write.countDown();
+        }
+        worker.join(2000);
+        ShadowLooper.idleMainLooper();
+        assertTrue(game.connected);
+        assertFalse(game.recoveryHandoffInProgress);
+        assertNull(game.connectionStopThread);
+        back();
+        assertResumesOnly(awaitStartedActivity(game));
+        assertNull(shadowOf(game).getNextStartedActivity());
+    }
+
+    private void fullChromaFails() {
+        game.streamRecovery.onPackedChromaFailure("the GPU path failed");
+        ShadowLooper.idleMainLooper();
+        assertTrue("the stream stays", game.connected);
+        assertFalse(game.isFinishing());
+        assertNull(game.pendingRecovery);
+    }
+
+    @Test public void fullChromaThatStopsInAnotherAppFallsBackOnTheWayBackEvenWithReconnectOff() throws Exception {
+        game.prefConfig.autoReconnect = false;
+        away();
+        fullChromaFails();
+        back();
+        assertTrue(awaitRecoveryLaunch(game, 1).getBooleanExtra(Game.EXTRA_PACKED_OFF, false));
+    }
+
+    @Test public void fullChromaThatStopsUnderAnotherWindowFallsBackOnceItIsGone() throws Exception {
+        game.prefConfig.autoReconnect = false;
+        game.onPause();
+        fullChromaFails();
+        game.onResume();
+        assertTrue(awaitRecoveryLaunch(game, 1).getBooleanExtra(Game.EXTRA_PACKED_OFF, false));
+    }
+
+    // Whichever came first, one new stream leaves full chroma out and takes the new packet size, which the engine holds.
+    @Test public void fullChromaAndANewPacketSizeTogetherReconnectOnceWithoutFullChroma() throws Exception {
+        for (boolean packetFirst : new boolean[] {true, false}) {
+            java.util.List<Long> accepted = new java.util.ArrayList<>();
+            Runnable packet = () -> game.background.packetFinished(9, 1, g -> accepted.add(g));
+            away();
+            if (packetFirst) packet.run();
+            fullChromaFails();
+            if (!packetFirst) packet.run();
+            back();
+            Intent next = awaitRecoveryLaunch(game, 1);
+            assertTrue("packet first: " + packetFirst, next.getBooleanExtra(Game.EXTRA_PACKED_OFF, false));
+            assertEquals(java.util.List.of(9L), accepted);
+            ShadowLooper.idleMainLooper(1, TimeUnit.MINUTES);
+            settleHandoff(game);
+            assertNull(shadowOf(game).getNextStartedActivity());
+            if (packetFirst) {
+                close();
+                stream();
+            }
+        }
+    }
+
+    @Test public void aStreamThatEndsAwayAfterFullChromaStoppedResumesWithoutIt() {
+        away();
+        fullChromaFails();
+        ShadowLooper.idleMainLooper(GameBackground.GRACE_MS, TimeUnit.MILLISECONDS);
+        assertFalse(game.connected);
+        assertTrue(game.stoppedStreamResumeIntent.getBooleanExtra(Game.EXTRA_PACKED_OFF, false));
+    }
+
+    @Test public void theDecoderKnowsWhenItsPictureIsHidden() {
+        java.util.List<Boolean> inView = new java.util.ArrayList<>();
+        game.decoderRenderer = new MediaCodecDecoderRenderer(game, game.prefConfig, null, 0, false, false, "", null) {
+            @Override public boolean hasShownVideo() { return true; }
+            @Override public void setInView(boolean seen) { inView.add(seen); }
+        };
+        away();
+        assertEquals(java.util.List.of(false), inView);
+        back();
+        assertEquals(java.util.List.of(false, true), inView);
+    }
+
+    @Test public void rollbackReissuedAfterHomeAndRoamStartsOneResumeOnlyStream() throws Exception {
+        game.getIntent().setClass(game, Game.class);
+        long[] generation = {9};
+        away();
+        game.background.packetFinished(9, 1, g -> g == generation[0]);
+        generation[0]++;
+        back();
+        assertTrue(game.connected);
+        assertFalse(game.recoveryHandoffInProgress);
+        game.background.packetFinished(10, 1, g -> g == generation[0]);
+        assertResumesOnly(awaitStartedActivity(game));
+        assertNull(shadowOf(game).getNextStartedActivity());
+    }
+
+    @Test public void pendingPacketChangeCannotReconnectAReplacementOrStoppedSession() {
+        long[] generation = {9};
+        away();
+        game.background.packetFinished(9, 1, g -> g == generation[0]);
+        generation[0]++;
+        back();
+        assertTrue(game.connected);
+        away();
+        game.background.packetFinished(10, 1, g -> g == generation[0]);
+        game.background.stopping();
+        back();
+        assertTrue(game.connected);
+        assertFalse(game.recoveryHandoffInProgress);
+    }
+
+    @Test public void aClientHeldBitrateDropsWhileHiddenAndReturnsBeforeTheAnswer() {
+        java.util.List<Integer> sent = new java.util.ArrayList<>();
+        game.rateChanges = new StreamRateChanges((serial, kbps, fps) -> sent.add(kbps));
+        game.bitrateKept = game.adaptation.clientTookBitrate = true;
+        game.currentBitrate = 19000;
+        away();
+        ShadowLooper.idleMainLooper(1100, TimeUnit.MILLISECONDS);
+        assertEquals(java.util.Collections.singletonList(2000), sent);
+        back();
+        assertEquals(java.util.Arrays.asList(2000, 19000), sent);
+        assertEquals(19000, game.currentBitrate);
+    }
+
+    @Test public void switchingAppsDoesNotTakeControlFromThePc() {
+        game.rateChanges = new StreamRateChanges((serial, kbps, fps) -> {
+            fail("a bitrate write would turn off host congestion control");
+            return false;
+        });
+        game.currentBitrate = 19000;
+        away();
+        ShadowLooper.idleMainLooper(1100, TimeUnit.MILLISECONDS);
+        back();
     }
 
     @Test public void aShortSwitchSilencesEverythingAndReturnsToTheSameStreamEvenWithRecoveryOff() {
@@ -255,6 +404,18 @@ public class GameBackgroundTest {
         service.onDestroy();
     }
 
+    /** A presentation on another screen stays there at Home while the stream waits to resume. */
+    @Test public void theModePinnedForHdrGoesWithTheStreamAtHome() {
+        android.view.WindowManager.LayoutParams window = game.getWindow().getAttributes();
+        window.preferredDisplayModeId = 2;
+        ReflectionHelpers.setField(game.videoOutput.refresh, "hdrPin", com.limelight.binding.video.RefreshSwitchMonitorTest.mode(2, 60f));
+        shadowOf(game.getSystemService(KeyguardManager.class)).setKeyguardLocked(true);
+        game.onPause();
+        game.onStop();
+        assertFalse(game.isFinishing());
+        assertEquals(0, game.getWindow().getAttributes().preferredDisplayModeId);
+    }
+
     @Test public void lockedDevicesKeepTheirOrdinaryStopPath() {
         shadowOf(game.getSystemService(KeyguardManager.class)).setKeyguardLocked(true);
         game.onPause();
@@ -272,6 +433,22 @@ public class GameBackgroundTest {
         assertNull(game.connectionStopThread);
     }
 
+    @Test @Config(sdk = 33)
+    public void aRendererThatCannotParkRefusesPicturesAndStopsOnHome() throws Exception {
+        ReflectionHelpers.setField(game.decoderRenderer, "videoDecoder", android.media.MediaCodec.createDecoderByType("video/avc"));
+        assertTrue(game.canPickPadPicture());
+        ReflectionHelpers.setField(game.decoderRenderer, "vulkanRenderer",
+                ReflectionHelpers.callConstructor(com.limelight.binding.video.VulkanRendererBridge.class,
+                        ReflectionHelpers.ClassParameter.from(long.class, 0L)));
+        assertFalse(game.canPickPadPicture());
+        assertFalse(game.background.canHoldForAppSwitch());
+        game.onPause();
+        game.onStop();
+        assertFalse(game.background.held());
+        assertFalse(game.connected);
+        assertFalse(LinkGate.held());
+    }
+
     @Test public void aSecondScreenMustNotLeaveAnotherConnectionBehind() {
         game.prefConfig.dualScreen = true;
         game.onPause();
@@ -284,7 +461,8 @@ public class GameBackgroundTest {
         game.decoderRenderer = new MediaCodecDecoderRenderer(game, game.prefConfig, null, 0, false, false, "", null) {
             @Override public boolean hasShownVideo() { return true; }
             @Override public void prepareForStop() { prepared = true; }
-            @Override public boolean hideOutput() { parked = true; return true; }
+            @Override public boolean canHideOutput() { return true; }
+            @Override public boolean hideOutput() { parked = acceptHide; return parked; }
             @Override public boolean showOutput(Surface target) { parked = false; return acceptReturn; }
         };
     }
@@ -340,6 +518,8 @@ public class GameBackgroundTest {
     }
 
     @Test @Config(sdk = 29) public void aDecoderWithoutATemporaryTargetStillStopsAndOffersResume() {
+        canRetarget();
+        acceptHide = false;
         away();
         loseSurface();
         assertFalse(game.background.held());

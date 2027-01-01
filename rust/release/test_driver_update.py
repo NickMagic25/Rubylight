@@ -64,6 +64,14 @@ class Reading(unittest.TestCase):
         self.assertEqual(du.host_problems(line + missing), [])
         self.assertEqual(len(du.host_problems(line)), 1)
 
+    def test_a_server_without_the_xbox_driver_is_no_fault_but_an_old_gamepad_driver_is(self):
+        source = (ROOT / 'rust/host/stream/src/gamepad_driver.rs').read_text(encoding='utf-8')
+        said = re.findall(r'"(The virtual controller type is an Xbox One [^"]+)"', source)
+        self.assertEqual(len(said), 2)
+        problems = [du.host_problems(f'2026-12-31T14:17:00.000000Z  WARN butterpollo_session::session::warnings: {text} code="gamepad_xbox_unseen"\n')
+                    for text in said]
+        self.assertEqual([len(found) for found in problems], [0, 1])
+
     def test_a_driver_rises_to_the_candidates_version(self):
         kit, new = '10.0.28000.2526', '8.1.0.8540'
         self.assertTrue(du.rose('8.0.2', 'display', '8.0.2.8537', new, new))

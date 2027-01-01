@@ -57,6 +57,27 @@ pub struct Args {
     #[cfg(target_os = "linux")]
     #[arg(long, hide = true, exclusive = true)]
     pairing_popup: bool,
+    #[cfg(target_os = "macos")]
+    #[arg(long, hide = true, exclusive = true)]
+    watch_mac_audio: Option<PathBuf>,
+    #[cfg(target_os = "macos")]
+    #[arg(long, hide = true, exclusive = true,num_args=1..)]
+    cover_mac_screens: Option<Vec<u32>>,
+    #[cfg(target_os = "macos")]
+    #[arg(long, hide = true, exclusive = true, num_args = 2)]
+    watch_mac_usb: Option<Vec<String>>,
+    /// Exits with what macOS allows a program that starts now.
+    #[cfg(target_os = "macos")]
+    #[arg(long, hide = true, exclusive = true)]
+    allowed: bool,
+    /// Keeps this display the main one until standard input closes. The host runs it for a stream.
+    #[cfg(target_os = "macos")]
+    #[arg(long, hide = true, exclusive = true, value_name = "ID")]
+    hold_main_display: Option<u32>,
+    /// Switches a virtual display to this mode, in millihertz and pixels per point.
+    #[cfg(target_os = "macos")]
+    #[arg(long, hide = true, exclusive = true, num_args = 5, value_names = ["ID", "WIDTH", "HEIGHT", "MHZ", "DENSITY"])]
+    pick_display_mode: Option<Vec<u32>>,
     /// The NVIDIA component's check of NGX, in a process of its own; the
     /// value is the profile folder, for the component and its crash report.
     #[arg(long, hide = true, value_name = "PROFILE")]
@@ -132,7 +153,10 @@ pub fn run() -> Result<()> {
     butterpollo_win_graphics::capture::enable_dpi_awareness();
     // While this is the only thread.
     #[cfg(target_os = "linux")]
-    butterpollo_win_io::game_mode::adopt_display();
+    {
+        butterpollo_win_io::game_mode::adopt_display();
+        butterpollo_win_io::process::adopt_games_folders();
+    }
     #[cfg(windows)]
     butterpollo_win_io::workstation::webauthn::set_companion(include_bytes!(concat!(
         env!("OUT_DIR"),
@@ -156,6 +180,30 @@ pub fn run() -> Result<()> {
     if args.pairing_popup {
         // The helper uses its own main thread for SDL. It never loads a profile.
         std::process::exit(butterpollo_win_io::pairing_popup::run_helper());
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(device) = &args.watch_mac_usb {
+        return butterpollo_win_io::input::watch_mac_usb(device[0].parse()?, &device[1]);
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(display) = args.cover_mac_screens {
+        return butterpollo_win_display::privacy_curtain::cover_screens(&display);
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(profile) = &args.watch_mac_audio {
+        return butterpollo_win_io::audio_route::watch_mac_audio(profile);
+    }
+    #[cfg(target_os = "macos")]
+    if args.allowed {
+        std::process::exit(butterpollo_win_io::permission::answer());
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(display) = args.hold_main_display {
+        return butterpollo_win_display::display_arrangement::hold_main_display(display);
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(numbers) = &args.pick_display_mode {
+        return butterpollo_win_display::display::pick_display_mode(numbers);
     }
     if args.crash_reporter {
         return butterpollo_win_io::crash::reporter();
@@ -234,10 +282,16 @@ pub fn run() -> Result<()> {
     }
     if args.diagnostics {
         let _com = butterpollo_win_graphics::capture::ComGuard::new()?;
+        let firewall = std::env::current_exe()
+            .map_err(anyhow::Error::from)
+            .and_then(|exe| butterpollo_win_io::firewall::problems(&exe, 47989));
+        #[cfg(windows)]
+        let firewall =
+            firewall.map(|found| found.blocked.into_iter().chain(found.narrower).collect());
         println!(
             "{}",
             serde_json::to_string_pretty(
-                &serde_json::json!({"version":env!("CARGO_PKG_VERSION"),"displays":butterpollo_win_graphics::capture::displays()?,"monitors":butterpollo_win_display::display::monitors()?,"virtual_display_driver":butterpollo_win_display::display::virtual_display_available(),"virtual_display_status":butterpollo_win_display::display::virtual_display_status(),"firewall":std::env::current_exe().map_err(anyhow::Error::from).and_then(|exe| butterpollo_win_io::firewall::problems(&exe, 47989)).unwrap_or_else(|error| vec![format!("firewall rules could not be read: {error:#}")]),"wake":wake::diagnostics()})
+                &serde_json::json!({"version":env!("CARGO_PKG_VERSION"),"displays":butterpollo_win_graphics::capture::displays()?,"monitors":butterpollo_win_display::display::monitors()?,"virtual_display_driver":butterpollo_win_display::display::virtual_display_available(),"virtual_display_status":butterpollo_win_display::display::virtual_display_status(),"firewall":firewall.unwrap_or_else(|error| vec![format!("firewall rules could not be read: {error:#}")]),"wake":wake::diagnostics()})
             )?
         );
         return Ok(());
@@ -303,6 +357,16 @@ pub fn run() -> Result<()> {
         {
             return prefix.join("share/rubylight/assets/web");
         }
+        #[cfg(target_os = "macos")]
+        if !beside.join("index.html").is_file()
+            && package.ends_with("Contents/MacOS")
+            && let Some(contents) = package.parent()
+        {
+            let bundled = contents.join("Resources/assets/web");
+            if bundled.join("index.html").is_file() {
+                return bundled;
+            }
+        }
         beside
     });
     let workers = tokio_worker_threads(
@@ -344,6 +408,7 @@ fn reset_credentials(directory: PathBuf, username: String, password: &str) -> Re
 
 fn smoke(args: &Args) -> Result<()> {
     let _com = butterpollo_win_graphics::capture::ComGuard::new()?;
+    #[cfg(not(target_os = "macos"))]
     let _priority = butterpollo_win_graphics::capture::Priority::new();
     let mut capture =
         butterpollo_win_graphics::capture::Capture::new_format("", &args.capture, args.hdr)?;

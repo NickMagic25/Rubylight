@@ -5,6 +5,7 @@ use super::types::{
     Availability, Evidence, Family, Feature, PERMISSION_CLIPBOARD_READ, PERMISSION_CLIPBOARD_SET,
     PERMISSION_SERVER_COMMAND, PYROWAVE_BANDWIDTH_PROBE_BYTES, Reason,
 };
+use rubylight_native_api::usb::UsbHostState;
 
 impl Evidence {
     pub(super) fn availability(&self, feature: Feature) -> Availability {
@@ -373,10 +374,24 @@ impl Evidence {
             Feature::PipelineRates => self.serverinfo_version(self.pipeline_rates_version),
             Feature::SecondScreen => self.serverinfo_version(self.second_screen_version),
             Feature::InternetPlay => self.serverinfo_version(self.internet_play_version),
-            Feature::UsbForwarding => {
-                let refused = (!self.usb_permission).then_some(Reason::UsbPermission);
-                self.native_feature(self.usb_offered, refused)
-            }
+            // The host lists the feature only once it works, and says itself what is missing.
+            Feature::UsbForwarding => match self.usb_state {
+                Some(
+                    UsbHostState::NeedsSetup
+                    | UsbHostState::SettingUp
+                    | UsbHostState::NeedsRestart
+                    | UsbHostState::NeedsAdministrator
+                    | UsbHostState::Off,
+                ) => self.native_feature(true, Some(Reason::UsbSetup)),
+                Some(UsbHostState::NotAllowed) => {
+                    self.native_feature(true, Some(Reason::UsbPermission))
+                }
+                // Ready, a state from a newer host, or a host that tells none.
+                Some(UsbHostState::Ready | UsbHostState::Unknown) | None => {
+                    let refused = (!self.usb_permission).then_some(Reason::UsbPermission);
+                    self.native_feature(self.usb_offered, refused)
+                }
+            },
             Feature::ImageClipboard => {
                 let native = self.native_feature(self.image_clipboard_offered, None);
                 if native.is_supported() {
@@ -467,6 +482,10 @@ impl Evidence {
             // Read before a launch, from serverinfo; the native feature says the same.
             Feature::LaunchCurtain if self.launch_curtain_offered => Availability::Supported,
             Feature::LaunchCurtain => self.serverinfo_version(self.launch_curtain_version),
+            Feature::AutoRateCheck if self.auto_rate_check_offered => Availability::Supported,
+            Feature::AutoRateCheck => {
+                self.serverinfo_version_known(self.auto_rate_check_version, 1)
+            }
             Feature::HeadphoneSurround => {
                 self.native_feature(self.headphone_surround_offered, None)
             }
@@ -520,10 +539,16 @@ impl Evidence {
             Feature::WifiKeepAwake => self.serverinfo_version(self.wifi_keepawake_version),
             Feature::PrivacyCurtain => self.native_feature(self.privacy_curtain_offered, None),
             Feature::MonitorSwitch => self.native_feature(self.monitor_switch_offered, None),
+            Feature::LaunchMonitor => self.native_feature(self.launch_monitor_offered, None),
             Feature::FrameGeneration => self.native_feature(self.frame_generation_offered, None),
             Feature::DvrDownload => self.native_feature(self.dvr_download_offered, None),
             Feature::WorkstationAgent => self.native_feature(self.workstation_agent_offered, None),
             Feature::GameUpdates => self.native_feature(self.game_updates_offered, None),
+            Feature::GuestsChanged => self.serverinfo_version_known(
+                self.guests_changed_version,
+                i32::from(rubylight_protocol::guests_changed::SERVERINFO_VERSION),
+            ),
+            Feature::GuestLaunch => self.serverinfo_version(self.guest_launch_version),
             Feature::ScreenChange => self.serverinfo_version_known(
                 self.screen_change_version,
                 i32::from(rubylight_protocol::screen_change::SERVERINFO_VERSION),

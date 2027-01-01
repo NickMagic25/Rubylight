@@ -83,6 +83,34 @@ fn precise_waits_end_on_the_signal_or_at_the_deadline() -> Result<()> {
     Ok(())
 }
 #[test]
+fn claim_tail_preserves_encoder_wakes_and_capture_wins_ties() -> Result<()> {
+    let timer = Timer::new()?;
+    let capture = Signal::new()?;
+    let output = Signal::new()?;
+    let signals = [&capture, &output];
+    output.set()?;
+    let later = Instant::now() + Duration::from_secs(2);
+    assert_eq!(
+        timer.until_claim(later, &signals, || unreachable!())?,
+        WaitEnd::Extra
+    );
+    let expired = Instant::now();
+    assert_eq!(
+        timer.until_claim(expired, &signals, || true)?,
+        WaitEnd::Extra
+    );
+    capture.set()?;
+    assert_eq!(
+        timer.until_claim(expired, &signals, || true)?,
+        WaitEnd::Signal
+    );
+    let due = Instant::now() + Duration::from_micros(200);
+    assert_eq!(timer.until_claim(due, &[], || false)?, WaitEnd::Deadline);
+    assert!(Instant::now() >= due);
+    Ok(())
+}
+
+#[test]
 fn short_and_expired_deadlines_do_not_return_early() -> Result<()> {
     let timer = Timer::new()?;
     for wait in [
@@ -283,7 +311,6 @@ fn native_streaming_scope_is_restored_after_the_last_stream() -> Result<()> {
     let streams = STREAMS.lock().unwrap();
     assert_eq!(streams.count, 0);
     assert!(streams.wlan.is_none());
-    assert!(streams.mouse_keys.is_none());
     drop(streams);
 
     // A standalone ProcessPriorityScope (controller-only / mic-only sessions) must
@@ -450,22 +477,4 @@ fn wait_paced_skips_sub_lead_waits_and_decays_latched_lead_over_accumulated_dead
         );
     }
     Ok(())
-}
-
-#[test]
-fn mouse_keys_spi_calls_pass_struct_size_instead_of_zero() {
-    use windows::Win32::UI::Accessibility::MOUSEKEYS;
-    assert_eq!(mouse_keys_spi_size(), size_of::<MOUSEKEYS>() as u32);
-    assert!(mouse_keys_spi_size() > 0);
-    // Guard against regressions back to `uiParam = 0` on SPI_GETMOUSEKEYS / SPI_SETMOUSEKEYS.
-    let src = include_str!("../timing.rs");
-    assert!(
-        !src.contains("SPI_GETMOUSEKEYS,\n            0,"),
-        "SPI_GETMOUSEKEYS must pass size_of::<MOUSEKEYS>()"
-    );
-    assert!(
-        !src.contains("SPI_SETMOUSEKEYS,\n                0,")
-            && !src.contains("SPI_SETMOUSEKEYS,\n                    0,"),
-        "SPI_SETMOUSEKEYS must pass size_of::<MOUSEKEYS>()"
-    );
 }

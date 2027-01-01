@@ -1,5 +1,5 @@
 //! `GET /wake/relay` and `POST /wake/relay/enroll` against a fake PC (`wake::fake`, Ethernet
-//! 192.168.4.20/24): off by default, who may read and enroll, and only from the PC's network.
+//! 192.168.6.20/24): off by default, who may read and enroll, and only from the PC's network.
 use super::*;
 use butterpollo_stream::wake::fake::Fake;
 use rubylight_native_api::wake_relay::{RelayEnrolled, WakeRelayInfo};
@@ -15,7 +15,7 @@ fn turn_on(s: &Setup) {
 fn from(s: &Setup, peer: &str) -> Connection {
     Connection {
         peer: format!("{peer}:50000").parse().unwrap(),
-        local: "192.168.4.20:47984".parse().unwrap(),
+        local: "192.168.6.20:47984".parse().unwrap(),
         ..s.connection.clone()
     }
 }
@@ -46,7 +46,7 @@ async fn off_by_default_and_nothing_is_handed_out() {
     assert!(!features(&s).await.iter().any(|f| f == "wake.relay"));
     let info: WakeRelayInfo = serde_json::from_slice(&s.get("/wake/relay").await.body).unwrap();
     assert!(!info.enabled && info.bundle.is_none() && info.relays.is_empty());
-    enroll(&s, &from(&s, "192.168.4.50"), r#"{"action":"enroll"}"#)
+    enroll(&s, &from(&s, "192.168.6.50"), r#"{"action":"enroll"}"#)
         .await
         .assert_error(403, "forbidden");
 }
@@ -57,7 +57,7 @@ async fn a_relay_enrolls_only_with_host_control_from_the_pcs_own_network() {
     Fake::new().on(s.host());
     turn_on(&s);
     assert!(features(&s).await.iter().any(|f| f == "wake.relay"));
-    let lan = from(&s, "192.168.4.50");
+    let lan = from(&s, "192.168.6.50");
     enroll(&s, &lan, r#"{"action":"enroll"}"#)
         .await
         .assert_error(403, "host_control_required");
@@ -81,9 +81,9 @@ async fn a_relay_enrolls_only_with_host_control_from_the_pcs_own_network() {
     assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
     let enrolled: RelayEnrolled = serde_json::from_slice(&reply.body).unwrap();
     let assignment = enrolled.assignment.unwrap();
-    assert_eq!(assignment.macs[0], "02:7C:16:B4:13:4F");
-    assert_eq!(assignment.broadcasts, ["192.168.4.255"]);
-    assert_eq!(assignment.address.as_deref(), Some("192.168.4.20"));
+    assert_eq!(assignment.macs[0], "02:3C:5A:B7:2D:6E");
+    assert_eq!(assignment.broadcasts, ["192.168.6.255"]);
+    assert_eq!(assignment.address.as_deref(), Some("192.168.6.20"));
     assert_eq!(enrolled.relays[0].name, "NUC");
 
     // The device reads its keys for that relay.

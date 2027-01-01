@@ -648,12 +648,17 @@ fn work_windows_take_the_key_settings_of_their_pc() {
     use nightjar_desktop_config::config::WorkShortcutMode as ConfigMode;
     use nightjar_desktop_media::workstation::input::WorkShortcutMode as MediaMode;
 
-    const KEYS: [&str; 2] = ["swap_macos_modifiers", "work_shortcut_mode"];
+    const KEYS: [&str; 3] = [
+        "swap_macos_modifiers",
+        "work_shortcut_mode",
+        "right_alt_as_meta",
+    ];
     let own = |swap_macos_modifiers, work_shortcut_mode| {
         let mut own = crate::config::Overrides::default();
         own.capture(
             &crate::config::Settings {
                 swap_macos_modifiers,
+                right_alt_as_meta: true,
                 work_shortcut_mode,
                 ..Default::default()
             },
@@ -674,6 +679,11 @@ fn work_windows_take_the_key_settings_of_their_pc() {
     server.wait_accepted();
     assert!(pc.coord.has_active_session());
     assert_eq!(pc.coord.shortcut_mode, MediaMode::Remote);
+
+    let input = pc.coord.runtime.as_mut().unwrap().media_input_mut();
+    let _ = input.translate_key_stateful(SDL_SCANCODE_RALT, SDL_KMOD_RALT, true, false);
+    assert!(input.held_remote_keys().contains(&0xe7));
+    let _ = input.translate_key_stateful(SDL_SCANCODE_RALT, SDL_KMOD_NONE, false, false);
 
     // The PC's own value counts over the main one, on every turn and not only at the start.
     pc.launcher.settings.swap_macos_modifiers = true;
@@ -7542,6 +7552,7 @@ fn poll_runtime_suspends_before_opening_work_playback_sink() {
     let server = bind_loopback(&identity);
     let live_port = server.port();
     let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+    let (accepted_tx, accepted_rx) = std::sync::mpsc::channel::<()>();
     let server_thread = std::thread::spawn(move || {
         let mut transport = server
             .accept_transport(
@@ -7550,6 +7561,7 @@ fn poll_runtime_suspends_before_opening_work_playback_sink() {
                 std::time::Duration::from_secs(5),
             )
             .expect("loopback TLS 1.3 accept");
+        let _ = accepted_tx.send(());
         let _ = done_rx.recv();
         transport.close();
     });
@@ -7597,7 +7609,53 @@ fn poll_runtime_suspends_before_opening_work_playback_sink() {
     coord.set_stream_audio_suppressed(true);
     assert!(!coord.playback_audio_active());
 
+    // macOS refuses to set up a socket whose other end has already gone.
+    accepted_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("the PC took the connection");
     coord.shutdown();
     let _ = done_tx.send(());
     server_thread.join().unwrap();
+}
+
+/// The PC sends a picture only when something changes in the window.
+#[cfg(any(windows, target_os = "linux"))]
+#[test]
+fn after_a_graphics_reset_work_asks_the_pc_for_the_pictures_it_lost() {
+    use nightjar_desktop_media::workstation::video::{DecodedWorkFrame, DecodedWorkPixels};
+    on_a_dummy_screen(|| {
+        let mut form = Form::new(PresentationMode::AppWindows);
+        let rt = form.coord.runtime.as_mut().unwrap();
+        let surface = rt.windows().surface_keys()[0];
+        let window = nightjar_policy::workstation::windows::ViewSize {
+            width: 624,
+            height: 441,
+        };
+        let frame = DecodedWorkFrame {
+            surface,
+            window,
+            width: 2,
+            height: 2,
+            format: 0,
+            hdr: false,
+            full_range: true,
+            colorspace: 0,
+            frame_number: 1,
+            is_idr: true,
+            pixels: DecodedWorkPixels::Rgba32 {
+                bytes: vec![255; 16],
+                pitch: 8,
+            },
+        };
+        assert!(rt.windows_mut().present_decoded_frame(surface, &frame));
+        assert!(rt.windows().picture_window(surface).is_some());
+        assert!(rt.windows_go_on(Instant::now()));
+        form.coord.recover_renderers();
+        let rt = form.coord.runtime.as_ref().unwrap();
+        assert!(rt.windows().picture_window(surface).is_none());
+        assert!(rt.media_video().needs_idr(surface));
+        assert!(!rt.windows_go_on(Instant::now()), "it waits for a new one");
+        form.draw();
+        form.coord.shutdown();
+    });
 }

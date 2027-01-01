@@ -32,6 +32,37 @@ pub(in crate::ui) fn cut_after_a_word(ui: &Ui, job: LayoutJob) -> Arc<Galley> {
     ui.painter().layout_job(short)
 }
 
+/// `font`, down to six sevenths of its size where a plugin's wider face leaves `words` too long for `width`.
+/// Nightjar's own look keeps the size: its words were measured for their places.
+pub(in crate::ui) fn fitting(
+    ui: &Ui,
+    words: &str,
+    mut font: egui::FontId,
+    width: f32,
+) -> egui::FontId {
+    if crate::theme::plugin::active().is_some() {
+        let wanted = chrome::measure(ui, words, font.clone());
+        if wanted > width {
+            font.size *= (width / wanted * 0.995).max(6.0 / 7.0);
+        }
+    }
+    font
+}
+
+/// The width of the longest piece of `words` that a line break cannot divide.
+pub(in crate::ui) fn longest_word(ui: &Ui, words: &str, font: &egui::FontId) -> f32 {
+    // Chinese, Japanese and Korean break between any two characters.
+    words
+        .split(|c: char| c.is_whitespace() || c >= '\u{2E80}')
+        .map(|word| {
+            ui.painter()
+                .layout_no_wrap(word.to_owned(), font.clone(), Color32::PLACEHOLDER)
+                .size()
+                .x
+        })
+        .fold(0.0, f32::max)
+}
+
 /// Where the last word of `text` that is whole before `at` ends, without a comma or dash after it. None where
 /// that would leave little of the text: a script that has no spaces, or a very long word.
 fn end_of_words(text: &str, at: usize) -> Option<usize> {

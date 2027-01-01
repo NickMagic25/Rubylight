@@ -99,6 +99,12 @@ impl LinkRate {
             // rolled back by the host's own refused sends says nothing about
             // where that edge is.
             if !host_only {
+                // In a measured climb the rollback can still be far above
+                // a new bottleneck. A second loss within the evidence window
+                // can use the delivered rate instead of another half step.
+                if self.measured_start_only() && self.failed_at.is_none() && back_to < failed {
+                    self.last_cut = Some(now);
+                }
                 self.learn(back_to, failed, now, retry, true);
             }
             self.hold = (self.hold * 2).min(MAX_HOLD);
@@ -249,8 +255,17 @@ impl LinkRate {
         let repeat = self
             .last_cut
             .is_some_and(|at| now.saturating_duration_since(at) < EVIDENCE_WINDOW);
+        // Sustained startup overload is the other exception. The frame
+        // failure share saturates at 75% even on a path delivering half the
+        // packets. Use only a measured packet share here, at most two
+        // ordinary half cuts in one, with the same encoder and wire floors.
+        let startup = self.events.startup_delivery.filter(|_| {
+            !host_only && why.share_known && self.state == State::Full && self.steps_down == 0
+        });
         let lowest = if repeat {
             REPEAT_CUT_FLOOR_BPS
+        } else if startup.is_some() {
+            from / 4
         } else if holdable && held.is_none() && self.isolated_burst(now, period) {
             // All three frames in a short gap failed, but that tiny sample
             // cannot estimate sustained throughput. Still make the ordinary
@@ -259,7 +274,7 @@ impl LinkRate {
         } else {
             from * MIN_CUT_PERCENT / 100
         };
-        let estimate = estimate.filter(|_| why.share_known);
+        let estimate = startup.or(estimate.filter(|_| why.share_known));
         // A queue standing at a rate the stream climbed to after an earlier
         // cut: the link edge is just under it, not far below.
         let climbing = self.state == State::Limited && self.bad.is_some() && self.rtt_elevated();
@@ -364,6 +379,7 @@ impl LinkRate {
         fec: usize,
         period: Duration,
         current_kbps: u32,
+        delivery: Option<u64>,
     ) {
         self.expire_encoder_floor(now);
         let from_kbps = if self.state == State::Full {
@@ -401,6 +417,14 @@ impl LinkRate {
             self.failed_probes += 1;
         }
         let mut target = cur * QUEUE_CUT_PERCENT / 100;
+        if let Some(video_bps) = delivery {
+            // The ring counts actual video wire bytes. Convert to the controller's
+            // total budget with the same headroom and audio reserve as total_bps.
+            self.delivered_bps = video_bps;
+            let total = (video_bps * 10).div_ceil(9) + budget.audio_bps;
+            let measured = (total * DELIVERED_PERCENT / 100).max(cur * MIN_CUT_PERCENT / 100);
+            target = target.min(measured);
+        }
         if let Some(back_to) = back_to {
             target = target.min(back_to);
         }
@@ -497,7 +521,7 @@ mod tests {
         let period = Duration::from_micros(16_667);
 
         // First standing-queue cut (12 % step down) starts at HOLD.
-        rate.queue_cut(now, 20, period, 50_000);
+        rate.queue_cut(now, 20, period, 50_000, None);
         assert_eq!(rate.queue_steps, 1);
         assert_eq!(rate.retry_wait, HOLD);
         assert_eq!(rate.hold, HOLD);
@@ -506,7 +530,7 @@ mod tests {
         // must be recognized as a repeat edge so retry_wait and hold back off.
         let t2 = now + Duration::from_secs(3);
         let cur_kbps = rate.encoder_kbps(20, period);
-        rate.queue_cut(t2, 20, period, cur_kbps);
+        rate.queue_cut(t2, 20, period, cur_kbps, None);
         assert_eq!(rate.queue_steps, 2);
         assert!(rate.learned.is_some());
         assert_eq!(rate.retry_wait, RETRY_FIRST);
@@ -515,7 +539,7 @@ mod tests {
         // Third consecutive standing-queue cut doubles both waits again.
         let t3 = t2 + Duration::from_secs(3);
         let cur_kbps = rate.encoder_kbps(20, period);
-        rate.queue_cut(t3, 20, period, cur_kbps);
+        rate.queue_cut(t3, 20, period, cur_kbps, None);
         assert_eq!(rate.queue_steps, 3);
         assert_eq!(rate.retry_wait, RETRY_FIRST * 2);
         assert_eq!(rate.hold, HOLD * 4);

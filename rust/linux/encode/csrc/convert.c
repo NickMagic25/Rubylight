@@ -68,6 +68,7 @@ struct slot {
 };
 
 struct rl_convert {
+	unsigned card;
 	AVBufferRef *device_ref, *frames;
 	AVHWDeviceContext *device;
 	VkDevice vk;
@@ -77,8 +78,8 @@ struct rl_convert {
 	VkSampler sampler;
 	VkDescriptorSetLayout set_layout;
 	VkPipelineLayout layout;
-	VkPipeline pipelines[4];  /* Frame Warp's passes; otherwise the conversion, and the one that also shrinks */
-	int shrinks;
+	VkPipeline pipelines[5];  /* Frame Warp's four passes or the conversion variants in rgb.glsl */
+	unsigned reduction;
 	struct layers history, readback;
 	VkDescriptorPool sets;
 	VkCommandPool pool;
@@ -163,9 +164,9 @@ static VkResult build(struct rl_convert *c, unsigned index)
 		buffer ? sizeof(rl_convert_buffer_code) : sizeof(rl_convert_code) };
 	const struct shader *shader = warp ? &passes[index] : &rgb;
 	const uint32_t choices[] = { c->full_chroma, buffer ? c->parameters.code != 1.f / 255 : c->target == RL_PLANAR, c->packing,
-		index };
-	const VkSpecializationMapEntry entries[] = { { 0, 0, 4 }, { 1, 4, 4 }, { 2, 8, 4 }, { 3, 12, 4 } };
-	const VkSpecializationInfo constants = { 4, entries, sizeof(choices), choices };
+		index, c->transfer };
+	const VkSpecializationMapEntry entries[] = { { 0, 0, 4 }, { 1, 4, 4 }, { 2, 8, 4 }, { 3, 12, 4 }, { 4, 16, 4 } };
+	const VkSpecializationInfo constants = { 5, entries, sizeof(choices), choices };
 	VkShaderModule module;
 	VkResult r = c->CreateShaderModule(c->vk, &(VkShaderModuleCreateInfo){
 		.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = shader->bytes, .pCode = shader->code },
@@ -178,6 +179,17 @@ static VkResult build(struct rl_convert *c, unsigned index)
 		c->alloc, &c->pipelines[index]);
 	c->DestroyShaderModule(c->vk, module, c->alloc);
 	return r;
+}
+
+int rl_convert_prime(struct rl_convert *c)
+{
+	int built = 0;
+	for (unsigned i = 0; i < sizeof(c->pipelines) / sizeof(*c->pipelines); ++i) {
+		if (c->pipelines[i]) continue;
+		if (vk_result(build(c, i)) != VK_SUCCESS) return -1;
+		++built;
+	}
+	return built;
 }
 
 static int make_pipeline(struct rl_convert *c, char *error, size_t room)
@@ -248,6 +260,7 @@ static struct rl_convert *open_queue(AVBufferRef *device, char *error, size_t ro
 		av_free(c);
 		return NULL;
 	}
+	c->card = rl_gpu_current();
 	c->device = (AVHWDeviceContext *)device->data;
 	vk = c->device->hwctx;
 	c->vk = vk->act_dev;
@@ -338,6 +351,46 @@ static VkResult retire(struct rl_convert *c, struct slot *slot)
 	return r;
 }
 
+/* An unsuccessful encode may have queued the Vulkan read without returning
+ * a packet. Keep the compositor buffer until all submitted reads are done. */
+int rl_convert_wait_inputs(struct rl_convert *c)
+{
+	VkFence fences[SLOTS];
+	uint32_t count = 0;
+	if (!c) return 1;
+	for (int i = 0; i < SLOTS; i++)
+		if (c->slots[i].busy) fences[count++] = c->slots[i].fence;
+	return !count || c->WaitForFences(c->vk, count, fences, VK_TRUE, 1000000000ull) == VK_SUCCESS;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL check_wait(VkDevice device, uint32_t count, const VkFence *fences,
+						VkBool32 all, uint64_t timeout)
+{
+	int *calls = (int *)device;
+	(*calls)++;
+	if (count == 1) return VK_ERROR_OUT_OF_HOST_MEMORY;
+	if (count != 2 || !all || !timeout || fences[0] != (VkFence)1 || fences[1] != (VkFence)3)
+		return VK_ERROR_INITIALIZATION_FAILED;
+	return *calls == 1 ? VK_TIMEOUT : VK_SUCCESS;
+}
+
+int rl_test_conversion_wait(void)
+{
+	int calls = 0;
+	struct rl_convert c = { .vk = (VkDevice)&calls, .WaitForFences = check_wait };
+	if (!rl_convert_wait_inputs(&c) || calls) return -1;
+	c.slots[0] = (struct slot){ .busy = 1, .fence = (VkFence)1 };
+	c.slots[2] = (struct slot){ .busy = 1, .fence = (VkFence)3 };
+	if (rl_convert_wait_inputs(&c) || calls != 1) return -1;
+	if (!rl_convert_wait_inputs(&c) || calls != 2) return -1;
+	/* Close must abandon even a non-timeout failure before destroying the
+	 * first busy fence. No destroy functions are installed in this fixture. */
+	int prior = rl_out_of_memory;
+	int closed = rl_convert_close(&c);
+	rl_out_of_memory = prior;
+	return !closed && calls == 3 && c.slots[0].busy ? 0 : -1;
+}
+
 static void free_layers(struct rl_convert *c, struct layers *l)
 {
 	if (l->mapped) c->UnmapMemory(c->vk, l->memory);
@@ -349,15 +402,21 @@ static void free_layers(struct rl_convert *c, struct layers *l)
 int rl_convert_close(struct rl_convert *c)
 {
 	if (!c) return 1;
+	RL_GPU_SCOPE(c->card);
 	for (int i = 0; i < SLOTS; i++) {
-		/* A GPU that hangs keeps its objects: freeing them would be worse than the leak. */
-		if (c->slots[i].fence && vk_result(retire(c, &c->slots[i])) == VK_TIMEOUT) return 0;
+		/* Any failed wait leaves ownership with the GPU. A failed reset
+		 * after a successful wait still permits destruction. */
+		if (c->slots[i].fence) {
+			vk_result(retire(c, &c->slots[i]));
+			if (c->slots[i].busy) return 0;
+		}
 		free_layers(c, &c->slots[i].layers);
 		if (c->slots[i].fence) c->DestroyFence(c->vk, c->slots[i].fence, c->alloc);
 	}
 	if (c->pool) c->DestroyCommandPool(c->vk, c->pool, c->alloc);
 	if (c->sets) c->DestroyDescriptorPool(c->vk, c->sets, c->alloc);
-	for (int i = 0; i < 4; i++) if (c->pipelines[i]) c->DestroyPipeline(c->vk, c->pipelines[i], c->alloc);
+	for (unsigned i = 0; i < sizeof(c->pipelines) / sizeof(*c->pipelines); i++)
+		if (c->pipelines[i]) c->DestroyPipeline(c->vk, c->pipelines[i], c->alloc);
 	free_layers(c, &c->history);
 	free_layers(c, &c->readback);
 	if (c->layout) c->DestroyPipelineLayout(c->vk, c->layout, c->alloc);
@@ -458,7 +517,7 @@ static void dispatch(struct rl_convert *c, const struct slot *slot, int across, 
 	/* A group is 8x8 of them. */
 	across *= 8;
 	down *= 8;
-	c->CmdBindPipeline(slot->commands, VK_PIPELINE_BIND_POINT_COMPUTE, c->pipelines[c->shrinks]);
+	c->CmdBindPipeline(slot->commands, VK_PIPELINE_BIND_POINT_COMPUTE, c->pipelines[c->reduction]);
 	c->CmdBindDescriptorSets(slot->commands, VK_PIPELINE_BIND_POINT_COMPUTE, c->layout, 0, 1, &slot->set, 0, NULL);
 	c->CmdPushConstants(slot->commands, c->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(c->parameters), &c->parameters);
 	c->CmdDispatch(slot->commands, (c->width + across - 1) / across, (c->height + down - 1) / down, 1);
@@ -626,10 +685,22 @@ static VkResult compose(struct rl_convert *c, const AVFrame *from, struct layers
 	const size_t menu = (size_t)v->menu.size[0] * v->menu.size[1] * 4;
 	const size_t cursor = (size_t)v->cursor.size[0] * v->cursor.size[1] * 4;
 	const size_t bytes = menu + cursor ? menu + cursor : (c->target == RL_BUFFER ? 0 : 4);
-	c->shrinks = (uint32_t)source->width > width || (uint32_t)source->height > height;
+	/* 0 keeps the native sampler, 1 uses the general area filter. At n:(n-1)
+	 * each pixel covers exactly four taps, cheap enough to decode before averaging. */
+	const uint32_t w = source->width, h = source->height;
+	c->reduction = w > width || h > height;
+	if (v->source_pq || c->transfer == 2 || c->transfer == 4) {
+		/* PyroWave writes separate planes. At 3:2 and 4:3 keep the sampler
+		 * for its low-delay path. The buffer shader shares source samples. */
+		const unsigned last = v->source_pq && c->target != RL_PLANAR ? 4 : 2;
+		for (unsigned n = 2; n <= last; ++n) {
+			if (w * (n - 1) == width * n && h * (n - 1) == height * n)
+				c->reduction = n;
+		}
+	}
 	/* Built with the first picture that needs it: most streams have the desktop's size. */
-	if (!c->pipelines[c->shrinks]) {
-		VkResult r = build(c, c->shrinks);
+	if (!c->pipelines[c->reduction]) {
+		VkResult r = build(c, c->reduction);
 		if (r != VK_SUCCESS) return r;
 	}
 	if (bytes > l->capacity) {
@@ -801,6 +872,7 @@ int rl_convert_warp(struct rl_convert *c, AVFrame *from, const struct rl_warp *p
  * Record once. Neither issue nor done waits for the GPU. */
 struct rl_convert *rl_probe_open(const char *node, char *error, size_t room)
 {
+	RL_GPU_SCOPE(rl_gpu_node(node));
 	if (rl_gpu_stopped()) {
 		snprintf(error, room, "GPU work stopped after a driver failure");
 		return NULL;
@@ -838,6 +910,7 @@ struct rl_convert *rl_probe_open(const char *node, char *error, size_t room)
 }
 int rl_probe_issue(struct rl_convert *c)
 {
+	RL_GPU_SCOPE(c->card);
 	if (rl_gpu_stopped()) return VK_ERROR_DEVICE_LOST;
 	struct slot *slot = &c->slots[0];
 	if (slot->busy) {
@@ -850,6 +923,7 @@ int rl_probe_issue(struct rl_convert *c)
 }
 int rl_probe_done(struct rl_convert *c)
 {
+	RL_GPU_SCOPE(c->card);
 	if (rl_gpu_stopped()) return VK_ERROR_DEVICE_LOST;
 	return vk_result(c->GetFenceStatus(c->vk, c->slots[0].fence));
 }

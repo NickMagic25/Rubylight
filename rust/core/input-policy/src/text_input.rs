@@ -405,7 +405,7 @@ pub enum Watch {
     Off,
     /// Watch the focus, and read up to `max_text` bytes around the cursor when it is not 0.
     /// `touch`: the device opens its keyboard for the field under a finger, so it asked for the
-    /// field's place, as phones and tablets do and a desktop or a TV does not.
+    /// field's place, as phones, tablets and an Apple TV do and a desktop does not.
     On { max_text: usize, touch: bool },
 }
 

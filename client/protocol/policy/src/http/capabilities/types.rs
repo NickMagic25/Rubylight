@@ -1,5 +1,7 @@
 //! Core capability enums, permission masks, and parsed serverinfo [`Evidence`].
 
+use rubylight_native_api::usb::UsbHostState;
+
 /// The host software, for labels and wire-format quirks. Never gates a feature.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Family {
@@ -150,6 +152,8 @@ pub enum Feature {
     /// screen over the stream until the game's window is in front. Only while the host's
     /// `launch_curtain` setting is on.
     LaunchCurtain,
+    /// Check whether an imminent Auto stream fits the selected path.
+    AutoRateCheck,
     /// Host Hub Sync (native `hub.sync`): profiles, input decks, cover ETags, and host override summaries.
     HubSync,
     /// Couch Party Audio (`PartyAudioVersion` 1, the version this client parses, and native
@@ -202,6 +206,10 @@ pub enum Feature {
     /// active host displays and move the caller's eligible stream between them. Known only after
     /// [`super::HostCapabilities::with_native`], and only with View or Launch.
     MonitorSwitch,
+    /// Naming the monitor a stream starts on (`session.launch_monitor` in native features): list
+    /// the PC's monitors before a launch and send one with it. Known only after
+    /// [`super::HostCapabilities::with_native`], and only with Launch.
+    LaunchMonitor,
     /// Lossless Scaling's generated frames for the running game (`session.frame_generation` in
     /// native features): listed only while the PC has Lossless Scaling, with View or Launch.
     FrameGeneration,
@@ -222,14 +230,19 @@ pub enum Feature {
     /// 0x555E): the host's virtual display takes the size of the screen the device is used on.
     /// Only Android asks for it.
     ScreenChange,
+    /// An opted-in stream hears when it should refresh its guest list.
+    GuestsChanged,
     /// The PC renders surround for headphones (native `audio.headphone_surround`) and takes the
     /// launch's choice of it (`audioHeadphoneSurround`), which a host reads as long as it lists
     /// the feature.
     HeadphoneSurround,
+    /// GuestLaunchVersion 1 applies the guest policy to the resolved app,
+    /// including a launch that supplies only the app UUID.
+    GuestLaunch,
 }
 
 impl Feature {
-    pub const ALL: [Feature; 89] = [
+    pub const ALL: [Feature; 93] = [
         Feature::Permissions,
         Feature::OtpPairing,
         Feature::Clipboard,
@@ -295,6 +308,7 @@ impl Feature {
         Feature::AwayWakeRelay,
         Feature::StreamDoctorV2,
         Feature::LaunchCurtain,
+        Feature::AutoRateCheck,
         Feature::HubSync,
         Feature::PartyAudio,
         Feature::Gf16Fec,
@@ -313,12 +327,15 @@ impl Feature {
         Feature::WifiKeepAwake,
         Feature::PrivacyCurtain,
         Feature::MonitorSwitch,
+        Feature::LaunchMonitor,
         Feature::FrameGeneration,
         Feature::DvrDownload,
         Feature::WorkstationAgent,
         Feature::GameUpdates,
         Feature::ScreenChange,
+        Feature::GuestsChanged,
         Feature::HeadphoneSurround,
+        Feature::GuestLaunch,
     ];
 }
 
@@ -348,6 +365,9 @@ pub enum Reason {
     FilePermission,
     /// The host forwards USB devices but has not allowed it for this device.
     UsbPermission,
+    /// The host takes USB devices once somebody pressed Set up, its driver is installed, it
+    /// restarted or its owner turned USB on again: [`Evidence::usb_state`] says which.
+    UsbSetup,
     /// The host shares folders but has granted this device none.
     FolderPermission,
 }
@@ -398,6 +418,7 @@ pub struct Evidence {
     pub permission: i64,
     pub server_commands: u32,
     pub virtual_display_capable: Option<bool>,
+    pub virtual_display_default: Option<bool>,
     pub virtual_display_driver_ready: Option<bool>,
     pub virtual_display_hdr_capable: Option<bool>,
     pub frame_limiter: Option<bool>,
@@ -411,6 +432,8 @@ pub struct Evidence {
     pub current_game_uuid: bool,
     /// Absent on older hosts. A paired host advertises "none" while idle.
     pub game_quit_target: Option<String>,
+    /// What `currentgame` names is the PC's desktop (`GameIsDesktop`). False on older hosts.
+    pub game_is_desktop: bool,
     pub cursor_shape_version: i32,
     /// `FrameWarpVersion`: listed only by hosts before 7.0.
     pub frame_warp_version: i32,
@@ -451,6 +474,9 @@ pub struct Evidence {
     pub pipeline_rates_version: i32,
     /// -1 without `DisplayScaleVersion`: the host ignores `rlDisplayScale`.
     pub display_scale_version: i32,
+    /// `ScrollPointsPerNotch`: how far one wheel notch scrolls on the host's screen, in points;
+    /// -1 where the host does not say (Windows, Linux and older hosts).
+    pub scroll_points_per_notch: i32,
     /// -1 without `SecondScreenVersion`: the host ends the first stream when a second one of the
     /// device starts.
     pub second_screen_version: i32,
@@ -461,6 +487,8 @@ pub struct Evidence {
     pub nvidia_enhancements: u8,
     /// `HdrDynamicControl`: the host honours `rlHdrDynamic` (`rubylight_protocol::hdr`).
     pub hdr_dynamic_control: bool,
+    /// `RustHostLastFailure` is there, with a reason or empty: the host keeps why a stream failed.
+    pub failure_reason: bool,
     /// -1 without `RustHostInternetPlayVersion` (paired serverinfo only), 0 when the host has
     /// Play over the internet off.
     pub internet_play_version: i32,
@@ -470,6 +498,9 @@ pub struct Evidence {
     /// and `shared_folders` permissions.
     pub usb_offered: bool,
     pub usb_permission: bool,
+    /// Where the host stands with USB devices from this device; None from one that never takes
+    /// any and from one before that tells, whose `usb` feature and permission decide alone.
+    pub usb_state: Option<UsbHostState>,
     pub image_clipboard_offered: bool,
     pub folders_offered: bool,
     pub folder_permission: bool,
@@ -513,6 +544,10 @@ pub struct Evidence {
     pub launch_curtain_version: i32,
     /// `session.launch_curtain` in native features.
     pub launch_curtain_offered: bool,
+    /// Version in serverinfo, absent on older PCs.
+    pub auto_rate_check_version: i32,
+    /// Also available via Native v1.
+    pub auto_rate_check_offered: bool,
     /// `audio.headphone_surround` in native features.
     pub headphone_surround_offered: bool,
     /// `hub.sync` in native features.
@@ -555,6 +590,8 @@ pub struct Evidence {
     pub privacy_curtain_offered: bool,
     /// `session.monitor_switch` in native features, with View or Launch.
     pub monitor_switch_offered: bool,
+    /// `session.launch_monitor` in native features, with Launch.
+    pub launch_monitor_offered: bool,
     /// `session.frame_generation` in native features, with View or Launch.
     pub frame_generation_offered: bool,
     /// `stream.dvr.download` in native features, with View or Launch.
@@ -565,4 +602,6 @@ pub struct Evidence {
     pub game_updates_offered: bool,
     /// -1 without `ScreenChangeVersion`: the host's virtual display keeps the size it started with.
     pub screen_change_version: i32,
+    pub guests_changed_version: i32,
+    pub guest_launch_version: i32,
 }

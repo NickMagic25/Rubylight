@@ -60,6 +60,7 @@ async fn serverinfo_for_a_default_config_is_byte_identical() {
              <PairStatus>1</PairStatus>\
              <currentgame>0</currentgame>\
              <currentgameuuid></currentgameuuid>\
+             <GuestLaunchVersion>1</GuestLaunchVersion>\
              <state>SUNSHINE_SERVER_FREE</state>\
              <LocalIP>127.0.0.1</LocalIP>\
              <mac>01:02:03:04:05:06</mac>\
@@ -88,6 +89,7 @@ async fn serverinfo_for_a_default_config_is_byte_identical() {
              <FrameLimiterFpsLimitMilliHz>0</FrameLimiterFpsLimitMilliHz>\
              <VirtualDisplayCapable>true</VirtualDisplayCapable>\
              <VirtualDisplayDriverReady>true</VirtualDisplayDriverReady>\
+             <VirtualDisplayDefault>true</VirtualDisplayDefault>\
              <ControllerPreparation>1</ControllerPreparation>\
              <VirtualDisplayHDRCapable>true</VirtualDisplayHDRCapable>\
              <PairingGuide>1</PairingGuide>\
@@ -97,7 +99,7 @@ async fn serverinfo_for_a_default_config_is_byte_identical() {
              <SleepAllowed>0</SleepAllowed>\
              <RustHostInternetPlayVersion>0</RustHostInternetPlayVersion>\
              <PrivateNetworksEpoch>0</PrivateNetworksEpoch>\
-             <Packed444Modes>0</Packed444Modes>\
+             <Packed444Modes>0</Packed444Modes><AutoRateCheckVersion>1</AutoRateCheckVersion>\
              <HdrFormats>79</HdrFormats><MaxVideoPacket>8192</MaxVideoPacket>\
              <FecControlVersion>1</FecControlVersion>\
              <BandwidthProbeVersion>1</BandwidthProbeVersion>\
@@ -124,6 +126,7 @@ async fn serverinfo_for_a_default_config_is_byte_identical() {
              <HdrCalibrationVersion>1</HdrCalibrationVersion>\
              <GamepadOverrideVersion>1</GamepadOverrideVersion>\
              <WifiKeepAwakeVersion>1</WifiKeepAwakeVersion>\
+             <GuestsChangedVersion>1</GuestsChangedVersion>\
              </root>"
         ),
         "{paired}"
@@ -145,6 +148,7 @@ async fn serverinfo_for_a_default_config_is_byte_identical() {
              <PairStatus>0</PairStatus>\
              <currentgame>0</currentgame>\
              <currentgameuuid></currentgameuuid>\
+             <GuestLaunchVersion>1</GuestLaunchVersion>\
              <state>SUNSHINE_SERVER_FREE</state>\
              <LocalIP>127.0.0.1</LocalIP>\
              <mac>00:00:00:00:00:00</mac>\
@@ -173,6 +177,7 @@ async fn serverinfo_for_a_default_config_is_byte_identical() {
              <FrameLimiterFpsLimitMilliHz>0</FrameLimiterFpsLimitMilliHz>\
              <VirtualDisplayCapable>true</VirtualDisplayCapable>\
              <VirtualDisplayDriverReady>false</VirtualDisplayDriverReady>\
+             <VirtualDisplayDefault>false</VirtualDisplayDefault>\
              <ControllerPreparation>1</ControllerPreparation>\
              <VirtualDisplayHDRCapable>true</VirtualDisplayHDRCapable>\
              <PairingGuide>1</PairingGuide>\
@@ -203,6 +208,7 @@ async fn serverinfo_for_a_default_config_is_byte_identical() {
              <HdrCalibrationVersion>1</HdrCalibrationVersion>\
              <GamepadOverrideVersion>1</GamepadOverrideVersion>\
              <WifiKeepAwakeVersion>1</WifiKeepAwakeVersion>\
+             <GuestsChangedVersion>1</GuestsChangedVersion>\
              </root>"
         ),
         "{unpaired}"

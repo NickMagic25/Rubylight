@@ -29,7 +29,7 @@ impl Streaming {
     /// `locked`: the computer is locked as the stream begins (a reconnect during it), so it is
     /// silent and its microphone stays closed until the unlock.
     pub fn new(
-        connecting: Connecting,
+        mut connecting: Connecting,
         mut session: Session,
         facts: Facts,
         display: Display,
@@ -70,7 +70,8 @@ impl Streaming {
         if facts.text_input
             && connecting.settings.keyboard_follows_text_fields
             && let Err(error) = session.send(ClientMessage::TextInputRequest(text_field::request(
-                cfg!(target_os = "ios"),
+                cfg!(any(target_os = "ios", target_os = "tvos")),
+                cfg!(target_os = "tvos"),
                 &connecting.plan.info.capabilities,
             )))
         {
@@ -95,6 +96,8 @@ impl Streaming {
             && settings.microphone
             && !microphone_muted
             && facts.role != AppRole::RemoteMonitor
+            && !(cfg!(any(target_os = "ios", target_os = "tvos"))
+                && crate::ios_bridge::audio_is_interrupted())
         {
             if session.microphone_available() {
                 match microphone::Microphone::open(
@@ -260,6 +263,14 @@ impl Streaming {
             session.input_handle(),
             facts.touch || cfg!(target_os = "ios"),
             cfg!(target_os = "macos") && settings.raw_mouse,
+            crate::sdl::ScrollAxisLock::for_host(
+                connecting
+                    .plan
+                    .info
+                    .capabilities
+                    .evidence()
+                    .map_or(-1, |e| e.scroll_points_per_notch),
+            ),
         );
         let warp_presenter = facts.frame_warp.clone().map(|warp| {
             if facts.fps > 0 {
@@ -283,9 +294,11 @@ impl Streaming {
                 auto.policy.locked() == Some(nightjar_policy::cursor_mode::Mode::Absolute)
             });
         let reconnect_recovery = connecting.plan.recovery.is_some();
+        let remote_keys =
+            remote_keys::RemoteKeys::start(cfg!(target_os = "tvos"), settings.siri_remote_use);
         let remote_pointer = remote_pointer::RemotePointer::start(
             cfg!(target_os = "tvos"),
-            settings.siri_remote_pointer,
+            settings.siri_remote_use == nightjar_policy::siri_remote::Use::Mouse,
             connecting.host_id,
             connecting.plan.app.id,
             reconnect_recovery,
@@ -331,8 +344,12 @@ impl Streaming {
             connecting.plan.display_id.clone(),
             connecting.plan.display_name.clone(),
         );
+        let guests_changed = facts.guests_changed;
+        let running_game = facts.running_game.then_some(None);
         let mut streaming = Self {
             remote_pointer,
+            remote_keys,
+            audio_session: connecting.audio_session.take(),
             usb,
             usb_refused,
             direct_motion,
@@ -378,10 +395,6 @@ impl Streaming {
             enhancer: None,
             #[cfg(windows)]
             ai_enhance_reason: None,
-            #[cfg(windows)]
-            waitable_swapchain: None,
-            #[cfg(windows)]
-            waitable_probed: false,
             upscale_failed: false,
             #[cfg(target_os = "linux")]
             kms_last_flip_us: None,
@@ -416,6 +429,8 @@ impl Streaming {
             reading_wait: Default::default(),
             skipped: present::SkippedPicture::new(std::env::var("NIGHTJAR_PRESENT_HOLD_US").ok().and_then(|us| us.parse().ok()).map_or(present::REFUSED_HOLD, Duration::from_micros))
                 .with_frame_pacing(settings.frame_pacing),
+            #[cfg(target_os = "windows")]
+            queued_flip: Default::default(),
             skipped_picture: None,
             uploaded_epoch: 0,
             miss_watch: present::MissWatch::default(),
@@ -443,6 +458,7 @@ impl Streaming {
             agent_approval_holds_cursor: false,
             agent_banner_pointer_active: false,
             overlay_capture: OverlayCaptureState::default(),
+            cursor_kept_out: false,
             #[cfg(target_os = "linux")]
             kms: None,
             overlay_mode: settings.overlay_mode,
@@ -451,6 +467,8 @@ impl Streaming {
             overlay_opacity_kept: settings.overlay_panel_opacity,
             overlay_size: settings.overlay_size,
             overlay_size_kept: settings.overlay_size,
+            compact_metrics: settings.compact_overlay_metrics,
+            compact_metrics_kept: settings.compact_overlay_metrics,
             overlay_kept: (settings.overlay, settings.overlay_mode, settings.overlay_position),
             menu_kept: MenuSettings::of(&settings),
             overlay: Overlay::default(),
@@ -500,7 +518,8 @@ impl Streaming {
             lateness: late_input::Lateness::default(),
             host_audio: Default::default(),
             spatial_sound,
-            guests: Default::default(),
+            guests: guests::Guests::new(guests_changed),
+            running_game,
             quick_suspend,
             curtain,
             pending_command: None,
@@ -530,6 +549,7 @@ impl Streaming {
             mode_before: None,
             stream_sizes: render::StreamSizes::new((i32::from(mode.width), i32::from(mode.height))),
             display_change: None,
+            controls_room: adaptation::ControlsRoom::new(connecting.plan.above_pad),
             panel_size: (connecting.plan.display.width, connecting.plan.display.height),
             last_arrival: None,
             taken_frames: VecDeque::new(),
@@ -543,8 +563,10 @@ impl Streaming {
             export_statistics: false,
             export_problem_report: false,
             settings_after: None,
+            floating_button_turned: false,
             settings_asked: false,
             closes_app: false,
+            sound_unsaved: false,
             statistics: VecDeque::new(),
             menu_visible: false,
             menu_turn: MenuTurn::default(),
@@ -554,6 +576,7 @@ impl Streaming {
             quit_on_leave: false,
             shortcut_sheet: None,
             keys_down: HashSet::new(),
+            pending_macro: Default::default(),
             shortcut_held: None,
             mouse_down: HashSet::new(),
             physical_left_in_mouse_down: false,
@@ -573,8 +596,6 @@ impl Streaming {
             glass: wl_presentation::Glass::default(),
             #[cfg(target_os = "linux")]
             _in_window: crate::sdl::InWindow::enter(),
-            #[cfg(target_os = "linux")]
-            glass_row: crate::timing_csv::Glass::default(),
             #[cfg(target_os = "linux")]
             window_target: WindowTargetCount::default(),
             #[cfg(target_os = "linux")]
@@ -596,6 +617,7 @@ impl Streaming {
             behind: stats::Behind::default(),
             started: Instant::now(),
             first_frame: false,
+            picture_came: None,
             unshown: render::Unshown::default(),
             unseen: render::Unseen::default(),
             surface_line: render::SurfaceLine::default(),
@@ -716,7 +738,7 @@ impl Streaming {
             crate::ios_bridge::stop_haptics();
             crate::ios_bridge::set_device_motion_enabled(false);
             crate::ios_bridge::set_hdr_brightness(ui_win, false);
-            crate::ios_bridge::deactivate_audio_session();
+            self.audio_session = None;
         }
         #[cfg(windows)]
         {
@@ -725,6 +747,8 @@ impl Streaming {
         self.lut.destroy();
         self.monitor.drop_canvas();
         self.texture.destroy();
+        #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
+        VideoTexture::release_vt444_ring();
         watch.next("reading the stream's last numbers");
         if let Some(warp) = &self.facts.frame_warp
             && let Some(summary) = warp.cover_summary()
@@ -852,6 +876,15 @@ impl Streaming {
                 .audio_devices_changed
                 .fetch_add(1, Ordering::AcqRel);
         }
+        #[cfg(target_os = "ios")]
+        self.shared.microphone_route_forwarded();
+        if route_gen != self.mobile.last_mic_route_gen && !crate::ios_bridge::audio_is_interrupted()
+        {
+            self.mobile.last_mic_route_gen = route_gen;
+            if let Some(mic) = &mut self.microphone {
+                mic.note_audio_devices_changed();
+            }
+        }
         let pencil_taps = crate::ios_bridge::take_pencil_taps();
         for _ in 0..pencil_taps {
             self.mobile
@@ -875,6 +908,9 @@ impl Streaming {
         let device_gyro = !physical_pad_has_gyro && !self.menu_visible && self.sends_controllers();
         let host_touch = self.facts.touch;
         let rumble_allowed = self.rumble_allowed();
+        self.mobile.scroll_run_on = self.scroll_run_on();
+        self.mobile
+            .heed_other_input(self.direct_motion.human_press_epoch(), self.focused);
         let settings = &self.settings;
         let mobile = &mut self.mobile;
         self.session.input(|q| {
@@ -895,17 +931,28 @@ impl Streaming {
 
     /// Manually opens the system on-screen keyboard for stream text input.
     pub fn open_screen_keyboard(&mut self, window: *mut SDL_Window) {
+        self.mobile.touch_sm.stop_scroll();
         self.text_field.open_manual(window);
     }
 
     /// Toggles the system on-screen keyboard open or closed for stream text input.
     pub fn toggle_screen_keyboard(&mut self, window: *mut SDL_Window) {
+        self.mobile.touch_sm.stop_scroll();
         self.text_field.toggle_manual(window);
     }
 
     /// Suspends stream input, mic/audio session, and device haptics/sensors when iOS enters the
     /// background so no keys, buttons, touches, or GPU/audio resources hang while suspended.
     pub fn suspend_for_background(&mut self, window: *mut SDL_Window, pads: &mut Gamepads) {
+        #[cfg(any(target_os = "ios", target_os = "tvos"))]
+        if let Some(link) = &mut self.macos_display_link {
+            link.pause(true);
+        }
+        #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
+        {
+            self.texture.drop_vt444_wrappers();
+            VideoTexture::release_vt444_ring();
+        }
         self.remote_pointer.suspended = true;
         self.microphone = None;
         self.mobile.ios_audio_mic_state = None;
@@ -921,27 +968,58 @@ impl Streaming {
         crate::ios_bridge::set_device_motion_enabled(false);
         crate::ios_bridge::set_hdr_brightness(ui_window, false);
         self.mobile.brightness_boosted = false;
-        crate::ios_bridge::deactivate_audio_session();
+        if let Some(hold) = &mut self.audio_session {
+            hold.release();
+        }
     }
 
     /// Resumes stream sensors, audio session/playback and mic, and requests a fresh
     /// IDR keyframe when iOS returns to the foreground.
     pub fn resume_from_foreground(&mut self, window: *mut SDL_Window) {
+        #[cfg(any(target_os = "ios", target_os = "tvos"))]
+        if let Some(link) = &mut self.macos_display_link {
+            link.pause(self.unseen.resting());
+        }
         self.remote_pointer.suspended = false;
+        #[cfg(not(target_os = "ios"))]
         self.shared.background_muted.store(false, Ordering::Relaxed);
         self.mobile.resumed_at = Some(Instant::now());
+        #[cfg(target_os = "ios")]
+        {
+            self.mobile.awaiting_picture =
+                !self.audio_only() && self.facts.role != AppRole::InputOnly;
+            if self.focused
+                && self.captured
+                && !self.overlay_capture.any_open()
+                && !self.agent_approval_holds_cursor
+            {
+                self.set_capture(window, true);
+            }
+        }
         #[cfg(any(target_os = "ios", target_os = "tvos"))]
         {
             let with_mic = self.settings.microphone
                 && !self.microphone_muted
                 && self.facts.role != AppRole::RemoteMonitor
                 && self.session.microphone_available();
-            crate::ios_bridge::configure_audio_session(with_mic, self.settings.mic_allow_bluetooth);
+            match &mut self.audio_session {
+                Some(hold) => hold.reconfigure(with_mic, self.settings.mic_allow_bluetooth),
+                None => {
+                    self.audio_session = Some(crate::ios_bridge::AudioSessionGuard::acquire(
+                        with_mic,
+                        self.settings.mic_allow_bluetooth,
+                    ));
+                }
+            }
             self.mobile.ios_audio_mic_state = Some((with_mic, self.settings.mic_allow_bluetooth));
         }
         self.shared
             .audio_devices_changed
             .fetch_add(1, Ordering::AcqRel);
+        // Keep the output excused until the foreground session is active
+        // and the audio thread can see the new device generation.
+        #[cfg(target_os = "ios")]
+        self.shared.background_muted.store(false, Ordering::Release);
         let ui_window = crate::ios_bridge::uikit_window(window);
         if self.settings.gamepad_motion_fallback && self.settings.controller_motion {
             crate::ios_bridge::set_device_motion_enabled(true);

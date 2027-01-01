@@ -12,6 +12,13 @@ use std::{
     time::Instant,
 };
 
+extern "C" fn raise_screen_cast() {
+    thread_local! {
+        static PRIORITY: super::Priority = super::Priority::input();
+    }
+    PRIORITY.with(|_| ());
+}
+
 static PORTAL_DIRECTORY: Mutex<Option<PathBuf>> = Mutex::new(None);
 
 /// Only a host with an explicit profile keeps permission to share a screen.
@@ -61,6 +68,7 @@ impl Source {
                 height: game.height,
             };
             let wanted = cast::Options {
+                on_streaming: Some(raise_screen_cast),
                 refresh_mhz,
                 hdr: options.ten_bit,
                 modifiers: if options.dmabuf.is_some() {
@@ -90,6 +98,7 @@ impl Source {
                 "Game Mode shows one app at a time. Stream Desktop instead of a window."
             );
             let wanted = cast::Options {
+                on_streaming: Some(raise_screen_cast),
                 connection: Some(desktop::connect()?),
                 refresh_mhz,
                 // As above: linear buffers only.
@@ -170,6 +179,7 @@ impl Source {
         }
         let (modifiers, share) = shared.unzip();
         let mut wanted = cast::Options {
+            on_streaming: Some(raise_screen_cast),
             connection,
             output: options.output.clone(),
             cursor: options.cursor,
@@ -177,6 +187,8 @@ impl Source {
             refresh_mhz,
             modifiers: modifiers.unwrap_or_default(),
             render_node: options.dmabuf.as_ref().and_then(|gpu| gpu.node.clone()),
+            // Across two GPUs the driver of the other one would have to wait for the copy.
+            copies: share == Some(Share::SameGpu),
             hdr: options.ten_bit,
             permission: PORTAL_DIRECTORY
                 .lock()
@@ -236,6 +248,19 @@ impl Source {
                 ..
             } => match capture.next(deadline) {
                 Ok(Some(frame)) => {
+                    match capture.copies() {
+                        Some(cast::Copying::On(layout)) => tracing::info!(
+                            layout = format_args!("{layout:#x}"),
+                            "while the pointer moves, the capture copies pictures on the GPU and gives the desktop its buffers back at once"
+                        ),
+                        Some(cast::Copying::Off(why)) => {
+                            tracing::info!(%why, "the capture keeps the desktop's own buffers for its pictures; a game may lose some while the pointer moves")
+                        }
+                        Some(cast::Copying::Failed(why)) => {
+                            tracing::warn!(%why, "copying the desktop's pictures on the GPU failed; the desktop's own buffers serve for the rest of this capture, and a game may lose pictures while the pointer moves")
+                        }
+                        None => {}
+                    }
                     if let Some(still) = still {
                         still.drawn();
                     }

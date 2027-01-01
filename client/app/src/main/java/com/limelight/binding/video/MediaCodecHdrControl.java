@@ -63,6 +63,12 @@ final class MediaCodecHdrControl {
                 tuningKeys == null ? "" : String.join("\n", tuningKeys));
     }
 
+    // A renderer that presents HDR on its own window needs no echo from the decoder surface.
+    private static boolean rendererPresentsHdr(MediaCodecDecoderRenderer r) {
+        GlesUpscaler gl = r.upscaler;
+        return r.vulkanRenderer != null || (gl != null && gl.drawsPqWarp());
+    }
+
     static void setHdrMode(MediaCodecDecoderRenderer r, boolean enabled, byte[] hdrMetadata) {
         // A callback during recovery must not have its new metadata or restart request overwritten.
         if (r.decoderFailure != null) return;
@@ -91,7 +97,7 @@ final class MediaCodecHdrControl {
             byte[] metadata = enabled && hdrMetadata != null && hdrMetadata.length >= 24 ? hdrMetadata : null;
             boolean firstReport = r.currentHdrMode == null;
             boolean previousMode = !firstReport ? r.currentHdrMode : r.codecSelector.assumesHdr();
-            boolean vulkanUnchanged = !firstReport
+            boolean unchanged = !firstReport
                     && previousMode == enabled
                     && java.util.Arrays.equals(r.currentHdrMetadata, metadata);
             r.currentHdrMode = enabled;
@@ -99,21 +105,34 @@ final class MediaCodecHdrControl {
                 r.directHdr10PlusNoted = null;
                 r.directHdr10PlusParamApplied = false;
                 r.directHdr10PlusOutputConfirmed = false;
+                r.hdrStaticMetadataState.set(HdrDisplayDiagnostics.StaticMetadataState.ABSENT);
+            } else if (metadata == null) {
+                r.hdrStaticMetadataState.set(HdrDisplayDiagnostics.StaticMetadataState.ABSENT);
             }
             // The Vulkan renderer switches its output between SDR and HDR10 itself
             VulkanRendererBridge vulkan = r.vulkanRenderer;
-            if (vulkan != null && !vulkanUnchanged) vulkan.setHdrMode(enabled, metadata);
-            if (!vulkanUnchanged) r.colorLut.applyToActivePresenter();
-            if (enabled && r.upscaler != null) r.upscalingPolicy.fail(UpscalingPolicy.Reason.HDR);
+            if (vulkan != null && !unchanged) vulkan.setHdrMode(enabled, metadata);
+            if (!unchanged) r.colorLut.applyToActivePresenter();
+            if (r.upscaler != null) {
+                if (enabled != r.upscaler.drawsPqWarp()) r.upscalingPolicy.fail(UpscalingPolicy.Reason.HDR);
+                else if (enabled && !unchanged) r.upscaler.setHdrMode(true, metadata);
+            }
+            boolean presented = rendererPresentsHdr(r);
             MediaCodecDecoderRenderer.HdrChange change = MediaCodecDecoderRenderer.hdrChange(
                     previousMode, enabled, r.currentHdrMetadata, metadata, Build.VERSION.SDK_INT);
             if (change == MediaCodecDecoderRenderer.HdrChange.NONE) {
+                if (presented && enabled && metadata != null) {
+                    r.hdrStaticMetadataState.set(HdrDisplayDiagnostics.StaticMetadataState.RENDERER_SENT);
+                }
                 return;
             }
             r.currentHdrMetadata = metadata == null ? null : metadata.clone();
             if (change == MediaCodecDecoderRenderer.HdrChange.PARAMETERS &&
-                    (!MediaCodecDecoderRenderer.decoderCarriesHdrMetadata(vulkan != null) ||
+                    (!MediaCodecDecoderRenderer.decoderCarriesHdrMetadata(presented) ||
                             setRunningHdrStaticInfo(r, r.currentHdrMetadata))) {
+                if (presented) {
+                    r.hdrStaticMetadataState.set(HdrDisplayDiagnostics.StaticMetadataState.RENDERER_SENT);
+                }
                 return;
             }
             // HACK: Reset codec recovery attempt counter, since this is an expected "recovery"
@@ -121,6 +140,11 @@ final class MediaCodecHdrControl {
             // SDR frames carry no RPU: the recovery sets up the base layer's decoder, which the stream
             // keeps until the next ANNOUNCE, instead of restarting the Dolby Vision one (nightjar#193).
             if (!enabled && r.dolbyVisionActive) r.dolbyVisionFailed = true;
+            if (enabled && metadata != null) {
+                r.hdrStaticMetadataState.set(presented
+                        ? HdrDisplayDiagnostics.StaticMetadataState.RENDERER_SENT
+                        : HdrDisplayDiagnostics.StaticMetadataState.RESTARTED_DIRECT);
+            }
             // The host's first HDR report restarts a 10-bit stream once: it adds metadata or turns HDR off.
             r.session.requestRestart(enabled ? (metadata != null ? "HDR metadata" : "HDR on") : "HDR off");
         }
@@ -146,7 +170,50 @@ final class MediaCodecHdrControl {
         // The count first: the output thread reads it after the volatile check it pairs with.
         r.hdrStaticInfoOutputs = 0;
         r.uncheckedHdrStaticInfo = info.array();
+        r.hdrStaticMetadataState.set(HdrDisplayDiagnostics.StaticMetadataState.PARAM_SENT);
         return true;
+    }
+
+    static void noteConfiguredHdrStaticInfo(MediaCodecDecoderRenderer r, boolean hdr, byte[] metadata) {
+        if (!hdr || createHdrStaticInfo(metadata) == null) {
+            r.hdrStaticMetadataState.set(HdrDisplayDiagnostics.StaticMetadataState.ABSENT);
+            return;
+        }
+        if (rendererPresentsHdr(r)) {
+            r.hdrStaticMetadataState.set(HdrDisplayDiagnostics.StaticMetadataState.RENDERER_SENT);
+            return;
+        }
+        HdrDisplayDiagnostics.StaticMetadataState current = r.hdrStaticMetadataState.get();
+        if (current != HdrDisplayDiagnostics.StaticMetadataState.RESTARTED
+                && current != HdrDisplayDiagnostics.StaticMetadataState.RESTARTED_DIRECT) {
+            r.hdrStaticMetadataState.set(HdrDisplayDiagnostics.StaticMetadataState.CONFIGURED);
+        }
+    }
+
+    static void noteOutputHdrStaticInfo(MediaCodecDecoderRenderer r, MediaFormat format) {
+        if (format == null || r.dolbyVisionActive || rendererPresentsHdr(r) || r.uncheckedHdrStaticInfo != null) {
+            return;
+        }
+        HdrDisplayDiagnostics.StaticMetadataState current = r.hdrStaticMetadataState.get();
+        HdrDisplayDiagnostics.StaticMetadataState next;
+        if (current == HdrDisplayDiagnostics.StaticMetadataState.CONFIGURED) {
+            next = HdrDisplayDiagnostics.StaticMetadataState.CONFIGURED_SEEN;
+        } else if (current == HdrDisplayDiagnostics.StaticMetadataState.RESTARTED
+                || current == HdrDisplayDiagnostics.StaticMetadataState.RESTARTED_DIRECT) {
+            next = HdrDisplayDiagnostics.StaticMetadataState.RESTARTED_SEEN;
+        } else {
+            return;
+        }
+        ByteBuffer expected = createHdrStaticInfo(r.currentHdrMetadata);
+        if (expected == null) {
+            return;
+        }
+        ByteBuffer carried = format.containsKey(MediaFormat.KEY_HDR_STATIC_INFO)
+                ? format.getByteBuffer(MediaFormat.KEY_HDR_STATIC_INFO) : null;
+        if (!carriesHdrStaticInfo(carried, expected.array())) {
+            return;
+        }
+        r.hdrStaticMetadataState.compareAndSet(current, next);
     }
 
     static void checkRunningHdrStaticInfo(MediaCodecDecoderRenderer r) {
@@ -158,7 +225,7 @@ final class MediaCodecHdrControl {
             if (expected == null || r.codecRecoveryType.get() != MediaCodecDecoderRenderer.CR_RECOVERY_TYPE_NONE) {
                 return;
             }
-            if (!MediaCodecDecoderRenderer.decoderCarriesHdrMetadata(r.vulkanRenderer != null)) {
+            if (rendererPresentsHdr(r)) {
                 r.uncheckedHdrStaticInfo = null;
                 return;
             }
@@ -174,6 +241,7 @@ final class MediaCodecHdrControl {
                     format.getByteBuffer(MediaFormat.KEY_HDR_STATIC_INFO) : null;
             if (carriesHdrStaticInfo(carried, expected)) {
                 r.uncheckedHdrStaticInfo = null;
+                r.hdrStaticMetadataState.set(HdrDisplayDiagnostics.StaticMetadataState.PARAM_SEEN);
                 LimeLog.info("Decoder output carries the HDR metadata after " + r.hdrStaticInfoOutputs + " frames");
                 return;
             }
@@ -181,9 +249,11 @@ final class MediaCodecHdrControl {
                 return;
             }
             r.uncheckedHdrStaticInfo = null;
+            r.hdrStaticMetadataState.set(HdrDisplayDiagnostics.StaticMetadataState.RESTARTED);
             LimeLog.warning("Decoder took the HDR metadata as a parameter, but its output format lacks it after " +
-                    MediaCodecDecoderRenderer.HDR_STATIC_INFO_OUTPUTS + " frames; restarting it with the metadata" +
-                    " (carried=" + formatHdrStaticInfo(carried) + ", expected=" + formatHdrStaticInfo(expected) + ")");
+                    MediaCodecDecoderRenderer.HDR_STATIC_INFO_OUTPUTS + " frames; restarting it with the metadata");
+            LimeLog.warning("HDR metadata mismatch: carried=" + formatHdrStaticInfo(carried));
+            LimeLog.warning("HDR metadata expected: " + formatHdrStaticInfo(expected));
             r.codecRecoveryAttempts = 0;
             r.session.requestRestart("HDR metadata missing from the output");
         }
@@ -211,12 +281,8 @@ final class MediaCodecHdrControl {
         if (bytes == null) {
             return "<null>";
         }
-        StringBuilder hex = new StringBuilder(bytes.length * 2);
-        for (byte b : bytes) {
-            hex.append(String.format(java.util.Locale.US, "%02x", b & 0xff));
-        }
         if (bytes.length < 25) {
-            return "len=" + bytes.length + " hex=" + hex;
+            return "len=" + bytes.length;
         }
         int id = bytes[0] & 0xff;
         int p0x = u16le(bytes, 1), p0y = u16le(bytes, 3);
@@ -228,8 +294,8 @@ final class MediaCodecHdrControl {
         int maxCll = u16le(bytes, 21);
         int maxFall = u16le(bytes, 23);
         return String.format(java.util.Locale.US,
-                "id=%d p=(%d,%d;%d,%d;%d,%d) w=(%d,%d) lum=[%d..%d] cll=%d fall=%d hex=%s",
-                id, p0x, p0y, p1x, p1y, p2x, p2y, wx, wy, minLum, maxLum, maxCll, maxFall, hex);
+                "id=%d p=(%d,%d;%d,%d;%d,%d) w=(%d,%d) lum=[%d..%d] cll=%d fall=%d",
+                id, p0x, p0y, p1x, p1y, p2x, p2y, wx, wy, minLum, maxLum, maxCll, maxFall);
     }
 
     private static int u16le(byte[] bytes, int offset) {

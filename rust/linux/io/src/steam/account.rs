@@ -96,6 +96,43 @@ pub fn client(processes: &[Process]) -> Client {
     }
 }
 
+/// The game that runs, 0 for none. Steam starts each one below a process of its own that names it
+/// (`reaper SteamLaunch AppId=620 -- …`) and ends with it, so a crash leaves nothing behind.
+pub fn running_app() -> Option<u32> {
+    let started = std::fs::read_dir("/proc")
+        .ok()?
+        .flatten()
+        .find_map(|entry| {
+            let dir = entry.path();
+            // Most processes are out after these few bytes.
+            let name = std::fs::read(dir.join("comm")).ok()?;
+            (name == b"reaper\n").then_some(())?;
+            launched_app(&std::fs::read(dir.join("cmdline")).ok()?)
+        });
+    Some(started.unwrap_or(0))
+}
+fn launched_app(command: &[u8]) -> Option<u32> {
+    let mut arguments = command
+        .split(|byte| *byte == 0)
+        .skip_while(|argument| *argument != b"SteamLaunch")
+        .skip(1);
+    let app = arguments.next()?.strip_prefix(b"AppId=")?;
+    std::str::from_utf8(app).ok()?.parse().ok()
+}
+#[test]
+fn a_running_game_is_the_one_steams_own_process_names() {
+    let of = |command: &str| launched_app(command.replace(' ', "\0").as_bytes());
+    let reaper = "/home/a/.local/share/Steam/ubuntu12_32/reaper";
+    assert_eq!(
+        of(&format!(
+            "{reaper} SteamLaunch AppId=620 -- /games/portal2.sh"
+        )),
+        Some(620)
+    );
+    assert_eq!(of(&format!("{reaper} -- /games/other.sh AppId=620")), None);
+    assert_eq!(of(&format!("{reaper} SteamLaunch AppId=")), None);
+}
+
 pub fn game_runs() -> Option<bool> {
     let values = registry()?;
     if number(values.get("RunningAppID")?)? != 0 {

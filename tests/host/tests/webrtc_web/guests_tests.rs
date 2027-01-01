@@ -39,7 +39,7 @@ fn sign_in(f: &Fixture) -> (String, String) {
             "admin".into(),
             false,
             "test".into(),
-            "192.168.4.20".into(),
+            "192.168.6.20".into(),
             None,
         )
         .unwrap();

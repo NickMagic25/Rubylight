@@ -32,6 +32,31 @@ use windows::{
 };
 
 use butterpollo_win_abi::shaders::shader_bytecode;
+
+/// Bytes per row for yuv444LinearPixel. Width is bounded by the D3D12 texture limit.
+pub(crate) const fn linear_pitch(width: u32) -> u32 {
+    width.next_multiple_of(128) * 2
+}
+
+fn linear_elements(width: u32, height: u32) -> u32 {
+    linear_pitch(width) / 2 * height * 3
+}
+
+#[derive(Debug)]
+pub(crate) struct LinearRefused;
+impl std::fmt::Display for LinearRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("shared linear 4:4:4 input unavailable")
+    }
+}
+
+impl LinearRefused {
+    /// Mark only allocation and sharing failures, never queue waits or dispatch errors.
+    pub(crate) fn target<T>(linear: bool, result: Result<T>) -> Result<T> {
+        if linear { result.context(Self) } else { result }
+    }
+}
+
 mod handoff;
 mod retained;
 pub(crate) use handoff::wait_fence;
@@ -60,6 +85,28 @@ pub use pipeline::Converted;
 use pipeline::*;
 pub(crate) use pipeline::{OutputLayout, format};
 
+impl Compute {
+    /// SDR and HDR use the same shader and signature. Keep just these two
+    /// immutable objects on this queue, never a converter, target or encoder.
+    pub(crate) fn warm_yuv(&self, stop: &dyn Fn() -> bool) -> Result<()> {
+        // Quick Sync already warms its D3D11 conversion during device creation.
+        if !butterpollo_media_policy::encoder_gpu::is_amd_or_nvidia(self.vendor_id) {
+            return Ok(());
+        }
+        self.ensure_active()?;
+        if self.yuv.get().is_none() && !stop() {
+            let initial = InitialPipeline::Yuv;
+            let (first, count) = initial.uav_range();
+            let root = root_signature(&self.device, first, count)?;
+            if !stop() {
+                let pso = pipeline(&self.device, &root, initial.shader_entry())?;
+                let _ = self.yuv.set((root, pso));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// RGB to NV12, P010 or 8-bit AYUV on the compute queue, with the same shader
 /// as the D3D11 converter (scaling, letterboxing, HDR and the colour matrix).
 pub struct Converter {
@@ -74,6 +121,11 @@ pub struct Converter {
     /// [`Self::new_planar`] or when [`Self::convert_planes`] is first used.
     planar: Option<(ID3D12RootSignature, ID3D12PipelineState)>,
     heap: ID3D12DescriptorHeap,
+    // The heap and committed upload buffer live at fixed addresses for
+    // this converter's lifetime, including across command list resets.
+    cpu_start: D3D12_CPU_DESCRIPTOR_HANDLE,
+    gpu_start: D3D12_GPU_DESCRIPTOR_HANDLE,
+    config_base: u64,
     increment: u32,
     constants: ID3D12Resource,
     mapped: *mut u8,
@@ -125,7 +177,10 @@ const TARGET_UAV_BASE: usize = SLOTS * VIEWS;
 impl Converter {
     pub(crate) fn pack_chroma(&mut self) -> Result<()> {
         anyhow::ensure!(
-            !matches!(self.layout, OutputLayout::Ayuv | OutputLayout::Planes444),
+            !matches!(
+                self.layout,
+                OutputLayout::Ayuv | OutputLayout::Planes444 | OutputLayout::Linear444
+            ),
             "packed 4:4:4 does not use native 4:4:4 targets"
         );
         anyhow::ensure!(
@@ -147,7 +202,11 @@ impl Converter {
         require_format_support(
             &self.compute.device,
             self.layout.texture_format(),
-            D3D12_FORMAT_SUPPORT1_TEXTURE2D,
+            if self.layout == OutputLayout::Linear444 {
+                D3D12_FORMAT_SUPPORT1_BUFFER
+            } else {
+                D3D12_FORMAT_SUPPORT1_TEXTURE2D
+            },
             D3D12_FORMAT_SUPPORT2_NONE,
         )?;
         for &plane in self.layout.uav_formats() {
@@ -218,14 +277,23 @@ impl Converter {
         // `constants` (SLOTS * 512 bytes) stays mapped at `mapped` until Unmap in Drop.
         unsafe {
             let device = &compute.device;
-            let (first_uav, uav_count) = initial.uav_range();
-            let root = root_signature(device, first_uav, uav_count)?;
-            let pso = pipeline(device, &root, initial.shader_entry())?;
+            // Never wait on a worker or inherit its error. If it has not
+            // finished yet, follow the normal synchronous path.
+            let (root, pso) = match (initial, compute.yuv.get()) {
+                (InitialPipeline::Yuv, Some(pair)) => pair.clone(),
+                _ => {
+                    let (first, count) = initial.uav_range();
+                    let root = root_signature(device, first, count)?;
+                    let pso = pipeline(device, &root, initial.shader_entry())?;
+                    (root, pso)
+                }
+            };
             let (yuv, planar) = match initial {
                 InitialPipeline::Yuv
                 | InitialPipeline::PackedYuv
                 | InitialPipeline::Ayuv
-                | InitialPipeline::Planes444 => (Some((root, pso)), None),
+                | InitialPipeline::Planes444
+                | InitialPipeline::Linear444 => (Some((root, pso)), None),
                 InitialPipeline::Planar => (None, Some((root, pso))),
             };
             let heap: ID3D12DescriptorHeap =
@@ -284,6 +352,9 @@ impl Converter {
                 yuv,
                 fixed: fixed::Selection::General,
                 planar,
+                cpu_start: heap.GetCPUDescriptorHandleForHeapStart(),
+                gpu_start: heap.GetGPUDescriptorHandleForHeapStart(),
+                config_base: constants.GetGPUVirtualAddress(),
                 heap,
                 increment,
                 constants,

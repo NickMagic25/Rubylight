@@ -39,7 +39,10 @@ fn send_path_cost() -> Result<()> {
         }
         if mode == "matched" || mode == "pinned" {
             sender.answer_from(peer, Some(peer.ip()));
-            assert_eq!(sender.sources_from(peer.ip()), [(peer, peer.ip())]);
+            assert_eq!(
+                sender.sources_where(|from| from == peer),
+                [(peer, peer.ip())]
+            );
         }
         senders.push((mode, sender, Batch::default(), Vec::new(), Vec::new()));
     }
@@ -238,7 +241,7 @@ fn reply_sources(
         3 * 256
     );
     sent("segmented");
-    assert!(batch.offload, "segmentation stays on");
+    assert_eq!(batch.offload, !cfg!(target_os = "macos"));
     expected.extend(video.iter().cloned());
     batch.offload = false;
     pin();
@@ -314,7 +317,11 @@ fn replies_leave_from_the_address_the_client_reached() -> Result<()> {
                 assert_eq!(&buffer[..size], b"ping", "{name}");
                 assert_eq!(local, Some(**reached), "{name}");
                 host.answer_from(peer, local);
-                assert_eq!(host.sources_from(peer.ip()), [(peer, **reached)], "{name}");
+                assert_eq!(
+                    host.sources_where(|from| from == peer),
+                    [(peer, **reached)],
+                    "{name}"
+                );
                 let sources = reply_sources(&host, &client, peer, local, &|_| {})?;
                 assert!(
                     sources.iter().all(|source| source == *reached),
@@ -435,7 +442,11 @@ fn loopback_replies(
         }
         let sources = reply_sources(&host, &client, peer, local, &|path| {
             assert_eq!(host.source(peer), expected(local), "{name}: {path}");
-            assert_eq!(host.sources_from(peer.ip()), [(peer, reached)], "{name}");
+            assert_eq!(
+                host.sources_where(|from| from == peer),
+                [(peer, reached)],
+                "{name}"
+            );
         })?;
         assert_eq!(sources, vec![reached; sources.len()], "{name}");
     }

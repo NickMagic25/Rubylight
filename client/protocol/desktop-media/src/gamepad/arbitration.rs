@@ -43,6 +43,60 @@ impl SuspendedPad {
     }
 }
 
+/// Decides which split-screen side owns each resumed pad after a coordinated Windows
+/// `SDL_QuitSubSystem(SDL_INIT_GAMEPAD)` / `SDL_InitSubSystem(SDL_INIT_GAMEPAD)` cycle.
+///
+/// Matches each enumerated `(vid, pid, seen)` against `other_suspended` vs `primary_suspended`
+/// (preferring exact `(vid, pid, seen)` before `(vid, pid)` fallback) so every returning pad goes
+/// back to the split-screen side that owned it before suspend, while brand-new pads default to
+/// `primary`. Returns `true` for pads that belong to `other`, `false` for `primary`.
+#[cfg(any(windows, test))]
+fn partition_resumed_split_pads(
+    resumed: &[(u16, u16, u64)],
+    primary_suspended: &[(u16, u16, u64)],
+    other_suspended: &[(u16, u16, u64)],
+) -> Vec<bool> {
+    let mut rem_primary: Vec<(u16, u16, u64)> = primary_suspended.to_vec();
+    let mut rem_other: Vec<(u16, u16, u64)> = other_suspended.to_vec();
+    let mut assignments: Vec<Option<bool>> = vec![None; resumed.len()];
+
+    // Pass 1: exact `(vid, pid, seen)` matches preserve ownership even when both sides hold
+    // identical controller models.
+    for (slot, &(vid, pid, seen)) in assignments.iter_mut().zip(resumed) {
+        if let Some(pos) = rem_other.iter().position(|&e| e == (vid, pid, seen)) {
+            rem_other.remove(pos);
+            *slot = Some(true);
+        } else if let Some(pos) = rem_primary.iter().position(|&e| e == (vid, pid, seen)) {
+            rem_primary.remove(pos);
+            *slot = Some(false);
+        }
+    }
+
+    // Pass 2: fallback by `(vid, pid)` for any remaining suspended pads, else default to primary.
+    for (slot, &(vid, pid, _)) in assignments.iter_mut().zip(resumed) {
+        if slot.is_some() {
+            continue;
+        }
+        if let Some(pos) = rem_other
+            .iter()
+            .position(|&(v, p, _)| (v, p) == (vid, pid))
+        {
+            rem_other.remove(pos);
+            *slot = Some(true);
+        } else if let Some(pos) = rem_primary
+            .iter()
+            .position(|&(v, p, _)| (v, p) == (vid, pid))
+        {
+            rem_primary.remove(pos);
+            *slot = Some(false);
+        } else {
+            *slot = Some(false);
+        }
+    }
+
+    assignments.into_iter().map(|a| a.unwrap_or(false)).collect()
+}
+
 /// Resolves `PadIdentity` for each newly enumerated Windows gamepad after `SDL_InitSubSystem`,
 /// preserving pre-suspend `seen` generations from `prior_paused` and `suspended` so `busid == None`
 /// fallback arbitration still recognizes controllers that existed before the claim (`#213`).
@@ -283,7 +337,7 @@ impl Gamepads {
     }
 
     /// Whether `(vid, pid)` matches a gamepad currently known/attached to SDL on this client.
-    #[cfg_attr(not(windows), allow(dead_code))]
+    #[cfg_attr(any(target_os = "ios", target_os = "tvos"), allow(dead_code))]
     pub(crate) fn is_attached_usb_id(vid: u16, pid: u16) -> bool {
         if (vid, pid) == (0, 0) {
             return false;
@@ -366,6 +420,175 @@ impl Gamepads {
     /// joining its Steam Deck IMU worker never runs while the session's `InputQueue` mutex is held.
     pub fn arbitrate_handle(&mut self, input: Option<&InputHandle>, audio: bool) -> Vec<NotOpened> {
         self.arbitrate_inner(input.map_or(QueueSink::None, QueueSink::Handle), audio)
+    }
+
+    /// Coordinates USB forwarding arbitration across both Split Screen [`Gamepads`] instances so
+    /// Windows `SDL_QuitSubSystem(SDL_INIT_GAMEPAD)` never runs while the other side still holds
+    /// open `SDL_Gamepad*` handles, and `SDL_InitSubSystem(SDL_INIT_GAMEPAD)` restores each pad
+    /// back to the split-screen side that owned it.
+    ///
+    /// Returns `(primary_failed, other_failed, resumed_from_suspend)`.
+    pub fn arbitrate_split_handle(
+        primary: &mut Self,
+        primary_input: Option<&InputHandle>,
+        primary_audio: bool,
+        other: &mut Self,
+        other_input: Option<&InputHandle>,
+        other_audio: bool,
+    ) -> (Vec<NotOpened>, Vec<NotOpened>, bool) {
+        #[cfg(not(windows))]
+        {
+            let primary_failed = if primary.arbitration_due() {
+                primary.arbitrate_handle(primary_input, primary_audio)
+            } else {
+                Vec::new()
+            };
+            let other_failed = if other.arbitration_due() {
+                other.arbitrate_handle(other_input, other_audio)
+            } else {
+                Vec::new()
+            };
+            (primary_failed, other_failed, false)
+        }
+        #[cfg(windows)]
+        {
+            if !primary.arbitration_due() && !other.arbitration_due() {
+                return (Vec::new(), Vec::new(), false);
+            }
+            let mut primary_sink = primary_input.map_or(QueueSink::None, QueueSink::Handle);
+            let mut other_sink = other_input.map_or(QueueSink::None, QueueSink::Handle);
+            let generation = primary.arbitration.generation();
+            let opening = primary.arbitration.any_opening();
+            if opening || primary.sdl_suspended || other.sdl_suspended {
+                let mut primary_failed = Vec::new();
+                let mut other_failed = Vec::new();
+                primary.arbitrated = generation;
+                other.arbitrated = generation;
+                let forwarded = primary.arbitration.forwarded();
+                primary.pause_forwarded_pads(&forwarded, &mut primary_sink);
+                other.pause_forwarded_pads(&forwarded, &mut other_sink);
+
+                let mut resumed_from_suspend = false;
+                if !opening && (primary.sdl_suspended || other.sdl_suspended) {
+                    Self::resume_pair_after_usb_open(
+                        primary,
+                        &mut primary_sink,
+                        primary_audio,
+                        &mut primary_failed,
+                        other,
+                        &mut other_sink,
+                        other_audio,
+                        &mut other_failed,
+                        &forwarded,
+                    );
+                    resumed_from_suspend = true;
+                }
+
+                primary.finish_sc26_arbitration(generation, opening, &mut primary_sink);
+                other.finish_sc26_arbitration(generation, opening, &mut other_sink);
+
+                if opening && (!primary.sdl_suspended || !other.sdl_suspended) {
+                    Self::suspend_pair_for_usb_open(
+                        primary,
+                        &mut primary_sink,
+                        other,
+                        &mut other_sink,
+                    );
+                }
+                if primary.sc26.poll_arbitration_applied() {
+                    primary.arbitration.applied(generation);
+                }
+                if other.sc26.poll_arbitration_applied() {
+                    other.arbitration.applied(generation);
+                }
+                return (primary_failed, other_failed, resumed_from_suspend);
+            }
+            let primary_failed = if primary.arbitration_due() {
+                primary.arbitrate_handle(primary_input, primary_audio)
+            } else {
+                Vec::new()
+            };
+            let other_failed = if other.arbitration_due() {
+                other.arbitrate_handle(other_input, other_audio)
+            } else {
+                Vec::new()
+            };
+            (primary_failed, other_failed, false)
+        }
+    }
+
+    #[cfg(windows)]
+    fn pause_forwarded_pads(
+        &mut self,
+        forwarded: &[usb_arbitration::Forwarded],
+        sink: &mut QueueSink<'_>,
+    ) {
+        let open = self.open_identities();
+        let plan = usb_arbitration::plan(&open, &self.paused, forwarded);
+        for id in plan.pause {
+            let Some((_, identity)) = open.iter().find(|(p, _)| *p == id).cloned() else {
+                continue;
+            };
+            eprintln!(
+                "nightjar: controller {}: forwarded over USB to the PC; paused here",
+                id.0
+            );
+            sink.with(|q| self.release_mouse(id, q));
+            let slot = self.removed(id);
+            if let Some(slot) = slot {
+                sink.with(|q| self.send_removed(slot, q));
+            }
+            self.paused.push((id, identity));
+        }
+    }
+
+    #[cfg(windows)]
+    fn finish_sc26_arbitration(
+        &mut self,
+        _generation: u64,
+        opening: bool,
+        sink: &mut QueueSink<'_>,
+    ) {
+        let sdl_used: Vec<u8> = self.pads.iter().map(|p| p.index).collect();
+        let one_player = self.one_player;
+        let limit = self.controller_limit();
+        let (sc26_cancelled, sc26_removed) =
+            if self.sc26_disabled && self.sc26.is_empty() && !self.sc26.has_worker() {
+                (Vec::new(), Vec::new())
+            } else {
+                let res = self
+                    .sc26
+                    .arbitrate_hid(&self.arbitration, &sdl_used, one_player, limit);
+                if !opening && !self.sc26_disabled {
+                    self.sc26.probe_needed();
+                }
+                res
+            };
+        self.assign_slots();
+        if !sc26_cancelled.is_empty()
+            || !sc26_removed.is_empty()
+            || (!opening && self.has_unannounced())
+        {
+            sink.with(|q| {
+                for (slot, ev) in &sc26_cancelled {
+                    let _ = q.send_controller_touch(
+                        *slot,
+                        ev.event,
+                        ev.touchpad,
+                        ev.pointer_id,
+                        0.0,
+                        0.0,
+                        0.0,
+                    );
+                }
+                for &slot in &sc26_removed {
+                    self.send_removed(slot, q);
+                }
+                if !opening && self.has_unannounced() {
+                    self.announce_new(q);
+                }
+            });
+        }
     }
 
     fn arbitrate_inner(&mut self, mut sink: QueueSink<'_>, audio: bool) -> Vec<NotOpened> {
@@ -492,19 +715,12 @@ impl Gamepads {
         resumed
     }
 
-    /// Windows SDL3 HIDAPI/DirectInput backends can hold HID collections and calibration keys
-    /// open even after `SDL_CloseGamepad` (and when Controllers is off), causing `usbipd-win`
-    /// to fail with `ST_DEV_BUSY` (`#213`). Tearing down `SDL_INIT_GAMEPAD` while `opening`
-    /// releases every handle cleanly without sending spurious disconnects for bystander pads.
+    /// Closes every open `SDL_Gamepad*` handle in `self.pads` and records its pre-suspend metadata
+    /// without calling `SDL_QuitSubSystem(SDL_INIT_GAMEPAD)` yet. Callers must hold
+    /// `begin_gamepad_subsystem_suspend()` and quit `SDL_INIT_GAMEPAD` only after every live
+    /// `Gamepads` instance has drained its handles.
     #[cfg(windows)]
-    fn suspend_for_usb_open(&mut self, sink: &mut QueueSink<'_>) {
-        // SAFETY: SDL subsystem state check on the main thread.
-        if unsafe { SDL_WasInit(SDL_INIT_GAMEPAD).0 == 0 } {
-            return;
-        }
-        // Guarantee `DirectMotion`'s `nightjar-controllers` thread has exited
-        // `SDL_UpdateJoysticks()` and cannot re-enter while `SDL_INIT_GAMEPAD` is torn down.
-        crate::stream::direct_motion::begin_gamepad_subsystem_suspend();
+    fn drain_handles_for_usb_open(&mut self, sink: &mut QueueSink<'_>) {
         let forced_ctype = self.forced_ctype;
         for mut pad in self.pads.drain(..) {
             let neutral_slot = (pad.announced && !pad.refused).then_some(pad.sent_as);
@@ -529,7 +745,8 @@ impl Gamepads {
                 .find(|(opened, _)| *opened == pad.id)
                 .map_or(u64::MAX, |(_, at)| *at);
             let motion_rates = [pad.motion_rates[0].get(), pad.motion_rates[1].get()];
-            // SAFETY: `pad.handle` is an open gamepad owned by `Pad`.
+            // SAFETY: `pad.handle` is an open gamepad owned by `Pad`, and `SDL_INIT_GAMEPAD` is
+            // still initialized until every live `Gamepads` instance finishes draining.
             unsafe { SDL_CloseGamepad(pad.handle) };
             self.suspended_pads.push(SuspendedPad {
                 key: pad.key,
@@ -545,105 +762,56 @@ impl Gamepads {
         }
         self.bt_audio_failed.clear();
         self.opened_at.clear();
+        self.sdl_suspended = true;
+    }
+
+    /// Windows SDL3 HIDAPI/DirectInput backends can hold HID collections and calibration keys
+    /// open even after `SDL_CloseGamepad` (and when Controllers is off), causing `usbipd-win`
+    /// to fail with `ST_DEV_BUSY` (`#213`). Tearing down `SDL_INIT_GAMEPAD` while `opening`
+    /// releases every handle cleanly without sending spurious disconnects for bystander pads.
+    #[cfg(windows)]
+    fn suspend_for_usb_open(&mut self, sink: &mut QueueSink<'_>) {
+        // SAFETY: SDL subsystem state check on the main thread.
+        if unsafe { SDL_WasInit(SDL_INIT_GAMEPAD).0 == 0 } {
+            return;
+        }
+        // Guarantee `DirectMotion`'s `nightjar-controllers` thread has exited
+        // `SDL_UpdateJoysticks()` and cannot re-enter while `SDL_INIT_GAMEPAD` is torn down.
+        crate::stream::direct_motion::begin_gamepad_subsystem_suspend();
+        self.drain_handles_for_usb_open(sink);
         // SAFETY: quitting `SDL_INIT_GAMEPAD` on the main thread after closing every `SDL_Gamepad`
         // handle releases SDL's Windows HIDAPI/DirectInput backends cleanly.
         unsafe {
             SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
         }
         crate::stream::direct_motion::flush_gamepad_events();
-        self.sdl_suspended = true;
     }
 
     #[cfg(windows)]
-    fn resume_after_usb_open(
-        &mut self,
-        forwarded: &[usb_arbitration::Forwarded],
-        sink: &mut QueueSink<'_>,
-        audio: bool,
-        failed: &mut Vec<NotOpened>,
+    fn suspend_pair_for_usb_open(
+        primary: &mut Self,
+        primary_sink: &mut QueueSink<'_>,
+        other: &mut Self,
+        other_sink: &mut QueueSink<'_>,
     ) {
-        // Keep `nightjar-controllers` out of `SDL_UpdateJoysticks()` across `SDL_InitSubSystem`,
-        // initial enumeration, and event flush; the guard resumes polling on any return path.
+        // SAFETY: SDL subsystem state check on the main thread.
+        if unsafe { SDL_WasInit(SDL_INIT_GAMEPAD).0 == 0 } {
+            primary.sdl_suspended = true;
+            other.sdl_suspended = true;
+            return;
+        }
         crate::stream::direct_motion::begin_gamepad_subsystem_suspend();
-        let _resume_poller = crate::stream::direct_motion::ResumeGamepadPollerGuard;
-        self.sdl_suspended = false;
-        // `SDL_QuitSubSystem` invalidated every prior `SDL_JoystickID`; keep only their
-        // `(vid, pid, busid, seen)` metadata to feed fallback arbitration for freshly issued IDs.
-        let prior_paused: Vec<PadIdentity> = self.paused.drain(..).map(|(_, id)| id).collect();
-
-        // SAFETY: re-initializing `SDL_INIT_GAMEPAD` on the main thread after `open` / `open_usbipd`
-        // has finished lets SDL re-enumerate only local non-forwarded gamepads.
-        let ids: Vec<SDL_JoystickID> = unsafe {
-            if !SDL_InitSubSystem(SDL_INIT_GAMEPAD) {
-                eprintln!(
-                    "nightjar: SDL gamepad re-init failed: {}",
-                    crate::sdl::error()
-                );
-                return;
-            }
-            SDL_PumpEvents();
-            let mut count = 0i32;
-            let list = SDL_GetGamepads(&mut count);
-            if list.is_null() {
-                Vec::new()
-            } else {
-                let slice = std::slice::from_raw_parts(list, count.max(0) as usize).to_vec();
-                SDL_free(list.cast());
-                slice
-            }
-        };
-
-        let enumerated: Vec<(SDL_JoystickID, u16, u16, Option<String>)> = ids
-            .into_iter()
-            .filter_map(|id| {
-                // SAFETY: read-only SDL query by live joystick instance id.
-                let (vid, pid) = unsafe {
-                    (
-                        SDL_GetGamepadVendorForID(id),
-                        SDL_GetGamepadProductForID(id),
-                    )
-                };
-                if nightjar_policy::sc26_hid::is_sc26(vid, pid) && super::sc26_direct_hid_allowed()
-                {
-                    return None;
-                }
-                let raw = pad_identity(id, 0);
-                Some((id, raw.vid, raw.pid, raw.busid))
-            })
-            .collect();
-        let resolved = resolve_resume_identities(
-            &enumerated,
-            &prior_paused,
-            &self.suspended_pads,
-            self.arbitration.generation(),
-        );
-        let identities: Vec<PadIdentity> = resolved.iter().map(|(_, id)| id.clone()).collect();
-        let pause_flags = usb_arbitration::paused(&identities, forwarded);
-
-        let mut added_seen: Vec<(SDL_JoystickID, u64)> = Vec::new();
-        for ((id, identity), should_pause) in resolved.into_iter().zip(pause_flags) {
-            if should_pause {
-                eprintln!(
-                    "nightjar: controller {}: forwarded over USB to the PC; not read here until that stops",
-                    id.0
-                );
-                self.paused.push((id, identity));
-                continue;
-            }
-            let before = self.pads.len();
-            if let Err(why) = self.added(id) {
-                failed.push(why);
-                continue;
-            }
-            if self.pads.len() > before {
-                added_seen.push((id, identity.seen));
-            }
+        primary.drain_handles_for_usb_open(primary_sink);
+        other.drain_handles_for_usb_open(other_sink);
+        // SAFETY: every open `SDL_Gamepad*` across both Split Screen instances was closed above.
+        unsafe {
+            SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
         }
-        for (id, seen) in added_seen {
-            self.opened_at.retain(|(opened, _)| *opened != id);
-            self.opened_at.push((id, seen));
-        }
+        crate::stream::direct_motion::flush_gamepad_events();
+    }
 
+    #[cfg(windows)]
+    fn finish_restored_pads(&mut self, sink: &mut QueueSink<'_>, audio: bool) {
         let sc26_used: Vec<u8> = self.sc26.used_indices().collect();
         let keys: Vec<&str> = self.pads.iter().map(|p| p.key.as_str()).collect();
         let restored =
@@ -704,12 +872,303 @@ impl Gamepads {
                 sink.with(|q| self.send_removed(sp.sent_as, q));
             }
         }
-        // Drain initial enumeration events already processed synchronously above and reset
-        // `DirectMotion`'s queued-pad count so discarded events never leak `queued`.
-        crate::stream::direct_motion::flush_gamepad_events();
         if audio {
             self.auto_audio();
         }
+    }
+
+    #[cfg(windows)]
+    #[allow(clippy::too_many_arguments)]
+    fn resume_pair_after_usb_open(
+        primary: &mut Self,
+        primary_sink: &mut QueueSink<'_>,
+        primary_audio: bool,
+        primary_failed: &mut Vec<NotOpened>,
+        other: &mut Self,
+        other_sink: &mut QueueSink<'_>,
+        other_audio: bool,
+        other_failed: &mut Vec<NotOpened>,
+        forwarded: &[usb_arbitration::Forwarded],
+    ) {
+        crate::stream::direct_motion::begin_gamepad_subsystem_suspend();
+        let _resume_poller = crate::stream::direct_motion::ResumeGamepadPollerGuard;
+        primary.sdl_suspended = false;
+        other.sdl_suspended = false;
+
+        let primary_prior_paused: Vec<PadIdentity> =
+            primary.paused.drain(..).map(|(_, id)| id).collect();
+        let other_prior_paused: Vec<PadIdentity> =
+            other.paused.drain(..).map(|(_, id)| id).collect();
+        let mut combined_paused =
+            Vec::with_capacity(primary_prior_paused.len() + other_prior_paused.len());
+        combined_paused.extend(primary_prior_paused.iter().cloned());
+        combined_paused.extend(other_prior_paused.iter().cloned());
+
+        let primary_suspended_ids: Vec<(u16, u16, u64)> = primary
+            .suspended_pads
+            .iter()
+            .map(|sp| (sp.usb_id.0, sp.usb_id.1, sp.seen))
+            .collect();
+        let other_suspended_ids: Vec<(u16, u16, u64)> = other
+            .suspended_pads
+            .iter()
+            .map(|sp| (sp.usb_id.0, sp.usb_id.1, sp.seen))
+            .collect();
+        let primary_paused_ids: Vec<(u16, u16, u64)> = primary_prior_paused
+            .iter()
+            .map(|id| (id.vid, id.pid, id.seen))
+            .collect();
+        let other_paused_ids: Vec<(u16, u16, u64)> = other_prior_paused
+            .iter()
+            .map(|id| (id.vid, id.pid, id.seen))
+            .collect();
+
+        // SAFETY: re-initializing `SDL_INIT_GAMEPAD` once on the main thread after `open` /
+        // `open_usbipd` has finished lets SDL re-enumerate local non-forwarded gamepads.
+        let ids: Vec<SDL_JoystickID> = unsafe {
+            if !SDL_InitSubSystem(SDL_INIT_GAMEPAD) {
+                eprintln!(
+                    "nightjar: SDL gamepad re-init failed: {}",
+                    crate::sdl::error()
+                );
+                return;
+            }
+            SDL_PumpEvents();
+            let mut count = 0i32;
+            let list = SDL_GetGamepads(&mut count);
+            if list.is_null() {
+                Vec::new()
+            } else {
+                let slice = std::slice::from_raw_parts(list, count.max(0) as usize).to_vec();
+                SDL_free(list.cast());
+                slice
+            }
+        };
+
+        let direct_allowed = primary.sc26_direct_allowed();
+        let enumerated: Vec<(SDL_JoystickID, u16, u16, Option<String>)> = ids
+            .into_iter()
+            .filter_map(|id| {
+                // SAFETY: read-only SDL query by live joystick instance id.
+                let (vid, pid) = unsafe {
+                    (
+                        SDL_GetGamepadVendorForID(id),
+                        SDL_GetGamepadProductForID(id),
+                    )
+                };
+                if nightjar_policy::sc26_hid::is_sc26(vid, pid) && direct_allowed {
+                    return None;
+                }
+                let raw = pad_identity(id, 0);
+                Some((id, raw.vid, raw.pid, raw.busid))
+            })
+            .collect();
+
+        let mut combined_suspended: Vec<(u16, u16, u64)> =
+            Vec::with_capacity(primary_suspended_ids.len() + other_suspended_ids.len());
+        combined_suspended.extend_from_slice(&primary_suspended_ids);
+        combined_suspended.extend_from_slice(&other_suspended_ids);
+        let resolved: Vec<(SDL_JoystickID, PadIdentity)> = {
+            let mut unused_paused = combined_paused;
+            let mut unused_suspended = combined_suspended;
+            let generation = primary.arbitration.generation();
+            enumerated
+                .iter()
+                .map(|(id, vid, pid, busid)| {
+                    let seen = if let Some(pos) = unused_paused.iter().position(|p| {
+                        (p.vid, p.pid) == (*vid, *pid)
+                            && match (busid, &p.busid) {
+                                (Some(a), Some(b)) => a == b,
+                                (None, None) => true,
+                                _ => false,
+                            }
+                    }) {
+                        unused_paused.remove(pos).seen
+                    } else if let Some(pos) = unused_suspended
+                        .iter()
+                        .position(|(v, p, _)| (*v, *p) == (*vid, *pid))
+                    {
+                        unused_suspended.remove(pos).2
+                    } else {
+                        generation
+                    };
+                    (
+                        *id,
+                        PadIdentity {
+                            vid: *vid,
+                            pid: *pid,
+                            busid: busid.clone(),
+                            seen,
+                        },
+                    )
+                })
+                .collect()
+        };
+
+        let identities: Vec<PadIdentity> = resolved.iter().map(|(_, id)| id.clone()).collect();
+        let pause_flags = usb_arbitration::paused(&identities, forwarded);
+
+        let mut paused_entries: Vec<(SDL_JoystickID, PadIdentity)> = Vec::new();
+        let mut active_entries: Vec<(SDL_JoystickID, PadIdentity)> = Vec::new();
+        for (entry, should_pause) in resolved.into_iter().zip(pause_flags) {
+            if should_pause {
+                paused_entries.push(entry);
+            } else {
+                active_entries.push(entry);
+            }
+        }
+
+        let paused_keys: Vec<(u16, u16, u64)> = paused_entries
+            .iter()
+            .map(|(_, id)| (id.vid, id.pid, id.seen))
+            .collect();
+        let paused_to_other =
+            partition_resumed_split_pads(&paused_keys, &primary_paused_ids, &other_paused_ids);
+        for ((id, identity), to_other) in paused_entries.into_iter().zip(paused_to_other) {
+            eprintln!(
+                "nightjar: controller {}: forwarded over USB to the PC; not read here until that stops",
+                id.0
+            );
+            if to_other {
+                other.paused.push((id, identity));
+            } else {
+                primary.paused.push((id, identity));
+            }
+        }
+
+        let active_keys: Vec<(u16, u16, u64)> = active_entries
+            .iter()
+            .map(|(_, id)| (id.vid, id.pid, id.seen))
+            .collect();
+        let active_to_other = partition_resumed_split_pads(
+            &active_keys,
+            &primary_suspended_ids,
+            &other_suspended_ids,
+        );
+        let mut primary_seen: Vec<(SDL_JoystickID, u64)> = Vec::new();
+        let mut other_seen: Vec<(SDL_JoystickID, u64)> = Vec::new();
+        for ((id, identity), to_other) in active_entries.into_iter().zip(active_to_other) {
+            let (target, failed, seen_list) = if to_other {
+                (&mut *other, &mut *other_failed, &mut other_seen)
+            } else {
+                (&mut *primary, &mut *primary_failed, &mut primary_seen)
+            };
+            let before = target.pads.len();
+            if let Err(why) = target.added(id) {
+                failed.push(why);
+                continue;
+            }
+            if target.pads.len() > before {
+                seen_list.push((id, identity.seen));
+            }
+        }
+        for (id, seen) in primary_seen {
+            primary.opened_at.retain(|(opened, _)| *opened != id);
+            primary.opened_at.push((id, seen));
+        }
+        for (id, seen) in other_seen {
+            other.opened_at.retain(|(opened, _)| *opened != id);
+            other.opened_at.push((id, seen));
+        }
+
+        primary.finish_restored_pads(primary_sink, primary_audio);
+        other.finish_restored_pads(other_sink, other_audio);
+        crate::stream::direct_motion::flush_gamepad_events();
+    }
+
+    #[cfg(windows)]
+    fn resume_after_usb_open(
+        &mut self,
+        forwarded: &[usb_arbitration::Forwarded],
+        sink: &mut QueueSink<'_>,
+        audio: bool,
+        failed: &mut Vec<NotOpened>,
+    ) {
+        // Keep `nightjar-controllers` out of `SDL_UpdateJoysticks()` across `SDL_InitSubSystem`,
+        // initial enumeration, and event flush; the guard resumes polling on any return path.
+        crate::stream::direct_motion::begin_gamepad_subsystem_suspend();
+        let _resume_poller = crate::stream::direct_motion::ResumeGamepadPollerGuard;
+        self.sdl_suspended = false;
+        // `SDL_QuitSubSystem` invalidated every prior `SDL_JoystickID`; keep only their
+        // `(vid, pid, busid, seen)` metadata to feed fallback arbitration for freshly issued IDs.
+        let prior_paused: Vec<PadIdentity> = self.paused.drain(..).map(|(_, id)| id).collect();
+
+        // SAFETY: re-initializing `SDL_INIT_GAMEPAD` on the main thread after `open` / `open_usbipd`
+        // has finished lets SDL re-enumerate only local non-forwarded gamepads.
+        let ids: Vec<SDL_JoystickID> = unsafe {
+            if !SDL_InitSubSystem(SDL_INIT_GAMEPAD) {
+                eprintln!(
+                    "nightjar: SDL gamepad re-init failed: {}",
+                    crate::sdl::error()
+                );
+                return;
+            }
+            SDL_PumpEvents();
+            let mut count = 0i32;
+            let list = SDL_GetGamepads(&mut count);
+            if list.is_null() {
+                Vec::new()
+            } else {
+                let slice = std::slice::from_raw_parts(list, count.max(0) as usize).to_vec();
+                SDL_free(list.cast());
+                slice
+            }
+        };
+
+        let direct_allowed = self.sc26_direct_allowed();
+        let enumerated: Vec<(SDL_JoystickID, u16, u16, Option<String>)> = ids
+            .into_iter()
+            .filter_map(|id| {
+                // SAFETY: read-only SDL query by live joystick instance id.
+                let (vid, pid) = unsafe {
+                    (
+                        SDL_GetGamepadVendorForID(id),
+                        SDL_GetGamepadProductForID(id),
+                    )
+                };
+                if nightjar_policy::sc26_hid::is_sc26(vid, pid) && direct_allowed {
+                    return None;
+                }
+                let raw = pad_identity(id, 0);
+                Some((id, raw.vid, raw.pid, raw.busid))
+            })
+            .collect();
+        let resolved = resolve_resume_identities(
+            &enumerated,
+            &prior_paused,
+            &self.suspended_pads,
+            self.arbitration.generation(),
+        );
+        let identities: Vec<PadIdentity> = resolved.iter().map(|(_, id)| id.clone()).collect();
+        let pause_flags = usb_arbitration::paused(&identities, forwarded);
+
+        let mut added_seen: Vec<(SDL_JoystickID, u64)> = Vec::new();
+        for ((id, identity), should_pause) in resolved.into_iter().zip(pause_flags) {
+            if should_pause {
+                eprintln!(
+                    "nightjar: controller {}: forwarded over USB to the PC; not read here until that stops",
+                    id.0
+                );
+                self.paused.push((id, identity));
+                continue;
+            }
+            let before = self.pads.len();
+            if let Err(why) = self.added(id) {
+                failed.push(why);
+                continue;
+            }
+            if self.pads.len() > before {
+                added_seen.push((id, identity.seen));
+            }
+        }
+        for (id, seen) in added_seen {
+            self.opened_at.retain(|(opened, _)| *opened != id);
+            self.opened_at.push((id, seen));
+        }
+        self.finish_restored_pads(sink, audio);
+        // Drain initial enumeration events already processed synchronously above and reset
+        // `DirectMotion`'s queued-pad count so discarded events never leak `queued`.
+        crate::stream::direct_motion::flush_gamepad_events();
     }
 
     /// The controllers paused while forwarded over USB.

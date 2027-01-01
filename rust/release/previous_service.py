@@ -5,7 +5,7 @@ version (rust/service/Cargo.toml) stays the same (service_inputs.py), so that
 the reputation Windows and antivirus programs give it carries over. Its build
 is reproducible, but a new MSYS2 windres or CI image could still change a byte.
 So a package takes the service from the newest published release before this
-one, checked against that release's SHA256SUMS, when its ProductVersion is the
+one, daily betas aside, checked against that release's SHA256SUMS, when its ProductVersion is the
 current service version; a fresh build that differs from it is a warning. A
 new service version, no earlier release or none with a service ships the fresh
 build. rust/build.ps1 runs this for -Package:
@@ -58,17 +58,18 @@ def version_key(tag):
 
 def has_zip(release):
     """Whether a release ships a windows-x64 zip (assumed when the list leaves
-    its assets out). Release candidates don't: their files are rubylight-rc-*."""
+    its assets out). The release candidates (8.3.1-rc.N) don't."""
     assets = release.get('assets')
     return assets is None or any(ZIP.search(asset.get('name', '')) for asset in assets)
 
 
 def previous_release(releases, current):
     """The published release with the highest version below `current` (this
-    build's version), from GitHub's release list; None when there is none."""
+    build's version), from GitHub's release list; None when there is none.
+    Never a daily beta: beta.py may delete it while a build downloads it."""
     below = version_key(current)
     candidates = [(version_key(release['tag_name']), release) for release in releases
-                  if not release.get('draft') and version_key(release['tag_name']) and has_zip(release)]
+                  if not release.get('draft') and version_key(release['tag_name']) and '-beta.' not in release['tag_name'] and has_zip(release)]
     candidates = [(key, release) for key, release in candidates if below is None or key < below]
     return max(candidates, key=lambda candidate: candidate[0])[1] if candidates else None
 

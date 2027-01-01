@@ -194,6 +194,19 @@ mod device_config_tests {
     }
 
     #[test]
+    fn a_remote_monitor_ends_on_the_desktop_that_shows() {
+        // Two desktops need a signed-in session, which a test does not have.
+        let source = include_str!("../remote_display.rs");
+        let disconnect = source.split("pub fn disconnect(").nth(1).unwrap();
+        let disconnect = disconnect.split("\nfn ").next().unwrap();
+        let desktop = disconnect.find("on_input_desktop(").unwrap();
+        assert!(desktop < disconnect.find("disconnect_with(").unwrap());
+        assert!(desktop < disconnect.find("restore_positions(").unwrap());
+        // And the host does not rest before that is over.
+        assert!(disconnect.find("monitors_ending.during(").unwrap() < desktop);
+    }
+
+    #[test]
     fn disconnect_without_removed_monitors_skips_display_topology_reapply() {
         let f = crate::state::test_support::Fixture::new();
         let mut called = false;

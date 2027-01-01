@@ -127,20 +127,26 @@ pub fn unplug(name: &str) {
 }
 /// Chooses the default output as the desktop's sound settings do.
 pub fn choose(name: &str) {
-    ask(
-        "pw-metadata",
-        &[
-            "0",
-            CONFIGURED,
-            &format!("{{ \"name\": \"{name}\" }}"),
-            "Spa:String:JSON",
-        ],
-    );
+    set(CONFIGURED, name);
 }
 pub fn chosen(name: &str) -> bool {
-    ask("pw-metadata", &["0", CONFIGURED]).contains(&format!("\"{name}\""))
+    has(CONFIGURED, name)
+}
+pub fn choose_microphone(name: &str) {
+    set(CONFIGURED_SOURCE, name);
+}
+pub fn chosen_microphone(name: &str) -> bool {
+    has(CONFIGURED_SOURCE, name)
+}
+fn set(key: &str, name: &str) {
+    let value = format!("{{ \"name\": \"{name}\" }}");
+    ask("pw-metadata", &["0", key, &value, "Spa:String:JSON"]);
+}
+fn has(key: &str, name: &str) -> bool {
+    ask("pw-metadata", &["0", key]).contains(&format!("\"{name}\""))
 }
 const CONFIGURED: &str = "default.configured.audio.sink";
+const CONFIGURED_SOURCE: &str = "default.configured.audio.source";
 
 /// Plays a steady level on each channel of `output` while it lives.
 pub struct Playing(Child);

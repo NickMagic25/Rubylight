@@ -281,8 +281,19 @@ mod tests {
         }
         let mut s = original;
         s.capture.defaults[1] = Some("capture-virtual".into());
+        assert!(RouteChecks::assess(&s).playback.is_ok());
+        assert_eq!(duplex_refusal(&s), PinRefusal::DefaultMicrophone);
+        let mut shared_default = s.clone();
+        shared_default
+            .computer
+            .as_mut()
+            .unwrap()
+            .devices
+            .get_mut("capture-virtual")
+            .unwrap()
+            .service = SPEAKERS.into();
         assert_eq!(
-            RouteChecks::assess(&s).playback,
+            RouteChecks::assess(&shared_default).playback,
             Err(PinRefusal::DefaultContainer)
         );
         s.render.defaults[0] = Some(s.render.endpoints[1].endpoint_id.clone());
@@ -290,6 +301,64 @@ mod tests {
             RouteChecks::assess(&s).playback,
             Err(PinRefusal::DefaultOutput)
         );
+    }
+
+    #[test]
+    fn onboard_default_output_in_computer_container_passes_playback_check_when_driver_is_separate()
+    {
+        // #425: Internal motherboard audio (e.g. onboard Realtek USB Audio) shares
+        // the machine root container with ROOT\SteamStreamingSpeakers while running
+        // on its own MEDIA devnode and driver service.
+        let mut s = valid_snapshot();
+        s.render.endpoints[0].container_id = Some("COMPUTER".into());
+        s.render.endpoints[1].container_id = Some("COMPUTER".into());
+        let default_id = s.render.endpoints[0].endpoint_id.to_ascii_lowercase();
+        let speaker_id = s.render.endpoints[1].endpoint_id.to_ascii_lowercase();
+        let mut devices = BTreeMap::new();
+        devices.insert(
+            speaker_id.clone(),
+            Adapter {
+                instance: format!("device-{SPEAKERS}"),
+                service: SPEAKERS.into(),
+                speakers: true,
+            },
+        );
+        devices.insert(
+            default_id.clone(),
+            Adapter {
+                instance: r"USB\VID_0DB0&PID_0D64&MI_00\7&12345678&0&0000".into(),
+                service: "usbaudio2".into(),
+                speakers: false,
+            },
+        );
+        s.computer = Some(Computer {
+            container: "computer".into(),
+            devices,
+        });
+        assert!(RouteChecks::assess(&s).playback.is_ok());
+        assert_eq!(duplex_refusal(&s), PinRefusal::DefaultContainer);
+
+        for change in 0..7 {
+            let mut bad = s.clone();
+            let host = bad.computer.as_mut().unwrap();
+            let other = host.devices.get_mut(&default_id).unwrap();
+            match change {
+                0 => other.instance = format!("device-{SPEAKERS}").to_uppercase(),
+                1 => other.service = SPEAKERS.to_ascii_lowercase(),
+                2 => other.speakers = true,
+                3 => host.devices.get_mut(&speaker_id).unwrap().speakers = false,
+                4 => {
+                    host.devices.remove(&default_id);
+                }
+                5 => host.container = "physical".into(),
+                _ => bad.computer = None,
+            }
+            assert_eq!(
+                RouteChecks::assess(&bad).playback,
+                Err(PinRefusal::DefaultContainer),
+                "change {change} must still block with DefaultContainer"
+            );
+        }
     }
 
     #[test]

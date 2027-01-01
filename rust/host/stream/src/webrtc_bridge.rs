@@ -87,7 +87,7 @@ pub trait WebRtcVideoSink: Send {
     fn submit(
         &self,
         session: &Session,
-        frames: Vec<Encoded>,
+        frames: std::vec::Drain<'_, Encoded>,
         call_latency: Duration,
         processing_started: Instant,
         claims: &mut Claims,
@@ -152,6 +152,14 @@ impl WebRtcLinks {
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    pub(crate) fn in_use(&self, wait: bool) -> bool {
+        if wait {
+            !self.is_empty()
+        } else {
+            !self.media.try_lock().is_ok_and(|links| links.is_empty())
+        }
     }
 }
 
@@ -435,7 +443,7 @@ impl WebRtcMediaLink for DummyMediaLink {
             fn submit(
                 &self,
                 _session: &Session,
-                _frames: Vec<Encoded>,
+                _frames: std::vec::Drain<'_, Encoded>,
                 _call_latency: Duration,
                 _processing_started: Instant,
                 _claims: &mut Claims,

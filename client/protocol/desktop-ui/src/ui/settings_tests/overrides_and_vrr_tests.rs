@@ -28,7 +28,7 @@ fn the_profile_notice_lines_up_with_its_button() {
             )
             .unwrap();
     f.l.profiles.active = Some(travel);
-    f.settle();
+    in_section(&mut f, "Audio");
     let at = |text: &str| {
         f.placed
             .iter()
@@ -60,7 +60,6 @@ fn the_section_key_table_is_what_the_page_draws() {
         virtual_display: true,
         controller_mouse: true,
         gamepad_radial_wheel: true,
-        usb_forwarding: true,
         microphone: true,
         overlay: true,
         overlay_mode: crate::config::OverlayMode::Compact,
@@ -73,7 +72,7 @@ fn the_section_key_table_is_what_the_page_draws() {
         ..Settings::default()
     };
     let only_here = |key: &str, vrr: bool| match key {
-        "check_updates" => (crate::platform_hooks::hooks().self_update_checks)(),
+        "check_updates" | "beta_releases" => (crate::platform_hooks::hooks().self_update_checks)(),
         // With PyroWave as the codec only, which hides the other decoder's row, or where the
         // fixture's value is not the default (a Mac with an Intel processor).
         "pyrowave_decoder" => {
@@ -81,21 +80,33 @@ fn the_section_key_table_is_what_the_page_draws() {
         }
         // They need HDR, which hides Less color banding.
         "hdr_desktop_brightness" | "hdr_format" => false,
+        // Only on a Windows screen that can show HDR (`Launcher::hdr_switchable`).
+        "hdr_screen_switch" => false,
         // A PC's own settings, for a host that reports them (NvidiaEnhancements).
         "rtx_hdr" | "rtx_video" => false,
         // Only where a saved PC offers more than stock packets; the fixture PC has no serverinfo.
         "jumbo_frames" => false,
         "frame_pacing" => !vrr,
         "fractional_vsync" => fractional_vsync_applies(&video_driver()),
-        "steamos_dock_vrr_recovery" => cfg!(target_os = "linux"),
-        "renderer" | "display_output" | "amd_low_latency_decode" => cfg!(target_os = "linux"),
+        "renderer" | "display_output" => cfg!(target_os = "linux"),
+        "amd_low_latency_decode" => (crate::platform_hooks::hooks().amd_graphics)(),
+        "local_steam_buttons" => cfg!(target_os = "linux"),
+        "steam_game_layout" => (crate::platform_hooks::hooks().launched_in_steam)(),
+        "sound_period" => (crate::platform_hooks::hooks().sound_period)(),
+        "steam_controller_direct" => {
+            cfg!(any(target_os = "linux", windows, target_os = "macos"))
+        }
+        "amd_stable_clocks" => (crate::platform_hooks::hooks().amd_stable_clocks)(),
+        "native_decoding" => !cfg!(target_os = "macos"),
         "swap_macos_modifiers" => cfg!(any(
             target_os = "macos",
             target_os = "ios",
             target_os = "tvos"
         )),
         "shift_wheel_vertical" | "raw_mouse" => cfg!(target_os = "macos"),
-        "siri_remote_pointer" => cfg!(target_os = "tvos"),
+        "siri_remote_use" => cfg!(target_os = "tvos"),
+        "webos_root_tune" => false,
+        "webos_game_mode" => false,
         "graphics_card" => graphics_card_here(),
         other if crate::ui::settings::ios::is_ios_only(other) => cfg!(target_os = "ios"),
         _ => true,
@@ -133,6 +144,12 @@ fn the_section_key_table_is_what_the_page_draws() {
                 .map(|keys| keys[0])
                 .filter(|k| only_here(k, vrr))
                 .collect();
+            let mut listed = listed;
+            if *section == "Controller" {
+                // The rows of the part chosen on the picture come first.
+                let part = f.l.settings_view.studio.part.rows();
+                listed.sort_by_key(|key| !part.contains(key));
+            }
             assert_eq!(drawn, listed, "{section}, VRR {vrr}");
         }
     }
@@ -255,7 +272,7 @@ fn pyrowave_brings_its_own_decoder_and_takes_10_bit_sdr_along() {
 /// global renderer / display output / API key settings; Video position stays in Display & image.
 #[test]
 fn the_developer_rows_and_diagnostics_are_in_debug() {
-    const DEBUG: [&str; 3] = ["error_correction", "decoder", "cursor_shapes"];
+    const DEBUG: [&str; 2] = ["error_correction", "decoder"];
     assert_eq!(SETTINGS_SECTIONS.last(), Some(&"Debug"));
     let wanted = DEBUG.to_vec();
     let mut f = settings_with(Settings::default());
@@ -290,7 +307,7 @@ fn the_developer_rows_and_diagnostics_are_in_debug() {
             );
             if section == "Expert" {
                 assert!(drawn.contains(&"codec") && drawn.contains(&"sdr_10bit"));
-                // The renderer, display output and SteamOS dock recovery are Linux's choices for the whole app.
+                // The renderer and display output are Linux's choices for the whole app.
                 assert_eq!(
                     drawn.contains(&"renderer"),
                     cfg!(target_os = "linux") && screen == Screen::Settings,
@@ -301,16 +318,7 @@ fn the_developer_rows_and_diagnostics_are_in_debug() {
                     cfg!(target_os = "linux") && screen == Screen::Settings,
                     "{drawn:?}"
                 );
-                assert_eq!(
-                    drawn.contains(&"amd_low_latency_decode"),
-                    cfg!(target_os = "linux") && screen == Screen::Settings,
-                    "{drawn:?}"
-                );
-                assert_eq!(
-                    drawn.contains(&"steamos_dock_vrr_recovery"),
-                    cfg!(target_os = "linux") && screen == Screen::Settings,
-                    "{drawn:?}"
-                );
+                assert!(!drawn.contains(&"amd_low_latency_decode"), "{drawn:?}");
                 assert!(!drawn.contains(&"cursor_shapes"), "{screen:?}: {drawn:?}");
             }
         }
@@ -318,7 +326,7 @@ fn the_developer_rows_and_diagnostics_are_in_debug() {
     f.l.go(Screen::Settings);
     for (query, row) in [
         ("error correction", "Error correction (FEC)"),
-        ("local cursor", "Local cursor"),
+        ("video decoding", "Video decoding"),
     ] {
         f.l.settings_view.query = query.into();
         f.settle();
@@ -349,7 +357,7 @@ fn the_vrr_rows_follow_their_own_gates() {
         let f = display(
             Settings {
                 vrr,
-                frame_pacing: crate::config::FramePacing::Latency,
+                frame_pacing: FramePacing::STANDARD,
                 ..Settings::default()
             },
             true,
@@ -403,36 +411,6 @@ fn the_vrr_rows_follow_their_own_gates() {
         !shows(&f, vrr_row) && shows(&f, pacing) && shows(&f, vsync),
         "{:?}",
         f.drawn
-    );
-    // On Linux with opt-in dock VRR recovery and a non-VRR display (`tearing_supported = false`),
-    // the VRR toggle remains offered so the user can configure preflight recovery, while Frame
-    // pacing stays visible and V-Sync / Fractional V-Sync / Display phase lock are NOT falsely
-    // marked unused with VRR.
-    let dock_recovery = display(
-        Settings {
-            vrr: true,
-            steamos_dock_vrr_recovery: true,
-            frame_pacing: crate::config::FramePacing::Balanced,
-            vsync: true,
-            ..Settings::default()
-        },
-        false,
-    );
-    assert_eq!(
-        shows(&dock_recovery, vrr_row),
-        cfg!(target_os = "linux"),
-        "{:?}",
-        dock_recovery.drawn
-    );
-    assert!(
-        shows(&dock_recovery, pacing) && shows(&dock_recovery, vsync),
-        "{:?}",
-        dock_recovery.drawn
-    );
-    assert!(
-        !shows(&dock_recovery, "Not used with Variable refresh rate"),
-        "{:?}",
-        dock_recovery.drawn
     );
     // Windowed VRR falls back to V-Sync, so Variable refresh rate notes the fallback and V-Sync
     // does not falsely claim it is unused with Variable refresh rate.
@@ -512,10 +490,9 @@ fn the_vrr_rows_follow_their_own_gates() {
     }
 }
 
-/// Sharper colored text is one choice, Off or On; under PyroWave it has
-/// no row, nor has Less color banding or Video decoding (in Debug).
+/// PyroWave owns its 4:4:4 choice. A saved preference for other codecs stays resettable.
 #[test]
-fn sharper_colored_text_is_one_choice_hidden_under_pyrowave() {
+fn sharper_colored_text_is_one_choice_and_rests_under_pyrowave() {
     let mut f = settings_with(Settings {
         prefer_yuv444: true,
         ..Settings::default()
@@ -550,8 +527,11 @@ fn sharper_colored_text_is_one_choice_hidden_under_pyrowave() {
         ..Settings::default()
     });
     open_folds(&mut f);
+    in_section(&mut f, "Expert");
+    assert!(shows(&f, "Not used with PyroWave"));
+    assert!(row_words(&f, "4:4:4 full color").contains(&"Reset"));
     assert!(
-        !shows(&f, "4:4:4 full color") && !shows(&f, "10-bit SDR color"),
+        shows(&f, "4:4:4 full color") && !shows(&f, "10-bit SDR color"),
         "{:?}",
         f.drawn
     );
@@ -564,10 +544,9 @@ fn sharper_colored_text_is_one_choice_hidden_under_pyrowave() {
     );
 }
 
-/// A PC's own value on a row its codec hides (4:4:4 full color under PyroWave) still counts;
-/// once the codec is reset back to main settings, the row reappears customized with its own Reset.
+/// The PC's saved choice can be reset before or after going back to its inherited codec.
 #[test]
-fn a_pcs_own_value_on_a_hidden_row_comes_back_with_its_row() {
+fn a_pcs_own_value_keeps_its_reset_under_pyrowave() {
     use egui::accesskit::Role;
     let mut f = Frames::new(record("PC", true, false), Reach::Online);
     f.size = vec2(1280.0, 4000.0);
@@ -592,7 +571,7 @@ fn a_pcs_own_value_on_a_hidden_row_comes_back_with_its_row() {
             .map(|(_, n)| n.bounds().expect("laid out"))
     };
     assert!(
-        row_reset(&f, "4:4:4 full color").is_none() && shows(&f, "2 settings are set here."),
+        row_reset(&f, "4:4:4 full color").is_some() && shows(&f, "2 settings are set here."),
         "{:?}",
         f.drawn
     );
@@ -858,10 +837,10 @@ fn the_controller_rows_open_their_page_and_controllers_is_one_choice() {
     f.settle();
     assert!(
         shows(&f, "Controller Studio")
-            && !shows(&f, "Stick dead zone")
+            && shows(&f, "Stick dead zone")
             && !shows(&f, "Trigger dead zone")
             && shows(&f, "Vibration"),
-        "its main rows: {:?}",
+        "the chosen part's rows and its main rows: {:?}",
         f.drawn
     );
     for (button, test) in [("Button remapping", false), ("Test", true)] {
@@ -994,8 +973,7 @@ fn the_controller_editor_keeps_every_key_and_default() {
         [
             "controllers",
             "multi_controller",
-            "siri_remote_pointer",
-            "disable_rumble",
+            "siri_remote_use",
             "rumble_feel",
             "gamepad_menu_combo",
             "guide_hold_ms",
@@ -1007,6 +985,7 @@ fn the_controller_editor_keeps_every_key_and_default() {
             "mouse_fixed_step",
             "mouse_emulation_sensitivity",
             "gamepad_radial_wheel",
+            "gamepad_radial_wheel_button",
             "radial_wheel_slots",
             "stream_menu_buttons",
             "emulated_controller",
@@ -1018,10 +997,14 @@ fn the_controller_editor_keeps_every_key_and_default() {
             "swap_face_buttons",
             "gamepad_touchpad_as_mouse",
             "background_controllers",
+            "local_steam_buttons",
+            "steam_game_layout",
+            "steam_controller_direct",
             "disable_ui_gamepad",
+            "control_center_favorites",
             "control_center_scale",
             "controller_audio",
-            "usb_forwarding",
+            "usb_ask",
             "usb_auto_forwarding"
         ]
     );
@@ -1040,7 +1023,7 @@ fn the_controller_editor_keeps_every_key_and_default() {
         (0, 0, 0, 100, 0, 1000)
     );
     assert!(
-        !d.disable_rumble
+        !d.rumble_feel.is_off()
             && !d.swap_face_buttons
             && !d.mouse_fixed_step
             && !d.gamepad_radial_wheel
@@ -1053,7 +1036,7 @@ fn the_controller_editor_keeps_every_key_and_default() {
             && !d.back_opens_menu
             && !d.back_as_guide
             && !d.controller_audio
-            && !d.usb_forwarding
+            && d.usb_ask
             && d.usb_auto_forwarding
     );
     assert_eq!(d.rumble_feel, nightjar_policy::rumble::RumbleFeel::Standard);
@@ -1072,7 +1055,7 @@ fn the_controller_editor_keeps_every_key_and_default() {
     // Controller is its own top-level section with its main rows above the fold; Mouse & keyboard has no controller_editor jump row.
     assert!(
         main_row("mouse_mode")
-            && main_row("disable_rumble")
+            && main_row("rumble_feel")
             && !main_row("deadzone")
             && !main_row("trigger_deadzone")
             && main_row("controllers")
@@ -1089,6 +1072,26 @@ fn ios_settings_hides_desktop_rows_and_shows_mobile_rows() {
     open_folds(&mut f);
     assert!(shows(&f, "Touch mode"), "{:?}", f.drawn);
     assert!(shows(&f, "Pinch to zoom"), "{:?}", f.drawn);
+
+    f.l.settings_view.section = "Video";
+    for hdr in [false, true] {
+        f.l.settings.hdr = hdr;
+        f.settle();
+        open_folds(&mut f);
+        assert_eq!(shows(&f, "HDR white level"), hdr, "{:?}", f.drawn);
+    }
+
+    f.l.settings.hdr_white_nits = 110;
+    f.l.settings.hdr = false;
+    f.settle();
+    assert!(shows(&f, "Not used without HDR"));
+    assert!(row_words(&f, "HDR white level").contains(&"Reset"));
+    click_value(&mut f, "HDR white level", "110 nits");
+    assert_eq!(f.l.settings.hdr_white_nits, 110);
+    click_value(&mut f, "HDR white level", "Reset");
+    assert_eq!(f.l.settings.hdr_white_nits, 203);
+    f.settle();
+    assert!(!shows(&f, "HDR white level"));
 
     f.l.settings_view.section = "Controller";
     f.settle();
@@ -1121,6 +1124,86 @@ fn ios_settings_hides_desktop_rows_and_shows_mobile_rows() {
     f.l.game_info_keys.steamgriddb = "configured".into();
     f.settle();
     assert!(shows(&f, "SteamGridDB API key"), "{:?}", f.drawn);
+}
+
+/// A touch screen's rows come first in Mouse & keyboard, before its main one. The rest is still behind a
+/// fold that says how many rows it opens, and a finger opens it and reaches Mouse speed.
+#[test]
+fn a_touch_screens_mouse_section_has_its_fold() {
+    for ios in [true, false] {
+        let mut f = settings_with(Settings::default());
+        (f.l.ios, f.l.touch_screen) = (ios, !ios);
+        f.l.settings_view.section = "Mouse & keyboard";
+        f.settle();
+        assert!(shows(&f, "Three-finger tap") && !shows(&f, "Mouse speed"));
+        let more = fold_words(&f).unwrap_or_else(|| panic!("ios {ios}: no fold in {:?}", f.drawn));
+        let closed = f.l.settings_view.drawn.len();
+        let at = f.placed.iter().find(|(t, ..)| *t == more).unwrap().1;
+        f.frame(finger(at.center(), egui::TouchPhase::Start));
+        f.frame(finger(at.center(), egui::TouchPhase::End));
+        f.settle();
+        assert!(shows(&f, "Mouse speed"), "ios {ios}: {:?}", f.drawn);
+        let opened = f.l.settings_view.drawn.len() - closed;
+        assert_eq!(more, format!("More Mouse & keyboard settings ({opened})"));
+    }
+}
+
+/// A finger that scrolls the page is not using the rows it passes: the fold and its count stay as they were,
+/// closed and open.
+#[test]
+fn scrolling_with_a_finger_leaves_the_fold_alone() {
+    let mut f = settings_with(Settings::default());
+    f.l.ios = true;
+    f.size = vec2(790.0, 547.0);
+    f.l.settings_view.section = "Mouse & keyboard";
+    f.l.settings_view.page_open = true;
+    // egui scrolls with a finger once it has seen one: a tap on the page's margin.
+    for phase in [egui::TouchPhase::Start, egui::TouchPhase::End] {
+        f.frame(finger(Pos2::new(4.0, 300.0), phase));
+    }
+    f.settle();
+    for _ in 0..2 {
+        let (fold, rows) = (fold_words(&f), f.l.settings_view.drawn.clone());
+        assert!(fold.is_some(), "{:?}", f.drawn);
+        // Below the touchpad preview, which takes a finger's drag for itself.
+        let y = |step: i32| Pos2::new(395.0, 530.0 - 50.0 * step as f32);
+        f.frame(finger(y(0), egui::TouchPhase::Start));
+        for step in 1..=6 {
+            f.frame(finger(y(step), egui::TouchPhase::Move));
+        }
+        f.settle();
+        assert!(f.ctx.dragged_id().is_some() && f.l.page_scrolled > 0.0);
+        assert_eq!((fold_words(&f), &f.l.settings_view.drawn), (fold, &rows));
+        f.frame(finger(y(6), egui::TouchPhase::End));
+        f.settle();
+        open_folds(&mut f);
+    }
+}
+
+/// What one finger at `pos` sends egui (`desktop::gui`): the touch and the mouse SDL makes of it.
+fn finger(pos: Pos2, phase: egui::TouchPhase) -> Vec<egui::Event> {
+    let mut events = vec![
+        egui::Event::Touch {
+            device_id: egui::TouchDeviceId(1),
+            id: egui::TouchId(1),
+            phase,
+            pos,
+            force: None,
+        },
+        egui::Event::PointerMoved(pos),
+    ];
+    if phase != egui::TouchPhase::Move {
+        events.push(egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: phase == egui::TouchPhase::Start,
+            modifiers: egui::Modifiers::NONE,
+        });
+    }
+    if phase == egui::TouchPhase::End {
+        events.push(egui::Event::PointerGone);
+    }
+    events
 }
 
 /// When Nightjar opens is one choice for Home and the start screen; A chosen game is listed once a
@@ -1452,19 +1535,14 @@ fn desktop_menu_and_quit_combo_pickers_exclude_each_other() {
 }
 
 #[test]
-fn the_game_controller_section_offers_automatic_usb_only_with_forwarding() {
-    for enabled in [false, true] {
-        let mut f = settings_with(Settings {
-            usb_forwarding: enabled,
-            ..Settings::default()
-        });
-        let host = &f.hosts.list[0];
-        f.l.open_app_settings(host.id, host, game(1000));
-        open_folds(&mut f);
-        in_section(&mut f, "Controller");
-        assert!(shows(&f, "USB forwarding"));
-        assert_eq!(shows(&f, "Automatic USB forwarding"), enabled);
-    }
+fn a_game_may_keep_its_marked_usb_devices_here_and_nightjar_has_no_usb_switch() {
+    let mut f = settings_with(Settings::default());
+    let host = &f.hosts.list[0];
+    f.l.open_app_settings(host.id, host, game(1000));
+    open_folds(&mut f);
+    in_section(&mut f, "Controller");
+    assert!(shows(&f, "Automatic USB forwarding"));
+    assert!(!shows(&f, "USB forwarding"));
 }
 
 #[test]
@@ -1591,4 +1669,339 @@ fn layered_quit_and_menu_combo_conflict_captures_override_and_survives_untick() 
         GamepadMenuCombo::StartSelect
     );
     assert!(f.l.edit_overrides.has(&["gamepad_menu_combo"]));
+}
+
+/// A search can reach the parent even across sections and behind a closed fold. Escape from
+/// the field, select and directional moves are shared by keys, the D-pad and the Siri Remote.
+#[test]
+fn inactive_search_results_hand_focus_to_the_parent_without_changing_it() {
+    use crate::input_source::InputSource;
+    for source in [
+        InputSource::Keyboard,
+        InputSource::Pad(crate::glyphs::Style::Xbox),
+        InputSource::Remote,
+    ] {
+        let mut f = settings_with(Settings::default());
+        f.l.input_source = source;
+        f.l.apple_tv = source == InputSource::Remote;
+        f.l.tv = f.l.apple_tv;
+        for (query, reason, parent, section) in [
+            ("HDR format", "Not used without HDR", "HDR", "Video"),
+            (
+                "Radial wheel button",
+                "Turn on the radial wheel.",
+                "Hold Start radial wheel",
+                "Controller",
+            ),
+        ] {
+            f.press_with(Key::F, egui::Modifiers::COMMAND);
+            f.frame(vec![egui::Event::Text(query.into())]);
+            f.settle();
+            f.press(Key::Escape);
+            assert!(shows(&f, reason), "{source:?} {query}: {:?}", f.drawn);
+            assert!(
+                focus_shows(&f, parent),
+                "{source:?} {parent}: {:?}",
+                f.drawn
+            );
+            f.press(Key::Enter);
+            assert!(f.l.settings_view.query.is_empty());
+            assert_eq!(f.l.settings_view.section, section);
+            assert!(!f.l.settings.hdr && !f.l.settings.gamepad_radial_wheel);
+            assert!(shows(&f, parent), "{source:?} {parent}: {:?}", f.drawn);
+            f.press(Key::Enter);
+            assert!(
+                if section == "Video" {
+                    f.l.settings.hdr
+                } else {
+                    f.l.settings.gamepad_radial_wheel
+                },
+                "{source:?} {parent}: {:?}",
+                f.drawn
+            );
+            f.press(Key::Enter);
+            assert!(!f.l.settings.hdr && !f.l.settings.gamepad_radial_wheel);
+            let before = f.ctx.memory(|m| m.focused()).unwrap();
+            f.press(Key::ArrowUp);
+            assert!(f.ctx.memory(|m| m.focused()).is_some_and(|id| id != before));
+        }
+    }
+}
+
+#[test]
+fn disabled_controller_children_are_read_only_until_enabled_and_reset_individually() {
+    let saved = Settings {
+        controller_mouse: false,
+        mouse_emulation_sensitivity: 135,
+        mouse_fixed_step: true,
+        gamepad_radial_wheel_button: nightjar_policy::radial_wheel::HoldButton::Guide,
+        radial_wheel_slots: "keyboard".into(),
+        ..Settings::default()
+    };
+    let mut f = settings_with(saved.clone());
+    in_section(&mut f, "Controller");
+    assert!(!shows(&f, "Mouse-mode scroll stick"));
+    for (row, value, reason) in [
+        (
+            "Controller mouse sensitivity",
+            "135%",
+            "Turn on Controller mouse.",
+        ),
+        (
+            "Step-based controller mouse",
+            "On",
+            "Turn on Controller mouse.",
+        ),
+        ("Radial wheel button", "Guide", "Turn on the radial wheel."),
+        ("Places on the wheel", "Custom", "Turn on the radial wheel."),
+    ] {
+        assert!(shows(&f, reason), "{row}: {:?}", f.drawn);
+        assert!(row_words(&f, row).contains(&"Reset"));
+        click_value(&mut f, row, value);
+        assert!(!egui::Popup::is_any_open(&f.ctx));
+        assert_eq!(f.l.screen, Screen::Settings);
+        assert_eq!(f.l.settings, saved);
+    }
+    open_folds(&mut f);
+    for on in [true, false, true] {
+        f.l.settings.controller_mouse = on;
+        f.l.settings.gamepad_radial_wheel = on;
+        f.settle();
+        assert_eq!(shows(&f, "Mouse-mode scroll stick"), on);
+        assert_eq!(shows(&f, "Turn on Controller mouse."), !on);
+        assert_eq!(shows(&f, "Turn on the radial wheel."), !on);
+        assert_eq!(f.l.settings.mouse_emulation_sensitivity, 135);
+        assert_eq!(f.l.settings.radial_wheel_slots, saved.radial_wheel_slots);
+    }
+    f.l.settings.controllers = false;
+    f.settle();
+    assert!(shows(&f, "Not used without Controllers"));
+    click_value(&mut f, "Controller mouse sensitivity", "Reset");
+    assert_eq!(
+        f.l.settings.mouse_emulation_sensitivity,
+        Settings::default().mouse_emulation_sensitivity
+    );
+    assert!(f.l.settings.mouse_fixed_step);
+}
+
+#[test]
+fn inactive_scope_override_at_default_can_be_inherited_but_not_created() {
+    let mut f = settings_with(Settings::default());
+    f.hosts.list[0].record.settings =
+        Some(serde_json::from_str(r#"{"gamepad_radial_wheel_button":"start"}"#).unwrap());
+    let host = &f.hosts.list[0];
+    f.l.open_host_settings(host.id, host);
+    in_section(&mut f, "Controller");
+    let row = "Radial wheel button";
+    assert!(row_words(&f, row).contains(&"Use default"));
+    click_value(&mut f, row, "Start");
+    assert!(f.l.edit_overrides.has(&["gamepad_radial_wheel_button"]));
+    click_value(&mut f, row, "Use default");
+    assert!(f.l.edit_overrides.is_empty());
+    f.l.settings_view.query = row.into();
+    f.settle();
+    assert!(shows(&f, "Turn on the radial wheel."));
+    assert!(!row_words(&f, row).contains(&"Keep this value"));
+}
+
+#[test]
+fn inactive_reset_returns_focus_to_the_link_then_navigation_leaves_the_row() {
+    let mut f = settings_with(Settings {
+        controller_mouse: false,
+        mouse_fixed_step: true,
+        ..Settings::default()
+    });
+    f.l.input_source = crate::input_source::InputSource::Keyboard;
+    f.press_with(Key::F, egui::Modifiers::COMMAND);
+    f.frame(vec![egui::Event::Text(
+        "Step-based controller mouse".into(),
+    )]);
+    f.settle();
+    f.press(Key::Escape);
+    assert!(focus_shows(&f, "Controller mouse mode"));
+    f.press(Key::ArrowLeft);
+    assert!(focus_shows(&f, "Reset"));
+    f.press(Key::Enter);
+    assert!(!f.l.settings.mouse_fixed_step && !f.l.settings.controller_mouse);
+    assert!(focus_shows(&f, "Controller mouse mode"));
+    f.press(Key::ArrowUp);
+    assert!(!focus_shows(&f, "Controller mouse mode"));
+    assert!(f.ctx.memory(|m| m.focused()).is_some());
+}
+
+/// The Steam controller rows and "AMD stable clocks": where each is offered, off or automatic by
+/// default, and saved under its own name.
+#[test]
+fn steam_button_and_amd_rows_show_only_where_they_work() {
+    use crate::config::SteamControllerDirect;
+    use crate::platform_hooks::{AmdForTest, set_amd_for_test};
+    let linux = cfg!(target_os = "linux");
+    let desktop = cfg!(any(target_os = "linux", windows, target_os = "macos"));
+    let mut f = settings_with(Settings::default());
+    open_folds(&mut f);
+    let id = f.hosts.list[0].id;
+    for (screen, tv, amd) in [
+        (Screen::Settings, false, AmdForTest::None),
+        (Screen::Settings, false, AmdForTest::Battery),
+        (Screen::Settings, false, AmdForTest::Desktop),
+        (Screen::HostSettings(id), false, AmdForTest::Desktop),
+        (Screen::Settings, true, AmdForTest::Desktop),
+    ] {
+        set_amd_for_test(amd);
+        f.l.tv = tv;
+        f.l.go(screen);
+        let main = screen == Screen::Settings;
+        for (section, key, expected) in [
+            ("Controller", "local_steam_buttons", linux && !tv),
+            (
+                "Controller",
+                "steam_controller_direct",
+                desktop && main && !tv,
+            ),
+            (
+                "Expert",
+                "amd_low_latency_decode",
+                linux && amd != AmdForTest::None && main && !tv,
+            ),
+            (
+                "Expert",
+                "amd_stable_clocks",
+                linux && amd == AmdForTest::Desktop && main && !tv,
+            ),
+        ] {
+            f.l.settings_view.section = section;
+            f.settle();
+            assert_eq!(
+                setting_keys(&f).contains(&key),
+                expected,
+                "{key} on {screen:?}, TV {tv}, AMD {amd:?}"
+            );
+        }
+    }
+    set_amd_for_test(AmdForTest::None);
+
+    let d = Settings::default();
+    assert!(!d.local_steam_buttons && !d.amd_stable_clocks);
+    assert_eq!(d.steam_controller_direct, SteamControllerDirect::Automatic);
+    let saved = serde_json::json!({
+        "local_steam_buttons": true,
+        "steam_controller_direct": "Off",
+        "amd_stable_clocks": true,
+    });
+    let s: Settings = serde_json::from_value(saved.clone()).unwrap();
+    let back = serde_json::to_value(&s).unwrap();
+    for (key, value) in saved.as_object().unwrap() {
+        assert_eq!(&back[key], value, "{key}");
+    }
+}
+
+/// "Use the game's Steam controller layout" needs a Nightjar that Steam started, is off until the
+/// player turns it on, and may differ for a PC or a game.
+#[test]
+fn the_games_steam_layout_is_offered_only_under_steam() {
+    let mut f = settings_with(Settings::default());
+    open_folds(&mut f);
+    let id = f.hosts.list[0].id;
+    for (screen, tv, in_steam) in [
+        (Screen::Settings, false, true),
+        (Screen::Settings, false, false),
+        (Screen::HostSettings(id), false, true),
+        (Screen::Settings, true, true),
+    ] {
+        crate::platform_hooks::start_in_steam_for_test(in_steam);
+        f.l.tv = tv;
+        f.l.go(screen);
+        f.l.settings_view.section = "Controller";
+        f.settle();
+        assert_eq!(
+            setting_keys(&f).contains(&"steam_game_layout"),
+            in_steam && !tv,
+            "{screen:?}, TV {tv}, under Steam {in_steam}"
+        );
+    }
+    assert!(!Settings::default().steam_game_layout);
+    let saved: Settings =
+        serde_json::from_value(serde_json::json!({"steam_game_layout": true})).unwrap();
+    assert!(saved.steam_game_layout);
+}
+
+/// "Sound output delay" is offered where the sound system takes it, on a computer only, and is saved
+/// under its own name.
+#[test]
+fn sound_output_delay_shows_only_where_it_does_something() {
+    use crate::config::SoundPeriod;
+    let mut f = settings_with(Settings::default());
+    open_folds(&mut f);
+    let id = f.hosts.list[0].id;
+    for (screen, tv, offered, muted) in [
+        (Screen::Settings, false, true, false),
+        (Screen::Settings, false, false, false),
+        (Screen::Settings, false, true, true),
+        (Screen::Settings, true, true, false),
+        (Screen::HostSettings(id), false, true, false),
+    ] {
+        crate::platform_hooks::offer_sound_period_for_test(offered);
+        f.l.settings.mute_audio = muted;
+        f.l.tv = tv;
+        f.l.go(screen);
+        f.l.settings_view.section = "Audio";
+        f.settle();
+        assert_eq!(
+            setting_keys(&f).contains(&"sound_period"),
+            offered && !tv && !muted && screen == Screen::Settings,
+            "{screen:?}, TV {tv}, offered {offered}, muted {muted}"
+        );
+    }
+    assert_eq!(Settings::default().sound_period, SoundPeriod::Automatic);
+    let saved: Settings =
+        serde_json::from_value(serde_json::json!({"sound_period": "Short"})).unwrap();
+    assert_eq!(saved.sound_period, SoundPeriod::Short);
+    assert_eq!(
+        serde_json::to_value(&saved).unwrap()["sound_period"],
+        "Short"
+    );
+}
+
+/// Scroll speed steps down to 1 %, and a third of the way along its rail is still a slow speed: an iPad's
+/// trackpad needs the low ones.
+#[test]
+fn scroll_speed_reaches_one_percent_with_room_for_slow_speeds() {
+    let mut f = settings_with(Settings {
+        scroll_speed: 2,
+        ..Settings::default()
+    });
+    f.l.ios = true;
+    f.l.settings_view.query = "scroll speed".into();
+    f.settle();
+    let row = f
+        .placed
+        .iter()
+        .find(|(t, ..)| t == "Scroll speed")
+        .unwrap()
+        .1;
+    let rail = f
+        .ctx
+        .viewport(|v| {
+            let layers = v.prev_pass.widgets.layers();
+            let mut rails = layers.flat_map(|(_, all)| all.iter()).filter(|w| {
+                w.sense.senses_drag()
+                    && !w.sense.senses_click()
+                    && w.sense.is_focusable()
+                    && (w.rect.center().y - row.center().y).abs() < 60.0
+            });
+            rails.next().map(|w| w.id)
+        })
+        .expect("the slider's rail");
+    f.ctx.memory_mut(|m| m.request_focus(rail));
+    f.settle();
+    f.press(Key::ArrowLeft);
+    assert_eq!(f.l.settings.scroll_speed, 1);
+    let rect = f.ctx.read_response(rail).unwrap().rect;
+    let third = Pos2::new(rect.left() + rect.width() / 3.0, rect.center().y);
+    f.click_at(third, egui::PointerButton::Primary);
+    assert!(
+        (4..=10).contains(&f.l.settings.scroll_speed),
+        "{}",
+        f.l.settings.scroll_speed
+    );
 }

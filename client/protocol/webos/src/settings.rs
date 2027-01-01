@@ -1,7 +1,9 @@
 //! What a stream asks for, from Nightjar's shared settings: the same catalog the desktop app
 //! edits (`nightjar_desktop_config`), with each PC's and game's own settings applied first.
 
-use nightjar_desktop_config::config::{AudioChannels, CodecPreference, HostDisplay, Settings};
+use nightjar_desktop_config::config::{
+    AudioChannels, CodecPreference, ErrorCorrection, HostDisplay, Settings,
+};
 use nightjar_desktop_config::stream_types::{Display, stream_mode};
 use nightjar_policy::viewport_scale::{FormFactor, Viewport, scale};
 
@@ -16,9 +18,17 @@ const FALLBACK_DISPLAY: Display = Display {
 };
 
 /// The release file can be a single line like "Rockhopper release 4.4.3-22
-/// (goldilocks-gorongosa)" on the LG 65UK6500 or contain a VERSION assignment.
+/// (goldilocks-gorongosa)" on the LG 65UK6500 or contain a VERSION assignment. Falls back to
+/// NYX's `os_info.json` (`"webos_release": "9.2.1"`) when `/etc/starfish-release` is unavailable.
 pub fn webos_major() -> Option<u32> {
-    parse_webos_major(&std::fs::read_to_string("/etc/starfish-release").ok()?)
+    std::fs::read_to_string("/etc/starfish-release")
+        .ok()
+        .and_then(|release| parse_webos_major(&release))
+        .or_else(|| {
+            std::fs::read_to_string("/var/run/nyx/os_info.json")
+                .ok()
+                .and_then(|json| parse_nyx_os_info_major(&json))
+        })
 }
 
 fn parse_webos_major(release: &str) -> Option<u32> {
@@ -26,6 +36,18 @@ fn parse_webos_major(release: &str) -> Option<u32> {
         .lines()
         .find_map(|line| line.strip_prefix("VERSION="))
         .or_else(|| release.split_once(" release ").map(|(_, version)| version))?;
+    parse_major_number(version)
+}
+
+fn parse_nyx_os_info_major(json: &str) -> Option<u32> {
+    let (_, rest) = json.split_once("\"webos_release\"")?;
+    let (_, after_colon) = rest.split_once(':')?;
+    let (_, after_quote) = after_colon.split_once('"')?;
+    let (version, _) = after_quote.split_once('"')?;
+    parse_major_number(version)
+}
+
+fn parse_major_number(version: &str) -> Option<u32> {
     version
         .trim()
         .trim_matches('"')
@@ -38,6 +60,16 @@ fn parse_webos_major(release: &str) -> Option<u32> {
 
 pub fn legacy_panel_limits(webos_major: Option<u32>) -> bool {
     matches!(webos_major, Some(1..=4))
+}
+
+/// On webOS 9 (webOS 24) and newer, attaching SDL-webOS's 1x1 transparent Wayland cursor surface
+/// (`SDL_ShowCursor(SDL_FALSE)` or `SDL_SetRelativeMouseMode(SDL_TRUE)` without
+/// `SDL_MOUSE_RELATIVE_CURSOR_VISIBLE=1`) corrupts `surface-manager`'s pointer state and causes
+/// the Magic Remote cursor to lag and freeze across the TV until reboot. Avoiding SDL's hidden
+/// cursor surface keeps the Magic Remote responsive while `SDL_webOSCursorVisibility(0)` and
+/// relative mouse deltas continue to work.
+pub fn avoids_sdl_cursor_hide(webos_major: Option<u32>) -> bool {
+    webos_major.is_some_and(|major| major >= 9)
 }
 
 /// The panel a "native" stream follows, from what the TV reports (SDL-webOS asks its panel
@@ -107,8 +139,12 @@ pub struct StreamOptions {
     pub host_display: HostDisplay,
     /// How long a silent network may last before the stream ends (Network dropout timeout).
     pub network_grace_ms: u32,
+    /// Display phase lock (`0x5530`): report display-refresh timing to compatible hosts.
+    pub phase_lock: bool,
     /// Emulated controller, `auto` for the PC's own choice; empty with controllers off.
     pub emulated_controller: String,
+    /// Video error correction (FEC) choice (`rlFecPercentage` / `x-ml-video.fecPercentage`).
+    pub error_correction: ErrorCorrection,
 }
 
 impl StreamOptions {
@@ -153,11 +189,13 @@ impl StreamOptions {
             virtual_display_dpi: settings.virtual_display_dpi,
             host_display: settings.host_display,
             network_grace_ms: settings.network_grace_ms,
+            phase_lock: settings.phase_lock,
             emulated_controller: if settings.controllers {
                 settings.emulated_controller.clone()
             } else {
                 String::new()
             },
+            error_correction: settings.error_correction,
         }
     }
 
@@ -338,6 +376,79 @@ pub fn tv_zoom_percent() -> u32 {
         .unwrap_or(150)
 }
 
+/// webOSTV.js deviceInfo().hdr10 reads this Boolean. Access may be denied to a native app.
+pub fn hdr10_support() -> Option<bool> {
+    hdr10_answer(&crate::locale::ask_webos(
+        "luna://com.webos.service.config/getConfigs",
+        r#"{"configNames":["tv.model.supportHDR"]}"#,
+    )?)
+}
+
+fn hdr10_answer(answer: &[u8]) -> Option<bool> {
+    let reply: serde_json::Value = serde_json::from_slice(answer).ok()?;
+    if reply["returnValue"].as_bool() == Some(false) {
+        return None;
+    }
+    reply["configs"]["tv.model.supportHDR"].as_bool()
+}
+
+/// Only Recommended and the calibration page use this. Without an answer a 4K TV counts as HDR10 and
+/// a smaller one does not; never on NDL v1.
+pub fn recommended_hdr(
+    path: crate::ndl::MediaPath,
+    display: Display,
+    support: Option<bool>,
+) -> bool {
+    path == crate::ndl::MediaPath::DirectMedia
+        && support.unwrap_or(display.width >= 3840 && display.height >= 2160)
+}
+
+#[cfg(test)]
+mod hdr_tests {
+    use super::*;
+    use crate::ndl::MediaPath::{DirectMedia, Legacy, Unavailable};
+    use nightjar_policy::simple_profile as simple;
+
+    #[test]
+    fn only_a_boolean_hdr_answer_overrides_the_panel_default() {
+        assert_eq!(
+            hdr10_answer(br#"{"returnValue":true,"configs":{"tv.model.supportHDR":false}}"#),
+            Some(false)
+        );
+        assert_eq!(
+            hdr10_answer(br#"{"configs":{"tv.model.supportHDR":true}}"#),
+            Some(true)
+        );
+        for answer in [
+            r#"{"returnValue":false,"configs":{"tv.model.supportHDR":true}}"#,
+            r#"{"configs":{"tv.model.supportHDR":"false"}}"#,
+            r#"{"configs":{}}"#,
+            "no reply",
+        ] {
+            assert_eq!(hdr10_answer(answer.as_bytes()), None);
+        }
+    }
+
+    #[test]
+    fn hdr_auto_follows_the_video_path_and_the_tv() {
+        let uhd = tv_display(Some((3840, 2160)), None, Some(5));
+        let hd = tv_display(Some((1920, 1080)), None, Some(5));
+        let auto = |path, display, answer| {
+            let mut caps = simple::Capabilities::default();
+            caps.display.hdr = recommended_hdr(path, display, answer);
+            caps.decoder.hdr = true;
+            caps.decoder.hevc = true;
+            simple::values(simple::recommended(&caps), &caps).hdr
+        };
+        assert!(!auto(Legacy, uhd, Some(true)));
+        assert!(!auto(Unavailable, uhd, None));
+        assert!(!auto(DirectMedia, uhd, Some(false)));
+        assert!(auto(DirectMedia, hd, Some(true)));
+        assert!(auto(DirectMedia, uhd, None));
+        assert!(!auto(DirectMedia, hd, None));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -455,6 +566,7 @@ mod tests {
             virtual_display_scale: 150,
             virtual_display_dpi: 200,
             network_grace_ms: 30_000,
+            error_correction: ErrorCorrection::Auto,
             ..Settings::default()
         };
         let options = StreamOptions::from_settings(&settings, tv_display(None, None, None), false);
@@ -462,6 +574,7 @@ mod tests {
         assert_eq!(options.virtual_display_scale, 150);
         assert_eq!(options.virtual_display_dpi, 200);
         assert_eq!(options.network_grace_ms, 30_000);
+        assert_eq!(options.error_correction, ErrorCorrection::Auto);
         assert_eq!(options.emulated_controller, "auto");
         let off = Settings {
             controllers: false,
@@ -854,5 +967,26 @@ mod tests {
         assert_eq!(parse_webos_major("prerelease 4.0"), None);
         assert_eq!(parse_webos_major(""), None);
         assert_eq!(parse_webos_major("VERSION=\n"), None);
+    }
+
+    #[test]
+    fn nyx_os_info_and_cursor_hide_workaround_detect_webos_9_and_newer() {
+        assert_eq!(
+            parse_nyx_os_info_major(r#"{"core_os_release":"9.2.1-2608","webos_release":"9.2.1"}"#),
+            Some(9)
+        );
+        assert_eq!(
+            parse_nyx_os_info_major(r#"{"webos_release": "8.3.0"}"#),
+            Some(8)
+        );
+        assert_eq!(parse_nyx_os_info_major(r#"{"webos_release":"0.0"}"#), None);
+        assert_eq!(parse_nyx_os_info_major("{}"), None);
+
+        assert!(!avoids_sdl_cursor_hide(None));
+        assert!(!avoids_sdl_cursor_hide(Some(4)));
+        assert!(!avoids_sdl_cursor_hide(Some(8)));
+        assert!(avoids_sdl_cursor_hide(Some(9)));
+        assert!(avoids_sdl_cursor_hide(Some(10)));
+        assert!(avoids_sdl_cursor_hide(Some(24)));
     }
 }

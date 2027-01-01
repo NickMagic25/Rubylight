@@ -3,18 +3,19 @@
 //! The host downloads the package as its user and starts `rubylight-update` through polkit, which
 //! lets the signed-in user do so without a password (packaging/linux/io.github.ramazankara.rubylight.policy).
 //! That program therefore trusts nothing it is given: it asks GitHub itself which package belongs to
-//! the release, and installs only that one and only a newer version.
+//! the release, and installs only that one and only a newer version. Where Rubylight's Gamescope
+//! (packaging/gamescope) is installed, its package of the same release comes along by the same rule.
 //!
 //! SteamOS takes no packages. There the Arch package is unpacked into the home folder, and its
 //! `rubylight-home` (packaging/linux/rubylight-home.sh) replaces the copy without root.
 use super::{
-    Installer, client, failed, installer, release_list, remove_download, report_failed_install,
+    Installer, client, follow, installer,
+    release::{named_installer, tagged_release},
     verify,
 };
 use crate::state::Shared;
 use anyhow::{Context, Result, bail, ensure};
 use butterpollo_session::version::newer;
-use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::{
     fs::File,
@@ -22,11 +23,12 @@ use std::{
     os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::mpsc,
     time::{Duration, Instant},
 };
 
 const FOLDER: &str = "/usr/lib/rubylight";
+/// The optional package of Rubylight's own Gamescope.
+const GAMESCOPE: &str = "rubylight-gamescope";
 /// Installs Rubylight, or the newest release over an older one.
 const INSTALL_COMMAND: &str = "curl -fsSL https://rubylight.de/install.sh | sh";
 /// Why this copy has no in-app updates.
@@ -61,12 +63,15 @@ impl Format {
         // A system package that somebody unpacked elsewhere is not the installed one.
         (format == Self::Home || folder == Path::new(FOLDER)).then(|| (format, version.to_owned()))
     }
-    pub(super) fn asset(self, version: &str) -> String {
-        let extension = match self {
+    fn extension(self) -> &'static str {
+        match self {
             Self::Deb => "deb",
             Self::Rpm => "rpm",
             Self::Arch | Self::Home => "pkg.tar.zst",
-        };
+        }
+    }
+    pub(super) fn asset(self, version: &str) -> String {
+        let extension = self.extension();
         format!("rubylight-{version}-linux-x86_64.{extension}")
     }
     /// The package manager's command, which answers its own questions.
@@ -134,52 +139,15 @@ pub(super) fn start(h: &Shared, package: &Path, version: &str, _install_now: boo
             }
             format!("pkexec is missing. Install polkit, or update with: {INSTALL_COMMAND}")
         })?;
-    let (h, version) = (h.clone(), version.to_owned());
-    let download = package.parent().map(Path::to_path_buf);
-    std::thread::spawn(move || {
-        let (sender, result) = mpsc::channel();
-        std::thread::spawn(move || sender.send(child.wait_with_output()));
-        // Longer than `rubylight-update` can take. If it hangs, the next attempt is still possible.
-        let result = result.recv_timeout(Duration::from_secs(40 * 60));
-        if let Some(download) = &download {
-            remove_download(download);
-        }
-        let error = match result {
-            Ok(Ok(done)) if done.status.success() => {
-                installed(&h, &version);
-                return;
-            }
-            Ok(Ok(done)) => refusal(done.status.code(), &String::from_utf8_lossy(&done.stderr)),
-            Ok(Err(error)) => error.into(),
-            Err(_) => refusal(None, ""),
-        };
-        let reason = format!("{error:#}");
-        // Kept, so that no automatic update tries this release again after a restart.
-        record(
-            &h,
-            json!({"version": version, "phase": "failed", "error": reason}),
-        );
-        failed(&mut h.updates.lock().unwrap(), error);
-        report_failed_install(&h, Some(reason));
+    // Longer than `rubylight-update` can take, with a second try without Gamescope.
+    let limit = Duration::from_secs(75 * 60);
+    follow(h, child, package, version, limit, refusal, || {
+        // The new version may bring a new unit, which decides how systemd starts it.
+        let _ = Command::new("systemctl")
+            .args(["--user", "daemon-reload"])
+            .status();
     });
     Ok(())
-}
-
-fn record(h: &Shared, outcome: serde_json::Value) {
-    if let Err(error) =
-        butterpollo_session::state::write_json(&h.directory.join("update-result.json"), &outcome)
-    {
-        tracing::warn!("the update's record could not be saved: {error:#}");
-    }
-}
-
-fn installed(h: &Shared, version: &str) {
-    record(h, json!({"version": version, "phase": "installed"}));
-    // The new version may bring a new unit, which decides how systemd starts it.
-    let _ = Command::new("systemctl")
-        .args(["--user", "daemon-reload"])
-        .status();
-    h.request_stop("update_installed", true);
 }
 
 /// What `rubylight-update` or pkexec said before it gave up. pkexec's own codes are 126 for a
@@ -208,12 +176,23 @@ pub fn install_as_root(version: &str) -> Result<()> {
         butterpollo_win_io::process::elevated()?,
         "rubylight-update runs through pkexec"
     );
-    let candidate = tokio::runtime::Builder::new_current_thread()
+    let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
-        .build()?
-        .block_on(published(version))?;
+        .build()?;
+    // What GitHub says belongs to the release, whatever the caller sends.
+    let release = runtime
+        .block_on(async { tagged_release(&client(Duration::from_secs(35))?, version).await })?;
+    let candidate = installer(&release)?;
     // All of it before the lock, so that a caller who never sends it holds up nobody.
     let package = receive(std::io::stdin().lock(), &candidate)?;
+    let gamescope = match Format::installed() {
+        Some(format) if gamescope_older(format, version).is_some() => runtime
+            .block_on(gamescope_package(format, &release))
+            // Rubylight itself is updated all the same.
+            .inspect_err(|error| eprintln!("Rubylight Gamescope stays as it is: {error:#}"))
+            .ok(),
+        _ => None,
+    };
     // One at a time, from the look at the installed version to the end of the package manager, which
     // gets the lock as its input: whoever ends this program doesn't let another one in too early.
     let lock = File::options()
@@ -250,27 +229,168 @@ pub fn install_as_root(version: &str) -> Result<()> {
     let _ = std::fs::remove_dir_all(folder);
     // With modes of their own: the caller's umask would come along, and nobody may swap the package.
     std::fs::DirBuilder::new().mode(0o755).create(folder)?;
-    let path = folder.join(format.asset(version.trim_start_matches('v')));
-    let result = File::options()
-        .write(true)
-        .create_new(true)
-        .mode(0o644)
-        .open(&path)
-        .and_then(|mut file| file.write_all(&package))
-        .map_err(Into::into)
-        .and_then(|()| run_package_manager(format, &path, lock.try_clone()?));
+    let mut packages = vec![(format.asset(version.trim_start_matches('v')), package)];
+    // Looked at again, as with Rubylight: somebody may have installed or removed it meanwhile.
+    packages.extend(gamescope.filter(|_| gamescope_older(format, version).is_some()));
+    let result = install(format, folder, &packages, &lock);
     let _ = std::fs::remove_dir_all(folder);
     result
 }
 
-/// The package of the release `version` as GitHub lists it.
-async fn published(version: &str) -> Result<Installer> {
-    let releases = release_list(&client(Duration::from_secs(35))?).await?;
-    let release = releases
-        .iter()
-        .find(|release| release["tag_name"] == version && release["draft"] != true)
-        .context("GitHub lists no such release")?;
-    installer(release)
+/// Installs `packages` in one go, or the first alone, Rubylight, when they don't go in together.
+fn install(
+    format: Format,
+    folder: &Path,
+    packages: &[(String, Vec<u8>)],
+    lock: &File,
+) -> Result<()> {
+    let mut paths = Vec::new();
+    for (name, package) in packages {
+        let path = folder.join(name);
+        File::options()
+            .write(true)
+            .create_new(true)
+            .mode(0o644)
+            .open(&path)?
+            .write_all(package)?;
+        paths.push(path);
+    }
+    let done = run_package_manager(format, &paths, lock.try_clone()?);
+    match done {
+        Err(error) if paths.len() > 1 => {
+            eprintln!("Rubylight Gamescope stays as it is: {error:#}");
+            run_package_manager(format, &paths[..1], lock.try_clone()?)
+        }
+        done => done,
+    }
+}
+
+/// The version of Rubylight's Gamescope that the package manager has installed, when `version` is
+/// newer than it.
+fn gamescope_older(format: Format, version: &str) -> Option<String> {
+    let query: &[&str] = match format {
+        Format::Deb => &[
+            "dpkg-query",
+            "--show",
+            "--showformat=${db:Status-Status} ${Version}",
+        ],
+        Format::Rpm => &["rpm", "-q", "--qf", "installed %{VERSION}"],
+        Format::Arch => &["pacman", "-Q"],
+        Format::Home => return None,
+    };
+    let said = Command::new(query[0])
+        .args(&query[1..])
+        .arg(GAMESCOPE)
+        .stdin(Stdio::null())
+        .output()
+        .ok()
+        .filter(|said| said.status.success())?;
+    installed_version(&String::from_utf8_lossy(&said.stdout)).filter(|old| newer(version, old))
+}
+
+/// The version in a package manager's answer, "installed 9.1.0" or pacman's "<name> 9.1.0-1". dpkg
+/// also knows packages that were removed.
+fn installed_version(said: &str) -> Option<String> {
+    let (state, version) = said.trim().split_once(' ')?;
+    // Without the package's own release number, and a beta as Rubylight writes it.
+    let version = version.split('-').next()?.replace('~', "-");
+    ["installed", GAMESCOPE].contains(&state).then_some(version)
+}
+
+/// Downloads the package of Rubylight's Gamescope that `release` has for this system.
+async fn gamescope_package(
+    format: Format,
+    release: &serde_json::Value,
+) -> Result<(String, Vec<u8>)> {
+    let system = std::fs::read_to_string("/etc/os-release")?;
+    let names = release["assets"].as_array().into_iter().flatten();
+    let names = names.filter_map(|asset| asset["name"].as_str());
+    let version = release["tag_name"].as_str().unwrap_or_default();
+    let name = gamescope_asset(format, &system, version.trim_start_matches('v'), names)
+        .context("the release has no package of it for this distribution")?;
+    let candidate = named_installer(release, |_| vec![name.to_owned()])?;
+    let mut response = client(Duration::from_secs(300))?
+        .get(&candidate.url)
+        .send()
+        .await?
+        .error_for_status()?;
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        bytes.extend_from_slice(&chunk);
+        if bytes.len() as u64 > candidate.size {
+            break;
+        }
+    }
+    Ok((name.to_owned(), receive(&bytes[..], &candidate)?))
+}
+
+/// The one of `names` that packaging/gamescope/package.sh built for the system that `os_release`
+/// describes. install.sh chooses by the same rule.
+fn gamescope_asset<'a>(
+    format: Format,
+    os_release: &str,
+    version: &str,
+    mut names: impl Iterator<Item = &'a str>,
+) -> Option<&'a str> {
+    let value = |key: &str| {
+        os_release
+            .lines()
+            .find_map(|line| line.strip_prefix(key)?.strip_prefix('='))
+            .unwrap_or_default()
+            .trim_matches(['"', '\''])
+    };
+    let id = value("ID");
+    // These have no versions: the name says on which day's system it was built.
+    let rolling = match id {
+        _ if format == Format::Arch => Some("arch"),
+        "opensuse-tumbleweed" => Some(id),
+        _ => None,
+    };
+    // What builds on Ubuntu or Fedora mostly keeps their version numbers. Linux Mint doesn't.
+    let mut systems: Vec<_> = std::iter::once(id)
+        .chain(value("ID_LIKE").split(' '))
+        .map(|id| format!("{id}{}", value("VERSION_ID")))
+        .collect();
+    if value("UBUNTU_CODENAME") == "noble" {
+        systems.push("ubuntu24.04".into());
+    }
+    let (start, end) = (
+        format!("{GAMESCOPE}-{version}-"),
+        format!("-x86_64.{}", format.extension()),
+    );
+    names.find(|name| {
+        let built = name
+            .strip_prefix(&*start)
+            .and_then(|rest| rest.strip_suffix(&*end));
+        built.is_some_and(|built| match rolling {
+            Some(id) => built.strip_prefix(id).is_some_and(|day| {
+                day.bytes()
+                    .all(|byte| byte.is_ascii_digit() || byte == b'.')
+            }),
+            None => systems.iter().any(|system| system == built),
+        })
+    })
+}
+
+/// At start: says when Rubylight's Gamescope stayed behind the version that runs now, as when its
+/// package joined the release late. A beta's release has none, so there it waits for the next full
+/// release.
+pub fn tell_older_gamescope(h: &Shared) {
+    let version = env!("CARGO_PKG_VERSION");
+    let Some(format) = Format::installed().filter(|_| !version.contains('-')) else {
+        return;
+    };
+    if let Some(old) = gamescope_older(format, version) {
+        h.warnings.set(
+            crate::host_warnings::GAMESCOPE_OLDER,
+            older_gamescope(&old, version),
+        );
+    }
+}
+fn older_gamescope(old: &str, version: &str) -> String {
+    format!(
+        "Rubylight Gamescope on this PC is still {old}. To update it to {version}, run this in a terminal on the PC: {INSTALL_COMMAND}"
+    )
 }
 
 /// Reads the package and checks it. From then on only this program can change it.
@@ -286,7 +406,7 @@ fn receive(package: impl Read, candidate: &Installer) -> Result<Vec<u8>> {
 }
 
 /// In a unit of its own, so that nothing that happens to the host interrupts it half-way.
-fn run_package_manager(format: Format, package: &Path, lock: File) -> Result<()> {
+fn run_package_manager(format: Format, packages: &[PathBuf], lock: File) -> Result<()> {
     // openSUSE has dnf in its repositories too, but looks after its system with zypper.
     let zypper = std::fs::read_to_string("/etc/os-release")
         .unwrap_or_default()
@@ -300,7 +420,7 @@ fn run_package_manager(format: Format, package: &Path, lock: File) -> Result<()>
             "--setenv=ZYPP_LOCK_TIMEOUT=300",
         ])
         .args(format.command(zypper))
-        .arg(package)
+        .args(packages)
         .stdin(lock)
         .output()
         .context("starting the package manager")?;
@@ -318,7 +438,7 @@ fn run_package_manager(format: Format, package: &Path, lock: File) -> Result<()>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::updater::release::named_installer;
+    use serde_json::json;
 
     #[test]
     fn a_release_offers_each_distribution_its_own_package() {
@@ -351,6 +471,93 @@ mod tests {
         assert_eq!(receive(&b"package"[..], &candidate).unwrap(), b"package");
         for other in [&b"Package"[..], b"package and more", b"pack"] {
             assert!(receive(other, &candidate).is_err());
+        }
+    }
+
+    #[test]
+    fn each_system_gets_the_gamescope_that_was_built_for_it() {
+        let names = [
+            "SHA256SUMS-gamescope",
+            "rubylight-9.1.0-linux-x86_64.deb",
+            "rubylight-gamescope-9.0.0-debian13-x86_64.deb",
+            "rubylight-gamescope-9.1.0-arch20261227.0.654923-x86_64.pkg.tar.zst",
+            "rubylight-gamescope-9.1.0-debian13-x86_64.deb",
+            "rubylight-gamescope-9.1.0-fedora45-x86_64.rpm",
+            "rubylight-gamescope-9.1.0-opensuse-tumbleweed20261229-x86_64.rpm",
+            "rubylight-gamescope-9.1.0-ubuntu24.04-x86_64.deb",
+        ];
+        let (deb, rpm, arch) = (Format::Deb, Format::Rpm, Format::Arch);
+        for (format, system, expected) in [
+            (deb, "ID=debian\nVERSION_ID=\"13\"", Some("debian13")),
+            (
+                deb,
+                "VERSION_ID=\"24.04\"\nID=ubuntu\nID_LIKE=debian",
+                Some("ubuntu24.04"),
+            ),
+            (
+                deb,
+                "ID=pop\nID_LIKE=\"ubuntu debian\"\nVERSION_ID=\"24.04\"",
+                Some("ubuntu24.04"),
+            ),
+            (
+                deb,
+                "ID=linuxmint\nID_LIKE=\"ubuntu debian\"\nVERSION_ID=\"22.1\"\nUBUNTU_CODENAME=noble",
+                Some("ubuntu24.04"),
+            ),
+            (deb, "ID=ubuntu\nID_LIKE=debian\nVERSION_ID=\"26.04\"", None),
+            (deb, "ID=debian\nVERSION_ID=\"1\"", None),
+            (deb, "ID=debian", None),
+            (rpm, "ID=fedora\nVERSION_ID=45", Some("fedora45")),
+            (
+                rpm,
+                "ID=nobara\nID_LIKE=\"rhel centos fedora\"\nVERSION_ID=\"45\"",
+                Some("fedora45"),
+            ),
+            (rpm, "ID=fedora\nVERSION_ID=44", None),
+            (
+                rpm,
+                "ID=\"opensuse-tumbleweed\"\nID_LIKE=\"opensuse suse\"\nVERSION_ID=\"20270102\"",
+                Some("opensuse-tumbleweed20261229"),
+            ),
+            (
+                arch,
+                "ID=arch\nBUILD_ID=rolling",
+                Some("arch20261227.0.654923"),
+            ),
+            (
+                arch,
+                "ID=cachyos\nID_LIKE=arch",
+                Some("arch20261227.0.654923"),
+            ),
+        ] {
+            let expected = expected.map(|built| {
+                format!(
+                    "rubylight-gamescope-9.1.0-{built}-x86_64.{}",
+                    format.extension()
+                )
+            });
+            let found = gamescope_asset(format, system, "9.1.0", names.into_iter());
+            assert_eq!(found, expected.as_deref(), "{system}");
+            // A release whose packages aren't there yet, or never will be.
+            assert_eq!(
+                gamescope_asset(format, system, "9.1.1", names.into_iter()),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn a_package_manager_says_which_gamescope_is_installed() {
+        for (said, version) in [
+            ("installed 9.1.0", Some("9.1.0")),
+            ("installed 9.1.0~beta.2", Some("9.1.0-beta.2")),
+            ("rubylight-gamescope 9.1.0-1\n", Some("9.1.0")),
+            // Removed, with dpkg's memory of it.
+            ("config-files 9.1.0", None),
+            ("not-installed ", None),
+            ("", None),
+        ] {
+            assert_eq!(installed_version(said).as_deref(), version, "{said}");
         }
     }
 

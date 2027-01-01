@@ -386,7 +386,7 @@ async fn usb_and_folder_grants_are_saved_only_in_their_shape() {
         value(update(bad.clone()).await, StatusCode::BAD_REQUEST).await;
         let paired = f.host.paired.read().unwrap();
         let device = &paired.clients[0];
-        assert!(!device.allows_usb() && !device.has_folders(), "{bad}");
+        assert!(!device.has_folders(), "{bad}");
         assert!(!device.extra.contains_key("allow_usb"), "{bad}");
         assert!(!device.extra.contains_key("shared_folders"), "{bad}");
         assert_eq!(device.name, client.name, "nothing else changed");

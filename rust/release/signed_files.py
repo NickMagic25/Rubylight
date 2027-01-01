@@ -8,6 +8,8 @@ README.md in this folder has the order of a release.
   python rust/release/signed_files.py sums <folder> [--expect <sha256>]
   python rust/release/signed_files.py before-signing [--commit <sha>] [--keep]
   python rust/release/signed_files.py others
+  python rust/release/signed_files.py before-signing --keep --beta <run> --commit <sha>
+  python rust/release/signed_files.py take --beta <run> --version 8.2.1-beta.1 --out <folder>
 
 `take` works on any PC with `gh`, so also before the tag. It only reads. All of this must fit:
   the build    main's green run of Rubylight Windows for exactly this commit, by a push or Run workflow
@@ -21,6 +23,9 @@ The signatures themselves are checked on Windows afterwards (sign-artifacts.ps1 
 SHA256SUMS and prints that file's SHA-256. The other two are for the Signing check, before it logs in:
 `before-signing` prints the build to sign, main's newest without --commit, and refuses while main's push run
 of the commit is under way and to keep signed files of a commit twice; `others` refuses while a run that may log in to the same account is under way.
+
+`--beta` names the run of the daily beta (beta.yml) that built the files, in place of the commit: that run builds main's
+newest green commit again under the beta's own version. The files, their bytes and their test must fit just the same.
 """
 import argparse, itertools, os, pathlib, re, shutil, subprocess, sys, tempfile, zipfile
 from driver_update import PARTS, api, sha256
@@ -31,9 +36,11 @@ PACKAGE = 'butterpollo-rust-windows-x64'
 # A green run may have skipped a job: these say that the tests passed and the packages were made and installed.
 # The release takes the unsigned Linux packages from the same run.
 BUILT = {'checks', 'windows', 'installed', 'linux-package'}
+# The same for the daily beta, whose run calls rust-windows.yml as its job `build`. That commit's tests passed on main (beta.py).
+BETA, BETA_BUILT = 'beta.yml', {f'build / {job}' for job in BUILT - {'checks'}}
 RED = {'failure', 'timed_out', 'startup_failure', 'action_required'}
 # Nightjar's release run signs with the same account. The other two lead to one.
-LOGINS = (('RamazanKara/nightjar', 'release.yml'), ('RamazanKara/nightjar', 'rc.yml'), (None, 'nightjar-mirror.yml'))
+LOGINS = (('RamazanKara/nightjar', 'release.yml'), ('RamazanKara/nightjar', 'release-build.yml'), (None, 'nightjar-mirror.yml'))
 
 
 class Refused(Exception):
@@ -106,6 +113,18 @@ def built(commit, ended=False):
     return next((made for made in every if made['id'] in signed), every[0])
 
 
+def beta_build(run):
+    """A run of the daily beta on main, once its build is there. The run itself is still going: it waits for the signing."""
+    [made] = api(f'actions/runs/{run}', '{id, path, event, sha: .head_sha, branch: .head_branch, '
+                                        'own: (.repository.id == .head_repository.id)} | tojson')
+    if not (made['own'] and made['branch'] == 'main' and made['path'] == f'.github/workflows/{BETA}'
+            and made['event'] in ('schedule', 'workflow_dispatch')):
+        raise Refused(f'run {run} is no daily beta of main')
+    if not BETA_BUILT <= passed(run) or all(package['expired'] for package in artifacts(run, PACKAGE)):
+        raise Refused(f'the daily beta {run} has no finished green build with its package')
+    return made
+
+
 def kept(every, green=True):
     """The signed files main's Signing checks have kept of these builds."""
     names = {KEPT + str(made['id']): made['id'] for made in every}
@@ -135,8 +154,8 @@ def tested(digest, signed_run):
     raise Refused(f'no green Driver update test of exactly these files (SHA256SUMS {digest}). Run it on main with signed_run {signed_run}')
 
 
-def take(commit, version, out, build=None):
-    made = built(commit)
+def take(commit, version, out, build=None, beta=None):
+    made = beta_build(beta) if beta else built(commit)
     found = made['id']
     if build not in (None, found):
         raise Refused(f'the build of {commit} is run {found}, not {build}')
@@ -156,42 +175,53 @@ def take(commit, version, out, build=None):
             print(line)
         if not fits:
             raise Refused('; '.join(why) or f'no Signing check has kept signed files of build {found}. Run it on main with keep and '
-                          f'commit {commit}, then the Driver update test with its number as signed_run')
+                          f'{f"beta_run {beta} and the commit of its tag" if beta else f"commit {commit}"}, then the Driver update test with its number as signed_run')
         if len(fits) > 1:
             raise Refused(f'Signing checks {" and ".join(str(fit[0]) for fit in fits)} both kept tested files of build {found}: '
                           'delete the artifact that is not meant')
         signed_run, test_run, digest, folder = fits[0]
         shutil.copytree(folder, out)
-    print(f'::notice::{version}: build {found} of {commit}, signed by Signing check {signed_run}, '
+    print(f'::notice::{version}: build {found}{"" if beta else f" of {commit}"}, signed by Signing check {signed_run}, '
           f'tested by Driver update test {test_run}, SHA256SUMS {digest}')
 
 
-def before_signing(commit, keep):
+def before_signing(commit, keep, beta=None):
     """The build a Signing check signs."""
+    if beta and not (commit and keep):
+        raise Refused('a beta is signed to be kept, and needs the commit its tag points at')
     if keep and not commit:
         raise Refused('keep needs the commit that is going to be tagged')
     if commit and not re.fullmatch('[0-9a-f]{40}', commit):
         raise Refused('the commit must be its whole SHA')
-    if commit:
+    if beta:
+        made = beta_build(beta)
+    elif commit:
         made = built(commit, ended=True)
     elif not (made := next(builds(), None)):
         raise Refused('main has no finished green build with its package')
     # Of every run of the commit, also one that was re-run and isn't green any more, and by a check that failed after
     # keeping them: two different signed files of one commit must never be about.
-    every = runs('rust-windows.yml', 'push', 'workflow_dispatch', commit=commit, green=False) if keep else ()
+    every = [made] if beta else runs('rust-windows.yml', 'push', 'workflow_dispatch', commit=commit, green=False) if keep else ()
     there = [f'{files["id"]} (build {files["build"]})' for files in kept(every, green=False) if not files['expired']]
     if there:
         raise Refused(f'signed files of {commit} are kept already: artifact {", ".join(there)}. Take them, or if they are no good, '
                       'delete them first: gh api -X DELETE repos/RamazanKara/Rubylight/actions/artifacts/<number>')
-    print(f'::notice::signing the build of {made["sha"]}, run {made["id"]}', file=sys.stderr)
+    print(f'::notice::signing the build of {commit or made["sha"]}, run {made["id"]}', file=sys.stderr)
     return made['id']
 
 
 def others():
     """Refuses while a run is under way that may log in to the same account."""
-    busy = [f'{workflow} run {made["id"]} is {made["status"]}' for repository, workflow in LOGINS
-            for made in api(f'actions/workflows/{workflow}/runs', '.workflow_runs[] | {id, status} | tojson', repository)
-            if made['status'] != 'completed']
+    busy = []
+    for repository, workflow in LOGINS:
+        try:
+            made = api(f'actions/workflows/{workflow}/runs', '.workflow_runs[] | {id, status} | tojson', repository)
+        except RuntimeError as reason:
+            # Nightjar has no such workflow, and so no run of it, until the mirror brought it over. No other missing answer is a no.
+            if workflow != 'release-build.yml' or 'HTTP 404' not in str(reason):
+                raise
+            made = []
+        busy += [f'{workflow} run {run["id"]} is {run["status"]}' for run in made if run['status'] != 'completed']
     if busy:
         raise Refused(f'never two logins at once: {"; ".join(busy)}. Nothing was sent, no login was used. Wait for the end, then run this again')
 
@@ -203,7 +233,9 @@ def main(arguments=None):
     command.add_argument('--version', required=True)
     command.add_argument('--out', type=pathlib.Path, required=True)
     command.add_argument('--build', type=int)
-    command.add_argument('--commit', required=True)
+    which = command.add_mutually_exclusive_group(required=True)
+    which.add_argument('--commit')
+    which.add_argument('--beta', type=int)
     commands.add_parser('build').add_argument('--commit', required=True)
     command = commands.add_parser('sums')
     command.add_argument('folder', type=pathlib.Path)
@@ -211,15 +243,16 @@ def main(arguments=None):
     command = commands.add_parser('before-signing')
     command.add_argument('--commit')
     command.add_argument('--keep', action='store_true')
+    command.add_argument('--beta', type=int)
     commands.add_parser('others')
     args = parser.parse_args(arguments)
     try:
         if args.what == 'take':
-            take(args.commit, args.version, args.out, args.build)
+            take(args.commit, args.version, args.out, args.build, args.beta)
         elif args.what == 'build':
             print(built(args.commit)['id'])
         elif args.what == 'before-signing':
-            print(before_signing(args.commit, args.keep))
+            print(before_signing(args.commit, args.keep, args.beta))
         elif args.what == 'others':
             others()
         else:

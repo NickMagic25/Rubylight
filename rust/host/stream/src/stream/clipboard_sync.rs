@@ -19,6 +19,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
+use axum::body::Bytes;
 use butterpollo_config::config::Config;
 use butterpollo_session::native::{FILE_DOWNLOAD, FILE_UPLOAD};
 use rubylight_protocol::clipboard_sync::{
@@ -69,6 +70,24 @@ pub struct Allowed {
 }
 
 impl Allowed {
+    fn sends(self, frame: &Frame) -> bool {
+        let image = |size| self.read && self.png.is_some_and(|max| size <= max as u64);
+        match frame.kind {
+            KIND_TEXT => self.read,
+            KIND_PNG => image(frame.payload.len() as u64),
+            KIND_FILES => self.files_read,
+            KIND_FILE_CHUNK_REQ => self.files_write,
+            KIND_REF => {
+                BlobRef::decode_json(&frame.payload).is_some_and(|r| match r.mime.as_str() {
+                    MIME_PNG => image(r.size),
+                    MIME_FILE_OFFER => self.files_read,
+                    _ => false,
+                })
+            }
+            _ => false,
+        }
+    }
+
     pub fn any(&self) -> bool {
         self.write || self.read
     }
@@ -87,7 +106,7 @@ pub fn allowed(config: &Config, launch: &Launch) -> Allowed {
             .unwrap_or(MAX_BLOB_BYTES)
             .min(MAX_BLOB_BYTES)
     });
-    let ft = config.file_transfer();
+    let ft = config.file_transfer() && launch.guest().is_none();
     Allowed {
         write,
         read,
@@ -101,10 +120,10 @@ pub fn allowed(config: &Config, launch: &Launch) -> Allowed {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Item {
     Text(String),
-    Png(Vec<u8>),
+    Png(Bytes),
     TextAndPng {
         text: String,
-        png: Vec<u8>,
+        png: Bytes,
     },
     BlobRef {
         reference: BlobRef,
@@ -118,8 +137,8 @@ impl Item {
     fn frame(self, token: u32) -> Frame {
         let (kind, payload) = match self {
             Item::Text(text) => (KIND_TEXT, text.into_bytes()),
-            Item::Png(png) => (KIND_PNG, png),
-            Item::TextAndPng { png, .. } => (KIND_PNG, png),
+            Item::Png(png) => (KIND_PNG, png.to_vec()),
+            Item::TextAndPng { png, .. } => (KIND_PNG, png.to_vec()),
             Item::BlobRef { reference, .. } => (
                 KIND_REF,
                 reference.encode_json().unwrap_or_default().into_bytes(),
@@ -217,7 +236,7 @@ fn inbound(frame: Frame, allowed: &Allowed) -> Result<Option<(u32, Item)>, Refus
         KIND_PNG => match allowed.png {
             None => Err(Refused::Images),
             Some(max) if frame.payload.len() > max => Err(Refused::TooLarge),
-            Some(_) => Ok(Some((token, Item::Png(frame.payload)))),
+            Some(_) => Ok(Some((token, Item::Png(frame.payload.into())))),
         },
         KIND_REF => {
             let Some(reference) = BlobRef::decode_json(&frame.payload) else {
@@ -327,6 +346,7 @@ fn system() -> impl Clipboard {
 /// clipboard takes them holds one copy here rather than all of them.
 #[derive(Default)]
 struct Inbox {
+    allowed: Mutex<Option<Allowed>>,
     /// The waiting copy, and whether the peer has gone.
     slot: Mutex<(Option<Item>, bool)>,
     ready: Condvar,
@@ -379,6 +399,7 @@ impl Drop for Mailbox {
 pub(crate) struct PeerSync {
     /// The worker's inbox of the device's copies, from the first frame.
     worker: Option<Mailbox>,
+    refreshed: Option<(u64, bool)>,
     /// Outbound clipboard frames (PC copies, compound bursts, chunk requests), shared with worker.
     outbox: Arc<Outbox>,
     /// Tokens of the PC's copies sent, with when.
@@ -428,6 +449,19 @@ impl Outbox {
 }
 
 impl PeerSync {
+    /// Follow both console edits and changes in guest access, even if the device
+    /// sends no more frames after its hello.
+    pub(super) fn needs_refresh(&mut self, version: u64, access: bool) -> bool {
+        self.worker.is_some()
+            && self.refreshed.replace((version, access)) != Some((version, access))
+    }
+
+    pub(super) fn refresh(&self, allowed: Allowed) {
+        if let Some(worker) = &self.worker {
+            *worker.inbox.allowed.lock().unwrap() = Some(allowed);
+        }
+    }
+
     /// Takes a frame from the device (0x5508): starts the worker on the first, and puts its
     /// item on the clipboard. A refusal is warned about once per peer and kind.
     pub(crate) fn receive(
@@ -487,6 +521,7 @@ impl PeerSync {
                 }
             }
         }
+        self.refresh(allowed);
         match accepted {
             Accepted::Nothing => {}
             Accepted::Invalid => {
@@ -597,7 +632,16 @@ impl PeerSync {
         may_read: impl FnOnce() -> bool,
     ) -> Option<Vec<u8>> {
         let frame = self.outbox.take()?;
-        if !may_read() {
+        if !may_read()
+            || self.worker.as_ref().is_some_and(|worker| {
+                worker
+                    .inbox
+                    .allowed
+                    .lock()
+                    .unwrap()
+                    .is_some_and(|allowed| !allowed.sends(&frame))
+            })
+        {
             return None;
         }
         if frame.kind != KIND_FILE_CHUNK_REQ {

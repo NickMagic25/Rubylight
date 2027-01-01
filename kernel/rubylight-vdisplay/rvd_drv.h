@@ -48,6 +48,12 @@
 #define drm_atomic_commit_put	drm_atomic_state_put
 #endif
 
+/* Renamed in 6.16. These take the reservation lock themselves, as the new ones do. */
+#ifdef RVD_HAVE_VMAP_UNLOCKED
+#define drm_gem_vmap		drm_gem_vmap_unlocked
+#define drm_gem_vunmap		drm_gem_vunmap_unlocked
+#endif
+
 #define RVD_VERSION		"1.0.0"
 
 #define RVD_SLOTS		16	/* DRM allows 32 planes: two per slot */
@@ -65,6 +71,13 @@
 #define RVD_LUT_SIZE		1024
 #define RVD_STANDBY_NS		(NSEC_PER_SEC / 4)
 #define RVD_MAX_RATE_PPB	5000000
+
+/* DRM warns about a driver without a date when a program asks for its version. */
+#ifdef RVD_HAVE_DRIVER_DATE
+#define RVD_DRIVER_DATE		.date = "20261231",
+#else
+#define RVD_DRIVER_DATE
+#endif
 
 struct rvd_device;
 
@@ -217,7 +230,7 @@ struct rvd_slot {
 	struct drm_crtc crtc;
 	struct drm_encoder encoder;
 	struct drm_connector connector;
-	struct work_struct replug;
+	struct delayed_work replug;
 
 	spinlock_t lock;
 	struct rvd_display *display;
@@ -231,6 +244,7 @@ struct rvd_slot {
 	bool probed;		/* the compositor saw the current display */
 	u32 last_config;	/* hash of what it could read */
 	bool hide;		/* report one disconnect before the display */
+	u64 changed_ns;		/* when a change of the display was last reported */
 	kuid_t last_uid;
 	u8 last_identity[RVD_IDENTITY_LEN];
 
@@ -375,6 +389,7 @@ int rvd_kms_init(struct rvd_device *rvd);
 void rvd_kms_fini(struct rvd_device *rvd);
 void rvd_kms_forget(struct rvd_device *rvd);
 void rvd_hotplug(struct rvd_slot *slot);
+void rvd_changed(struct rvd_slot *slot);
 int rvd_mode_timings(const struct rvd_mode *mode, struct drm_display_mode *out);
 bool rvd_flip_vblank(struct rvd_slot *slot, u32 count);
 

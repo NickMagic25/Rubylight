@@ -697,6 +697,19 @@ pub struct Microphone {
     reopen_requested: Arc<std::sync::atomic::AtomicBool>,
 }
 
+/// Whether an audio device / route change should reopen the active microphone capture stream.
+/// On iOS, `AVAudioSession` route changes, interruption recovery, and media-services resets leave
+/// SDL's CoreAudio recording stream stopped or stale without detaching it, so every route change
+/// reopens recording regardless of `echo` mode (including `MicEcho::Off` / Microphone-only mode).
+fn should_reopen_on_device_change(
+    ios: bool,
+    detached: bool,
+    input_device: &str,
+    echo: MicEcho,
+) -> bool {
+    ios || detached || !input_device.is_empty() || echo != MicEcho::Off
+}
+
 impl Microphone {
     fn new(
         shared: Arc<Shared>,
@@ -737,7 +750,12 @@ impl Microphone {
             // SAFETY: `s` is a live SDL audio stream owned by `self`.
             unsafe { SDL_GetAudioStreamDevice(s.as_ptr()).0 == 0 }
         });
-        if detached || !self.input_device.is_empty() || self.echo != MicEcho::Off {
+        if should_reopen_on_device_change(
+            cfg!(target_os = "ios"),
+            detached,
+            &self.input_device,
+            self.echo,
+        ) {
             self.reopen_requested.store(true, Ordering::Release);
         }
     }
@@ -1086,6 +1104,8 @@ impl Microphone {
 
     /// Records `device` through SDL into `packets`.
     fn start_sdl(&mut self, device: SDL_AudioDeviceID) -> Result<(), String> {
+        #[cfg(target_os = "ios")]
+        self.shared.changing_microphone();
         let dsp = MicDsp::new(self.cleanup, 48000);
         if dsp.is_some() {
             eprintln!(
@@ -1121,7 +1141,6 @@ impl Microphone {
             channels: 1,
             freq: 48000,
         };
-        self.shared.sdl_microphone.store(true, Ordering::Release);
         // SAFETY: `spec` is valid for the call; `capture` is heap-pinned in a `Box` stored in
         // `self._capture` and outlives `stream` because `Drop` destroys `stream` first.
         let stream = crate::sdl::with_default_audio_category(|| unsafe {
@@ -1156,6 +1175,8 @@ impl Microphone {
 impl Drop for Microphone {
     fn drop(&mut self) {
         if let Some(stream) = self.stream {
+            #[cfg(target_os = "ios")]
+            self.shared.changing_microphone();
             // SAFETY: `stream` is owned by `self`; destroying it drains any active `record`
             // callback before `self._capture` is dropped.
             unsafe { SDL_DestroyAudioStream(stream.as_ptr()) };
@@ -1880,5 +1901,42 @@ mod tests {
         );
         assert!(take_reopen_when_ready(false, &reopen));
         assert!(!reopen.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn ios_route_changes_reopen_microphone_even_with_echo_cancel_off() {
+        // Desktop default mic with echo off and still attached does not churn needlessly.
+        assert!(!should_reopen_on_device_change(
+            false,
+            false,
+            "",
+            MicEcho::Off
+        ));
+        assert!(should_reopen_on_device_change(
+            false,
+            true,
+            "",
+            MicEcho::Off
+        ));
+        assert!(should_reopen_on_device_change(
+            false,
+            false,
+            "USB Mic",
+            MicEcho::Off
+        ));
+        assert!(should_reopen_on_device_change(
+            false,
+            false,
+            "",
+            MicEcho::Auto
+        ));
+        // iOS recording streams do not detach on AVAudioSession route/interruption changes, so
+        // they must reopen even with MicEcho::Off (such as Microphone-only mode).
+        assert!(should_reopen_on_device_change(
+            true,
+            false,
+            "",
+            MicEcho::Off
+        ));
     }
 }

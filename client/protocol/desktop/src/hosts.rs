@@ -28,7 +28,7 @@ use nightjar_core::http::{
 #[cfg(test)]
 use nightjar_core::http::{PairResult, PcPowerOffer, PowerError, PowerReply};
 use nightjar_core::internet::InternetPath;
-use nightjar_desktop_ui::hosts_model::StoreLookup;
+use nightjar_desktop_ui::hosts_model::{IgdbLookup, StoreLookup};
 use nightjar_policy::console::pictures::{Chosen, OWN_TILE, is_chosen};
 
 use rubylight_protocol::invite_uri::InviteUri;
@@ -74,10 +74,11 @@ pub use nightjar_desktop_ui::hosts_model::{ADDRESS_INVALID, PORT_INVALID};
 pub use nightjar_desktop_ui::hosts_model::{
     ANOTHER_PC_ANSWERS, Apps, Art, CAMERA_NOT_ALLOWED, CLIPBOARD_NO_LINK, Entry, INVITE_INVALID,
     INVITE_KNOWN_PC, LINK_INVALID, NO_CAMERA, Native, PAIR_DECLINED, PAIR_IN_GAME,
-    PAIR_IN_PROGRESS, PAIR_LINK_MISMATCH, PAIR_NETWORK, PAIR_OFFLINE, PAIR_OTP_PIN_WRONG,
-    PAIR_PIN_WRONG, PAIR_UNVERIFIED, PC_POWER_BUSY, QUIT_OTHER_DEVICE, Reach, SLEEP_BUSY,
-    SLEEP_NOT_ALLOWED, SLEEP_UNSUPPORTED, UNPAIR_FAILED, UNPAIR_NOT_PAIRED, chosen_art,
-    invite_error, pair_failure_text, parse_entry, quit_failure, scanned_code_refusal,
+    PAIR_IN_PROGRESS, PAIR_LINK_MISMATCH, PAIR_NETWORK, PAIR_OFFLINE, PAIR_OLDER_WAY,
+    PAIR_OTP_PIN_WRONG, PAIR_PIN_WRONG, PAIR_UNVERIFIED, PC_POWER_BUSY, QUIT_OTHER_DEVICE, Reach,
+    SLEEP_BUSY, SLEEP_NOT_ALLOWED, SLEEP_UNSUPPORTED, UNPAIR_FAILED, UNPAIR_HERE_ONLY,
+    UNPAIR_NOT_PAIRED, chosen_art, invite_error, pair_failure_text, parse_entry, quit_failure,
+    scanned_code_refusal,
 };
 
 /// A request a PC's own worker runs; what it returns is queued for the UI thread.
@@ -164,6 +165,10 @@ pub struct Hosts {
     art_files: Arc<Mutex<crate::config::ArtFiles>>,
     /// The pixels per point covers are sized for: the window's, as of the last frame.
     art_scale: f32,
+    /// How many pixels wide a game's wide art is kept: the window's longer side, as of the last frame.
+    hero_width: usize,
+    /// The wide art made smaller for that than its file is, by PC and app.
+    hero_cut: std::collections::HashSet<(u64, i32)>,
     /// The frame each cover texture was last drawn or asked for in, counted in `art_frame`.
     art_used: HashMap<egui::TextureId, u64>,
     art_frame: u64,
@@ -217,6 +222,9 @@ pub struct Hosts {
     /// The worker that looks facts up, one game at a time.
     facts_worker: Option<Sender<nightjar_policy::game_info::job::Game>>,
     store_lookup: StoreLookup,
+    igdb_lookup: IgdbLookup,
+    /// The games a finished lookup got nothing for from IGDB.
+    igdb_missing: Arc<std::collections::HashSet<String>>,
     /// The worker that fetches SteamGridDB covers for the gaps the cover workers found, so a
     /// lookup waiting on the services never holds a cover worker.
     cover_worker: Option<Sender<game_info::CoverJob>>,
@@ -397,6 +405,8 @@ impl Hosts {
             art_pool: ArtPool::default(),
             art_files: Arc::default(),
             art_scale: 1.0,
+            hero_width: covers::HERO_WIDTHS.0,
+            hero_cut: Default::default(),
             art_used: HashMap::new(),
             art_frame: 0,
             art_landed: false,
@@ -421,6 +431,8 @@ impl Hosts {
             facts_asked: Arc::new(std::collections::HashSet::new()),
             facts_worker: None,
             store_lookup: StoreLookup::Unavailable,
+            igdb_lookup: IgdbLookup::Ready,
+            igdb_missing: Arc::new(std::collections::HashSet::new()),
             cover_worker: None,
             merged_into: HashMap::new(),
             pending_quits: Vec::new(),
@@ -501,6 +513,8 @@ impl Hosts {
             classic_apps: None,
             classic: None,
             native_epoch: 0,
+            library_reads: Default::default(),
+            library_jobs: Default::default(),
             internet_polls: Default::default(),
             native_seq: 0,
             interrupted_native_seq: 0,
@@ -522,6 +536,7 @@ impl Hosts {
             passed_on: false,
             strangers: Arc::default(),
             instead_of: None,
+            renewed: false,
             recheck_until: None,
             pinned_check: false,
             via_remote: None,
@@ -589,9 +604,9 @@ impl Hosts {
             .map(|host| host.poll_seq)
     }
 
-    /// Once poll `seq` (or a later one) answered: the reason the PC gave for this device's
-    /// latest failed stream, `Some(None)` when it gave none or could not be asked. `None` while
-    /// the poll is still out.
+    /// Once poll `seq` (or a later one) ended: the reason the PC gave for this device's latest
+    /// failed stream, empty when nothing went wrong there, `Some(None)` when it could not be asked.
+    /// `None` while the poll is still out.
     pub fn failure_after(&self, id: u64, seq: u64) -> Option<Option<String>> {
         let Some(host) = self.get(id) else {
             return Some(None);
@@ -600,7 +615,7 @@ impl Hosts {
             host.info
                 .as_ref()
                 .filter(|_| host.error.is_none())
-                .and_then(|info| info.last_failure.clone())
+                .map(|info| info.last_failure.clone().unwrap_or_default())
         })
     }
 
@@ -986,6 +1001,7 @@ impl Hosts {
             })?;
         let now = &mut host.record;
         now.alias = now.alias.take().or(before.alias);
+        now.launch_monitor = now.launch_monitor.take().or(before.launch_monitor);
         now.pace = now.pace.take().or(before.pace);
         now.settings = now.settings.take().or(before.settings);
         for (key, settings) in before.app_settings {
@@ -1049,21 +1065,29 @@ impl Hosts {
 
     /// The poll of a PC added by a listed one's address is over. One that answered is a PC of its
     /// own by now, or was merged into its record. With no answer it can only mean the listed PC.
-    /// True when the saved hosts changed.
-    pub(super) fn settle_added(&mut self, id: u64, answered: bool) -> bool {
+    /// `met` is the server ID that was read there, if any. True when the saved hosts changed.
+    pub(super) fn settle_added(&mut self, id: u64, answered: bool, met: &str) -> bool {
         let Some(known) = self.get_mut(id).and_then(|h| h.instead_of.take()) else {
             return false;
         };
         if answered || self.get(known).is_none() {
             return true;
         }
+        let another = self.get(id).and_then(|h| h.error.as_deref()) == Some(ANOTHER_PC_ANSWERS);
         self.remove(id);
         self.record_merge(id, known);
         if let Some(host) = self.get_mut(known) {
             host.record.manual = true;
+            host.renewed = another && !met.is_empty() && host.record.server_id() == met;
         }
         self.poll_one(known);
         true
+    }
+
+    /// Whether PC `id` answers with a new certificate, so that only a new pairing brings it back.
+    pub fn renewed(&self, id: u64) -> bool {
+        self.get(id)
+            .is_some_and(|h| h.renewed && h.reach == Reach::Offline)
     }
 
     /// Records that `gone` was merged into `keep`, updating any transitive chain.
@@ -1133,6 +1157,8 @@ impl Hosts {
         out.facts = Arc::clone(&self.facts);
         out.facts_asked = Arc::clone(&self.facts_asked);
         out.store_lookup = self.store_lookup;
+        out.igdb_lookup = self.igdb_lookup.clone();
+        out.igdb_missing = Arc::clone(&self.igdb_missing);
         out.automatic_art = self
             .automatic
             .as_ref()
@@ -1170,16 +1196,84 @@ impl Hosts {
         }
         host.apps = Apps::Loading;
         let epoch = host.native_epoch;
-        let record = host.connect_record();
+        let record = host.record.clone();
+        let address = host.connect_address().to_owned();
+        let read = host.library_reads.begin();
         let capabilities = host
             .info
             .as_ref()
             .map(|i| i.capabilities.clone())
             .unwrap_or(nightjar_core::http::HostCapabilities::UNKNOWN);
+        let selection = self.selection(self.get(id), record.server_id());
+        let others: Vec<_> = self
+            .list
+            .iter()
+            .filter(|h| h.id != id)
+            .map(Host::target)
+            .collect();
         self.spawn("applist", move || {
-            let result = client_for(&identity, &record, &record.address)
-                .and_then(|c| c.app_list(&capabilities).map_err(|e| describe(&e)));
-            Some(Event::Apps { id, epoch, result })
+            use nightjar_core::hosts::library::LibraryTarget;
+            use nightjar_policy::hosts::{CandidateSlot, ProbeCandidate};
+            let mut moved = None;
+            let result = (|| {
+                let cert = record
+                    .server_certificate
+                    .as_deref()
+                    .ok_or(nightjar_core::http::Error::NotPaired)
+                    .and_then(pem_decode_certificate)?;
+                let pool = pairing::shared_pool_for(&identity);
+                pool.set_device_name(device_name());
+                let port = http_port(record.http_port);
+                let reply = read.load(
+                    LibraryTarget {
+                        pool: &pool,
+                        server: record.server_id(),
+                        cert: &cert,
+                        current: ProbeCandidate {
+                            slot: CandidateSlot::Local,
+                            address,
+                            port,
+                            https_port: record.https_port,
+                        },
+                        pinned: record.pinned_address.is_some(),
+                        second_screen: crate::second_screen::this_process(),
+                        verify_current: false,
+                    },
+                    || {
+                        poll::poll_addresses_for(&record, poll::internet_enabled_for(&record))
+                            .into_iter()
+                            .filter(|a| !others.iter().any(|other| other.owns(a, port)))
+                            .map(|address| ProbeCandidate {
+                                slot: CandidateSlot::Local,
+                                address,
+                                port,
+                                https_port: record.https_port,
+                            })
+                            .collect()
+                    },
+                )?;
+                let apps = nightjar_core::http::parse_app_list(
+                    &reply.xml,
+                    reply
+                        .info
+                        .as_ref()
+                        .map_or(&capabilities, |i| &i.capabilities),
+                )?;
+                moved = reply
+                    .moved
+                    .zip(reply.info)
+                    .map(|(ep, i)| (ep.address, Box::new(i)));
+                Ok(apps)
+            })()
+            .map_err(|e| describe(&e));
+            Some(Event::Library {
+                selection: Box::new(selection),
+                cancel: read.cancel,
+                moved,
+                id,
+                epoch,
+                result,
+            })
         });
     }
 

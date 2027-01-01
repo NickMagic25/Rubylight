@@ -499,6 +499,7 @@ impl ArtworkIndex {
         )
         .or_else(|| self.flat_caches(caches, id, &images("_library_hero_2x")))
         .or_else(|| self.nested_in(caches, appid, &images("library_hero_2x")))
+        .or_else(|| self.hashed_in(caches, appid, &images("library_hero_2x")))
         .or_else(|| self.flat_caches(caches, id, &images("_library_hero")))
         .or_else(|| self.nested_in(caches, appid, &images("library_hero")))
         .or_else(|| self.hashed_in(caches, appid, &images("library_hero")))
@@ -625,6 +626,30 @@ mod tests {
         // Library-first order still prefers `extra_lib`'s higher-priority 2x flat portrait.
         let (lib_p, _, _, _) = index.resolve(570, &extra_lib, &roots);
         assert_eq!(lib_p.as_deref(), Some(lib_portrait.as_path()));
+    }
+
+    /// Steam keeps newer artwork in a folder of its own for each picture: there, too, the large one is the one for a big screen.
+    #[test]
+    fn the_large_hero_wins_in_hashed_folders() {
+        let temp = tempfile::tempdir().unwrap();
+        let steam = temp.path().join("Steam");
+        let app = steam.join("appcache").join("librarycache").join("570");
+        let small = app.join("0123456789abcdef0123456789abcdef01234567");
+        let large = app.join("89abcdef0123456789abcdef0123456789abcdef");
+        for (folder, name) in [
+            (&small, "library_hero.jpg"),
+            (&large, "library_hero_2x.jpg"),
+        ] {
+            std::fs::create_dir_all(folder).unwrap();
+            std::fs::write(folder.join(name), b"hero").unwrap();
+        }
+        let libraries = [steam.clone()];
+        let hero = |index: &mut ArtworkIndex| index.resolve(570, &steam, &libraries).1;
+        let found = hero(&mut ArtworkIndex::with_validators(TEST_VALIDATORS));
+        assert_eq!(found, Some(large.join("library_hero_2x.jpg")));
+        std::fs::remove_dir_all(&large).unwrap();
+        let found = hero(&mut ArtworkIndex::with_validators(TEST_VALIDATORS));
+        assert_eq!(found, Some(small.join("library_hero.jpg")));
     }
 
     // Unix test symlink helper; Windows uses junctions in steam/tests/shortcuts.rs.

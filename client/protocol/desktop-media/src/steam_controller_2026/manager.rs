@@ -18,7 +18,7 @@ use crate::usb_arbitration::{self, PadIdentity, Registry};
 use super::backend::LinuxHidrawBackend;
 #[cfg(not(target_os = "linux"))]
 use super::backend::SdlHidBackend;
-use super::controller::Sc26Drained;
+use super::controller::{Sc26Drained, Sc26QueuedEvent};
 use super::hid::{HidBackend, OpenFailureTracker};
 use super::worker::{Sc26Waker, Sc26Worker, WorkerCmd, WorkerEvent, WorkerReport};
 use super::{
@@ -52,6 +52,9 @@ pub struct Sc26Manager {
     pub(super) permission_notice: Option<String>,
     pub(super) last_scan: Option<Instant>,
     pub(super) sdl_taken: [bool; MAX_PADS],
+    #[cfg(target_os = "macos")]
+    /// Slots not in `sdl_taken` that only a Puck's controller may take ([`Self::set_puck_slots`]).
+    pub(super) puck_slots: [bool; MAX_PADS],
     pub(super) one_player: bool,
     pub(super) limit: u8,
     pub(super) forced_ctype: u8,
@@ -86,6 +89,8 @@ impl Sc26Manager {
             permission_notice: None,
             last_scan: None,
             sdl_taken: [false; MAX_PADS],
+            #[cfg(target_os = "macos")]
+            puck_slots: [false; MAX_PADS],
             one_player: false,
             limit: MAX_PADS as u8,
             forced_ctype: CTYPE_UNKNOWN,
@@ -132,6 +137,8 @@ impl Sc26Manager {
             permission_notice: None,
             last_scan: None,
             sdl_taken: [false; MAX_PADS],
+            #[cfg(target_os = "macos")]
+            puck_slots: [false; MAX_PADS],
             one_player: false,
             limit: MAX_PADS as u8,
             forced_ctype: CTYPE_UNKNOWN,
@@ -205,9 +212,37 @@ impl Sc26Manager {
         )
     }
 
+    /// Whether a controller is held as it is.
+    pub(crate) fn held(&self) -> bool {
+        self.controllers.iter().any(Sc26Controller::held)
+    }
+
     /// Number of currently linked physical SC26 controllers (excludes idle wireless pucks).
     pub fn count(&self) -> usize {
         self.controllers.iter().filter(|c| c.linked).count()
+    }
+
+    #[cfg(target_os = "macos")]
+    /// Whether a controller is linked through a wireless Puck.
+    pub(crate) fn has_linked_puck(&self) -> bool {
+        self.controllers.iter().any(|c| c.linked && c.is_puck())
+    }
+
+    #[cfg(target_os = "macos")]
+    /// Whether a wireless Puck is open or temporarily yielded for USB forwarding.
+    pub(crate) fn owns_puck(&self) -> bool {
+        self.controllers.iter().any(Sc26Controller::is_puck)
+            || self
+                .paused
+                .iter()
+                .any(|(_, id)| sc26_hid::is_sc26_puck(id.vid, id.pid))
+    }
+
+    #[cfg(target_os = "macos")]
+    /// The slots of SDL pads that a Puck's controller replaces, for the scan and drain that follow:
+    /// it may take one of them, a controller on its cable or Bluetooth may not.
+    pub(crate) fn set_puck_slots(&mut self, slots: [bool; MAX_PADS]) {
+        self.puck_slots = slots;
     }
 
     /// Human-readable names of currently linked physical SC26 controllers (excludes idle wireless pucks).
@@ -254,6 +289,17 @@ impl Sc26Manager {
     fn allocate_slot_for(&self, exclude_pos: Option<usize>) -> (u8, u8, bool) {
         let limit = usize::from(self.limit).min(MAX_PADS);
         let mut taken = self.sdl_taken;
+        #[cfg(target_os = "macos")]
+        {
+            let puck = exclude_pos
+                .and_then(|pos| self.controllers.get(pos))
+                .is_some_and(Sc26Controller::is_puck);
+            for (slot, held) in taken.iter_mut().zip(self.puck_slots) {
+                if held {
+                    *slot = !puck;
+                }
+            }
+        }
         for (pos, c) in self.controllers.iter().enumerate() {
             if Some(pos) == exclude_pos || !c.linked {
                 continue;
@@ -320,7 +366,8 @@ impl Sc26Manager {
         c.prev_local_axes = [0; 4];
         c.local_pad_contacts = [None; 2];
         c.prev_local_pad_clicks = 0;
-        c.suppressed_pad_clicks = 0;
+        c.suppressed_buttons = 0;
+        c.suppressed_triggers = Default::default();
         c.chord = Sc26ChordState::default();
         eprintln!("nightjar: {}", c.arrival_line());
         drained.linked_any = true;
@@ -370,6 +417,10 @@ impl Sc26Manager {
     /// Reassigns slots alongside SDL pads when `OnePlayer` or the host controller limit changes.
     pub fn assign_slots(&mut self, sdl_taken: &[bool; MAX_PADS], one_player: bool, limit: u8) {
         self.sdl_taken = *sdl_taken;
+        #[cfg(target_os = "macos")]
+        {
+            self.puck_slots = [false; MAX_PADS];
+        }
         self.one_player = one_player;
         self.limit = limit.clamp(1, MAX_PADS as u8);
 
@@ -646,7 +697,8 @@ impl Sc26Manager {
         }
         let (kind, caps, allowed_buttons) = c.arrival_spec(forced_ctype, motion);
         let mut input = c.last_input;
-        input.buttons = buttons_override & !c.suppressed_pad_clicks;
+        input.buttons = (buttons_override | c.chord.radial_tap.map_or(0, |(bit, _)| bit))
+            & !c.suppressed_buttons;
         c.map_input(&mut input);
         let buttons = sc26_hid::filter_button_flags(
             kind,
@@ -674,12 +726,38 @@ impl Sc26Manager {
         );
     }
 
+    /// The reports are the PC's from the next drain on ([`Sc26Controller::leave_out_held`]).
+    pub(crate) fn leave_out_held(&mut self) {
+        for c in &mut self.controllers {
+            c.leave_out_held();
+        }
+    }
+
+    /// The reports are the PC's after `drained`: no button or trigger in it was pressed for the PC.
+    pub(crate) fn leave_out_all(&mut self, drained: &mut Sc26Drained) {
+        for c in &mut self.controllers {
+            c.leave_out_held();
+            c.leave_out_held_triggers();
+        }
+        for event in &mut drained.events {
+            if let Sc26QueuedEvent::Input { decoded, .. } = event {
+                decoded.buttons &= sc26_hid::TOUCH_ONLY_FLAGS;
+                (decoded.left_trigger, decoded.right_trigger) = (0, 0);
+            }
+        }
+    }
+
     /// Resets per-stream announcement and IMU state at stream end so reconnects re-probe and
     /// re-send `0x5500_0008`.
     pub fn reset(&mut self) {
         self.forced_ctype = CTYPE_UNKNOWN;
         for c in &mut self.controllers {
             c.announced = false;
+            c.chord.radial_tap = None;
+            c.chord.radial_held = 0;
+            c.chord.radial_stick = None;
+            c.suppressed_buttons = 0;
+            c.suppressed_triggers = Default::default();
             c.chord.sent = Report::default();
             c.needs_probe = c.linked;
             c.accel_rate_hz = 0;

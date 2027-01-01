@@ -187,7 +187,7 @@ impl Encoder {
         Ok(output)
     }
     /// Append to the submission's earlier output, including capacity and input-full drains.
-    pub(super) fn poll_into(&mut self, output: &mut Vec<Encoded>) -> Result<()> {
+    pub(crate) fn poll_into(&mut self, output: &mut Vec<Encoded>) -> Result<()> {
         loop {
             self.unit_held = false;
             let before = output.len();
@@ -311,9 +311,6 @@ impl Encoder {
                         return Err(error);
                     }
                     let pts = ((*(*data).pVtbl).GetPts.unwrap())(data);
-                    if self.unit_log.is_some() && self.log_unit(buffer, pts) {
-                        return Ok(more);
-                    }
                     let kind = if self.slice_blocks > 0 {
                         output_thread::read_buffer_kind(self.codec, buffer)
                     } else {
@@ -466,10 +463,14 @@ impl Encoder {
                     }
                 }
             }
+            // Slices may be joined across buffers. Recover their SPS only after joining.
+            let recover =
+                self.slice_blocks == 0 && self.codec == 0 && idr && self.references.enabled();
             let Some(sent) = self.repaired(
                 pts,
                 std::slice::from_raw_parts(raw_slice_ptr, size),
                 skipped,
+                recover,
                 idr && (requested_idr
                     || matches!(
                         self.repair_dropping,
@@ -495,7 +496,8 @@ impl Encoder {
             if self.slice_blocks > 0 && self.units.open_pts().is_some_and(|open| open != pts) {
                 self.frame_bytes = 0;
             }
-            self.frame_bytes += sent.len();
+            // The encoder's keyframe budget excludes the SPS recovery edit.
+            self.frame_bytes += if recover { size } else { sent.len() };
             if last {
                 let frame_bytes = std::mem::take(&mut self.frame_bytes);
                 if idr && over_cap_target(frame_bytes as u64, frame_cap_target) {
@@ -617,7 +619,7 @@ impl Encoder {
                 });
                 return Ok(more);
             }
-            let (bytes, frame_cap_bytes) = if self.codec == 0 && idr && self.references.enabled() {
+            let (bytes, frame_cap_bytes) = if recover && self.repair_headers.is_none() {
                 let mut recovered = crate::frame_pool::take(sent.len());
                 butterpollo_media_policy::bitstream::h264_reference_recovery_into(
                     &sent,
@@ -629,7 +631,11 @@ impl Encoder {
                 (recovered, frame_cap_bytes)
             } else {
                 dynamic::output_cow(
-                    self.dynamic.as_deref_mut(),
+                    if recover {
+                        None
+                    } else {
+                        self.dynamic.as_deref_mut()
+                    },
                     Unit::Whole,
                     sent,
                     frame_cap_bytes,
@@ -709,15 +715,6 @@ impl Encoder {
             self.graphics_stats = None;
         }
     }
-    /// The `OutputBufferType` of a buffer QueryOutput returned: 0 frame, 1 slice
-    /// or tile, 2 last slice or tile. None when the driver does not say.
-    ///
-    /// # Safety
-    /// `buffer` is a live AMF buffer.
-    unsafe fn buffer_kind(codec: u8, buffer: *mut AMFBuffer) -> Option<i64> {
-        // SAFETY: Caller guarantees `buffer` is a live AMFBuffer.
-        unsafe { output_thread::read_buffer_kind(codec, buffer) }
-    }
     /// The backlog learns from every frame AMF finishes.
     fn frame_completed(&mut self, timing: Option<(Instant, Duration)>, produced: bool) {
         if let Some((accepted, preparation)) = timing.filter(|_| produced) {
@@ -744,6 +741,7 @@ impl Encoder {
         pts: i64,
         bytes: &'a [u8],
         skipped: u64,
+        recover: bool,
         requested_keyframe: bool,
     ) -> Option<std::borrow::Cow<'a, [u8]>> {
         #[cfg(test)]
@@ -783,7 +781,12 @@ impl Encoder {
             // so unchanged frames (e.g. ordinary P-frames with skipped == 0)
             // avoid acquiring and immediately freeing one.
             Some(butterpollo_media_policy::bitstream::RepairHeaders::H264(numbers)) => {
-                match numbers.plan_rewrite(bytes, skipped) {
+                let plan = if recover {
+                    numbers.plan_recovery(bytes, skipped)
+                } else {
+                    numbers.plan_rewrite(bytes, skipped)
+                };
+                match plan {
                     Ok(false) => Ok(std::borrow::Cow::Borrowed(bytes)),
                     Ok(true) => {
                         let mut pooled = crate::frame_pool::take(
@@ -838,38 +841,6 @@ impl Encoder {
     /// left is finished as it began.
     pub fn join_slices(&mut self) {
         self.slices_joined = true;
-    }
-    /// Record one output unit for the probe. True for a slice or tile that is
-    /// not the last of its frame: the frame stays in flight.
-    ///
-    /// # Safety
-    /// `buffer` is the AMF buffer QueryOutput just returned; this releases it
-    /// when it returns true.
-    unsafe fn log_unit(&mut self, buffer: *mut AMFBuffer, pts: i64) -> bool {
-        let at = Instant::now();
-        // SAFETY: The caller passes the live buffer; the property storage is
-        // initialized and only an INT64 tag is read.
-        unsafe {
-            let v = &*(*buffer).pVtbl;
-            let kind = Self::buffer_kind(self.codec, buffer);
-            let submission = self.in_flight.iter().find(|s| s.pts == pts);
-            let unit = OutputUnit {
-                pts,
-                kind,
-                bytes: (v.GetSize.unwrap())(buffer),
-                at,
-                started: submission.map(|s| s.started),
-                accepted: submission.map(|s| s.accepted),
-            };
-            if let Some(log) = self.unit_log.as_mut() {
-                log.push(unit);
-            }
-            let partial = kind == Some(1);
-            if partial {
-                (v.Release.unwrap())(buffer);
-            }
-            partial
-        }
     }
 }
 /// How a frame AMF did not return within two seconds is reported.

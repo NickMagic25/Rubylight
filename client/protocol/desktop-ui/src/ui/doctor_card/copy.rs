@@ -235,8 +235,20 @@ pub fn problem(problem: HostProblem) -> Option<&'static str> {
         HostProblem::SoundNotConnected => tr(
             "This device’s sound connection didn’t reach the PC. Reconnect. If it stays silent, a firewall or VPN may be blocking it.",
         ),
-        HostProblem::ControllerDriver => tr(
+        HostProblem::ControllerAdmin => tr(
+            "To use controllers, start Rubylight as administrator on the PC or use the installed service.",
+        ),
+        HostProblem::ControllerDriver => {
+            tr("The PC can’t use your controller right now. Reconnect and try again.")
+        }
+        HostProblem::ControllerRepair => tr(
             "The PC’s virtual controller driver isn’t working, so games can’t see your controller. Reconnect. If that doesn’t help, run the setup of the streaming app on the PC again and select the gamepad driver.",
+        ),
+        HostProblem::ControllerUnseen => tr(
+            "Windows on the PC doesn’t show your virtual controller to games. Reconnect. If that doesn’t help, restart the PC.",
+        ),
+        HostProblem::XboxControllerUnseen => tr(
+            "Games can’t see your controller, because Windows on the PC has no driver for Xbox One and Xbox Series controllers or didn’t load it. Windows Server comes without one. On the PC, open the streaming app’s console, select this device under “Devices” and set “Virtual controller type” to “Xbox 360 (works without focus)”. Then reconnect.",
         ),
         HostProblem::InputNotReady => tr(
             "The PC isn’t ready for all of your controls yet. If that doesn’t change in a few seconds, reconnect.",
@@ -253,6 +265,9 @@ pub fn problem(problem: HostProblem) -> Option<&'static str> {
         HostProblem::XboxControllersFull => tr(
             "Windows shows games at most four Xbox controllers, and four are in use. So one of yours plays as a DualShock 4. Many games know it too, but not all.",
         ),
+        HostProblem::XboxStandIn => tr(
+            "Your controller plays as Xbox 360 (works without focus), because Windows on the PC has no driver for Xbox One and Xbox Series controllers. Every open game that reads Xbox controllers gets its input, not only the one in front.",
+        ),
         HostProblem::HdrPictureUnlabelled => tr(
             "This game’s picture looks like HDR10, but Windows doesn’t say so. If colors look washed out, turn HDR off in the game.",
         ),
@@ -263,7 +278,7 @@ pub fn problem(problem: HostProblem) -> Option<&'static str> {
     })
 }
 
-/// A line about the picture's colours, as its button ([`colour_button`]) or the player acts on it.
+/// A line about the picture's colours or a controller's type, as its button ([`colour_button`]) or the player acts on it.
 pub fn colour(line: &Colour) -> String {
     match line {
         Colour::Plain(reported) => problem(*reported).unwrap_or_default().to_owned(),
@@ -291,6 +306,22 @@ pub fn colour(line: &Colour) -> String {
             "From its next start, the PC plays this game on its HDR display. This is saved for the game.",
         )
         .to_owned(),
+        Colour::PadUnseen => tr(
+            "Games can’t see your controller, because Windows on the PC has no driver for Xbox One and Xbox Series controllers or didn’t load it. Windows Server comes without one. The type Xbox 360 (works without focus) needs none.",
+        )
+        .to_owned(),
+        Colour::PadNeedsSetup => tr(
+            "Games can’t see your controller, because Windows on the PC has no driver for Xbox One and Xbox Series controllers or didn’t load it. The gamepad driver on the PC is too old for the type that needs none. Run the setup of the streaming app on the PC again and select the gamepad driver.",
+        )
+        .to_owned(),
+        Colour::PadsFull => tr(
+            "Games can’t see a controller of yours. Windows shows them at most four Xbox controllers, and four are already in use. Disconnect one of them first.",
+        )
+        .to_owned(),
+        Colour::PadInstead => tr(
+            "In this stream, your controller plays as Xbox 360 (works without focus). To keep that, set this controller type for this device on the PC.",
+        )
+        .to_owned(),
     }
 }
 
@@ -299,10 +330,15 @@ pub fn colour_button(line: &Colour) -> Option<String> {
     Some(match line {
         Colour::LooksLikeHdr10 => tr("Read as HDR10").to_owned(),
         Colour::CanPlayOn(display) => trf("Play on {} next time", &[display]),
-        Colour::ReadAsHdr10 | Colour::PlaysOnHdrDisplay => tr("Undo").to_owned(),
-        Colour::Plain(_) | Colour::PlayOnNeedsHostControl(_) | Colour::PlayOnIsTheOwners(_) => {
-            return None;
+        Colour::PadUnseen => tr("Use Xbox 360 (works without focus)").to_owned(),
+        Colour::ReadAsHdr10 | Colour::PlaysOnHdrDisplay | Colour::PadInstead => {
+            tr("Undo").to_owned()
         }
+        Colour::Plain(_)
+        | Colour::PlayOnNeedsHostControl(_)
+        | Colour::PlayOnIsTheOwners(_)
+        | Colour::PadNeedsSetup
+        | Colour::PadsFull => return None,
     })
 }
 

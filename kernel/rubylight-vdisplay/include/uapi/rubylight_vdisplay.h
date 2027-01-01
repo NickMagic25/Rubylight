@@ -156,7 +156,10 @@ struct rvd_list {
 	__aligned_u64 reserved[2];
 };
 
-/* Change a live display. One hotplug event follows, however many fields. */
+/*
+ * Change a live display. One hotplug event follows, however many fields. Changes
+ * within 10 ms of the last event share one after them.
+ */
 struct rvd_configure {
 	__u32 mask;
 #define RVD_CONFIGURE_MODES	(1U << 0)
@@ -387,7 +390,7 @@ struct rvd_phase {
 #define RVD_PHASE_RATE		(1U << 3)	/* trim the refresh by rate_ppb */
 	__s32 rate_ppb;			/* positive is faster; within +-5000000 (0.5 %) */
 	__aligned_u64 anchor_ns;
-	__aligned_s64 shift_ns;			/* positive is later */
+	__s64 shift_ns __attribute__((aligned(8)));	/* positive is later */
 	__u32 max_slew_ns;		/* per vblank; 0: 1/64 of a period */
 	__u32 pad;
 	/* out */
@@ -395,7 +398,7 @@ struct rvd_phase {
 	__aligned_u64 next_vblank_ns;
 	__aligned_u64 vblank_count;
 	__aligned_u64 period_ps;		/* picoseconds, with the trim */
-	__aligned_s64 pending_ns;		/* slew still to do */
+	__s64 pending_ns __attribute__((aligned(8)));	/* slew still to do */
 	__aligned_u64 reserved[2];
 };
 

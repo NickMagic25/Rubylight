@@ -10,11 +10,15 @@ use super::*;
 use butterpollo_win_graphics::capture::{TEN_BIT_WARNING, TenBitCheck, ahead};
 use refused_wgc::{RefusedWgc, opens_with_wgc};
 use single_flight::{IN_FLIGHT_CAPTURES, SingleFlight, acquire_single_flight};
-use stall::{PHYSICAL_WGC_DUPLICATION_WARNING, PhysicalWgcRecovery, PhysicalWgcStall};
+use stall::{
+    PHYSICAL_WGC_DUPLICATION_WARNING, PhysicalWgcRecovery, PhysicalWgcStall, QuietAfterChange,
+};
 pub(super) use state::{CaptureKey, CursorPolicy};
 use state::{ClaimGridTracker, CursorPolicyTracker, Targets};
 
 pub(super) struct Source {
+    /// Shared by every viewer of this capture. Count fallback decisions once at the worker.
+    pub(super) fallbacks: Arc<std::sync::atomic::AtomicU64>,
     pub(super) warnings: Arc<butterpollo_session::session::Warnings>,
     pub(super) latest: Arc<Latest>,
     /// The display or window name the worker currently captures (follows live monitor switches).
@@ -29,6 +33,19 @@ pub(super) struct Source {
     targets: Arc<Targets>,
     pub(super) stop: Arc<AtomicBool>,
     pub(super) thread: Option<thread::JoinHandle<()>>,
+}
+
+/// For the console, the session history and the log, when a capture gave neither a picture nor a
+/// reason. A client has given up on the picture by itself by then, after 10 seconds.
+fn start_error(error: std::sync::mpsc::RecvTimeoutError) -> anyhow::Error {
+    use std::sync::mpsc::RecvTimeoutError::{Disconnected, Timeout};
+    match error {
+        Timeout => anyhow::anyhow!(
+            "the picture did not arrive within {} seconds. Start the stream again; if it happens again, restart Rubylight on the PC",
+            CAPTURE_START_WAIT.as_secs()
+        ),
+        Disconnected => anyhow::anyhow!("the capture ended while it opened"),
+    }
 }
 
 pub(super) fn finish_worker(worker: thread::JoinHandle<()>, name: &str) {
@@ -203,7 +220,10 @@ impl Source {
         *self.backend.lock().unwrap()
     }
 
-    pub(super) fn attach_target(&self, prepared: &Arc<crate::display_session::Ready>) {
+    fn attach_target(&self, prepared: &Arc<crate::display_session::Ready>, hdr: bool) {
+        if hdr {
+            self.targets.hdr_joined.store(true, Ordering::Release);
+        }
         self.targets.attach(prepared);
     }
 
@@ -258,13 +278,19 @@ pub(super) fn capture_config(config: &Config) -> Config {
 impl Media {
     pub(super) fn capture(
         &self,
-        hdr: bool,
+        #[cfg(not(target_os = "macos"))] hdr: bool,
+        #[cfg(target_os = "macos")] session: &Session,
         config: &Config,
         rate: butterpollo_media_policy::framegen::Rate,
         phase: &str,
         switch_scope: Option<String>,
         prepared: Arc<crate::display_session::Ready>,
     ) -> Result<Arc<Source>> {
+        #[cfg(target_os = "macos")]
+        let (hdr, yuv) = (
+            session.config.hdr,
+            butterpollo_win_graphics::encoder::native_capture(&session.effective_config(), config),
+        );
         let kind = prepared.capture();
         let output = prepared.prepared_display_target().0;
         // The user's Capture method, not the resolved backend: an explicit method is
@@ -275,12 +301,17 @@ impl Media {
         let capture_config = capture_config(config);
         let key = CaptureKey::new(&kind, &output, hdr, &capture_config, phase)
             .with_switch_scope(switch_scope);
+        #[cfg(target_os = "macos")]
+        let key = key.with_native(
+            yuv,
+            yuv.and_then(|_| butterpollo_win_graphics::capture::display_pixels(&output)),
+        );
         let flight = match acquire_single_flight(
             &self.captures,
             &IN_FLIGHT_CAPTURES,
             key,
             |source| source.check().is_ok(),
-            |source| source.attach_target(&prepared),
+            |source| source.attach_target(&prepared, hdr),
         )? {
             SingleFlight::Ready(existing) => return Ok(existing),
             SingleFlight::Leader(flight) => flight,
@@ -301,6 +332,8 @@ impl Media {
         let worker_cursor_policies = cursor_policies.clone();
         let backend = Arc::new(Mutex::new(""));
         let worker_backend = backend.clone();
+        let fallbacks = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let worker_fallbacks = fallbacks.clone();
         let active_output = Arc::new(std::sync::RwLock::new(output.clone()));
         let worker_active_output = active_output.clone();
         let (started_tx, started_rx) = std::sync::mpsc::sync_channel(1);
@@ -334,18 +367,32 @@ impl Media {
                 // Duplicate the desktop that is showing, including the secure
                 // desktop of a UAC prompt or the lock screen.
                 butterpollo_win_io::input::follow_input_desktop();
+                // Keep the original format order on an SDR-only fallback.
+                let mut opened_for_hdr = hdr;
+                let wants_hdr = || hdr || worker_targets.hdr_joined.load(Ordering::Acquire);
                 let mut cursor_policy_rev = 0u64;
+                #[cfg(target_os = "macos")]
+                let policy = butterpollo_win_graphics::capture::YuvRequest::default();
+                #[cfg(target_os = "macos")]
+                let native_request = || worker.native_request(&capture_config, yuv);
+                let open_capture = |target: &str, kind: &str| {
+                    wb::open_capture(
+                        target,
+                        kind,
+                        wants_hdr(),
+                        &capture_config,
+                        capture_warnings.clone(),
+                        #[cfg(target_os = "macos")]
+                        {
+                            let mut request = policy.clone();
+                            request.wanted = native_request();
+                            request
+                        },
+                    )
+                };
                 let opened = open_first(
                     || worker_targets.capture_target(),
-                    |target| {
-                        wb::open_capture(
-                            &target.0,
-                            &kind,
-                            hdr,
-                            &capture_config,
-                            capture_warnings.clone(),
-                        )
-                    },
+                    |target| open_capture(&target.0, &kind),
                     |tried| {
                         let replaced = worker_targets.capture_target() != *tried;
                         wait_to_open_again(started, &worker_stop, replaced)
@@ -492,7 +539,7 @@ impl Media {
                         let chosen = if reset_backend { kind.as_str() } else { chosen };
                         let on = reopen_on(
                             present,
-                            background,
+                            background || worker_targets.wait_for_their_player(),
                             &mut missing_since,
                             Instant::now(),
                         );
@@ -514,13 +561,7 @@ impl Media {
                                 if held_up(stream_kind) {
                                     continue;
                                 }
-                                match wb::open_capture(
-                                    &next.0,
-                                    stream_kind,
-                                    hdr,
-                                    &capture_config,
-                                    capture_warnings.clone(),
-                                ) {
+                                match open_capture(&next.0, stream_kind) {
                                     Ok(opened) => Ok((opened, next.0.clone())),
                                     // Keep the backend that was working: Desktop
                                     // Duplication cannot capture this display (another
@@ -536,14 +577,9 @@ impl Media {
                                             amd_rejected_output,
                                             &next.0,
                                         );
-                                        match wb::open_capture(
-                                            &next.0,
-                                            fallback_kind,
-                                            hdr,
-                                            &capture_config,
-                                            capture_warnings.clone(),
-                                        ) {
+                                        match open_capture(&next.0, fallback_kind) {
                                             Ok(opened) => {
+                                                worker_fallbacks.fetch_add(1, Ordering::Relaxed);
                                                 if opened.backend() == "wgc" {
                                                     capture_warnings.set("capture_backend", format!("Capturing with Windows Graphics Capture: Desktop Duplication cannot capture this display ({error:#})."));
                                                 }
@@ -569,13 +605,7 @@ impl Media {
                                             amd_rejected_output,
                                             &primary,
                                         );
-                                        wb::open_capture(
-                                            &primary,
-                                            primary_kind,
-                                            hdr,
-                                            &capture_config,
-                                            capture_warnings.clone(),
-                                        )
+                                        open_capture(&primary, primary_kind)
                                         .map(|opened| (opened, primary))
                                     })
                             }
@@ -661,6 +691,7 @@ impl Media {
                 let mut amd_fallback_warning: Option<(String, String)> = None;
                 let mut fullscreen_exited_since: Option<Instant> = None;
                 let mut stall = PhysicalWgcStall::default();
+                let mut quiet = QuietAfterChange::default();
                 let mut origin = 0u64;
                 while !worker_stop.load(Ordering::Acquire) {
                     apply_cursor_policy(
@@ -764,7 +795,12 @@ impl Media {
                             && butterpollo_win_graphics::capture::display_present(&next.0);
                         // A foldable's display is about to change its size: the capture goes
                         // first, and opens again when `reopen` finds that over.
-                        let restart = worker.take_device_restart()? || target_watch.changing();
+                        // Native Windows capture already carries the display's
+                        // full range. Only a fallback opened in SDR needs upgrading.
+                        let upgrade = !opened_for_hdr && wants_hdr();
+                        opened_for_hdr |= upgrade;
+                        let restart = worker.take_device_restart()? || target_watch.changing()
+                            || (upgrade && current_backend == "ddx");
                         // The app's window found, minimised or restored on the same display
                         // and not recreated: the new target opens on the capture's own device
                         // and the encoder keeps going. A device problem, another display or
@@ -780,7 +816,7 @@ impl Media {
                                 active_capture.as_mut().expect("active capture"),
                                 &next.0,
                                 &kind,
-                                hdr,
+                                wants_hdr(),
                                 &capture_config,
                                 capture_warnings.clone(),
                             )
@@ -893,6 +929,7 @@ impl Media {
                             );
                             *worker_backend.lock().unwrap() = capture.backend();
                             last_frame = Instant::now();
+                            quiet.changed(last_frame);
                             target_rev = reopened_rev;
                             let _ = target_watch.refresh(&worker_targets);
                         } else {
@@ -924,6 +961,8 @@ impl Media {
                         if capture.direct_rgb_available() {
                             capture.set_direct_rgb(worker.direct_rgb())?;
                         }
+                        #[cfg(target_os = "macos")]
+                        capture.refresh_format(native_request)?;
                         let image = capture.next_gpu(publication);
                         #[cfg(windows)]
                         {
@@ -1087,8 +1126,14 @@ impl Media {
                                     continue;
                                 }
                             }
-                            let (diag, stall_recovery) =
+                            let (diag, mut stall_recovery) =
                                 stall.on_empty_poll(idle, display, current_backend, automatic);
+                            let quiet_again = stall_recovery == PhysicalWgcRecovery::None
+                                && display
+                                && quiet.open_again(idle, current_backend, now);
+                            if quiet_again {
+                                stall_recovery = PhysicalWgcRecovery::ReopenWgc;
+                            }
                             if let Some(diag) = diag {
                                 tracing::info!(
                                     output = %target.0,
@@ -1104,6 +1149,14 @@ impl Media {
                             }
                             if stall_recovery != PhysicalWgcRecovery::None {
                                 let chosen = match stall_recovery {
+                                    _ if quiet_again => {
+                                        tracing::info!(
+                                            output = %target.0,
+                                            idle_ms = idle.as_millis() as u64,
+                                            "no picture since the capture opened again after a display change; opening it once more"
+                                        );
+                                        kind.as_str()
+                                    }
                                     PhysicalWgcRecovery::ReopenWgc => {
                                         tracing::warn!(
                                             output = %target.0,
@@ -1266,6 +1319,7 @@ impl Media {
                                     error = %format!("{e:#}"),
                                     "AMD Direct Capture delivered an unsupported surface format; falling back to WGC"
                                 );
+                                worker_fallbacks.fetch_add(1, Ordering::Relaxed);
                                 amd_fallback_warning = Some((active_output, warning));
                             } else {
                                 capture_warnings.set("capture_recovery", format!("Capture interrupted ({e:#}); reopening capture, with a frozen picture until frames resume. If this repeats, keep the display mode stable and check the WGC helper and graphics driver."));
@@ -1370,6 +1424,7 @@ impl Media {
                             );
                             *worker_backend.lock().unwrap() = capture.backend();
                             last_frame = Instant::now();
+                            quiet.changed(last_frame);
                         }
                     }
                 }
@@ -1393,6 +1448,7 @@ impl Media {
             );
         })?;
         let latest = Arc::new(Source {
+            fallbacks,
             warnings,
             latest,
             active_output,
@@ -1406,7 +1462,7 @@ impl Media {
         });
         if let Err(error) = started_rx
             .recv_timeout(CAPTURE_START_WAIT)
-            .map_err(anyhow::Error::from)
+            .map_err(start_error)
             .and_then(|res| res.map_err(|e| anyhow::anyhow!(e)))
         {
             drop(latest);
@@ -1417,7 +1473,7 @@ impl Media {
             &self.captures,
             latest,
             |source| source.check().is_ok(),
-            |source| source.attach_target(&prepared),
+            |source| source.attach_target(&prepared, hdr),
         ))
     }
 }

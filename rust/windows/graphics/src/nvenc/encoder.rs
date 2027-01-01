@@ -30,10 +30,11 @@ pub(super) fn refuse_native_444(coded: &Negotiated) -> Result<()> {
         return Ok(());
     }
     match butterpollo_media_policy::nvenc::sdk_444_refusal(coded.codec) {
-        Some(reason) => bail!(
+        Some(reason) => Err(crate::encoder::NotOnThisGpu(format!(
             "NVENC cannot encode {} 4:4:4: {reason}",
             codec_name(coded.codec)
-        ),
+        ))
+        .into()),
         None => Ok(()),
     }
 }
@@ -215,24 +216,11 @@ impl Encoder {
         // 8-bit native 4:4:4 (AYUV) can convert on the D3D12 compute queue and
         // encode on its D3D12 device (Rubylight #150); 10-bit 4:4:4 encodes in
         // a CUDA session because NVENC's D3D12 interface refuses YUV444_10BIT,
-        // and converts on the compute queue only through the opt-in path
+        // and normally converts on the compute queue through
         // `beside` after the session opens.
         let compute = compute.filter(|_| supports_compute(&coded));
-        // When AV1 10-bit SDR runs on API 12.2+, feed 8-bit NV12 so NVENC's
-        // hardware performs 8->10-bit upconversion (`nvEncodeAPI.h:2116-2119`),
-        // halving compute output and NVENC input VRAM bandwidth.
-        let planned_av1_8_to_10 = butterpollo_media_policy::nvenc::av1_hw_8_to_10_input(
-            coded.codec,
-            runtime.maximum,
-            coded.sdr_10bit,
-            coded.hdr,
-            coded.yuv444,
-            config.chroma_packing,
-        );
-        let converter_ten_bit = config.ten_bit() && !planned_av1_8_to_10;
         let setup_started = Instant::now();
         let converter = compute
-            .clone()
             .map(|compute| -> Result<_> {
                 let mut converter = if coded.yuv444 {
                     crate::compute::Converter::new_ayuv(compute, coded.width, coded.height)?
@@ -241,7 +229,7 @@ impl Encoder {
                         compute,
                         coded.width,
                         coded.height,
-                        converter_ten_bit,
+                        config.ten_bit(),
                     )?
                 };
                 converter.set_max_targets(tuning.d3d12_max_in_flight() + 2);
@@ -252,7 +240,7 @@ impl Encoder {
                 Ok(Box::new(converter))
             })
             .transpose()?;
-        let mut conversion_setup = setup_started.elapsed();
+        let conversion_setup = setup_started.elapsed();
         if coded.yuv444 {
             use butterpollo_media_policy::nvenc::Input444;
             let input = match (
@@ -314,32 +302,6 @@ impl Encoder {
             )?
         };
         session.watch_device(lost::probe(converter.as_deref(), &gpu));
-        // If `Session::open` negotiated an API below 12.2 after we built an 8-bit
-        // NV12 compute converter for AV1 10-bit SDR, rebuild it as 10-bit P010.
-        let actual_av1_8_to_10 = session.av1_nv12.is_some();
-        let converter = if planned_av1_8_to_10 != actual_av1_8_to_10
-            && let Some(compute) = compute
-        {
-            // Release the previous converter's D3D12 descriptor heaps and YUV pools
-            // before allocating the rebuilt one so both are never live at once.
-            drop(converter);
-            let rebuild_started = Instant::now();
-            let mut rebuilt = crate::compute::Converter::new(
-                compute,
-                coded.width,
-                coded.height,
-                config.ten_bit() && !actual_av1_8_to_10,
-            )?;
-            rebuilt.set_max_targets(tuning.d3d12_max_in_flight() + 2);
-            if config.chroma_packing != 0 {
-                rebuilt.pack_chroma()?;
-            }
-            rebuilt.prepare_yuv()?;
-            conversion_setup += rebuild_started.elapsed();
-            Some(Box::new(rebuilt))
-        } else {
-            converter
-        };
         if let Err(error) = session.start_output_thread() {
             tracing::warn!(
                 %error,
@@ -607,30 +569,36 @@ impl Encoder {
         result
     }
     pub fn poll(&mut self) -> Result<Vec<Encoded>> {
-        self.finish_poll(true)
+        let mut output = Vec::new();
+        self.poll_into(&mut output)?;
+        Ok(output)
+    }
+    pub(crate) fn poll_into(&mut self, output: &mut Vec<Encoded>) -> Result<()> {
+        self.finish_poll(true, output)
     }
     pub(crate) fn output_held(&self) -> bool {
         self.session.output_held
     }
-    fn finish_poll(&mut self, collect: bool) -> Result<Vec<Encoded>> {
+    fn finish_poll(&mut self, collect: bool, frames: &mut Vec<Encoded>) -> Result<()> {
         if let Some(converter) = self.compute.as_deref_mut() {
             converter.release_completed();
         }
-        let mut frames = if collect {
-            let polled = self.session.poll();
+        let start = frames.len();
+        if collect {
+            let polled = self.session.poll_into(frames);
             self.handle_d3d12_error(polled)?
         } else {
-            self.session.ready.drain(..).collect()
-        };
+            frames.extend(self.session.ready.drain(..));
+        }
         self.focus_feedback();
         if let Some(error) = self.session.reencode_failure.take() {
             tracing::warn!(error = %error, "NVENC could not encode an oversize scene cut again as a keyframe");
             self.warnings.event("encoder_reencode", "NVENC could not encode an oversize scene cut again as a keyframe; the frame goes without full FEC and may freeze the picture briefly. Report this with the host log.", butterpollo_media_policy::EVENT_PERIOD);
         }
-        for frame in &mut frames {
+        for frame in &mut frames[start..] {
             splice(self.dynamic.as_deref_mut(), frame);
         }
-        Ok(frames)
+        Ok(())
     }
     /// An event set once the oldest frame in flight is written, armed by
     /// this call (or the oldest pending slot's completion event on async
@@ -715,7 +683,20 @@ impl Encoder {
         idr: bool,
         bitrate: u32,
     ) -> Result<Vec<Encoded>> {
-        let result = self.encode_gpu_inner(image, idr, bitrate);
+        let mut output = Vec::new();
+        self.encode_gpu_into(image, idr, bitrate, &mut output)?;
+        Ok(output)
+    }
+
+    /// Append completed units in delivery order. Discard new units on failure.
+    pub fn encode_gpu_into(
+        &mut self,
+        image: &GpuImage,
+        idr: bool,
+        bitrate: u32,
+        output: &mut Vec<Encoded>,
+    ) -> Result<()> {
+        let result = self.encode_gpu_inner(image, idr, bitrate, output);
         self.handle_d3d12_error(result)
     }
     fn encode_gpu_inner(
@@ -723,7 +704,8 @@ impl Encoder {
         image: &GpuImage,
         idr: bool,
         bitrate: u32,
-    ) -> Result<Vec<Encoded>> {
+        output: &mut Vec<Encoded>,
+    ) -> Result<()> {
         self.session.check_unmap_healthy()?;
         let repeat = std::mem::take(&mut self.repeat);
         if self.gpu.device.as_raw() != image.gpu.device.as_raw() {
@@ -806,7 +788,10 @@ impl Encoder {
             }
         }
         self.session.enforce_pending_bound()?;
-        let conversion = self.session.conversion_config(&self.config);
+        // Decide before focus and either submission path. Pending keyframes
+        // count too, so another repeat cannot request a second rollover.
+        let idr = idr || (repeat && self.session.needs_idr_rollover(self.session.next, true));
+        let conversion = &self.config;
         let hdr_max_nits =
             crate::gpu_color::source_max_nits(conversion.sdr_tone_map && !conversion.hdr, image);
         let focus_active = self.focus.settings.is_some() || self.focus.fixed.is_some();
@@ -845,7 +830,7 @@ impl Encoder {
             if self.dynamic.is_none() {
                 self.session.dynamic_headroom = static_hdr_headroom(&self.session.stream);
             }
-            return self.finish_poll(self.session.pending.len() > 1);
+            return self.finish_poll(self.session.pending.len() > 1, output);
         }
         self.last_converted = None;
         let source = (image.width, image.height, image.pixel);
@@ -862,11 +847,8 @@ impl Encoder {
                 .as_ref()
                 .map(|cursor| converter.pointer(cursor))
                 .transpose()?;
-            converter.values = crate::gpu_color::frame_constants(
-                self.session.conversion_config(&self.config),
-                image,
-                self.luminance,
-            );
+            converter.values =
+                crate::gpu_color::frame_constants(&self.config, image, self.luminance);
             converter.set_overlay(self.overlay.as_ref());
             let converted = converter.convert(
                 &texture,
@@ -925,7 +907,7 @@ impl Encoder {
             if self.dynamic.is_none() {
                 self.session.dynamic_headroom = static_hdr_headroom(&self.session.stream);
             }
-            return self.finish_poll(self.session.pending.len() > 1);
+            return self.finish_poll(self.session.pending.len() > 1, output);
         }
         let submitted = match self.submit_beside(image, idr)? {
             Some(submitted) => submitted,
@@ -961,7 +943,7 @@ impl Encoder {
         if self.dynamic.is_none() {
             self.session.dynamic_headroom = static_hdr_headroom(&self.session.stream);
         }
-        self.finish_poll(self.session.pending.len() > 1)
+        self.finish_poll(self.session.pending.len() > 1, output)
     }
     /// `image` converted on the D3D11 graphics queue and on its way to NVENC.
     fn submit_on_graphics(
@@ -975,7 +957,7 @@ impl Encoder {
             self.session.clear_inputs()?;
             self.converter = Some(crate::gpu_color::Converter::new(
                 &self.gpu,
-                self.session.conversion_config(&self.config),
+                &self.config,
                 source,
             )?);
             self.source = Some(source);

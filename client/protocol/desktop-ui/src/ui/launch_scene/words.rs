@@ -149,15 +149,15 @@ impl Words<'_> {
             Gaps {
                 title: 2.0,
                 line: 4.0,
-                steps: space::M,
-                actions: space::L,
+                steps: crate::theme::plugin_metrics::gap(space::M),
+                actions: crate::theme::plugin_metrics::gap(space::L),
             }
         } else {
             Gaps {
                 title: 6.0,
-                line: space::S,
-                steps: space::XL,
-                actions: space::XL,
+                line: crate::theme::plugin_metrics::gap(space::S),
+                steps: crate::theme::plugin_metrics::gap(space::XL),
+                actions: crate::theme::plugin_metrics::gap(space::XL),
             }
         };
         Laid {
@@ -204,7 +204,15 @@ impl Words<'_> {
             CoverAt::Launch(foot)
         };
         let over_art = !matches!(under.picture, Picture::Plain) && Form::of(ctx) != Form::Phone;
-        stage::backdrop(ui, under.id, under.game, under.picture, screen, cover);
+        stage::backdrop(
+            ui,
+            under.id,
+            under.game,
+            under.picture,
+            screen,
+            cover,
+            across.min + laid.title.size().x,
+        );
         let left = across.min;
         let painter = ui.painter();
         let row = laid.status.rows.first().map_or(0.0, |r| r.rect().height());

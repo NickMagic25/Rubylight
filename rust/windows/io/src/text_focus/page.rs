@@ -80,8 +80,7 @@ impl Pages {
         window: isize,
         point: [i32; 2],
     ) -> bool {
-        self.forget();
-        if self.asked.iter().any(|&(asked, _)| asked == window) {
+        if self.left_alone(window) {
             return false;
         }
         let began = Instant::now();
@@ -97,14 +96,27 @@ impl Pages {
                     && text_input::classify(&describe(&element)).is_some()
             },
             Err(error) => {
-                let hangs = began.elapsed() >= HANGS;
+                let hangs = self.hung(window, began);
                 tracing::debug!(error = %format!("{error:#}"), hangs, "a tapped program did not say what has the focus");
-                if hangs {
-                    self.asked.push((window, Some(Instant::now() + PAUSE)));
-                }
                 false
             }
         }
+    }
+
+    /// Whether the program of `window` hung a moment ago and is asked nothing for now.
+    pub(super) fn left_alone(&mut self, window: isize) -> bool {
+        self.forget();
+        self.asked.iter().any(|&(asked, _)| asked == window)
+    }
+
+    /// Leaves the program of `window` alone for a while if a question asked at `began` used up
+    /// the limit, and says whether it did.
+    pub(super) fn hung(&mut self, window: isize, began: Instant) -> bool {
+        let hangs = began.elapsed() >= HANGS;
+        if hangs {
+            self.asked.push((window, Some(Instant::now() + PAUSE)));
+        }
+        hangs
     }
 
     /// Drops the windows that are gone and those left alone for long enough.
@@ -142,8 +154,9 @@ impl Pages {
     }
 }
 
-/// UI Automation that gives up on a program after [`LIMIT`].
-unsafe fn limited() -> Result<IUIAutomation> {
+/// UI Automation that gives up on a program after [`LIMIT`], for every question of the watcher:
+/// a game or a launcher that does not answer must not hold the watcher, nor the watcher it.
+pub(super) unsafe fn limited() -> Result<IUIAutomation> {
     // SAFETY: the caller is on the watcher's thread, with COM initialized.
     unsafe {
         let automation: IUIAutomation2 =

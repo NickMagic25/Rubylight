@@ -9,6 +9,7 @@
 //! unknown fields so typos fail loudly.
 pub mod advice;
 pub mod audio;
+pub mod auto_rate_check;
 pub mod capabilities;
 pub mod coop;
 pub mod curtain;
@@ -20,6 +21,7 @@ pub mod folders;
 pub mod frame_generation;
 pub mod guests;
 pub mod hub;
+pub mod launch_monitor;
 pub mod library;
 pub mod mcp_ipc;
 pub mod monitor_switch;
@@ -88,8 +90,8 @@ pub mod feature {
     /// `GET /files` and `GET /files/content` answer, as above.
     pub const FILES_DOWNLOAD: &str = "files.download";
     /// USB forwarding: the `0x553A` control channel and [`crate::usb::TUNNEL_PATH`]
-    /// answer, while the host's `usb_forwarding` setting is on and its USB/IP
-    /// driver is ready.
+    /// answer, while USB devices are on at the host and its USB/IP driver is
+    /// ready. [`crate::usb::SETUP_PATH`] gets there and answers without it.
     pub const USB: &str = "usb";
     /// `GET` and `POST /actions/clipboard?type=png` carry images, while the host's
     /// `clipboard_image` setting is on.
@@ -145,6 +147,8 @@ pub mod feature {
     /// [`crate::curtain`]: `GET /session/curtain` and `POST /session/curtain/dismiss` answer,
     /// while the host follows a game's start for a launch curtain (`launch_curtain`).
     pub const LAUNCH_CURTAIN: &str = "session.launch_curtain";
+    /// A paired client may check its stream budget before launching.
+    pub const AUTO_RATE_CHECK: &str = "session.auto_rate_check";
     /// [`crate::workstation_workspaces`] is available to an attached Work controller.
     pub const WORKSTATION_WORKSPACES: &str = "workstation.workspaces.v1";
     /// [`crate::workstation`]: the seven `/workstation/*` routes answer, only
@@ -167,6 +171,9 @@ pub mod feature {
     /// mid-stream monitor switching and `POST /session/displays/switch` moves the caller's
     /// eligible stream to a chosen display.
     pub const MONITOR_SWITCH: &str = "session.monitor_switch";
+    /// [`crate::launch_monitor`]: `GET /session/launch-monitors` lists the monitors a launch can
+    /// name with `rlLaunchMonitor`, so that its stream starts on the one chosen.
+    pub const LAUNCH_MONITOR: &str = "session.launch_monitor";
     /// [`crate::dvr`]: `GET /dvr/clips/{id}/content` streams a saved MP4 clip with RFC-9110
     /// byte-range support (`Accept-Ranges: bytes`, `200`/`206`/`416`).
     pub const DVR_DOWNLOAD: &str = "stream.dvr.download";

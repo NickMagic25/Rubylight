@@ -7,7 +7,7 @@ python tools/generated_docs.py merge %O %A %B %P   # the merge driver git calls
 
 Host settings live in rust/core/config/settings.toml (parsed with stdlib tomllib). From that
 single source of truth this tool generates the Rust config catalog, retired tables, web console
-schema modules, and the All settings tables in docs/configuration.md. It also verifies Nightjar
+schema modules, and the All settings tables in docs/settings.md. It also verifies Nightjar
 settings, Nightjar design tokens and device tables.
 
 Two branches that both change what a generated file or table is made from conflict in the
@@ -221,8 +221,9 @@ def render_rust_catalog(cat, _existing):
         '',
         'use super::{',
         '    BitrateAdaptation, Config, DisplayAdjust, MAX_STREAM_RESOLUTION, PrivacyCurtainMode,',
-        '    QuickSuspendMode, RemoveRemoteMonitor, SwapChainChoice, TouchMode, UpdatesMode, invalid,',
-        '    parse_boolean, parse_integer, parse_max_stream_resolution, unquote,',
+        '    QuickSuspendMode, RemoteTakeoverConfirm, RemoveRemoteMonitor, SwapChainChoice, TouchMode,',
+        '    UpdatesMode, invalid, parse_boolean, parse_display_sizes, parse_integer,',
+        '    parse_max_stream_resolution, unquote,',
         '};',
         'use anyhow::{Result, bail};',
         'use std::path::PathBuf;',
@@ -339,6 +340,12 @@ def render_rust_catalog(cat, _existing):
                 f'        && SwapChainChoice::parse(&next.values[{rs_str(key)}]).is_none()',
                 '    {',
                 f'        bail!("{key} must be auto, enable, enabled or disabled");',
+                '    }',
+            ])
+        elif kind == 'display_sizes':
+            lines.extend([
+                f'    if changed({rs_str(key)}) {{',
+                f'        parse_display_sizes(&next.list({rs_str(key)}))?;',
                 '    }',
             ])
         elif kind == 'max_stream_resolution':
@@ -613,8 +620,8 @@ def render_web_rules(cat, _existing):
     lines = [
         '// Generated from rust/core/config/settings.toml by tools/generated_docs.py; do not edit by hand.',
         "import type { ConfigValue } from '../api';",
-        "import { NATIVE_ENCODERS, VIRTUAL_DISPLAY_OS, offersEnhancement, type Aliases, type Option } from '../settings-types';",
-        "import { toList } from '../../components/settings/values';",
+        "import { NATIVE_ENCODERS, VIRTUAL_DISPLAY_OS, VIRTUAL_DISPLAY_SIZES, offersEnhancement, type Aliases, type Option } from '../settings-types';",
+        "import { couchTriggers, toList } from '../../components/settings/values';",
         '',
         'export type Values = Record<string, ConfigValue>;',
         '',
@@ -649,7 +656,12 @@ def render_web_rules(cat, _existing):
         "export const mouseOn = (values: Values): boolean => on(values, 'mouse', true);",
         "export const controllerOn = (values: Values): boolean => on(values, 'controller', true);",
         "export const couchMenuOn = (values: Values): boolean => on(values, 'couch_menu', true);",
-        "export const couchMenuCorner = (values: Values): boolean => couchMenuOn(values) && text(values, 'couch_menu_open_with', 'controller,keyboard,touch').includes('touch');",
+        'function couchTrigger(values: Values, name: string): boolean {',
+        '  return couchMenuOn(values) && couchTriggers(values.couch_menu_open_with).includes(name);',
+        '}',
+        "export const couchMenuController = (values: Values): boolean => couchTrigger(values, 'controller');",
+        "export const couchMenuKeyboard = (values: Values): boolean => couchTrigger(values, 'keyboard');",
+        "export const couchMenuCorner = (values: Values): boolean => couchTrigger(values, 'touch');",
         "export const rumbleOn = (values: Values): boolean => controllerOn(values) && on(values, 'forward_rumble', true);",
         "export const audioHapticsOn = (values: Values): boolean => rumbleOn(values) && on(values, 'audio_haptics', false);",
         '',
@@ -682,8 +694,18 @@ def render_web_rules(cat, _existing):
         'export const virtualDisplayOs = (values: Values): boolean => values[VIRTUAL_DISPLAY_OS] !== false;',
         "export const VIRTUAL_DISPLAY_OS_GATE = (): string => 'Needs Windows 11 23H2 or later';",
         '',
-        'export function pyrowaveCustomFec(values: Values): boolean {',
-        '  return values.pyrowave_critical_fec_percentage != null && Number(values.pyrowave_critical_fec_percentage) !== Number(values.fec_percentage ?? 20);',
+        'export function ownSizesCaution(values: Values): string | undefined {',
+        '  return values[VIRTUAL_DISPLAY_SIZES] === false && toList(values.virtual_display_sizes).length > 0',
+        "    ? 'Games will see these sizes once the virtual display driver on this PC is updated. Run the installer of your Rubylight version to update it. Until then, streams work as before.'",
+        '    : undefined;',
+        '}',
+        '',
+        'export function rtxVideoZeroIntensityCaution(values: Values): string | undefined {',
+        '  const raw = values.rtx_video_intensity;',
+        "  const zero = raw !== undefined && raw !== null && String(raw).trim() !== '' && Number(raw) === 0;",
+        "  return on(values, 'rtx_video', false) && zero",
+        "    ? 'Enhancement strength is Off, so RTX Video enhancement will not run until you choose a level.'",
+        '    : undefined;',
         '}',
         '',
         'export function amfUsageCaution(values: Values): string | undefined {',
@@ -913,7 +935,7 @@ def render_web_part(part_name, export_launcher_groups=False):
     return _render
 
 
-# ---------- Docs generator (docs/configuration.md) ----------
+# ---------- Docs generator (docs/settings.md) ----------
 
 TAB_LABELS = {
     'pc': 'This PC',
@@ -979,7 +1001,7 @@ def _auto_doc_default(s, shared_options):
 def render_config_doc(cat, existing):
     start_marker, end_marker = SETTINGS_MARKERS
     if existing is None or start_marker not in existing or end_marker not in existing:
-        raise RuntimeError(f'docs/configuration.md is missing {start_marker} / {end_marker} markers')
+        raise RuntimeError(f'docs/settings.md is missing {start_marker} / {end_marker} markers')
     by_key = cat['_by_key']
     web = cat['web']
     main_keys = {k for sec in web['main_sections'] for k in sec['keys']}
@@ -1052,7 +1074,7 @@ DOCS = [
     Doc('rust/web/src/lib/schema/display_extras.gen.ts', inputs=HOST_SETTINGS_INPUTS, render=render_web_part('display_extras')),
     Doc('rust/web/src/lib/schema/library.gen.ts', inputs=HOST_SETTINGS_INPUTS, render=render_web_part('library', export_launcher_groups=True)),
     Doc('rust/web/src/lib/schema/extensions.gen.ts', inputs=HOST_SETTINGS_INPUTS, render=render_web_part('extensions')),
-    Doc('docs/configuration.md', markers=SETTINGS_MARKERS, inputs=HOST_SETTINGS_INPUTS, render=render_config_doc),
+    Doc('docs/settings.md', markers=SETTINGS_MARKERS, inputs=HOST_SETTINGS_INPUTS, render=render_config_doc),
     # Nightjar design tokens generated from client/design/tokens.json
     Doc('client/app/src/main/res/drawable/ic_home_nightjar.xml',
         [sys.executable, 'scripts/gen_design_tokens.py'], 'client',

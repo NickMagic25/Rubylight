@@ -6,12 +6,46 @@ use std::cell::Cell;
 use super::*;
 use nightjar_desktop_media::shortcuts_runtime::ButtonSdlExt;
 
+#[cfg(target_os = "macos")]
+use nightjar_desktop_media::steam_controller_2026::input_monitoring;
+
+#[cfg(target_os = "macos")]
+pub(super) fn show_input_monitoring_help(
+    launcher: &mut Launcher,
+    action: input_monitoring::Action,
+) {
+    use input_monitoring::Action;
+    let help = match action {
+        Action::Request => ui::InputMonitoringHelp::Request,
+        Action::Settings => ui::InputMonitoringHelp::Settings,
+        Action::Granted => ui::InputMonitoringHelp::Granted,
+    };
+    launcher.ask(Dialog::InputMonitoring { help });
+}
+
+#[cfg(target_os = "macos")]
+fn offer_input_monitoring_help(
+    launcher: &mut Launcher,
+    take_action: impl FnOnce() -> Option<input_monitoring::Action>,
+) -> bool {
+    if !launcher.settings.controllers || launcher.settings.input_monitoring_help_hidden {
+        return false;
+    }
+    // Granted is a status page only when the user opens help from Settings.
+    use input_monitoring::Action;
+    let Some(action @ (Action::Request | Action::Settings)) = take_action() else {
+        return false;
+    };
+    show_input_monitoring_help(launcher, action);
+    true
+}
+
 mod helpers;
 pub(crate) use helpers::{
     FolderPick, StickNav, TriggerNav, animations_seen, controllers_focused,
     effective_launcher_window_mode, launcher_focus_after_stream, launcher_gamepad_input_allowed,
     picture_seen, pointer_input, sc26_stream_local_routing_allowed, ui_gamepad_navigation_allowed,
-    window_shown,
+    track_visibility, window_shown,
 };
 use helpers::{
     decodes_on_device, launcher_button, synth_sc26_mouse_button, synth_sc26_mouse_motion,
@@ -290,10 +324,24 @@ pub(crate) fn refreshes_hdr_display(kind: SDL_EventType) -> bool {
         SDL_EVENT_WINDOW_HDR_STATE_CHANGED
             | SDL_EVENT_WINDOW_DISPLAY_CHANGED
             | SDL_EVENT_DISPLAY_CURRENT_MODE_CHANGED
+            | SDL_EVENT_DISPLAY_DESKTOP_MODE_CHANGED
             | SDL_EVENT_DISPLAY_ADDED
             | SDL_EVENT_DISPLAY_REMOVED
+            | SDL_EVENT_DISPLAY_MOVED
             | SDL_EVENT_WINDOW_FOCUS_GAINED
     )
+}
+
+/// A focus change alone keeps the same adapter and display.
+pub(crate) fn invalidates_decoder_checks(kind: SDL_EventType) -> bool {
+    (refreshes_hdr_display(kind) && kind != SDL_EVENT_WINDOW_FOCUS_GAINED)
+        || matches!(
+            kind,
+            SDL_EVENT_RENDER_DEVICE_LOST
+                | SDL_EVENT_RENDER_DEVICE_RESET
+                | SDL_EVENT_DISPLAY_ORIENTATION
+                | SDL_EVENT_DISPLAY_CONTENT_SCALE_CHANGED
+        )
 }
 
 impl App {
@@ -345,6 +393,16 @@ impl App {
         }
     }
 
+    /// With no stream and none on its way, the TV goes back to its own mode. That includes a
+    /// reconnect that was given up, which kept the mode for the stream it waited for.
+    #[cfg(target_os = "tvos")]
+    pub(crate) fn follow_tv_output(&mut self) {
+        if self.streaming.is_none() && !self.stream_comes() {
+            let keeps_hdr = self.launcher.screen == Screen::HdrCalibration;
+            sdl::clear_tv_display_criteria(self.window, keeps_hdr);
+        }
+    }
+
     pub(crate) fn refresh_hdr_display(&mut self) {
         self.sync_settings_display(true);
     }
@@ -365,6 +423,10 @@ impl App {
         if !changed && !refreshed {
             return;
         }
+        #[cfg(target_os = "tvos")]
+        if self.streaming.is_none() {
+            self.launcher.tv_presets = sdl::tv_120_presets();
+        }
         let capable = sdl::display_hdr_capable(self.window, self.renderer);
         if self.launcher.hdr_display != capable {
             self.launcher.hdr_display = capable;
@@ -372,7 +434,12 @@ impl App {
         }
         #[cfg(windows)]
         {
-            self.calibration_display_hdr = self.window_shows_hdr();
+            self.calibration_display_hdr = sdl::window_monitor_hdr(self.window);
+            let switchable = sdl::screen_hdr_switchable(self.window);
+            if self.launcher.hdr_switchable != switchable {
+                self.launcher.hdr_switchable = switchable;
+                self.window_changed = true;
+            }
         }
     }
     /// Whether controller navigation of launcher menus is currently enabled.
@@ -515,6 +582,12 @@ impl App {
                         },
                     };
                     if let Some(key) = key {
+                        if key == egui::Key::Enter
+                            && self.streaming.is_none()
+                            && self.gui.settings_select(true)
+                        {
+                            return true;
+                        }
                         self.push_nav(key);
                         if matches!(
                             key,
@@ -552,6 +625,17 @@ impl App {
                     false
                 }
                 SDL_EVENT_GAMEPAD_BUTTON_UP => {
+                    if self.streaming.is_none()
+                        && shortcuts::Button::from_sdl(SDL_GamepadButton(i32::from(
+                            event.gbutton.button,
+                        )))
+                        .and_then(|b| {
+                            shortcuts::pad_action(b, self.launcher.settings.swap_face_buttons)
+                        }) == Some(Action::Select)
+                        && self.gui.settings_select(false)
+                    {
+                        return true;
+                    }
                     self.nav_repeat.release(
                         event.gbutton.which.0,
                         nav_repeat::Input::Button(event.gbutton.button),
@@ -654,6 +738,27 @@ impl App {
         self.trigger_nav.clear();
         self.nav_repeat.clear();
         self.cancel_sc26_launcher_pointer_buttons();
+    }
+
+    /// Resumes the launcher cleanly after returning from sleep or background on Apple mobile/TV:
+    /// clears stale held navigation, restores SDL launcher focus, switches Apple TV hints back to
+    /// the Siri Remote if the last gamepad disconnected while asleep, and recovers living-room
+    /// focus so the first clickpad press always works.
+    #[cfg(any(target_os = "ios", target_os = "tvos"))]
+    pub(crate) fn resume_launcher_from_foreground(&mut self) {
+        self.drop_launcher_pad_holds();
+        self.gui.set_launcher_focus(true);
+        if self.launcher.apple_tv
+            && self.pads.connected_count() == 0
+            && matches!(
+                self.launcher.input_source,
+                input_source::InputSource::Pad(_)
+            )
+        {
+            self.launcher.input_source = input_source::InputSource::Remote;
+        }
+        external_display::refresh(&mut self.launcher.profiles, true);
+        self.launcher.resume_from_foreground();
     }
 
     /// Cancels any SC26 trackpad mouse button currently held in `self.gui` (for example on focus
@@ -764,6 +869,27 @@ impl App {
     }
 
     pub(super) fn handle_launcher_event(&mut self, event: &SDL_Event) {
+        // SAFETY: the event type is the first member of every SDL event.
+        let kind = SDL_EventType(unsafe { event.r#type });
+        if needs_launcher_focus(kind, false)
+            || matches!(
+                kind,
+                SDL_EVENT_MOUSE_MOTION
+                    | SDL_EVENT_MOUSE_WHEEL
+                    | SDL_EVENT_GAMEPAD_BUTTON_DOWN
+                    | SDL_EVENT_GAMEPAD_BUTTON_UP
+            )
+        {
+            self.rate_page.input(Instant::now());
+        } else if matches!(
+            kind,
+            SDL_EVENT_WINDOW_FOCUS_LOST
+                | SDL_EVENT_WINDOW_HIDDEN
+                | SDL_EVENT_WINDOW_MINIMIZED
+                | SDL_EVENT_WINDOW_OCCLUDED
+        ) {
+            self.rate_page.interrupt();
+        }
         if cfg!(target_os = "tvos") && nightjar_desktop_media::siri_remote::pointer_select(event) {
             return;
         }
@@ -826,7 +952,9 @@ impl App {
             return;
         }
         log_window_hdr(event);
-        self.track_visibility(event);
+        // SAFETY: a live window, read on the main thread.
+        let window = unsafe { SDL_GetWindowID(self.window) };
+        track_visibility(&mut self.launcher, event, window);
         // SAFETY: reading the event type.
         self.window_changed |= window_needs_a_frame(SDL_EventType(unsafe { event.r#type }));
         self.follow_steam_overlay();
@@ -854,17 +982,21 @@ impl App {
                 self.launcher.input_source = source;
             }
         }
-        // SAFETY: reading the event type.
-        let kind = SDL_EventType(unsafe { event.r#type });
         // A pointer that only moves takes no ring from the keys.
         self.launcher.clicked |= kind == SDL_EVENT_MOUSE_BUTTON_DOWN;
-        self.note_gamepad_activity(event);
+        if self.note_gamepad_activity(event) && kind == SDL_EVENT_GAMEPAD_AXIS_MOTION {
+            self.rate_page.input(Instant::now());
+        }
         self.note_render_device(kind);
         self.note_display_colors(kind);
         if kind == SDL_EVENT_SYSTEM_THEME_CHANGED {
             // The System theme follows at once: the next frame has the other look.
             self.launcher.system_light = sdl::system_light();
             self.window_changed = true;
+        }
+        #[cfg(target_os = "macos")]
+        if startup::mac_display_reconfigured(kind) {
+            startup::invalidate_mac_display_caches();
         }
         if !cfg!(any(target_os = "ios", target_os = "tvos"))
             && (kind == SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED || another_display(kind))
@@ -875,18 +1007,45 @@ impl App {
             }
         }
         if another_display(kind) {
-            self.gui.set_refresh(display_of(self.window).refresh_hz);
+            let display = stream_display_of(self.window);
+            self.launcher.display = display;
+            self.gui.set_refresh(display.refresh_hz);
+            // SAFETY: live window on the main thread.
+            self.launcher.fullscreen_modes =
+                fullscreen_modes(unsafe { SDL_GetDisplayForWindow(self.window) });
             self.launcher.profiles.screen = screen_of(self.window);
+            external_display::refresh(&mut self.launcher.profiles, true);
+            #[cfg(target_os = "macos")]
+            crate::startup::refresh_mac_vrr_support(self.window, &mut self.launcher);
+        }
+        #[cfg(target_os = "macos")]
+        if !another_display(kind) && startup::mac_display_reconfigured(kind) {
+            self.launcher.display = stream_display_of(self.window);
+            crate::startup::refresh_mac_vrr_support(self.window, &mut self.launcher);
+        }
+        // The TV's own mode comes back after a start that found it switched (`sdl::tv_mode`).
+        #[cfg(target_os = "tvos")]
+        if matches!(
+            kind,
+            SDL_EVENT_WINDOW_RESIZED | SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED
+        ) {
+            self.launcher.display = stream_display_of(self.window);
         }
         // A phone that folds (iPhone Duo) changes screens as a resize of its window: the size
-        // Settings shows follows it.
+        // Settings shows follows it. An iPad's does too: it may have been read before the window was
+        // laid out. SDL tells the iPad by its idiom, so other iPhones read no screen here.
+        // SAFETY: SDL reads the device's kind.
         #[cfg(target_os = "ios")]
         if matches!(
             kind,
             SDL_EVENT_WINDOW_RESIZED | SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED
-        ) && startup::ios_phone_panel(self.window).is_some()
+        ) && (startup::ios_phone_panel(self.window).is_some() || unsafe { SDL_IsTablet() })
         {
             self.launcher.display = stream_display_of(self.window);
+        }
+        #[cfg(windows)]
+        if kind == SDL_EVENT_WINDOW_HDR_STATE_CHANGED {
+            self.hdr_switch.screen_changed();
         }
         if refreshes_hdr_display(kind) {
             if kind != SDL_EVENT_WINDOW_FOCUS_GAINED {
@@ -951,6 +1110,17 @@ impl App {
                     // Split screen's other side may have it, while neither side plays.
                     self.split_route_event(event);
                     self.pads.removed(event.gdevice.which);
+                    // On Apple TV, once the last gamepad disconnects, button hints return to the
+                    // Siri Remote immediately rather than staying stuck on controller glyphs.
+                    if self.launcher.apple_tv
+                        && self.pads.connected_count() == 0
+                        && matches!(
+                            self.launcher.input_source,
+                            input_source::InputSource::Pad(_)
+                        )
+                    {
+                        self.launcher.input_source = input_source::InputSource::Remote;
+                    }
                 }
                 SDL_EVENT_GAMEPAD_BUTTON_DOWN
                 | SDL_EVENT_GAMEPAD_BUTTON_UP
@@ -1172,9 +1342,8 @@ impl App {
 
     /// Whether the player is just in the launcher: nothing streams, starts, ends or waits, nothing
     /// was opened from outside for one stream, and an answer can be saved.
-    fn may_ask_about_pacing(&mut self) -> bool {
-        self.launcher.settings.balanced_pacing_notice
-            && self.streaming.is_none()
+    pub(super) fn launcher_idle_for_question(&mut self) -> bool {
+        self.streaming.is_none()
             && self.split.is_none()
             && !self.start_waits()
             && self.pending_replace.is_none()
@@ -1199,6 +1368,14 @@ impl App {
     pub(crate) fn launcher_frame(&mut self) {
         // The last UI pass can queue a Work action after this loop's event wait.
         let mut state_changed = !self.launcher.work_intents().is_empty();
+        // A compositor can hide hotplug from SDL, particularly in handheld game mode.
+        if self.streaming.is_none()
+            && !self.launch_pending()
+            && external_display::refresh(&mut self.launcher.profiles, false)
+        {
+            self.forget_decoder_checks();
+            state_changed = true;
+        }
         // Ending attempts that their workers let go of since the last frame (a stuck one stays):
         // the settings below must see what is still in use, not what ended moments ago.
         let was_busy = self.attempts.is_busy();
@@ -1230,6 +1407,9 @@ impl App {
             let sc26_pointer = self.pads.take_sc26_pointer_events();
             sc26_event = self.launcher_gamepad_allowed()
                 && (!sc26_events.is_empty() || !sc26_pointer.is_empty());
+            if sc26_event {
+                self.rate_page.input(Instant::now());
+            }
             self.handle_sc26_launcher_events(&sc26_events);
             self.handle_sc26_launcher_pointer(&sc26_pointer);
         } else {
@@ -1257,16 +1437,27 @@ impl App {
                 _ => {}
             }
         }
+        state_changed |= self.usb_launcher_step();
         #[cfg(target_os = "linux")]
         self.apply_renderer_choice();
         #[cfg(any(target_os = "linux", target_os = "tvos"))]
         self.leave_hdr_after_stream();
         #[cfg(windows)]
-        self.apply_graphics_card();
+        {
+            state_changed |= self.hdr_switch_step();
+            self.apply_graphics_card();
+        }
+        #[cfg(windows)]
+        let hdr_switch_busy = self.hdr_switch.busy();
+        #[cfg(not(windows))]
+        let hdr_switch_busy = false;
         // Drain screenshot completions that arrived before wait so toasts render immediately.
         state_changed |= self.drain_screenshot_results();
-        // Wait for input or a worker; animate the spinner while something runs.
-        let busy = self.launch_pending()
+        // The PC, network and decoder workers each push an SDL event.
+        // Leave redraws to the UI's own animation deadlines while they run.
+        let busy = self.attempts.is_connecting()
+            || self.hdr_wait.is_some()
+            || hdr_switch_busy
             || self.waking.host().is_some()
             || self.network_test.is_some()
             || self.launcher.remote.running()
@@ -1310,6 +1501,16 @@ impl App {
             repaint_in,
             next_host_poll,
         });
+        let timeout = self.rate_page.limit_wait(now, timeout);
+        let timeout = self
+            .probe
+            .as_ref()
+            .map_or(timeout, |probe| timeout.min(ceil_ms(probe.remaining())));
+        let timeout = self
+            .cli
+            .as_ref()
+            .and_then(cli::CliLaunch::usb_left)
+            .map_or(timeout, |left| timeout.min(ceil_ms(left)));
         let wake_before = LAUNCHER_WAKE_EVENTS.with(Cell::get);
         if self.wait_launcher_events(timeout, seen) {
             state_changed = true;
@@ -1326,12 +1527,21 @@ impl App {
         self.screen_awake.apply(Instant::now(), transfer);
         ios_bridge::finish_in_background(transfer);
         // Before anything this frame launches or draws: SDL lost its device (`recover_renderer`).
+        // A Work window can be the only one drawing, and the first to notice.
+        #[cfg(windows)]
+        if self.work.take_present_failed() {
+            let device = self.renderer_device();
+            self.recovery.lost |= self.recovery.check_launcher_present_failure(true, device);
+        }
         #[cfg(any(windows, target_os = "linux"))]
         if self.is_renderer_lost() {
             state_changed = true;
             self.recover_renderer();
+        } else {
+            self.work.retry_renderers(Instant::now());
         }
         self.follow_steam_overlay();
+        self.follow_steam_layout();
         state_changed |= self.repeat_navigation();
         let had_dialog = !matches!(self.launcher.dialog, Dialog::None);
         if let Some(scanned) = ios_bridge::take_qr_scan_result() {
@@ -1339,7 +1549,10 @@ impl App {
             state_changed = true;
         }
         self.search_step();
+        self.top_shelf_step();
         self.take_search_press();
+        #[cfg(target_os = "ios")]
+        self.open_waiting_shortcut();
         self.open_waiting_link();
         if !had_dialog && !matches!(self.launcher.dialog, Dialog::None) {
             state_changed = true;
@@ -1416,6 +1629,9 @@ impl App {
             if network != self.launcher.network {
                 state_changed = true;
             }
+            if self.launcher.network.unmetered_path != network.unmetered_path {
+                self.rate_page.interrupt();
+            }
             self.launcher.network = network;
         }
         // A start's decoder checks, run on a worker since the last frame.
@@ -1424,6 +1640,9 @@ impl App {
             && let Ok(network) = receiver.try_recv()
         {
             state_changed = true;
+            if self.launcher.network.unmetered_path != network.unmetered_path {
+                self.rate_page.interrupt();
+            }
             self.launcher.network = network;
             self.network_query = None;
             if let Some((host, app, resume, kind)) = self.network_launch.take() {
@@ -1600,6 +1819,22 @@ impl App {
         let had_pending_end = self.pending_end.is_some();
         self.show_pending_end();
         self.tip_step();
+        // SAFETY: SDL window flags are read on the launcher thread.
+        let flags = unsafe { SDL_GetWindowFlags(self.window) };
+        let visible = if cfg!(any(target_os = "ios", target_os = "tvos")) {
+            window_shown(flags) && flags & SDL_WINDOW_OCCLUDED == 0
+        } else {
+            animations_seen(flags) && controllers_focused(flags)
+        };
+        let idle = visible
+            && self.launcher_idle_for_question()
+            && matches!(self.launcher.dialog, Dialog::None)
+            && self.network_test.is_none()
+            && self.link_page.is_none()
+            && !self.stick_nav.any_held()
+            && !sc26_event
+            && !self.gui.ctx.input(|i| i.pointer.any_down());
+        self.check_rate_when_idle(idle);
         if had_pending_end && self.pending_end.is_none() {
             state_changed = true;
         }
@@ -1742,6 +1977,9 @@ impl App {
                 HostEvent::HostUpdate { id, name, result } => {
                     self.launcher.update_answered(id, &name, result)
                 }
+                HostEvent::UsbSetup { id, name, result } => {
+                    self.launcher.usb_setup_answered(id, &name, result)
+                }
                 HostEvent::PairingAnswer {
                     id,
                     request,
@@ -1761,7 +1999,12 @@ impl App {
                         self.forget_library(id);
                     }
                     if let Err(e) = result {
-                        self.launcher.notify(tr("Could not unpair"), e);
+                        let title = if e == crate::hosts::UNPAIR_HERE_ONLY {
+                            tr("Unpaired on this device")
+                        } else {
+                            tr("Could not unpair")
+                        };
+                        self.launcher.notify(title, e);
                     }
                 }
                 HostEvent::Session {
@@ -1918,6 +2161,7 @@ impl App {
         state_changed |= self.pair_added_step();
         state_changed |= self.take_over_step();
         self.autostream_step();
+        self.check_library_decoders();
         self.link_step();
         self.cli_step();
         let had_second_screen = self.second_screen.is_some();
@@ -1925,7 +2169,20 @@ impl App {
         if had_second_screen != self.second_screen.is_some() {
             state_changed = true;
         }
-        if self.may_ask_about_pacing() {
+        #[cfg(target_os = "macos")]
+        if input_monitoring::pending()
+            && self.gui.window_focused()
+            && matches!(self.launcher.dialog, Dialog::None)
+            && matches!(
+                self.launcher.screen,
+                Screen::Home | Screen::Hosts | Screen::Apps(_) | Screen::Controllers
+            )
+            && self.launcher_idle_for_question()
+        {
+            state_changed |=
+                offer_input_monitoring_help(&mut self.launcher, input_monitoring::take_action);
+        }
+        if self.launcher.settings.balanced_pacing_notice && self.launcher_idle_for_question() {
             state_changed |= self.launcher.ask_balanced_pacing();
         }
         let was_streaming = self.streaming.is_some();
@@ -1979,8 +2236,13 @@ impl App {
             return;
         }
         let once_per_refresh = cfg!(any(target_os = "ios", target_os = "tvos"));
+        // Use the same UIKit snapshot for pacing and layout during a screen change.
+        let window = self.window;
+        let ios_info =
+            std::cell::LazyCell::new(|| ios_bridge::display_info(ios_bridge::uikit_window(window)));
         let repaint_due = animations_seen_now && {
-            let frame = Duration::from_secs_f32(1.0 / display_of(self.window).refresh_hz.max(30.0));
+            let display = startup::display_of_with_info(self.window, *ios_info);
+            let frame = Duration::from_secs_f32(1.0 / display.refresh_hz.max(30.0));
             self.gui
                 .repaint_in(frame)
                 .is_some_and(|wait| repaint_is_due(wait, frame, once_per_refresh))
@@ -2004,12 +2266,7 @@ impl App {
         #[cfg(target_os = "ios")]
         LAUNCHER_DREW.with(|drew| drew.set(Some(Instant::now())));
 
-        let launch_notice = match (&self.steamos_vrr_overlay_note, &self.dock_vrr_note) {
-            (Some(a), Some(b)) => Some(format!("{a}\n{b}")),
-            (Some(a), None) => Some(a.clone()),
-            (None, Some(b)) => Some(b.clone()),
-            (None, None) => None,
-        };
+        let launch_notice = self.steamos_vrr_overlay_note.clone();
         self.launcher.reconnecting = self
             .attempts
             .current()
@@ -2024,30 +2281,24 @@ impl App {
                 host_id: c.host_id,
                 app_id: c.plan().app.id,
                 notice: launch_notice.clone(),
-                hint: {
-                    let plan = c.plan();
-                    let role = plan.app.role(plan.small_stream_input_only);
-                    (plan.audio_only.is_none())
-                        .then(|| self.connecting_hint(&c.settings, role))
-                        .flatten()
-                },
+                hint: self.connecting_hint(c),
             })
             .or_else(|| {
-                self.probe.as_ref().map(|probe| {
-                    let (host, app, ..) = probe.launch();
+                self.probe.as_ref().and_then(|probe| {
+                    let (host, app, ..) = probe.launch()?;
                     let pc = self.hosts.get(host);
-                    ConnectingView {
+                    Some(ConnectingView {
                         app: pc
                             .and_then(|h| app_name_of(h, app))
                             .unwrap_or_else(|| probe.app_name().to_owned()),
                         host: pc.map_or(String::new(), |h| h.display_name().to_owned()),
-                        stage: probe.stage().into(),
+                        stage: strings::en("Connecting").into(),
                         host_id: host,
                         app_id: app,
                         notice: launch_notice.clone(),
                         // The PC's and game's own button combination is known with the plan.
                         hint: None,
-                    }
+                    })
                 })
             })
             .or_else(|| {
@@ -2067,6 +2318,8 @@ impl App {
                                 && pc.is_some_and(|h| matches!(h.apps, Apps::Loading))
                             {
                                 strings::en("Loading the games…")
+                            } else if self.screen_hdr_coming() {
+                                strings::en("Turning on this screen’s HDR")
                             } else {
                                 strings::en("Connecting")
                             }
@@ -2136,9 +2389,21 @@ impl App {
         if matches!(self.launcher.dialog, Dialog::ColorLut) {
             self.sync_color_lut_status();
         }
-        let mut commands = Vec::new();
-        let launcher = &mut self.launcher;
         let hosts_view = self.hosts.ui_view();
+        self.usb_ask(&hosts_view);
+        let mut commands = Vec::new();
+        let previous_screen = self.launcher.screen;
+        let launcher = &mut self.launcher;
+        if self.open_play.run.is_none()
+            && connecting.is_none()
+            && waking.is_none()
+            && crate::open_play::shows_launcher(
+                self.cli.as_ref().is_some_and(|cli| cli.waits()),
+                self.autostream.is_some(),
+            )
+        {
+            launcher.returned_to_launcher();
+        }
         let pads_view = self.pads.view();
         let rumble_map = self.pads.rumble_support_map();
         if launcher.pad_rumble_support != rumble_map {
@@ -2156,10 +2421,11 @@ impl App {
             self.gui.set_over_video(true);
         }
         let ui_renderer = kms_cal_renderer.unwrap_or(self.renderer);
-        let mobile = startup::mobile_context(
+        let mobile = startup::mobile_context_with_info(
             self.window,
             self.gui.ctx.zoom_factor(),
-            launcher.settings.duo_rail_right,
+            *ios_info,
+            Some(launcher.settings.duo_rail_right),
         );
         launcher.set_pointer_context(&self.gui.ctx, mobile);
         ui::feedback_hook::set_sounds_enabled(&self.gui.ctx, launcher.settings.ui_sounds);
@@ -2205,7 +2471,7 @@ impl App {
         let sounds_enabled =
             self.launcher.settings.ui_sounds && !launching_stream && !work_audio_suppresses;
         let feedback_batch = ui::feedback_hook::drain(&self.gui.ctx);
-        let pad_rumble_ok = !self.launcher.settings.disable_rumble
+        let pad_rumble_ok = !self.launcher.settings.rumble_feel.is_off()
             && matches!(
                 self.launcher.input_source,
                 crate::input_source::InputSource::Pad(_)
@@ -2216,6 +2482,13 @@ impl App {
             sounds_enabled,
             pad_rumble_ok,
         );
+        if !stream_active
+            && !self.launcher.settings.rumble_feel.is_off()
+            && ui::safe_area::mobile_context(&self.gui.ctx).finger
+            && let Some(style) = ui_feedback::touch_style(&feedback_batch)
+        {
+            ios_bridge::tap_haptic(style);
+        }
         self.sync_settings_display(false);
         let calibrating_after = self.launcher.screen == Screen::HdrCalibration;
         // Before the frame's commands, so a cover it asks for is sized for this window.
@@ -2256,11 +2529,12 @@ impl App {
             let read_back = self.screenshot_requested || self.gui.glass_timing();
             sdl::read_back_frames(renderer, read_back);
             let pattern = was_calibrating.then(|| self.launcher.hdr_calibration.pattern());
+            let hdr_white_nits = self.launcher.settings.hdr_white_nits;
             let painter = &mut self.hdr_cal_painter;
             // SAFETY: drawing on the live renderer.
             let drew = self.gui.paint_if_changed(renderer, output, must_draw, || {
                 if let Some(pattern) = &pattern {
-                    painter.paint(renderer, pattern);
+                    painter.paint(renderer, pattern, hdr_white_nits);
                 } else {
                     unsafe {
                         SDL_SetRenderDrawColor(renderer, 0x14, 0x16, 0x1F, 255);
@@ -2294,6 +2568,15 @@ impl App {
             if !self.link_keeps_quiet(&command) {
                 self.command(command);
             }
+        }
+        if let Screen::Apps(id) = previous_screen
+            && previous_screen != self.launcher.screen
+            && self.network_launch.is_none()
+            && let Some(host) = self.hosts.get_mut(id)
+            && matches!(host.apps, Apps::Loading)
+        {
+            host.library_reads.cancel();
+            host.apps = Apps::NotLoaded;
         }
         // Apply post-frame HDR calibration screen transitions AFTER `paint_if_changed`/present so
         // recreating the swapchain never wipes egui's font atlas mid-frame.
@@ -2466,8 +2749,33 @@ pub(crate) fn finish_folder_pick(
     })
 }
 
+#[cfg(all(test, target_os = "macos"))]
+mod input_monitoring_tests;
+
 #[cfg(test)]
 mod focus_tests;
+
+#[cfg(test)]
+mod decoder_cache_tests {
+    use super::*;
+
+    #[test]
+    fn decoder_cache_expires_on_display_or_device_change_only() {
+        for event in [
+            SDL_EVENT_WINDOW_DISPLAY_CHANGED,
+            SDL_EVENT_WINDOW_HDR_STATE_CHANGED,
+            SDL_EVENT_DISPLAY_CURRENT_MODE_CHANGED,
+            SDL_EVENT_DISPLAY_ADDED,
+            SDL_EVENT_DISPLAY_REMOVED,
+            SDL_EVENT_RENDER_DEVICE_LOST,
+            SDL_EVENT_RENDER_DEVICE_RESET,
+        ] {
+            assert!(invalidates_decoder_checks(event));
+        }
+        assert!(!invalidates_decoder_checks(SDL_EVENT_WINDOW_FOCUS_GAINED));
+        assert!(!invalidates_decoder_checks(SDL_EVENT_MOUSE_MOTION));
+    }
+}
 
 #[cfg(test)]
 mod idle_gate_tests {

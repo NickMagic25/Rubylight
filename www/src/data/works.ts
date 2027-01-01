@@ -4,7 +4,7 @@
 
 import { type Route, to } from '../i18n/routes.ts'
 import type { Result, Stage } from '../lib/choice.ts'
-import { linuxHost } from '../components/downloads/download-text.ts'
+import { hostBrew, linuxHost } from '../components/downloads/download-text.ts'
 import { links as out } from './links.ts'
 import type { Text } from './text.ts'
 
@@ -53,8 +53,6 @@ export interface Answer extends Topic {
   inline: Text
   /** The entry in the sentence's list, where the heading isn't the best word for it. */
   option?: Text
-  /** Its steps are the whole way: those for the other half of the choice don't come on top. */
-  whole?: true
 }
 
 export interface Device extends Answer {
@@ -80,6 +78,7 @@ export const sentence = { en: ['My PC has ', ' and I want to play on ', '.'], de
 export const yes = t('Yes', 'Ja')
 
 const rubylight = page('pc', 'Get Rubylight', 'Rubylight holen')
+const macHost = page('download', 'Rubylight for Mac', 'Rubylight für den Mac', 'pc-mac')
 const downloads = page('download', 'All downloads', 'Alle Downloads')
 const googleTv = answer('android-tv', 'The steps for Google TV', 'Die Schritte für Google TV')
 const fireTv = answer('fire-tv', 'The steps for Fire TV', 'Die Schritte für Fire TV')
@@ -98,11 +97,11 @@ const moonlight = site(
 /** What every answer about a screen begins with. The plan leaves out the first where the answer about the card says it,
  *  and /pc/ has chapters of its own for both. */
 export const onThePc = [
-  pc('Install Rubylight on the PC with your games.', 'Installiere Rubylight auf dem PC mit deinen Spielen.', { link: rubylight }),
-  pc('Open Rubylight on that PC and choose a password. You can keep the suggested username.', 'Öffne Rubylight dort und wähl ein Passwort. Du kannst den vorgeschlagenen Benutzernamen behalten.'),
+  pc('Install Rubylight on the PC or Mac with your games.', 'Installiere Rubylight auf dem PC oder Mac mit deinen Spielen.', { link: rubylight }),
+  pc('Open Rubylight there and choose a password. You can keep the suggested username.', 'Öffne Rubylight dort und wähl ein Passwort. Du kannst den vorgeschlagenen Benutzernamen behalten.'),
 ]
 /** The step that says where to get Rubylight. */
-export const getsRubylight = ({ link }: Step) => link?.href.en === rubylight.href.en
+export const getsRubylight = ({ link }: Step) => link?.href.en === rubylight.href.en || link?.href.en === macHost.href.en
 const setup = pc(
   'Install Rubylight on the PC with your games. Setup checks your card.',
   'Installiere Rubylight auf dem PC mit deinen Spielen. Das Setup prüft deine Karte.',
@@ -367,32 +366,35 @@ export const cards: Answer[] = [
         { link: guide('linux/#game-mode', 'More about Game Mode', 'Mehr zum Spielmodus') },
       ),
       step(
+        'With Decky Loader, Rubylight gets a place in the Quick Access menu: start it, pair a device and see who is playing.',
+        'Mit Decky Loader kommt Rubylight in den Schnellzugriff: Starte es, kopple ein Gerät und sieh, wer gerade spielt.',
+        { link: guide('linux-install/#decky-loader-plugin', 'Install the plugin', 'Das Plugin installieren') },
+      ),
+      step(
         'New versions install from Nightjar, or in Rubylight under *Settings → This PC → Updates*.',
         'Neue Versionen installierst du aus Nightjar oder in Rubylight unter *Einstellungen → Dieser PC → Updates*.',
       ),
     ],
     links: [guide('linux-install/', 'Install on Linux', 'Installation unter Linux'), guide('linux/', 'Everything about Rubylight on Linux', 'Alles über Rubylight unter Linux')],
-    sources: ['docs/linux-install.md, “Install Rubylight on Linux”, “SteamOS”, “Update”', 'docs/linux.md, “First start”, “Game Mode”', requirements],
+    sources: ['docs/linux-install.md, “Install Rubylight on Linux”, “SteamOS”, “Decky Loader plugin”, “Update”', 'docs/linux.md, “First start”, “Game Mode”, “Manage the host from Quick Access”', requirements],
   },
   {
     id: 'mac-pc',
     inline: t('macOS on it', 'macOS'),
     name: t('Mac', 'Mac'),
-    option: t('macOS instead of Windows', 'macOS statt Windows'),
-    result: 'way',
-    verdict: t('A Mac plays the games of your PC', 'Ein Mac spielt die Spiele deines PCs'),
-    get: t('The games of your PC, on your Mac', 'Die Spiele deines PCs, auf deinem Mac'),
+    option: t('Mac with Apple silicon', 'Mac mit Apple-Chip'),
+    result: 'yes',
+    get: t('Your Mac games on every screen', 'Deine Mac-Spiele auf jedem Bildschirm'),
     short: t(
-      'With Nightjar on the Mac, you play the games of a PC with Windows or Linux.',
-      'Mit Nightjar auf dem Mac spielst du die Spiele eines PCs mit Windows oder Linux.',
+      'With Apple silicon and macOS 13 or later, stream games or your desktop. A virtual display fits the size and refresh rate of the screen you play on.',
+      'Mit Apple-Chip und macOS ab 13 streamst du Spiele oder deinen Desktop. Ein virtuelles Display passt sich an Größe und Bildrate deines Geräts an.',
     ),
     steps: [
-      step('Install Rubylight on the PC with your games, with Windows or Linux.', 'Installiere Rubylight auf dem PC mit deinen Spielen, mit Windows oder Linux.', { link: rubylight }),
-      step('Install Nightjar on the Mac and pair the two.', 'Installiere Nightjar auf dem Mac und kopple die beiden.', { link: downloads }),
+      pc('Drag Rubylight to Applications or use Homebrew.', 'Zieh Rubylight in den Ordner Programme oder nutze Homebrew.', { copy: hostBrew, link: macHost }),
+      pc('Open Rubylight and allow screen recording. Allow Accessibility for keyboard and mouse.', 'Öffne Rubylight und erlaube die Bildschirmaufnahme. Für Tastatur und Maus erlaube die Bedienungshilfen.', { link: guide('macos/', 'First start and permissions', 'Erster Start und Berechtigungen') }),
     ],
-    whole: true,
-    links: [answer('mac', 'The steps for a Mac', 'Die Schritte für den Mac')],
-    sources: [requirements, apps, 'docs/linux-install.md'],
+    links: [guide('macos/#controllers', 'Connect controllers', 'Controller verbinden')],
+    sources: ['docs/macos.md'],
   },
   {
     id: 'unknown',
@@ -727,8 +729,8 @@ export const devices: Device[] = [
       pair,
       later(
         t('gyro and trackpads', 'Gyro und Trackpads'),
-        'For gyro, trackpads and back buttons, check *Install USB audio and haptics support* in Rubylight’s setup and leave Steam open on the PC.',
-        'Für Gyro, Trackpads und Rücktasten setz im Setup von Rubylight das Häkchen bei *Install USB audio and haptics support* und lass Steam am PC offen.',
+        'For gyro, trackpads and back buttons, choose *Options…* in Rubylight’s setup, check *Install USB audio and haptics support* and leave Steam open on the PC.',
+        'Für Gyro, Trackpads und Rücktasten klick im Setup von Rubylight auf *Options…*, setz das Häkchen bei *Install USB audio and haptics support* und lass Steam am PC offen.',
       ),
     ],
     notes: [
@@ -915,7 +917,7 @@ export const devices: Device[] = [
     ],
     links: [guide('nightjar/desktop/#macos', 'Nightjar for macOS', 'Nightjar für macOS')],
     sources: [
-      'client/README.md, “Install”, “Picture and latency”, “Requirements”',
+      'client/README.md, “Install”, “Picture and sound”, “Requirements”',
       desktop,
       fullRate,
       'support.apple.com/102445 (read 22 December 2026)',
@@ -1004,12 +1006,20 @@ export const windows: Topic[] = [
       'Rubylight streamt den Monitor am PC. Beherrscht er die Auflösung deines Geräts, wechselt er zum Spielen dorthin und danach zurück.',
     ),
     steps: [],
-    notes: [step('Windows shows your version under *Settings → System → About*.', 'Windows zeigt deine Version unter *Einstellungen → System → Info*.')],
+    notes: [
+      step(
+        'With two or more monitors on the PC, a button beside *Play* in Nightjar picks the one you see, on computers, iPhone, iPad and Apple TV.',
+        'Hat der PC mehrere Monitore, wählst du in Nightjar neben *Spielen* den aus, den du siehst: am Computer, auf iPhone, iPad und Apple TV.',
+        { link: guide('configuration/#keyboard-touch-pen-and-cursor', 'More about picking a monitor', 'Mehr zur Wahl des Monitors') },
+      ),
+      step('Windows shows your version under *Settings → System → About*.', 'Windows zeigt deine Version unter *Einstellungen → System → Info*.'),
+    ],
     links: [displays],
     sources: [
       requirements,
       'docs/hardware-matrix.md, “2. Windows”',
       onDisplays,
+      'docs/configuration.md, “Keyboard, touch, pen and cursor”',
       'support.microsoft.com, “Which version of Windows operating system am I running?” (read 22 December 2026)',
     ],
   },
@@ -1201,10 +1211,20 @@ export const network: Topic[] = [
         'Without Tailscale: turn on *Settings → Network → Discovery and internet → Play over the internet* in Rubylight, restart it and open Nightjar once at home.',
         'Ohne Tailscale: Schalte in Rubylight *Einstellungen → Netzwerk → Erkennung und Internet → Über das Internet spielen* ein, starte es neu und öffne Nightjar einmal zu Hause.',
       ),
+      step(
+        'With *Play over the internet* on in both apps, Tailscale and ZeroTier also run right inside them: join the same network under *Private networks* in Rubylight and in Nightjar.',
+        'Ist *Über das Internet spielen* in beiden Apps an, laufen Tailscale und ZeroTier auch direkt darin: Tritt in Rubylight und in Nightjar unter *Private Netzwerke* demselben Netzwerk bei.',
+        { link: guide('internet-play/#private-networks', 'Private networks, step by step', 'Private Netzwerke, Schritt für Schritt') },
+      ),
+      step(
+        'Already away? Over the built-in Tailscale, you pair from there: choose *Add PC* in Nightjar and enter the PC’s Tailscale name or address.',
+        'Schon unterwegs? Über das eingebaute Tailscale koppelst du auch von dort: Wähl in Nightjar *PC hinzufügen* und gib den Tailscale-Namen oder die Adresse des PCs ein.',
+      ),
     ],
     links: [guide('play-anywhere/', 'Every way to play away from home', 'Alle Wege, unterwegs zu spielen')],
     sources: [
       'docs/play-anywhere.md, “Tailscale or another VPN”, “Play over the internet”',
+      'docs/internet-play.md, “Private networks”',
       'client/docs/pairing.md, “Find the PC”',
       'client/docs/faq.md, “Can I stream outside my home network?”',
     ],

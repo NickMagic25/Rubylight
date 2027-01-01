@@ -114,36 +114,36 @@ pub(super) fn draw_advanced_sections(
                 )
             },
         );
-        setting_row(
-            ui,
-            s,
-            rows,
-            &["amd_low_latency_decode"],
-            "AMD low-latency decode",
-            "Shortens AMD video decoding slightly, but uses more GPU power and drains battery faster. Automatic keeps it off on devices with a battery and on for desktops; applies on next launch.",
-            |ui, s| {
-                widgets::choice(
-                    ui,
-                    "amd_low_latency_decode",
-                    &mut s.amd_low_latency_decode,
-                    crate::config::AmdLowLatencyDecode::ALL,
-                    |v| tr(v.label()),
-                )
-            },
-        );
-        // A PC, game or profile can turn VRR on, and its page doesn't have this row.
-        rows.unused(s.vrr, || {
-            trf("Not used without {}", &[&tr("Variable refresh rate")])
-        });
-        setting_row(
-            ui,
-            s,
-            rows,
-            &["steamos_dock_vrr_recovery"],
-            "BenQ GR10 dock VRR recovery",
-            "On Steam Deck with a BenQ GR10 dock, resets the dock before streaming if a VRR display reports VRR unavailable. Briefly disconnects dock USB and Ethernet; enable only for VRR-capable displays.",
-            |ui, s| toggle(ui, &mut s.steamos_dock_vrr_recovery),
-        );
+        if (crate::platform_hooks::hooks().amd_graphics)() {
+            setting_row(
+                ui,
+                s,
+                rows,
+                &["amd_low_latency_decode"],
+                "AMD low-latency decode",
+                "Shortens AMD video decoding slightly, but uses more GPU power and drains battery faster. Automatic keeps it off on devices with a battery and on for desktops; applies on next launch.",
+                |ui, s| {
+                    widgets::choice(
+                        ui,
+                        "amd_low_latency_decode",
+                        &mut s.amd_low_latency_decode,
+                        crate::config::AmdLowLatencyDecode::ALL,
+                        |v| tr(v.label()),
+                    )
+                },
+            );
+        }
+        if (crate::platform_hooks::hooks().amd_stable_clocks)() {
+            setting_row(
+                ui,
+                s,
+                rows,
+                &["amd_stable_clocks"],
+                "AMD stable clocks",
+                "Can shorten decode time of HEVC streams at 1440p or 4K and 60 fps, but uses more power. Applies from the next stream.",
+                |ui, s| toggle(ui, &mut s.amd_stable_clocks),
+            );
+        }
     }
     // Desktop-only MCP computer-use safety controls, disabled by default and never overridable
     // per PC, game, or profile.
@@ -190,9 +190,12 @@ pub(super) fn draw_advanced_sections(
         if mcp_on && drew_mcp_toggle {
             draw_mcp_setup_card(ui, ctx.mcp_bridge_status, &mut ctx.toast, commands);
         }
-        rows.applies(mcp_on, || {
-            trf("Not used without {}", &[&tr("Enable MCP computer use")])
-        });
+        rows.requires(
+            mcp_on,
+            "mcp_computer_use_enabled",
+            en("Enable MCP computer use"),
+            || tr("Turn on Computer Use.").to_owned(),
+        );
         setting_row(
             ui,
             s,
@@ -204,9 +207,6 @@ pub(super) fn draw_advanced_sections(
             ),
             |ui, s| toggle(ui, &mut s.mcp_require_session_approval),
         );
-        rows.applies(mcp_on, || {
-            trf("Not used without {}", &[&tr("Enable MCP computer use")])
-        });
         setting_row(
             ui,
             s,
@@ -228,9 +228,6 @@ pub(super) fn draw_advanced_sections(
                 )
             },
         );
-        rows.applies(mcp_on, || {
-            trf("Not used without {}", &[&tr("Enable MCP computer use")])
-        });
         setting_row(
             ui,
             s,
@@ -252,6 +249,7 @@ pub(super) fn draw_advanced_sections(
                 )
             },
         );
+        rows.always();
     }
     // Only list a provider the player asked for or already uses. Keep even the last
     // cleared field until it loses focus, so removing an account is saved too.
@@ -389,7 +387,7 @@ pub(super) fn draw_advanced_sections(
             "Choose GPU or CPU PyroWave decoding. GPU gives lower latency; switch to CPU if GPU decoding is unavailable.",
         )
     };
-    rows.applies(s.codec.is_pyrowave(), || {
+    rows.requires(s.codec.is_pyrowave(), "codec", en("Video codec"), || {
         trf("Not used without {}", &[&tr("PyroWave")])
     });
     setting_row(
@@ -413,7 +411,9 @@ pub(super) fn draw_advanced_sections(
         },
     );
     rows.group(en("Decoder"));
-    rows.when(!s.codec.is_pyrowave());
+    rows.requires(!s.codec.is_pyrowave(), "codec", en("Video codec"), || {
+        not_used_with(tr("PyroWave"))
+    });
     setting_row(
         ui,
         s,
@@ -432,17 +432,6 @@ pub(super) fn draw_advanced_sections(
         },
     );
     rows.always();
-    rows.group("");
-    // In every mouse mode: Captured draws it over the picture where the PC sends its position.
-    setting_row(
-        ui,
-        s,
-        rows,
-        &["cursor_shapes"],
-        "Local cursor",
-        "Render the mouse cursor locally in Desktop pointer and Automatic modes for zero cursor lag.",
-        |ui, s| toggle(ui, &mut s.cursor_shapes),
-    );
     rows.group(en("Diagnostics"));
     // Where a PC measures it, or a pace was saved; a PC's own page also has it.
     if let Some(pc) = network_test_pc(pace_pcs, *test_pc) {
@@ -541,6 +530,9 @@ pub(super) fn draw_advanced_sections(
         );
     }
     ctx.open_page = open_page;
+    if let Some(section) = row::parent_jump(ui, rows.layer_id) {
+        ctx.jump_section = Some((section, None));
+    }
 }
 
 /// Renders the MCP Setup Card directly under "Enable MCP computer use" when enabled:
@@ -587,7 +579,7 @@ fn draw_mcp_setup_card(
                     .font(regular(text::LABEL))
                     .color(ON_SURFACE_VARIANT),
             );
-            ui.add_space(space::S);
+            ui.add_space(crate::theme::plugin_metrics::gap(space::S));
             ui.add(
                 egui::Label::new(
                     RichText::new(MCP_CLIENT_CONFIG_JSON)
@@ -597,7 +589,7 @@ fn draw_mcp_setup_card(
                 )
                 .wrap(),
             );
-            ui.add_space(space::S);
+            ui.add_space(crate::theme::plugin_metrics::gap(space::S));
             ui.horizontal(|ui| {
                 let copy = quiet_button(ui, en("Copy MCP config"));
                 if copy.clicked() {

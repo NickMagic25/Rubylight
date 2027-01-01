@@ -291,6 +291,7 @@ impl VideoDecoder {
         match self.hardware {
             Hardware::Vaapi if self.vulkan_map.is_some() => "mapped into the renderer's Vulkan images",
             Hardware::V4l2m2m if self.dmabuf.is_some() => "DRM PRIME for KMS",
+            Hardware::V4l2m2m if self.is_prime() => "DRM PRIME transferred to NV12",
             Hardware::Vaapi if self.dmabuf.is_some() => "imported as DMA-BUFs",
             Hardware::Vulkan(_) => "Vulkan images on the renderer's device",
             Hardware::D3d11(_) => "D3D11 textures on the renderer's device",
@@ -346,13 +347,21 @@ impl VideoDecoder {
         false
     }
 
-    /// Hands supported hardware pictures to the presenter as DMA-BUFs.
-    pub fn export_dmabuf(&mut self) -> bool {
+    /// EGL imports separate R8 and GR88 layers. SAND is one NV12 layer with
+    /// two planes, so only a KMS video plane can take that descriptor as it is.
+    pub(crate) fn export_dmabuf_for(&mut self, kms_planes: bool) -> bool {
+        #[cfg(not(target_os = "linux"))]
+        let _ = kms_planes;
         #[cfg(target_os = "linux")]
-        if self.is_prime() {
+        if kms_planes && self.is_prime() {
             self.dmabuf = Some(Default::default());
             return true;
         }
+        self.export_dmabuf()
+    }
+
+    /// Hands supported hardware pictures to the desktop presenter as DMA-BUFs.
+    pub fn export_dmabuf(&mut self) -> bool {
         // Linux and macOS (unix): enables DMA-BUF export on VAAPI decoders.
         #[cfg(unix)]
         if self.hardware == Hardware::Vaapi {
@@ -396,6 +405,13 @@ impl VideoDecoder {
             return sw.send(data, pts, self.lent.as_ref());
         }
         let data = if self.trims_padding { access_unit(data) } else { data };
+        let picture = self.joined_head.as_mut().and_then(|head| crate::av1_join::join_split_frame(data, head));
+        if let Some(picture) = picture {
+            let head = self.joined_head.take().unwrap_or_default();
+            let status = self.copy_packet(&head, picture, pts);
+            self.joined_head = Some(head);
+            return status;
+        }
         let Ok(length) = i32::try_from(data.len()) else {
             return -1;
         };
@@ -416,9 +432,19 @@ impl VideoDecoder {
                 return status;
             }
         }
+        self.copy_packet(&[], data, pts)
+    }
+
+    /// Sends `head` and `data` as one packet, copied into a pooled buffer.
+    fn copy_packet(&mut self, head: &[u8], data: &[u8], pts: i64) -> i32 {
+        let filled = head.len() + data.len();
+        let Ok(length) = i32::try_from(filled) else {
+            return -1;
+        };
+        let padding = AV_INPUT_BUFFER_PADDING_SIZE as usize;
         unsafe {
             av_packet_unref(self.packet);
-            let needed = data.len() + padding;
+            let needed = filled + padding;
             if needed > self.pool_size {
                 // Buffers the decoder still holds go back to the old pool, which frees itself
                 // once they are all back.
@@ -439,9 +465,10 @@ impl VideoDecoder {
             packet.buf = buffer;
             packet.data = (*buffer).data;
             packet.size = length;
-            ptr::copy_nonoverlapping(data.as_ptr(), packet.data, data.len());
+            ptr::copy_nonoverlapping(head.as_ptr(), packet.data, head.len());
+            ptr::copy_nonoverlapping(data.as_ptr(), packet.data.add(head.len()), data.len());
             // The buffer can hold an earlier, longer frame, and the decoder reads into the padding.
-            ptr::write_bytes(packet.data.add(data.len()), 0, padding);
+            ptr::write_bytes(packet.data.add(filled), 0, padding);
             packet.pts = pts;
             avcodec_send_packet(self.context, self.packet)
         }
@@ -509,7 +536,15 @@ impl VideoDecoder {
                 return Received::Frame(frame);
             }
             Ok(None) => match frame.map_to_memory() {
-                Some(memory) => return Received::Frame(memory),
+                Some(memory) => {
+                    let why = if self.dmabuf.is_some() {
+                        "DRM PRIME scanout declined"
+                    } else {
+                        "DRM PRIME scanout unavailable"
+                    };
+                    frame.readback(super::Readback::Decoder, AV_PIX_FMT_NV12, why);
+                    return Received::Frame(memory);
+                }
                 None => "NV12 transfer failed",
             },
             Err(why) => why,
@@ -629,6 +664,15 @@ impl VideoDecoder {
                     }
                 }
                 let mapped = frame.map_to_memory();
+                #[cfg(target_os = "linux")]
+                if let Some(memory) = &mapped {
+                    let why = if self.dmabuf.is_some() {
+                        "DMA-BUF export or import declined"
+                    } else {
+                        "no active VAAPI Vulkan or DMA-BUF import"
+                    };
+                    frame.mapped_readback(super::Readback::Decoder, memory, why);
+                }
                 av_frame_unref(raw.as_ptr());
                 self.spare = Some(frame);
                 return mapped.map_or(Received::Error, Received::Frame);
@@ -666,6 +710,10 @@ impl VideoDecoder {
                 };
                 let ok = av_hwframe_transfer_data(memory_raw.as_ptr(), raw.as_ptr(), 0) >= 0
                     && av_frame_copy_props(memory_raw.as_ptr(), raw.as_ptr()) >= 0;
+                #[cfg(any(target_os = "linux", target_os = "windows"))]
+                if ok {
+                    frame.readback(super::Readback::Decoder, memory_raw.as_ref().format as AVPixelFormat, "no active CUDA Vulkan interop");
+                }
                 av_frame_unref(raw.as_ptr());
                 self.spare = Some(frame);
                 return if ok { Received::Frame(memory) } else { Received::Error };

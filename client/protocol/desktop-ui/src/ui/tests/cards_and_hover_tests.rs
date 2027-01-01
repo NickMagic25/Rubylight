@@ -934,16 +934,16 @@ fn the_side_list_stays_below_the_chrome_while_the_rows_scroll() {
     demo_page(&mut f, Page::Settings);
     f.l.settings_view.section = "Video";
     f.settle();
-    let (entry, row) = (top_of(&f, "Audio"), top_of(&f, "Frame Warp"));
+    let (entry, row) = (top_of(&f, "Audio"), top_of(&f, "Bitrate"));
     wheel(&mut f, Pos2::new(1500.0, 600.0), -200.0);
-    assert!(top_of(&f, "Frame Warp") < row - 50.0, "the rows move");
+    assert!(top_of(&f, "Bitrate") < row - 50.0, "the rows move");
     assert!(
         (top_of(&f, "Audio") - entry).abs() < 0.5,
         "the sections do not"
     );
     wheel(&mut f, Pos2::new(120.0, 680.0), 200.0);
     assert!(
-        (top_of(&f, "Frame Warp") - row).abs() < 0.5,
+        (top_of(&f, "Bitrate") - row).abs() < 0.5,
         "the wheel over the list scrolls the page too"
     );
 
@@ -1248,6 +1248,8 @@ fn the_demo_library_reaches_every_page() {
             Page::AppsEmpty => Screen::Apps(f.hosts.list[1].id),
             Page::Pc => Screen::HostDetails(pc),
             Page::Files => Screen::Files(pc),
+            Page::Usb => Screen::UsbDevices(pc),
+            Page::UsbQuestion(_) => Screen::Home,
             Page::Settings => Screen::Settings,
             Page::PcSettings => Screen::HostSettings(pc),
             Page::GameSettings => Screen::AppSettings(pc),
@@ -1289,6 +1291,29 @@ fn the_hero_is_the_running_game_then_the_last_played_then_the_first_installed() 
         true;
     f.settle();
     assert_eq!(hero(&f).as_deref(), Some("Alpha"), "what runs");
+}
+
+#[test]
+fn rate_check_targets_only_the_shown_game_or_pc() {
+    let mut f = home_with_stores(&[("Alpha", "steam", true)]);
+    let host = f.hosts.list[0].id;
+    assert_eq!(f.l.rate_check_target(), Some((host, Some(1000))));
+    f.l.focused_key = Some("recent:2:17".into());
+    assert_eq!(f.l.rate_check_target(), Some((2, Some(17))));
+    f.l.focused_key = Some("all:game:merged".into());
+    assert_eq!(f.l.rate_check_target(), None);
+    f.l.screen = Screen::Apps(host);
+    assert_eq!(f.l.rate_check_target(), Some((host, None)));
+    f.l.focused_key = Some("app:42".into());
+    assert_eq!(f.l.rate_check_target(), Some((host, Some(42))));
+    f.l.work_host = Some(host);
+    assert_eq!(f.l.rate_check_target(), None);
+    f.l.screen = Screen::HostDetails(host);
+    assert_eq!(f.l.rate_check_target(), Some((host, None)));
+    f.l.screen = Screen::Game { host, app: 42 };
+    assert_eq!(f.l.rate_check_target(), Some((host, Some(42))));
+    f.l.screen = Screen::Settings;
+    assert_eq!(f.l.rate_check_target(), None);
 }
 
 #[test]

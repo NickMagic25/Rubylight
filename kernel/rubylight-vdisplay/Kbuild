@@ -8,3 +8,12 @@ ccflags-y += -I$(src)/include/uapi
 # because distributions backport them.
 rvd-has = $(shell grep -qs $(1) $(srctree)/include/$(2) && echo -D$(3))
 ccflags-y += $(call rvd-has,"^struct drm_atomic_commit {",drm/drm_atomic.h,RVD_HAVE_ATOMIC_COMMIT)
+ccflags-y += $(call rvd-has,"drm_atomic_helper_plane_create_state",drm/drm_atomic_state_helper.h,RVD_HAVE_PLANE_CREATE_STATE)
+ccflags-y += $(call rvd-has,"__drm_atomic_helper_crtc_state_init",drm/drm_atomic_state_helper.h,RVD_HAVE_CRTC_CREATE_STATE)
+# Up to 6.18: Debian 13 has 6.12, Ubuntu 24.04 has 6.8.
+ccflags-y += $(call rvd-has,"const struct drm_format_info \*info",drm/drm_gem_framebuffer_helper.h,RVD_HAVE_FB_INFO)
+ccflags-y += $(call rvd-has,"drm_gem_vmap_unlocked",drm/drm_gem.h,RVD_HAVE_VMAP_UNLOCKED)
+ccflags-y += $(call rvd-has,"drm_gem_is_prime_exported_dma_buf",drm/drm_prime.h,RVD_HAVE_IS_PRIME_EXPORTED)
+ccflags-y += $(call rvd-has,"void hrtimer_setup\b",linux/hrtimer.h,RVD_HAVE_HRTIMER_SETUP)
+ccflags-y += $(call rvd-has,"char \*date;",drm/drm_drv.h,RVD_HAVE_DRIVER_DATE)
+ccflags-y += $(call rvd-has,"int (\*remove)",linux/platform_device.h,RVD_HAVE_REMOVE_NEW)

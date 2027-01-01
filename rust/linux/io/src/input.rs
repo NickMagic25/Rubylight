@@ -20,6 +20,7 @@ mod gamepad_signal;
 #[path = "../../../windows/io/src/input/gamepads.rs"]
 mod gamepads;
 mod mouse_removal;
+mod reconnect;
 mod touch_pen;
 mod typing;
 mod uinput;
@@ -178,7 +179,10 @@ impl Injector {
         if (output == gamescope::OUTPUT) != game.is_some() {
             bail!("the requested input display is unavailable");
         }
-        if crate::process::boot::private_only() && config.boolean("controller", true) {
+        if crate::process::boot::private_only()
+            && config.boolean("controller", true)
+            && !vgamepad::available()
+        {
             warnings.set(
                 "gamepad_before_login",
                 crate::process::boot::GAMEPAD_WARNING,
@@ -253,8 +257,12 @@ impl Injector {
             && pointing()
         {
             for (device, code, ready) in [
-                ("Touch screen", "input_touch", injector.touch.prepare()),
-                ("Pen", "input_pen", injector.pen.prepare()),
+                (
+                    "Touch screen",
+                    "input_touch",
+                    injector.touch.prepare(output),
+                ),
+                ("Pen", "input_pen", injector.pen.prepare(output)),
             ] {
                 match ready {
                     Ok(()) => injector.input.warnings.clear(code),
@@ -311,6 +319,11 @@ impl Injector {
     }
     pub fn release_all(&mut self) {
         Dispatch(self).release_all()
+    }
+
+    /// Nothing waits here: input is injected as it comes.
+    pub fn revoke_all(&mut self) {
+        self.release_all();
     }
     pub fn apply(&mut self, e: &Event) -> Result<()> {
         Dispatch(self).apply(e)

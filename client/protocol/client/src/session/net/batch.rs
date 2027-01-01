@@ -53,6 +53,8 @@ pub struct BatchReceiver {
     /// [`now_us`](super::super::now_us), as the kernel stamped it; None without a stamp.
     #[cfg(any(target_os = "linux", target_os = "android"))]
     arrivals: Vec<Option<u64>>,
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    read_us: u64,
     /// Linux and Android: whether UDP_GRO is on for the socket.
     #[cfg(any(target_os = "linux", target_os = "android"))]
     gro: bool,
@@ -139,6 +141,7 @@ impl BatchReceiver {
                 buffer,
                 spans: Vec::with_capacity(RECEIVE_BATCH),
                 arrivals: Vec::with_capacity(RECEIVE_BATCH),
+                read_us: 0,
                 cut: if coalescing {
                     max_datagram.max(1)
                 } else {
@@ -258,6 +261,7 @@ impl BatchReceiver {
                     // taken back from it by its age on the kernel's clock.
                     let clocks =
                         mmsg::Batch::realtime_now_ns().map(|real| (real, super::super::now_us()));
+                    self.read_us = clocks.map_or(0, |(_, local)| local);
                     let mut stamped = 0;
                     for i in 0..count {
                         let (segment, stamp) = batch.gro_and_stamp(i);
@@ -338,6 +342,11 @@ impl BatchReceiver {
         socket.recv(&mut self.buffer[..self.slot])
     }
 
+    #[cfg(all(windows, test))]
+    pub(super) fn set_pending(&mut self, pending: Segments) {
+        self.pending = pending;
+    }
+
     /// The next datagrams of a coalesced read: those the last receive left, or a new read's.
     /// None when the roam's new socket refused coalescing, which leaves the receive to the
     /// one-datagram path from now on.
@@ -350,15 +359,20 @@ impl BatchReceiver {
     /// for the rest of the stream; the reads already queued are still read with their size.
     #[cfg(windows)]
     fn receive_coalesced(&mut self, socket: &UdpSocket) -> io::Result<Option<usize>> {
-        if self.pending.left() == 0 {
-            let Some(coalesce) = self.coalesce.as_mut() else {
-                return Ok(None);
-            };
-            if let Err(e) = coalesce.follow(socket) {
+        let Some(coalesce) = self.coalesce.as_mut() else {
+            return Ok(None);
+        };
+        match coalesce.follow(socket) {
+            Ok(true) => self.pending = Segments::default(),
+            Ok(false) => {}
+            Err(e) => {
+                self.pending = Segments::default();
                 self.coalesce = None;
                 self.fallback = Some(e);
                 return Ok(None);
             }
+        }
+        if self.pending.left() == 0 {
             loop {
                 match coalesce.receive(socket, &mut self.buffer).map_err(failure) {
                     Ok((total, segment)) => {
@@ -420,6 +434,19 @@ impl BatchReceiver {
     pub fn arrival_us(&self, index: usize) -> Option<u64> {
         #[cfg(any(target_os = "linux", target_os = "android"))]
         return self.arrivals.get(index).copied().flatten();
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        {
+            let _ = index;
+            None
+        }
+    }
+
+    /// Time spent waiting for the reader, using the same clock sample as the batch.
+    pub(crate) fn queued_us(&self, index: usize) -> Option<u64> {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        return self
+            .arrival_us(index)
+            .map(|at| self.read_us.saturating_sub(at));
         #[cfg(not(any(target_os = "linux", target_os = "android")))]
         {
             let _ = index;
@@ -640,8 +667,17 @@ pub(super) fn push_segments(
     total: usize,
     segment: Option<usize>,
 ) {
-    let slot_end = slot_start + slot;
     let mut segments = Segments::new(total, segment);
+    // Ordinary reads need no scratch lengths or segment walk, even when truncated.
+    if segments.left() == 1 {
+        spans.push(Span {
+            start: slot_start,
+            wire: total,
+            kept: total.min(cut).min(slot),
+        });
+        return;
+    }
+    let slot_end = slot_start + slot;
     let mut lengths = [0; 64];
     while segments.left() > 0 {
         let (base, count) = segments.take(&mut lengths);

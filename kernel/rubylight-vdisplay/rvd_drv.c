@@ -86,6 +86,7 @@ static const struct drm_driver drm_driver = {
 	.gem_prime_import = rvd_gem_prime_import,
 	.name = RVD_DRM_DRIVER_NAME,
 	.desc = "Rubylight virtual display",
+	RVD_DRIVER_DATE
 	.major = RVD_ABI_MAJOR,
 	.minor = RVD_ABI_MINOR,
 };
@@ -99,6 +100,7 @@ static const struct drm_driver drm_driver_hotspot = {
 	.gem_prime_import = rvd_gem_prime_import,
 	.name = RVD_DRM_DRIVER_NAME,
 	.desc = "Rubylight virtual display",
+	RVD_DRIVER_DATE
 	.major = RVD_ABI_MAJOR,
 	.minor = RVD_ABI_MINOR,
 };
@@ -234,7 +236,11 @@ static DEFINE_SIMPLE_DEV_PM_OPS(rvd_pm_ops, rvd_suspend, rvd_resume);
 
 static struct platform_driver rvd_driver = {
 	.probe = rvd_probe,
+#ifdef RVD_HAVE_REMOVE_NEW
+	.remove_new = rvd_remove,
+#else
 	.remove = rvd_remove,
+#endif
 	.shutdown = rvd_shutdown,
 	.driver = {
 		.name = DRIVER_NAME,
@@ -289,5 +295,6 @@ module_exit(rvd_exit);
 MODULE_DESCRIPTION("Rubylight virtual display");
 MODULE_AUTHOR("Rubylight contributors");
 MODULE_LICENSE("GPL");
-MODULE_IMPORT_NS("DMA_BUF");
+/* MODULE_IMPORT_NS() takes a string since 6.13 and a bare word before. */
+MODULE_INFO(import_ns, "DMA_BUF");
 MODULE_VERSION(RVD_VERSION);

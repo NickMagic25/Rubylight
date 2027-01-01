@@ -106,6 +106,8 @@ pub(crate) fn capture_env() -> CaptureEnv {
         #[cfg(windows)]
         vdd: Some(vdd::bridge()),
         user_launcher: Some(user_launcher()),
+        #[cfg(target_os = "macos")]
+        yuv: Default::default(),
     }
 }
 
@@ -171,6 +173,40 @@ pub fn install_hooks() {
     });
 }
 
+/// Settings for the startup probe, its helpers, and the driver controls.
+/// Give them the same adapter name and PnP identity as a virtual display,
+/// without changing the saved settings or a physical capture's adapter.
+pub fn probe_config(
+    config: &Config,
+    prepared_virtual: Option<bool>,
+) -> std::borrow::Cow<'_, Config> {
+    probe_selection(config, prepared_virtual).0
+}
+
+/// Record the choice with the codec offer. A failed driver or adapter
+/// query leaves the display owner's settings in effect for this pass.
+pub(crate) fn probe_selection(
+    config: &Config,
+    prepared_virtual: Option<bool>,
+) -> (std::borrow::Cow<'_, Config>, bool) {
+    #[cfg(windows)]
+    if butterpollo_media_policy::display_policy::use_render_gpu(
+        config,
+        display::virtual_display_os(),
+        prepared_virtual,
+        display::virtual_display_available,
+    ) && let Ok(gpus) = capture::gpus()
+        && !gpus.is_empty()
+    {
+        let selected = capture::render_probe_config(config, &gpus)
+            .map_or(std::borrow::Cow::Borrowed(config), std::borrow::Cow::Owned);
+        return (selected, true);
+    }
+    #[cfg(not(windows))]
+    let _ = prepared_virtual;
+    (std::borrow::Cow::Borrowed(config), false)
+}
+
 /// The GPU a virtual display renders on: the one the Graphics card setting
 /// names, else the one Automatic pins, resolved as `idd-push` capture
 /// resolves the GPU it opens on (`capture::render_gpu`).
@@ -212,6 +248,15 @@ pub(crate) fn swap_chain_options(config: &Config) -> display::SwapChainOptions {
             }
         }),
     }
+}
+
+/// The player's own sizes for the virtual display, in millihertz (`virtual_display_sizes`).
+#[cfg(windows)]
+pub(crate) fn own_sizes(config: &Config) -> Vec<(u32, u32, u32)> {
+    let sizes = config.virtual_display_sizes().into_iter();
+    sizes
+        .map(|size| (size.width, size.height, size.refresh_mhz))
+        .collect()
 }
 
 /// What Automatic does with a virtual display on this PC, for the settings page: `card` is whether
@@ -256,10 +301,10 @@ pub(crate) fn enter_streaming_scope() -> StreamingScope {
 /// A newly disconnected device still follows ordinary hotplug recovery.
 pub(crate) const GPU_STOPPED: &str = "The video driver stopped responding. Hardware encoding is paused. Check the system log and restart Rubylight when the driver is healthy.";
 
-pub(crate) fn hardware_stopped() -> bool {
+pub(crate) fn hardware_stopped(_config: &Config) -> bool {
     #[cfg(target_os = "linux")]
-    return butterpollo_win_graphics::device_loss::DeviceLost::fatal_latched();
-    #[cfg(windows)]
+    return butterpollo_win_graphics::device_loss::DeviceLost::selected(_config).is_some();
+    #[cfg(any(windows, target_os = "macos"))]
     false
 }
 
@@ -275,8 +320,15 @@ pub(crate) fn report_display(
     let _ = (registration, event);
 }
 
+pub(crate) fn encoder_stop_reason(config: &Config) -> Option<&'static str> {
+    #[cfg(target_os = "linux")]
+    if let Some(reason) = butterpollo_win_graphics::encoder::interrupted::selected(config) {
+        return Some(reason);
+    }
+    (hardware_stopped(config) && config.get("encoder", "auto") != "software").then_some(GPU_STOPPED)
+}
 pub(crate) fn encoder_stopped(config: &Config) -> bool {
-    hardware_stopped() && config.get("encoder", "auto") != "software"
+    encoder_stop_reason(config).is_some()
 }
 
 pub(crate) fn probe_packed(
@@ -284,8 +336,15 @@ pub(crate) fn probe_packed(
     stream: &Negotiated,
     stop: &dyn Fn() -> bool,
 ) -> Result<()> {
-    anyhow::ensure!(!encoder_stopped(config), GPU_STOPPED);
-    butterpollo_win_graphics::codec_probe::packed_with(config, stream, stop, &HostUserLauncher)
+    if let Some(reason) = encoder_stop_reason(config) {
+        anyhow::bail!(reason);
+    }
+    butterpollo_win_graphics::codec_probe::packed_with(
+        &probe_config(config, None),
+        stream,
+        stop,
+        &HostUserLauncher,
+    )
 }
 
 /// Tries one stream of the graphics card check (`state::graphics_check`).
@@ -294,13 +353,24 @@ pub fn check_graphics(
     case: butterpollo_media_policy::graphics_check::Case,
     stop: &dyn Fn() -> bool,
 ) -> Result<butterpollo_media_policy::graphics_check::Outcome> {
-    anyhow::ensure!(!encoder_stopped(config), GPU_STOPPED);
-    butterpollo_win_graphics::codec_probe::check_with(config, case, stop, &HostUserLauncher)
+    if let Some(reason) = encoder_stop_reason(config) {
+        anyhow::bail!(reason);
+    }
+    butterpollo_win_graphics::codec_probe::check_with(
+        &probe_config(config, None),
+        case,
+        stop,
+        &HostUserLauncher,
+    )
 }
 
 pub(crate) fn probe_pyrowave(config: &Config, stop: &dyn Fn() -> bool) -> Result<u32> {
-    anyhow::ensure!(!hardware_stopped(), GPU_STOPPED);
-    butterpollo_win_graphics::codec_probe::pyrowave_with(config, stop, &HostUserLauncher)
+    anyhow::ensure!(!hardware_stopped(config), GPU_STOPPED);
+    butterpollo_win_graphics::codec_probe::pyrowave_with(
+        &probe_config(config, None),
+        stop,
+        &HostUserLauncher,
+    )
 }
 
 pub fn open_capture(
@@ -309,8 +379,12 @@ pub fn open_capture(
     hdr: bool,
     config: &Config,
     warnings: Arc<Warnings>,
+    #[cfg(target_os = "macos")] yuv: capture::YuvRequest,
 ) -> Result<Capture> {
-    Capture::open_for_stream_with_env(target, kind, hdr, config, warnings, &capture_env())
+    let env = capture_env();
+    #[cfg(target_os = "macos")]
+    let env = CaptureEnv { yuv, ..env };
+    Capture::open_for_stream_with_env(target, kind, hdr, config, warnings, &env)
 }
 
 pub(crate) fn switch_capture(

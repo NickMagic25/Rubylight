@@ -565,7 +565,9 @@ impl<P, A> Session<P, A> {
     }
     pub fn record_control_ping(&self, now: Instant, payload: &[u8]) {
         if self.link_sent.live() {
-            self.link_rate.lock().unwrap().rate.on_ping(now, payload);
+            let mut link = self.link_rate.lock().unwrap();
+            link.drain(&self.link_sent);
+            link.rate.on_ping(now, payload);
         }
         self.automatic_pacing.lock().unwrap().on_ping(now, payload);
     }
@@ -632,6 +634,7 @@ mod invalidation_pending_tests {
             host_audio: false,
             requested_rate: 0,
             options: Default::default(),
+            curtain: Default::default(),
             audio_preparation: Default::default(),
             preparing: Default::default(),
             transport: Default::default(),

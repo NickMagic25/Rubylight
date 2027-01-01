@@ -2,7 +2,7 @@
   import Badge from '../Badge.svelte';
   import PairingActions, { type Decision } from './PairingActions.svelte';
   import type { PairingAccess, PendingPairing } from '../../lib/api';
-  import { duration, pairingSource } from '../../lib/format';
+  import { duration, fromTailscale, pairingSource } from '../../lib/format';
 
   let { request, access, onresult }: {
     request: PendingPairing;
@@ -20,7 +20,8 @@
       {#if request.webrtc}<Badge>WebRTC</Badge>{/if}
     </span>
     <span class="muted age">Requested {duration(request.age_seconds)} ago</span>
-    {#if request.internet}<span class="muted">From the internet: enter its PIN only if you expect this device.</span>{/if}
+    {#if fromTailscale(request.address)}<span class="muted">Over Tailscale: enter its PIN only if you expect this device.</span>
+    {:else if request.internet}<span class="muted">From the internet: enter its PIN only if you expect this device.</span>{/if}
     {#if request.webrtc}<span class="muted">Browser requests use their own default permissions.</span>{/if}
   </div>
   <PairingActions {request} {access} {onresult} />

@@ -481,10 +481,15 @@ fn steady_slower_source_scales_budget_within_60hz_burst_cap_without_pause_bursts
         us(16_667),
         "steady 30 fps on 120 Hz caps at 1/60 s"
     );
-    // Repeats stay capped at one nominal period and don't break steady scaling for fresh frames.
+    // Repeats stay capped at one nominal period. A picture sent again is a pause in the video:
+    // the next four new ones are no larger, then the steady source scales up again.
     t += us(10_000);
     assert_eq!(slow.next(t, true), nominal_120);
     t += us(23_333);
+    for _ in 0..4 {
+        assert_eq!(slow.next(t, false), nominal_120);
+        t += us(33_333);
+    }
     assert_eq!(slow.next(t, false), us(16_667));
     // Returning to 120 fps snaps the cap back immediately on the first fast frame.
     t += nominal_120;
@@ -510,6 +515,46 @@ fn steady_slower_source_scales_budget_within_60hz_burst_cap_without_pause_bursts
     for _ in 0..5 {
         t += us(41_667);
         assert_eq!(stream_60.next(t, false), nominal_60);
+    }
+}
+/// #505: a new picture got up to 1/60 s of the bitrate and the repeats after it one stream period,
+/// so on a desktop where only a caret or a spinner moved, still text changed its quality each time.
+#[test]
+fn a_quiet_desktop_keeps_one_picture_size() {
+    use crate::{rtsp::Negotiated, stream_policy::StillRefresh};
+    let (ms, us) = (Duration::from_millis, Duration::from_micros);
+    for fps in [60, 110, 120, 240] {
+        for vrr_low_latency in [false, true] {
+            for gap in [100, 530] {
+                let stream = Negotiated {
+                    codec: 3,
+                    rate_millihz: fps * 1000,
+                    vrr_low_latency,
+                    ..Default::default()
+                };
+                let nominal = crate::framegen::Rate(fps * 1000).period();
+                let start = Instant::now();
+                let mut still = StillRefresh::new(start, &stream, "", true);
+                let mut interval = Interval::new(nominal, true);
+                let mut repeats = 0;
+                let steady = |got: Duration| {
+                    let case = format!("{fps} fps, VRR {vrr_low_latency}, {gap} ms: {got:?}");
+                    assert!(got.abs_diff(nominal) < us(100), "{case}");
+                };
+                for picture in 0..12 {
+                    let new = start + ms(gap) * picture;
+                    while picture > 0 && still.due() < new {
+                        let due = still.due();
+                        still.resent(due);
+                        repeats += 1;
+                        steady(interval.next(due, true));
+                    }
+                    still.new_picture(new);
+                    steady(interval.next(new, false));
+                }
+                assert!(repeats >= 11, "{fps} fps, VRR {vrr_low_latency}: {repeats}");
+            }
+        }
     }
 }
 #[test]

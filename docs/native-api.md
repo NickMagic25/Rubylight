@@ -60,10 +60,12 @@ GET /api/native/v1/capabilities
 | `radeon.read`, `radeon.write`, `radeon.profile` | where the host started its Radeon worker | [Radeon state and writes](#radeon-state-and-writes) |
 | `files.upload`, `files.download` | while the host's `file_transfer` setting is on | [Files](#files) |
 | `session.couch_menu` | to a device with View or Launch whose `couch_menu` setting (host or device) is on | [Session](#session) |
+| `session.auto_rate_check` | Launch apps while adaptive bitrate is on | [Check the Auto bitrate](#check-the-auto-bitrate-sessionauto_rate_check) |
+| `session.launch_monitor` | to a device with Launch and Keyboard, but no guest of an invitation | [Monitors for a launch](#monitors-for-a-launch-sessionlaunch_monitor) |
 | `coop` | while this host can run Nucleus Co-op sessions | [Endpoints](#endpoints) |
 | `update` | where the host installs its own updates (an installed service) | [Power and update](#power-and-update-powerrestart-powershutdown-update) |
 | `pairing.approve` | while pairing is on (`enable_pairing`) | [Approve a device](#approve-a-device-pairingapprove) |
-| `usb` | while `usb_forwarding` is on and the USB/IP driver is installed | [USB forwarding](#usb-forwarding) |
+| `usb` | while USB devices are on (`usb_forwarding`) and the USB/IP driver is installed | [USB forwarding](#usb-forwarding) |
 | `clipboard.image` | while `clipboard_image` is on (the default) | [Image clipboard](#image-clipboard) |
 | `folders` | while the host shares at least one folder | [Shared folders](#shared-folders) |
 | `stream.dvr` | always on a host with Stream DVR (whether the replay buffer runs is in `GET /dvr`) | [Stream DVR](#stream-dvr-streamdvr) |
@@ -124,6 +126,8 @@ All paths start with `/api/native/v1`. "Owner" means the caller owns the current
 | POST | `/session/suspend`, `/session/resume` `{}` | Launch or **host control**; the session's owner unless host control | QuickSuspendStatus; a refusal is `state` `refused` with `reason` and `message`. 403 `permission_required` |
 | GET | `/session/curtain` | View or Launch | LaunchCurtainSnapshot (feature `session.launch_curtain`, see [Launch curtain](#launch-curtain-sessionlaunch_curtain)) |
 | POST | `/session/curtain/dismiss` `{}` | Launch; the device that launched the game | LaunchCurtainSnapshot; 409 `not_session_owner` for another device, 409 `no_session` without a curtain |
+| POST | `/session/auto-rate-check` | Launch apps | One video-port check for a paired idle page. 400 for invalid parameters, 503 when unavailable or busy. |
+| GET | `/session/launch-monitors` | Launch and Keyboard | LaunchMonitors (feature `session.launch_monitor`, see [Monitors for a launch](#monitors-for-a-launch-sessionlaunch_monitor)). 403 `permission_required`, 503 `temporarily_unavailable` while Windows cannot list its monitors |
 | GET | `/session/privacy-curtain` | View or Launch | PrivacyCurtainStatus (feature `session.privacy_curtain`, see [Physical monitor privacy curtain](#physical-monitor-privacy-curtain-sessionprivacy_curtain)) |
 | POST | `/session/privacy-curtain` `{"mode": "off" \| "blank" \| "poster"}` | Launch | PrivacyCurtainStatus; 400 `invalid_request` for unknown fields or modes |
 | GET | `/session/frame-generation` | View or Launch | FrameGenerationStatus (feature `session.frame_generation`, see [Generated frames](#generated-frames-sessionframe_generation)) |
@@ -156,7 +160,10 @@ All paths start with `/api/native/v1`. "Owner" means the caller owns the current
 | POST | `/coop/join` `{"session": N}` | Launch; **Can join co-op games** to take another device's free slot | Joined `{"session", "slot", "app_id"}`: the slot is held until this device launches `app_id`. 403 `permission_required`, 409 `no_session` or `coop_refused`, 503 `temporarily_unavailable` while Nucleus Co-op cannot run |
 | GET | `/stream/doctor` | View or Launch | DoctorSnapshot (feature `stream.doctor_v2`, see [Stream Doctor](#stream-doctor-streamdoctor_v2)) |
 | POST | `/stream/doctor/apply` `{"action", "remedy", "trial_id"?}` | Launch, the stream's owner | DoctorSnapshot after it. 409 `no_session` or `not_session_owner`, 422 `not_writable` (`message` says why) or `invalid_value` |
-| GET | `/usb/tunnel` | `usb`, a token from `0x553A` | 101, then USB/IP (feature `usb`, see [USB forwarding](#usb-forwarding)) |
+| GET | `/usb/setup` | any paired device | UsbSetup: where the PC stands with USB devices (see [USB forwarding](#usb-forwarding)) |
+| POST | `/usb/setup`, no body or `{}` | the owner's own device that may use USB devices | UsbSetup: 200 when ready, 202 while the driver is being installed. 403 `usb_disabled`, 409 `host_in_use`, 400 `invalid_request`, 503 `temporarily_unavailable` |
+| POST | `/usb/attach` `{"start", "message"?}` | any paired device; the answer says what it may not | UsbAttachAnswer: a `0x553A` message for the stream this device is about to start (see [USB forwarding](#usb-forwarding)). 409 `host_in_use` |
+| GET | `/usb/tunnel` | `usb`, a token from `0x553A` or `/usb/attach` | 101, then USB/IP (feature `usb`, see [USB forwarding](#usb-forwarding)) |
 
 Permission bits are the existing ones: List `1 << 24`, View `1 << 25`, Launch `1 << 26`, Upload files `1 << 18`, Download files `1 << 19`. Host control and Approve new devices are separate per-device flags (see below).
 
@@ -277,7 +284,7 @@ GET /api/native/v1/session
 | `suspended` | The owner disconnected. The game and the virtual display stay alive until `suspended_until_unix_ms` (the reconnect grace period) |
 | `stopping` | Teardown is in progress. Repeating an action is safe |
 
-`owner` is `none`, `you` or `other_device`. Other devices see `state` and `owner` only: `app` is null and every action is refused with `not_session_owner`, the same scoping `/serverinfo` uses for `currentgame`. Without View or Launch permission, `app` is null as well. The host always names the owner of a session that isn't `idle`: `native::session_view` asserts it in debug builds, since without an owner every caller would read as another device.
+`owner` is `none`, `you` or `other_device`. Other devices see `state` and `owner` only: `app` is null and every action is refused with `not_session_owner`. `/serverinfo` names the running game in `currentgame` to its owner and to each device that streamed that run of it with View streams, as `/resume` takes such a device back; a guest reads it while it keeps its place. A device that never streamed it reads 0. Without View or Launch permission, `app` is null as well. The host always names the owner of a session that isn't `idle`: `native::session_view` asserts it in debug builds, since without an owner every caller would read as another device.
 
 The host keeps this state explicitly: `butterpollo_core::session_state::Machine`, fed by `rust/host/src/session_control.rs`. It is a projection of what the host observes plus the transitions the launch and teardown code report, so stock Moonlight flows (`/launch`, `/resume`, `/cancel`, RTSP and ENet disconnects, "Quit app") run unchanged and only record what they do.
 
@@ -317,7 +324,7 @@ Clients poll `/session` about every 2 s while a home or detail screen is visible
 **Continue here (`session.continue_here`).** With this feature, the Session of a caller with List or View names the other device playing: `"playing_on": { "device": "Living room TV", "app": { ... } }`, absent when nobody else plays or the game isn't known. `POST /session/continue-here` (View and Launch, the bits that already let a device replace the running game after confirming) gives that game to the caller. It keeps the launch lock while it:
 
 - writes `moved_to` for each device that loses a plain stream or a kept display, so its own `GET /session` reads `"moved_to": { "device": "Living room TV", "since_unix_ms": 1792303212000 }` for two minutes, or until it streams again, presses Continue here itself, the press fails or the game ends. Without List or View `device` is empty: the device learns that its stream moved, not where to, and a client says "another device";
-- makes the caller the game's owner, so the displaced device's `/serverinfo` no longer shows the game as its own and any recovery that device still runs stops at its running-game check;
+- makes the caller the game's owner and forgets which devices streamed it, so the displaced device's `/serverinfo` no longer shows the game and any recovery that device still runs stops at its running-game check;
 - stops the other devices' plain Stream sessions through the same path as `disconnect`: nothing closes the game and no undo command runs;
 - logs one line naming both devices.
 
@@ -345,7 +352,7 @@ Only asking for the game shares: `/resume`, or a `/launch` of a Resume tile. Any
 
 **Radeon profile (`radeon.profile`).** An app with `radeon-profile` set (see [Radeon settings per game](configuration.md#radeon-settings-per-game)) puts `radeon_profile` in the owner's Session: `profile` (`competitive`, `smoothness`, `quality` or `custom`), `state` (`applying`, `applied` or `failed`), `settings` (the ids written, which go back when the session ends) and, when something was left out or failed, `message`. A failed profile does not stop the launch: the game runs without it, the host log names the setting with `ERROR`, and the session shows `failed` with the reason. The profile goes through the same journaled path as `POST /radeon/settings` and is restored by the same session-end hooks. It needs no `host_control` on the device: the app's config is the consent.
 
-**Guests from other devices (`session.guests`).** Listed while the host's `guest_join` is not `off` ([Guests from other devices](multiclient.md)). A paired device that resumes the running game of another device, or launches its app, is that device's guest: its `/launch` or `/resume` waits while the owner decides (up to 45 s under `ask`), then succeeds or fails with the reason as its `status_message`. The routes below need View or Launch. Every caller reads the list; answering and managing need the owner device or **Host control**, otherwise 409 `not_session_owner`.
+**Guests from other devices (`session.guests`).** Listed while the host's `guest_join` is not `off` ([Guests from other devices](multiclient.md)). A paired device that resumes the running game of another device, or launches its app, is that device's guest: its `/launch` or `/resume` waits while the owner decides (up to 45 s under `ask`), then succeeds or fails with the reason as its `status_message`. The routes below need View or Launch. Every caller reads the list. Answering and managing need the owner device or **Host control**, otherwise 409 `not_session_owner`. While a device plays as a guest, [guest permissions](multiclient.md#what-a-guest-may-do) limit both screens, even if its pairing grants Host control.
 
 | Method | Path | Body | Result |
 |---|---|---|---|
@@ -367,7 +374,9 @@ Only asking for the game shares: `/resume`, or a `/launch` of a Resume tile. Any
 
 GuestInvites is `{"links": [{"id", "permission", "created", "expires"}], "friends": [{"uuid", "name", "permission", "until"}], "max_links", "default_seconds"}`; the link itself is answered only once, when it is made. A device paired from an invite holds List and View plus its permission's input, never Launch; its `/launch` or `/resume` may only join a game another device plays, always asks the player, and otherwise fails with "You can only join a game someone is playing on this PC". It sees only that game, under its usual app id: `/library`, `/applist`, `/coop` and `/hub/snapshot` leave every other one out, and `/appasset` and `/hub/covers/{app_id}` answer 404 for it. While nobody plays, or the game runs in the background, the lists are empty. Its `/serverinfo` names the game in `currentgame` and `currentgameuuid`, which other devices read only of their own game, so an app that reads the lists again when those change stays right.
 
-SessionGuests is `{"policy", "default_permission", "manage", "you", "asking"?, "owner", "max_guests", "version", "keyboard_mouse", "guests": [{"id", "name", "permission", "streaming", "since", "expires"}], "waiting": [{"id", "name", "seconds_left"}]}`. A permission is `view`, `controller` or `controller-keyboard-mouse`; any other is 422 `invalid_value`. `you` is the caller's own guest id, `asking` its own join request while that waits for an answer (host 8.0.2 and later), `keyboard_mouse` the guest holding them (null: the owner), `version` changes with every change, and `since` and `expires` are Unix seconds. An id no longer there is 404 `not_found`. Clients poll it about every 2 s while streaming, only while the feature is listed. When the host ends a guest's stream (kick, block, expiry, the game ending), the device's `/serverinfo` `RustHostLastFailure` says why, for example "The player removed you from the game".
+The optional `quiet` field defaults to false. It is true only for a device that may manage guests, when guest joining is off, no guest or request is listed, and the PC has no open invite or paired invited device. Other devices always see false. A client with [guest notifications](control-messages.md#0x555f-guests-changed-1-byte) can then wait for a change before reading again. Opening an invite from the console wakes it even while guest joining is off. The field grants no permissions.
+
+SessionGuests is `{"policy", "default_permission", "manage", "quiet"?, "you", "asking"?, "owner", "max_guests", "version", "keyboard_mouse", "guests": [{"id", "name", "permission", "streaming", "since", "expires"}], "waiting": [{"id", "name", "seconds_left"}]}`. A permission is `view`, `controller` or `controller-keyboard-mouse`; any other is 422 `invalid_value`. `you` is the caller's own guest id, `asking` its own join request while that waits for an answer (host 8.0.2 and later), `keyboard_mouse` the guest holding them (null: the owner), `version` changes with every change, and `since` and `expires` are Unix seconds. An id no longer there is 404 `not_found`. Clients poll it about every 2 s while streaming, only while the feature is listed. When the host ends a guest's stream (kick, block, expiry, the game ending), the device's `/serverinfo` `RustHostLastFailure` says why, for example "The player removed you from the game".
 
 **Couch menu (`session.couch_menu`).** `POST /session/couch-menu` with `{"open": true}` opens the menu the host draws into the caller's own live stream, and `{"open": false}` closes it ([Couch menu](configuration.md#couch-menu)). It is idempotent and answers `{"open"}`, whether the menu is open now. The body takes no other field. Without a live stream of its own the caller gets 409 `no_session`; a stream that can't show the menu (the menu off for it, a stream too small, or its control stream not connected yet) gets 503 `temporarily_unavailable` with the reason. The feature is listed only to a device with View or Launch whose `couch_menu` setting, the host's or its own, is on.
 
@@ -754,13 +763,13 @@ POST /api/native/v1/audio/party
 
 - Requires a live stream for the caller (`409 no_session` when idle) and rejects unknown fields or out-of-range values with `400 invalid_request`.
 - Any live participant may update `own_mix` and `slot_updates` for their own stream.
-- Only the session owner (or a device with Host control) may change `host_output_mode`; a guest attempting to set `host_output_mode` receives `409 not_session_owner` with zero host speaker side effects. All writes return the updated `PartyAudioState` and broadcast `0x554C StateSync` to opted-in streams.
+- Only the session owner may change `host_output_mode`. A guest attempting to set `host_output_mode` receives `409 not_session_owner` with zero host speaker side effects. All writes return the updated `PartyAudioState` and broadcast `0x554C StateSync` to opted-in streams.
 
 ## Files
 
 File transfer lets a paired device send files to the PC and fetch them back. It needs the host's `file_transfer` setting (off by default) and the device's Upload files or Download files bit, which no device has until the console grants it. Both are read on every request and every 250 ms while a transfer runs: turning either off ends a running upload with `403` and deletes its `.part` file, and ends a running download before its last byte. Files go to and come from `file_transfer_dir`, or the signed-in user's `Downloads\Rubylight` when that is empty, and are read and written as that Windows user.
 
-While a stream runs or starts, uploads and downloads together move at `file_transfer_stream_mbps` (50 Mbit/s by default; 0 for full speed); the rate is read again every 250 ms. Otherwise they run at full speed.
+While a stream runs or starts, uploads and downloads share `file_transfer_stream_mbps` (50 Mbit/s by default, 0 for full speed) with shared folders and clipboard image and file transfers over HTTPS. This includes clipboard pictures even when ordinary file transfer is off. The host checks the rate every 250 ms. Otherwise transfers run at full speed. Nightjar allows 30 seconds without progress while downloading a clipboard image or file range. The stream can show progress for longer copies, except during direct display conversion, where a banner would interrupt the video path.
 
 ```http
 GET /api/native/v1/files
@@ -886,6 +895,8 @@ A paired HTTPS `/serverinfo` reply can offer `GameQuitTarget` to devices with La
 
 Keep the target shown on Home through the confirmation and any PIN prompt. For an active stream use the successful launch or resume reply. A missing or malformed target on a supporting host disables Quit for that stream. For a co-op or isolated game the host returns `42.30e6ba23-1050-46c1-8c28-994183afe3e0.stream`. The middle part identifies the stream that owns the slot. The paired device can quit that game after the stream ends, until a reconnect replaces its launch ID. For native Quit, use that ID as `generation`, set `returns` to zero and include `"separate":true`. A bare `separate` denotes a secondary role and grants no Quit. Use Leave and restore PC only for a verified foreground target. Neither `/session/end` nor `/session/disconnect` closes a background game. Clients with neither a serverinfo offer nor the native capability keep their previous behavior.
 
+An entry that starts nothing, such as Desktop, has no game to quit. A paired HTTPS `/serverinfo` reply then has `<GameIsDesktop>1</GameIsDesktop>` beside a `currentgame` that names it, the successful launch or resume reply has it for the stream, and `/applist` marks the entry with `<IsDesktop>1</IsDesktop>`. The entry's configuration decides: one with a command, a game, its own preparation commands or a PC command with an undo is an app to quit. A detached command makes one too, except in an entry named Desktop, where it is a helper. Without these fields a client treats the app as a game. Quitting it still ends the session, and Nightjar calls that **End session**.
+
 When native capabilities include `session.targeted_quit`, send `{"app_id":42,"generation":"30e6ba23-1050-46c1-8c28-994183afe3e0","returns":2}` to `POST /session/quit-game`. A device with Launch alone can use the paired GameStream HTTPS request `GET /cancel-game?target=<value>`. Success requires both `<cancel>1</cancel>` and the matching `GameQuitTarget` in the reply. A previous game can already be back by the time the reply arrives. Never retry a targeted request as an unconditional `/cancel` or `/session/close-game`. The original endpoints on older hosts ignore additional arguments, so both new operations use distinct paths.
 
 ### Leave and restore PC (`session.targeted_end`)
@@ -923,13 +934,53 @@ Listed while the host's `launch_curtain` is on (off by default). A launch that s
 
 Listed for devices with View or Launch. Reads and toggles the host's physical monitor privacy curtain (`off`, `blank`, or `poster`), which covers physical monitors with a topmost `WDA_EXCLUDEFROMCAPTURE` window hidden from stream capture.
 
-- `GET /session/privacy-curtain` returns `mode` (`off`, `blank`, `poster`), `active`, `emergency_dismissed`, `can_toggle`, and `monitors_covered`.
+- `GET /session/privacy-curtain` returns `mode` (`off`, `blank`, `poster`), `active`, `emergency_dismissed`, `can_toggle`, `monitors_covered`, `monitors_total`, and `coverage_complete`. The total counts physical monitors including those excluded to protect capture. A zero total means no verified physical targets. Only a nonzero, fully covered set makes both `active` and `coverage_complete` true. A requested mode may remain set during partial coverage. Older hosts omit both new fields and their `active` only indicates some coverage.
 - `POST /session/privacy-curtain` with `{"mode": "off" | "blank" | "poster"}` (strict request schema, unknown fields return `400 invalid_request`; requires Launch permission) updates the active session's curtain mode live and returns the updated `PrivacyCurtainStatus`.
 
 ```json
 { "mode": "off", "active": false, "emergency_dismissed": false,
-  "can_toggle": false, "monitors_covered": 0 }
+  "can_toggle": false, "monitors_covered": 0, "monitors_total": 0, "coverage_complete": false }
 ```
+
+## Check the Auto bitrate (`session.auto_rate_check`)
+
+A paired PC advertises `AutoRateCheckVersion=1` in serverinfo when adaptive bitrate is on. The native feature is listed to a device allowed to launch. Older clients need no change.
+
+An idle foreground page on the local network may POST `{"wanted_kbps":28284,"link_mbps":0}` to `/session/auto-rate-check`. The first number is the total conventional stream budget, from 4,000 to 200,000 kbps. The optional second number is the port speed the client will report at launch, or zero. The [reply](../client/protocol/native-api/tests/fixtures/auto_rate_check.json) gives a one-use ticket, the video UDP port and the test rate. Use the IP of the authenticated connection.
+
+The [wire definitions](../client/protocol/native-api/src/auto_rate_check.rs) cover both paths. The client sends Hello, retries it once if needed and must echo the host's random challenge from the same endpoint. At launch it stops before the data transfer if the first round trip leaves too little time for another round trip and 160 ms of data. The host then paces numbered packets for up to 230 ms. Only the matching device may report measured kbps, zero if the requested budget fits, or cancel. A single stall or missing evidence produces no decision. The host allows one check at a time and budgets page and launch traffic separately, each up to 16 MiB per device per minute and at least five seconds between checks. Starting any stream preempts idle work.
+
+An eligible new `/launch` may include `rlAutoRateKbps`, `rlAutoRateLink`, `rlAutoRatePath` (`local`, `remote` or `mobile`) and the page's `rlAutoRateTicket` for the same PC and path. Network identifiers stay on the client. A successful check covers an equal or lower request, an overloaded one an equal or higher request. The answer expires in 60 seconds or after one launch.
+
+Without an applicable result, remote routes and routes with an early network cut on the last stream may receive `<autoRateCheck>port:kbps:ticket</autoRateCheck>` in the successful launch response. Only the named pending stream may use it, before RTSP. The client allows at most 300 ms. Uncapped mobile checks use at most 32,000 kbps, under one MB. An absent, late or uncertain result leaves launch unchanged. An overloaded result can lower the first encoder rate while preserving the original ceiling.
+
+## Monitors for a launch (`session.launch_monitor`)
+
+Lists the monitors a device can start a stream on, so that a player picks one before the game opens. Listed to a device with Launch apps and Keyboard, the grants that already let it change the monitor during a stream (`Ctrl+Alt+Shift+F1`), and never to a guest of an invitation.
+
+`GET /session/launch-monitors` only reads. It wakes no monitor, prepares nothing and works without a stream. A client reads it when it shows the choice and does not poll it.
+
+```json
+{ "monitors": [
+    { "id": "{b4f6a2f0-8d0e-5d3c-9a53-6f0f2a1f7c11}", "index": 1, "name": "\\\\.\\DISPLAY1",
+      "friendly_name": "Living Room TV", "width": 3840, "height": 2160,
+      "refresh_millihz": 119880, "primary": true },
+    { "id": "{0a1d2c55-41f7-5f0c-8f0a-3f6f7f1b9e02}", "index": 2, "name": "\\\\.\\DISPLAY2",
+      "friendly_name": "", "width": 1920, "height": 1080,
+      "refresh_millihz": 60000, "primary": false } ],
+  "display": "monitor",
+  "apps": [ { "app_id": 881448767, "display": "virtual" } ] }
+```
+
+- `monitors`: the monitors that are on, in the order the shortcut counts them (`index` 1 is F1). Screens that show the same picture count once, and the host's own virtual displays are left out, so an index can be missing. `id` stays the same when a monitor is plugged in again. `friendly_name` is empty where the monitor gives none, and a size or rate the PC cannot read is 0.
+- `display`: what a launch streams that leaves the display to the host. `monitor` is one of these monitors. `virtual` is a virtual display. `fixed` is something a launch cannot change: one window, a background desktop, a game's own compositor or a display named by hand as virtual. `apps` names the apps for which it is something else. A client treats a value it does not know as `fixed`.
+
+A launch names its monitor with `rlLaunchMonitor=<id>` on `/launch` or `/resume`. A client offers the choice with two or more monitors and only for a launch whose `display` is `monitor`, or `virtual` when it asks for the PC's own monitor (`hostDisplay=physical`).
+
+- The stream is prepared on that monitor before its first picture. The PC's settings stay as they are, and the next launch without the parameter streams the usual display.
+- The choice never turns a virtual display, a window or a background stream into a monitor. The host ignores it there, for a guest and for a co-op player.
+- A monitor that is not on, or a device without Keyboard, never fails the launch. The stream shows the usual display, and the launch reply carries `<clientWarning>` with the reason, `launch_monitor_unavailable` or `launch_monitor_not_allowed`, and the sentence to show.
+- A host without the feature ignores the parameter like any other it does not know. Moonlight sends none.
 
 ## Generated frames (`session.frame_generation`)
 
@@ -1000,20 +1051,49 @@ A device with **Approve new devices** or Host control approves a new one from th
 
 ## USB forwarding
 
-Feature `usb` is listed while the host's USB forwarding setting (`usb_forwarding`, off by default) is on and its USB/IP driver (usbip-win2) is installed. The device needs the `usb` permission.
+Feature `usb` is listed while USB devices are on at the host (`usb_forwarding`, off by default) and its USB/IP driver (usbip-win2, on Linux `vhci_hcd`) is ready. The device needs the `usb` permission.
 
-`usb` is a boolean in `permissions`, missing from older hosts and then `false`. Like host control, it is not a `perm` bit, and only the admin console sets it. Unlike host control, turning `allow_usb` off disconnects the device, as removing `perm` bits does. It is `"allow_usb": true` in the device's `extra` map: only a JSON `true`, never a string, a number, a `perm` bit or an access level. `/api/clients/update` accepts `true`, `false` or `null` for it.
+`usb` is a boolean in `permissions`, missing from older hosts and then `false`. It is not a `perm` bit. It follows the owner's answer for the device, `"allow_usb"` in the device's `extra` map, which only the admin console sets: `/api/clients/update` accepts `true`, `false` or `null`, and only a JSON `true` is a yes. Without an answer (`null` or missing), a device the owner paired has it exactly while it has both Keyboard and Mouse. Devices that came by an invite, guests and browsers never have it without a `true`, and then only together with Keyboard and Mouse. A change that takes it away disconnects the device, as removing `perm` bits does.
+
+**Where the PC stands.** The capabilities have `"usb": {"version": 3, "state": "…"}` on hosts that can take USB devices; older hosts and macOS have no `usb` there. Clients show what is missing by `state`:
+
+| `state` | Meaning |
+|---|---|
+| `ready` | The driver runs and USB devices are on: attach away |
+| `needs_setup` | One `POST /usb/setup`, or **Set up** in the console, away |
+| `setting_up` | The driver is being installed |
+| `needs_restart` | Installed; works after Windows restarted once. A restart of the host changes nothing about it |
+| `needs_administrator` | The PC's administrator installs the driver (Linux) |
+| `off` | The owner turned USB devices off; only the console turns them on again |
+| `not_allowed` | This device may not use them. Guests get this for every state but `ready` |
+
+Take an unknown `state` as if it were missing and go by the feature and the permission.
+
+**Setting it up.** `POST /usb/setup` starts one fixed thing: it installs the USB/IP driver the host ships, where that is missing, and turns `usb_forwarding` on. It takes no parameters. Both methods answer `{"state": "…", "error": null}`; `error` is why the last installation failed; the state is `needs_setup` again then, USB devices stay off, and another press tries again. The PC's USB hubs restart meanwhile, so a read may fail when its network adapter is on one: keep asking `GET /usb/setup` until the state is no longer `setting_up`. A second press while one runs, or on a PC that is ready, is no error. It is refused:
+
+| HTTP | `code` | When |
+|---|---|---|
+| 400 | `invalid_request` | The body has parameters |
+| 403 | `usb_disabled` | The device is a guest or came by an invite, may not use USB devices, or the owner turned them off |
+| 404 | `not_found` | The host takes no USB devices (macOS) |
+| 409 | `host_in_use` | Somebody streams from the PC |
+| 503 | `temporarily_unavailable` | The administrator has to install the driver, or paired devices started it three times within ten minutes |
 
 | Method | Path | Needs | Result |
 |---|---|---|---|
+| GET | `/usb/setup` | any paired device | UsbSetup |
+| POST | `/usb/setup` | the owner's own device with `usb` | UsbSetup |
+| POST | `/usb/attach` | any paired device | UsbAttachAnswer |
 | GET | `/usb/tunnel` | `usb`, a token | 101, then USB/IP |
 
-- The USB tunnel is a request with `Connection: Upgrade`, `Upgrade: rubylight-usbip/1` and `X-Rubylight-Usb-Token` (32 hex digits). The token comes from control message `0x553A` ([control messages](control-messages.md#0x553a-usb-forwarding)): it is good once, for 30 s, and only for the device that asked for it. After `101 Switching Protocols` the connection carries standard USB/IP, with the client as the USB/IP server. The host relays it to its driver over 127.0.0.1, checking every message against what the driver asked, so no USB/IP port is reachable from the network and a client can't hand the driver malformed USB/IP. A missing token or `Upgrade` is `invalid_request`, and an unknown, expired, already used or another device's token `not_found`.
+- The USB tunnel is a request with `Connection: Upgrade`, `Upgrade: rubylight-usbip/1` and `X-Rubylight-Usb-Token` (32 hex digits). The token comes from control message `0x553A` ([control messages](control-messages.md#0x553a-usb-forwarding)) or from `POST /usb/attach`: it is good once, for 30 s, and only for the device that asked for it. After `101 Switching Protocols` the connection carries standard USB/IP, with the client as the USB/IP server. The host relays it to its driver over 127.0.0.1, checking every message against what the driver asked, so no USB/IP port is reachable from the network and a client can't hand the driver malformed USB/IP. It also reads the device's own descriptors on the way: a network adapter ends the attachment with reason `9` unless `usb_network_adapters` is on, whatever the client said about the device. A missing token or `Upgrade` is `invalid_request`, and an unknown, expired, already used or another device's token `not_found`.
+- `POST /usb/attach` (`usb.version` 3) attaches devices before the game starts, because many games look for a wheel only once. `start` is a name the client gives this start, 1 to 32 letters or digits, and `/launch` or `/resume` carries it as `rlUsbStart`; `message` is one `0x553A` message as an array of bytes, or missing to ask only for news. `{"messages": [[…]]}` has the host's messages since the last request, the same ones a stream would carry, under the same checks: `TUNNEL_READY`, or a `STATUS` with the reason it is refused. Then the client opens the tunnel as usual and calls `/launch` or `/resume`; the stream of that launch takes over what is attached under the same `request_id`s, and every message after that travels on `0x553A`. A message for the same `start` that arrives once the stream runs belongs to that stream too, and a launch without the name takes nothing over. A new `start` gives back what an older one brought. Without a stream the devices go back 30 seconds after the last request that asked for one, or after the last launch that brought no stream; a launch that is still preparing keeps them. An `ATTACH_REQUEST` from a device that would join another player's game is `host_in_use`, because that player is asked first: the client sends it again on `0x553A` once its stream runs. A client with nothing to bring sends nothing here.
 - An attachment ends with the client's own DETACH, the console's detach (`POST /api/usb/detach`), either end closing the tunnel, the stream ending, or the device disconnecting. The client hears why on `0x553A`, unless it is the one that disconnected.
 
 | HTTP | `code` | When |
 |---|---|---|
-| 403 | `usb_disabled` | The host's USB forwarding setting is off, or the device has no `usb` permission |
+| 403 | `usb_disabled` | USB devices are off at the host, or the device has no `usb` permission |
+| 409 | `host_in_use` | `POST /usb/attach`: the device would join another player's game, who is asked first |
 | 409 | `usb_limit` | The host already forwards as many devices as it allows |
 
 ## Stream DVR (`stream.dvr`)
@@ -1070,18 +1150,25 @@ The caller's stream is the one its device plays or watches; without one, `sessio
 | `sound_unavailable` | The host cannot capture its sound, sends silence and retries |
 | `app_sound_missing` | The audio source is one app only, and the host has not found it or cannot capture it |
 | `sound_not_connected` | The client's audio ping never reached the host |
-| `controller_driver` | The virtual gamepad driver is missing or refuses the host |
+| `controller_unavailable` (formerly `controller_driver`) | Virtual controllers unavailable without a specific cause |
+| `controller_admin` | Virtual controllers require administrator rights on the PC |
+| `controller_repair` | The virtual gamepad driver is missing, broken or repeatedly refuses the host |
+| `controller_unseen` | A virtual controller was made, but Windows never started or listed its device, so games can't see it |
+| `xbox_controller_unseen` | Windows has no driver for the virtual Xbox One or Xbox Series controller, as on Windows Server, or didn't load it, so games can't see it |
 | `input_not_ready` | The host has no input path for the stream, or not for its controllers yet |
 | `input_blocked` | Windows refuses the injected input (mostly the lock screen or a permission prompt) |
 | `input_not_allowed` | The device sends input its permissions do not allow |
 | `games_on_monitor` | Windows keeps another display as the main one, so games open there |
 | `xbox_controllers_full` | Windows' four XInput players are taken, so a controller of this stream plays as a DualShock 4 |
+| `xbox_stand_in` | Automatic gave a controller the `xinput_x360` type, because this Windows has no driver for the Xbox Series one |
 | `hdr_picture_unlabelled` | The game's picture looks like HDR10, but Windows reports an ordinary one, so its colors are washed out. A guess from the picture, made only for games known to ask the graphics card for HDR |
 | `hdr_needs_real_display` | The running game offers HDR only on a display connected to the graphics card, and the stream shows a virtual one |
 
-The remedies are `bitrate_stepdown`, `wifi_keep_awake`, `hdr10_picture` and `hdr_display`. `bitrate_stepdown` lowers the stream's live bitrate by a fifth, never below 500 kbps, capped where a client's `/bitrate` request would be (`max_bitrate`, and the codec's runtime cap: 8 Gbps for PyroWave, 2 Gbps otherwise), so `target_kbps` is what the host applies. The step keeps the launch's FEC share inside the bitrate, so the encoder's own rate moves by the same fifth and an undo gives it back exactly. As a manual change does, the client's bitrate takes over from the host's own bitrate controllers for the rest of the stream, undo included. `wifi_keep_awake` turns on gap-only 4-byte (`RLKA`) video-port keep-awake datagrams at the default 2 ms interval for this stream so aggressive Wi-Fi power saving does not batch frames into stutters; its trial runs independently of `bitrate_stepdown` and refuses with `already_active` when keep-awake is already enabled. `POST /stream/doctor/apply` with `{"action": "apply", "remedy": "bitrate_stepdown"}` (or `"wifi_keep_awake"`) applies it; `{"action": "undo", "remedy": "bitrate_stepdown", "trial_id": "t-3"}` returns to `previous_value`. Trials live in the stream and end with it; nothing is saved. A trial whose bitrate something else changed since (the player, or another client request) has `can_undo` false, and its undo is refused with 422 `not_writable` so that change stays. An undo the host's limit now holds below `previous_value` is refused with 422 `not_writable` (`capped`) and the trial stays; a bitrate that moved between the host reading and setting it is refused the same way (`bitrate_changed`), with nothing changed. Only the stream's owner applies a remedy: a guest reads the snapshot with `caller_is_owner` false and each remedy's `reason` `not_owner`, and a device without Launch reads `permission_required`. Other refusals name `at_minimum`, `trial_active`, `already_active`, `bitrate_unknown`, `no_trial` (422 `invalid_value`) and `unknown_remedy` (422 `invalid_value`).
+The remedies are `bitrate_stepdown`, `wifi_keep_awake`, `hdr10_picture`, `hdr_display` and `xinput_pad`. `bitrate_stepdown` lowers the stream's live bitrate by a fifth, never below 500 kbps, capped where a client's `/bitrate` request would be (`max_bitrate`, and the codec's runtime cap: 8 Gbps for PyroWave, 2 Gbps otherwise), so `target_kbps` is what the host applies. The step keeps the launch's FEC share inside the bitrate, so the encoder's own rate moves by the same fifth and an undo gives it back exactly. As a manual change does, the client's bitrate takes over from the host's own bitrate controllers for the rest of the stream, undo included. `wifi_keep_awake` turns on gap-only 4-byte (`RLKA`) video-port keep-awake datagrams at the default 2 ms interval for this stream so aggressive Wi-Fi power saving does not batch frames into stutters; its trial runs independently of `bitrate_stepdown` and refuses with `already_active` when keep-awake is already enabled. `POST /stream/doctor/apply` with `{"action": "apply", "remedy": "bitrate_stepdown"}` (or `"wifi_keep_awake"`) applies it; `{"action": "undo", "remedy": "bitrate_stepdown", "trial_id": "t-3"}` returns to `previous_value`. Trials live in the stream and end with it; nothing is saved. A trial whose bitrate something else changed since (the player, or another client request) has `can_undo` false, and its undo is refused with 422 `not_writable` so that change stays. An undo the host's limit now holds below `previous_value` is refused with 422 `not_writable` (`capped`) and the trial stays; a bitrate that moved between the host reading and setting it is refused the same way (`bitrate_changed`), with nothing changed. Only the stream's owner applies a remedy: a guest reads the snapshot with `caller_is_owner` false and each remedy's `reason` `not_owner`, and a device without Launch reads `permission_required`. Other refusals name `at_minimum`, `trial_active`, `already_active`, `bitrate_unknown`, `no_trial` (422 `invalid_value`) and `unknown_remedy` (422 `invalid_value`).
 
 `hdr10_picture` is offered beside `hdr_picture_unlabelled`: the host reads the game's picture as HDR10 for this stream, as the `hdr_picture` setting does for a game, and an undo reads it as Windows reports it again. `hdr_display` is offered beside `hdr_needs_real_display` while the PC has a real HDR display, whose name is in the remedy's `display`, with a refused one too: the running game plays there from its next start. It is the one remedy that is saved (the game's `display-output`, `virtual-display-mode` and `dd-configuration-option`), so it needs the Host control permission (`reason` `host_control_required` otherwise). Its undo puts the game's previous settings back, and is refused with 422 `not_writable` when they changed since. Both report `applied_value` 1 and `previous_value` 0. A client that does not know them ignores them.
+
+`xinput_pad` is offered beside `xbox_controller_unseen`: the stream's Xbox One and Xbox Series controllers become **Xbox 360 (works without focus)** (`gamepad = xinput_x360`) at once, which needs none of Windows' Xbox drivers. It lasts for this stream, its undo gives the chosen type back, and the saved type never changes. It is refused with 422 `not_writable` and `gamepad_driver_outdated` when the PC's gamepad driver is older and doesn't have the type, and with `xbox_controllers_full` while XInput's four places are taken; every controller stays as it is then. The answer waits up to two seconds for the controllers to change.
 
 ## Reserved features
 
@@ -1182,10 +1269,11 @@ Modules (serde shapes as in the examples above, all `snake_case`; the source is 
 | `pairing` | `PairingRequests`, `PairingRequest`, `PairingApprove`, `PairingDeny`, `PairingApproved` |
 | `doctor` | `DoctorSnapshot`, `EncoderFacts`, `HostStages`, `HostStage`, `StageTimes`, `PipelineRates`, `ActiveTrial`, `EligibleRemedy`, `RemedyId`, `HostProblem`, `DoctorApplyRequest`, `DoctorAction` |
 | `quick_suspend` | `QuickSuspendStatus`, `SuspendState`, `QuickSuspendRequest` |
+| `launch_monitor` | `LaunchMonitors`, `LaunchMonitor`, `AppDisplay`, `LaunchDisplay`, and `LAUNCH_OPTION` (`rlLaunchMonitor`) |
 | `curtain` | `LaunchCurtainSnapshot`, `CurtainPhase`, `CurtainPrompt`, `CurtainDismissRequest` |
 | `hub` | `HubSnapshot`, `HubCapabilitiesSnapshot`, `CoverEntry`, `SyncProfile`, `ProfileScope`, `NetworkMatcher`, `StreamProfileSpec`, `DisplayMatcher`, `InputDeckSummary`, `HostOverrideSummary`, `ProfileWrite`, `ProfileDeleteResult` |
 | `workstation_agent` | `PATH`, `MAX_AUDIT_TAIL`, `WorkstationAgentStatus`, `WorkstationAgentState`, `WorkstationAgentAuditRow`, `WorkstationAgentAction`, `WorkstationAgentActionRequest` |
-| `usb` | `TUNNEL_PATH`, `UPGRADE`, `TOKEN_HEADER`, `TOKEN_BYTES`, `TOKEN_TTL_SECS` |
+| `usb` | `TUNNEL_PATH`, `UPGRADE`, `TOKEN_HEADER`, `TOKEN_BYTES`, `TOKEN_TTL_SECS`, `ATTACH_PATH`, `ATTACH_VERSION`, `AHEAD_SECS`, `START_OPTION`, `UsbAttach`, `UsbAttachAnswer`, `UsbSetup` |
 | `error` | `ErrorBody`, `ApiError`, `ErrorCode` with `ErrorCode::status()`, the table in [Errors](#errors) |
 
 ## Host Hub Sync (`hub.sync`)

@@ -97,7 +97,8 @@ final class GameStreamLoops {
 
     void runExpireRateChanges() {
         if (!game.connected || game.rateChanges == null) return;
-        EnumSet<StreamRateChanges.Answer> expired = game.rateChanges.expire(SystemClock.uptimeMillis());
+        EnumSet<StreamRateChanges.Answer> expired = game.rateChanges.expire(SystemClock.uptimeMillis(),
+                game.foreground && !game.background.held());
         if (expired.contains(StreamRateChanges.Answer.AUTOMATIC_NO_ANSWER)) {
             game.bitrateHandler.removeCallbacks(game.updateRateChangeBitrate);
             LimeLog.warning("Automatic bitrate: the host did not answer a rate change; off for this stream");
@@ -117,7 +118,10 @@ final class GameStreamLoops {
                     " ms; the stream goes on from " + game.streamStartBitrateKbps + " kbps");
             game.adaptation.streamBitrateKnown(game.rateChanges, 0);
         }
-        if (!expired.isEmpty()) game.menuActions.refreshBitrate();
+        if (!expired.isEmpty()) {
+            game.adaptation.finishRestore();
+            game.menuActions.refreshBitrate();
+        }
         game.adaptation.scheduleRateChangeExpiry();
     }
 

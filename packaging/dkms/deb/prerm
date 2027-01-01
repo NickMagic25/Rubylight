@@ -1,0 +1,9 @@
+#!/bin/sh
+# An upgrade builds its own. A running driver stays until the next start: the desktop uses its displays.
+if [ -e /var/lib/dkms/rubylight-vdisplay/@VERSION@ ]; then
+	dkms remove -m rubylight-vdisplay -v @VERSION@ --all
+fi
+if [ "$1" = remove ] && [ -d /sys/module/rubylight_vdisplay ]; then
+	echo "Restart to unload the running virtual display driver."
+fi
+exit 0

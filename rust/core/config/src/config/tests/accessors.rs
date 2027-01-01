@@ -49,7 +49,7 @@ fn a_shared_folder_is_a_folder_on_a_drive() {
     }
     assert_eq!(
         super::valid_folder_root("/home/me/My games"),
-        cfg!(target_os = "linux")
+        cfg!(any(target_os = "linux", target_os = "macos"))
     );
     for root in [
         "/",
@@ -103,10 +103,11 @@ fn file_transfer_is_off_with_4_gib_uploads_paced_at_50_mbps_while_streaming() {
 }
 
 #[test]
-fn usb_forwarding_is_off_with_4_devices_at_once() {
+fn usb_devices_are_off_with_8_at_once_and_no_network_adapters() {
     let mut config = super::Config::default();
     assert!(!config.usb_forwarding());
-    assert_eq!(config.usb_max_devices(), 4);
+    assert!(!config.usb_network_adapters());
+    assert_eq!(config.usb_max_devices(), 8);
     let saved = serde_json::json!({"usb_forwarding": "enabled", "usb_max_devices": "16"});
     config.update(saved.as_object().unwrap()).unwrap();
     assert!(config.usb_forwarding());
@@ -115,7 +116,7 @@ fn usb_forwarding_is_off_with_4_devices_at_once() {
         let saved = serde_json::json!({ "usb_max_devices": bad });
         assert!(config.update(saved.as_object().unwrap()).is_err(), "{bad}");
         let parsed = super::Config::parse(&format!("usb_max_devices = {bad}\n")).unwrap();
-        assert_eq!(parsed.usb_max_devices(), 4, "{bad}");
+        assert_eq!(parsed.usb_max_devices(), 8, "{bad}");
     }
     let saved = serde_json::json!({"usb_max_devices": 1});
     config.update(saved.as_object().unwrap()).unwrap();

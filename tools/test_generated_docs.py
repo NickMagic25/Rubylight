@@ -85,27 +85,27 @@ class HostSettingsCodegen(unittest.TestCase):
 
             self.assertEqual(generated_docs.run_all(check=True, docs=HOST_DOCS, root=root), [])
 
-            # Tamper with one generated Rust file and docs/configuration.md.
+            # Tamper with one generated Rust file and docs/settings.md.
             tampered_rs = root / 'rust/core/config/src/config/retired_gen.rs'
             bad_rs = tampered_rs.read_text(encoding='utf-8') + '// drift\n'
             tampered_rs.write_text(bad_rs, encoding='utf-8', newline='\n')
 
-            tampered_md = root / 'docs/configuration.md'
+            tampered_md = root / 'docs/settings.md'
             bad_md = tampered_md.read_text(encoding='utf-8').replace('### This PC', '### Stale PC', 1)
             tampered_md.write_text(bad_md, encoding='utf-8', newline='\n')
 
             stale = generated_docs.run_all(check=True, docs=HOST_DOCS, root=root)
-            self.assertEqual(sorted(stale), ['docs/configuration.md', 'rust/core/config/src/config/retired_gen.rs'])
+            self.assertEqual(sorted(stale), ['docs/settings.md', 'rust/core/config/src/config/retired_gen.rs'])
             # --check must leave files untouched.
             self.assertEqual(tampered_rs.read_text(encoding='utf-8'), bad_rs)
             self.assertEqual(tampered_md.read_text(encoding='utf-8'), bad_md)
 
             # Regenerating restores exact parity and is idempotent.
             fixed = generated_docs.run_all(check=False, docs=HOST_DOCS, root=root)
-            self.assertEqual(sorted(fixed), ['docs/configuration.md', 'rust/core/config/src/config/retired_gen.rs'])
+            self.assertEqual(sorted(fixed), ['docs/settings.md', 'rust/core/config/src/config/retired_gen.rs'])
             self.assertEqual(generated_docs.run_all(check=True, docs=HOST_DOCS, root=root), [])
             self.assertEqual(tampered_rs.read_bytes(), (ROOT / 'rust/core/config/src/config/retired_gen.rs').read_bytes())
-            self.assertEqual(tampered_md.read_bytes(), (ROOT / 'docs/configuration.md').read_bytes())
+            self.assertEqual(tampered_md.read_bytes(), (ROOT / 'docs/settings.md').read_bytes())
 
     def test_every_setting_is_read_by_the_host(self):
         """A key only the console, a list or a test knows is a switch that does nothing."""

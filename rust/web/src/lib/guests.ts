@@ -34,7 +34,8 @@ export function lifetime(expiry: Expiry, amount: number, unit: number): number |
   return Number.isFinite(seconds) && seconds >= MIN_SECONDS && seconds <= MAX_SECONDS ? seconds : null;
 }
 
-const loopback = (hostname: string) => {
+/** Whether a page was opened on this PC itself. */
+export const loopback = (hostname: string) => {
   const name = hostname.replace(/^\[|\]$/g, '').toLowerCase();
   return name === 'localhost' || name === '::1' || name.endsWith('.localhost') || /^127\./.test(name);
 };

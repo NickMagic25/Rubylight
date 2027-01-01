@@ -13,10 +13,17 @@ pub(super) struct SettingsReturn {
     pub(super) row: Option<&'static str>,
 }
 
+/// Whether the focus stays on `response` when it is given. A button that is off for now senses no clicks,
+/// yet reads as enabled: egui would drop the focus, and the one turn to hand it out would be spent.
+pub(super) fn takes_focus(response: &Response) -> bool {
+    response.enabled() && response.sense.is_focusable()
+}
+
 impl Launcher {
     /// Brings egui's style, the zoom and the language in line with the settings. Cheap when
     /// nothing changed: the style is rebuilt only for a new palette or motion setting.
-    pub(super) fn sync_look(&mut self, ctx: &egui::Context, hosts: &Hosts) {
+    pub(super) fn sync_look(&mut self, ui: &Ui, hosts: &Hosts) {
+        let ctx = ui.ctx();
         let s = &self.settings;
         let still = match s.reduce_motion {
             ReduceMotion::Reduce => true,
@@ -25,6 +32,9 @@ impl Launcher {
         };
         // The Theme setting's look, high contrast over it; a change shows on the next frame.
         let look = crate::theme::Look::of(s.theme, self.system_light, s.high_contrast);
+        let lang = crate::strings::resolve(s.language, &self.system_languages);
+        crate::strings::set(lang);
+        let (look, still) = self.sync_plugin(ui, look, still, lang);
         if self.look != Some((look, still)) {
             crate::theme::set_theme_look(ctx, look, still);
             if !still {
@@ -34,13 +44,16 @@ impl Launcher {
             self.look = Some((look, still));
         }
         // The stream's overlay runs without the launcher and resolves Auto itself (`Gui::follow_auto_zoom`).
-        ctx.data_mut(|d| d.insert_temp(egui::Id::NULL, crate::gui::AutoZoom(s.ui_zoom == 0)));
+        ctx.data_mut(|d| {
+            d.insert_temp(
+                egui::Id::NULL,
+                crate::gui::AutoZoom(self.settings.ui_zoom == 0),
+            )
+        });
         let zoom = self.zoom_now(ctx) as f32 / 100.0;
         if (ctx.zoom_factor() - zoom).abs() > f32::EPSILON {
             ctx.set_zoom_factor(zoom);
         }
-        let lang = crate::strings::resolve(s.language, &self.system_languages);
-        crate::strings::set(lang);
         let sig = hosts_script_sig(hosts);
         if sig != self.title_scripts.0 || sig == 0 {
             self.title_scripts = (sig, collect_title_scripts(hosts));
@@ -96,6 +109,11 @@ impl Launcher {
     }
 
     pub fn go(&mut self, screen: Screen) {
+        if matches!(self.screen, Screen::Plugins | Screen::Plugin(_))
+            && !matches!(screen, Screen::Plugins | Screen::Plugin(_))
+        {
+            self.plugins.catalog = Default::default();
+        }
         if screen != self.screen
             && let Screen::Game { host, .. } = self.screen
         {
@@ -163,9 +181,11 @@ impl Launcher {
             || view.connecting.is_some()
             || view.waking.is_some()
             || numpad::is_open(ctx);
+        let was_running = self.controller_test.running();
         let swap = self.settings.swap_face_buttons;
         let held_back = self.controller_test.step(ctx, view.pads, swap, covered);
-        if held_back && self.screen == Screen::Controllers {
+        let ended_on_page = was_running && !self.controller_test.running() && !covered;
+        if (held_back || ended_on_page) && self.screen == Screen::Controllers {
             self.focus_screen = true;
         }
     }
@@ -184,6 +204,8 @@ impl Launcher {
             | Screen::Shortcuts
             | Screen::StreamHotkeys
             | Screen::WheelPlaces
+            | Screen::Plugins
+            | Screen::Plugin(_)
             | Screen::About
             | Screen::LatencyBenchmark
             | Screen::HdrCalibration => self.leave_subpage(),
@@ -196,7 +218,8 @@ impl Launcher {
             | Screen::Game { .. }
             | Screen::AllGames
             | Screen::HostDetails(_)
-            | Screen::Files(_) => self.open(Screen::Settings),
+            | Screen::Files(_)
+            | Screen::UsbDevices(_) => self.open(Screen::Settings),
             _ => self.switch(Screen::Settings),
         }
     }
@@ -237,7 +260,7 @@ impl Launcher {
 
     /// Back from a Settings page (Profiles, Controllers, Shortcuts) to the Settings row that
     /// opened it, in the main settings or a PC's or game's.
-    pub(super) fn leave_subpage(&mut self) {
+    pub fn leave_subpage(&mut self) {
         if self.scoped_controllers()
             && let Some(&(screen, _)) = self.trail.last()
         {
@@ -301,6 +324,9 @@ impl Launcher {
         // Arrow keys and the D-pad move the focus at the end of a pass, where egui never reports
         // `gained_focus`: the move shows here as a new focused key, and the item scrolls into view
         // on that too (Tab moves report both; scrolling twice is one scroll).
+        if response.has_focus() {
+            self.walk.sent = None;
+        }
         if response.has_focus() && self.focused_key.as_deref() != Some(key) {
             self.focused_key = Some(key.to_owned());
             self.reveal(response);
@@ -315,14 +341,13 @@ impl Launcher {
         if response.clicked() {
             self.pressed_key = Some(key.to_owned());
         }
-        // A button that is off for now senses no clicks, yet reads as enabled: egui would drop the focus it
-        // is given, and the page's one turn to hand it out would be spent.
-        if !response.enabled() || !response.sense.is_focusable() {
+        if !takes_focus(response) {
             return;
         }
         if self.restore_key.as_deref() == Some(key) {
             self.restore_key = None;
             self.focus_screen = false;
+            self.walk.sent = Some(key.to_owned());
             response.request_focus();
             self.reveal(response);
         } else if first && self.focus_screen && self.restore_key.is_none() {
@@ -358,7 +383,7 @@ impl Launcher {
         let below = if safe > 0.0 && frame::foot(&response.ctx) == 0.0 {
             safe + 16.0
         } else {
-            0.0
+            frame::focus_foot(&response.ctx)
         };
         clear.rect = clear
             .rect
@@ -370,6 +395,27 @@ impl Launcher {
     /// Gives the screen's first item focus again (after a stream or a dialog).
     pub fn refocus(&mut self) {
         self.focus_screen = true;
+    }
+
+    /// Recovers living-room focus after returning from sleep or background (tvOS / TV layout).
+    /// Keeps an open dialog focused, or returns to the item the player was last on (falling back
+    /// to the screen's first item if that item disappeared while asleep).
+    pub fn resume_from_foreground(&mut self) {
+        if !(self.tv || self.apple_tv) || self.screen == Screen::HdrCalibration {
+            return;
+        }
+        if !matches!(self.dialog, Dialog::None) {
+            self.focus_dialog = true;
+            return;
+        }
+        if self.searching() {
+            self.search_focus = true;
+            return;
+        }
+        self.focus_screen = true;
+        if let Some(key) = self.focused_key.clone() {
+            self.restore_key = Some(key);
+        }
     }
 
     /// The events a controller's D-pad, stick or A (as `key`) gives egui. With nothing focused (the
@@ -764,6 +810,7 @@ impl Launcher {
     /// the old one; each is made again where it is next drawn.
     pub fn renderer_changed(&mut self, ctx: &egui::Context) {
         self.logo = None;
+        self.plugins.renderer_changed();
         #[cfg(any(test, feature = "demo-library"))]
         {
             self.demo_video = None;
@@ -802,6 +849,7 @@ impl Launcher {
                 | Screen::AllGames
                 | Screen::HostDetails(_)
                 | Screen::Files(_)
+                | Screen::UsbDevices(_)
                 | Screen::SplitScreen
                 | Screen::Help => {
                     let root = self.root();
@@ -820,6 +868,7 @@ impl Launcher {
                 }
                 // A network or screen rule sends the game's profile row here. Back returns to
                 // that row, even if a pointer opened it while Play still had keyboard focus.
+                Screen::Plugins | Screen::Plugin(_) => self.pop(Screen::Settings),
                 Screen::Profiles if matches!(self.trail.last(), Some((Screen::Game { .. }, _))) => {
                     self.pop(Screen::Settings);
                     self.restore_key = Some("profile".into());
@@ -1032,6 +1081,7 @@ pub(super) fn page_area(screen: Screen) -> Id {
         Screen::Apps(_) => Id::unique("apps"),
         Screen::HostDetails(_) => Id::unique("host-details"),
         Screen::Files(_) => Id::unique("files"),
+        Screen::UsbDevices(_) => Id::unique("usb-devices"),
         Screen::Profiles => Id::unique("profiles"),
         Screen::Controllers => Id::unique("controller-mapping"),
         Screen::Shortcuts => Id::unique("shortcuts"),
@@ -1039,6 +1089,7 @@ pub(super) fn page_area(screen: Screen) -> Id {
         Screen::WheelPlaces => Id::unique("wheel-places"),
         Screen::Help => Id::unique("help"),
         Screen::About => Id::unique("about"),
+        Screen::Plugins | Screen::Plugin(_) => Id::unique(screen),
         Screen::LatencyBenchmark => Id::unique("latency-benchmark"),
         Screen::HdrCalibration => Id::unique("hdr-calibration"),
         Screen::SplitScreen => Id::unique("split-screen"),
@@ -1098,11 +1149,17 @@ fn collect_title_scripts(hosts: &Hosts) -> crate::theme::ScriptSet {
         if let Some(lib) = &host.native.library {
             for game in &lib.games {
                 set.merge(crate::theme::scripts_for_text(&game.title));
+                for name in &game.collections {
+                    set.merge(crate::theme::scripts_for_text(name));
+                }
             }
         }
         if let Some(lib) = &host.classic {
             for game in &lib.games {
                 set.merge(crate::theme::scripts_for_text(&game.title));
+                for name in &game.collections {
+                    set.merge(crate::theme::scripts_for_text(name));
+                }
             }
         }
     }

@@ -15,7 +15,12 @@ use std::sync::Arc;
 
 mod apply;
 mod baseline;
+#[cfg(windows)]
+pub(crate) mod game_windows;
+pub mod launch_monitor;
 mod lifecycle;
+#[cfg(any(test, target_os = "macos"))]
+mod mac_release;
 mod mode_report;
 mod monitor_override;
 mod policy;
@@ -32,9 +37,22 @@ mod virtual_dd;
 mod window_target;
 pub(crate) use window_target::{same_window, window_capture};
 
-pub(crate) use apply::hold_off_wake_watch;
+/// How often the PC resumed from sleep while the host ran: Windows puts its displays back then.
+#[cfg(windows)]
+static PC_RESUMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(windows)]
+pub(crate) fn pc_resumed() {
+    PC_RESUMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+#[cfg(windows)]
+fn pc_resumes() -> u64 {
+    PC_RESUMES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub(crate) use apply::displays_going_back;
 pub use apply::{Stop, displays_settling, prepare_stream};
-pub use lifecycle::{Ready, StreamPreparation, retime};
+pub(crate) use apply::{hold_off_wake_watch, prepare_for_launch};
+pub use lifecycle::{PlayersMonitor, Ready, StreamPreparation, retime};
 use mode_report::ModeReport;
 pub use monitor_override::MonitorOverride;
 #[cfg(test)]
@@ -51,7 +69,7 @@ pub(crate) use policy::{browser_keeps_monitors, virtual_display_layout};
 pub(crate) use screen_change::ScreenSlot;
 pub use screen_change::{launch_offers_screens, offered_screens};
 #[cfg(any(test, feature = "test-support"))]
-pub use test_support::DISPLAYS_SETTLING;
+pub use test_support::{DISPLAYS_GOING_BACK, DISPLAYS_SETTLING};
 use turn::Follow;
 
 /// Resolution, refresh in millihertz and HDR a stream asked its display for.
@@ -78,6 +96,8 @@ pub struct Prepared {
     /// this display was prepared, so resume checks detect SDR<->HDR shifts (e.g. RTX HDR).
     display_hdr: Option<bool>,
     client_display: Option<HostDisplay>,
+    /// What else its launch asked of the display ([`lifecycle::display_options`]).
+    launch_options: crate::nvhttp::Args,
     virtual_layout: Option<String>,
     /// The device whose stream this is, when it keeps a layout the user chose
     /// during the stream: a stream on its own virtual display whose client did
@@ -92,8 +112,7 @@ pub struct Prepared {
     /// The scale the display showed once the stream set up, when the device keeps the scale
     /// the user picks (`remember_display_mode` and no configured scale).
     scale_baseline: Option<u32>,
-    /// How the stream's own display follows a stream that turns, when
-    /// `dd_rotation_option` is auto.
+    /// How the stream's own display follows a stream that turns, if it does.
     follow: Option<Follow>,
     /// Both screens of a foldable, when its own virtual display lists both sizes.
     screens: Option<[(u32, u32); 2]>,
@@ -102,6 +121,8 @@ pub struct Prepared {
     /// That display is a running game's, which this stream joined: it takes the
     /// display as it is, and never changes its mode, HDR or scale.
     joined: bool,
+    /// The monitor its launch named, which a later launch has to name too to take the display.
+    launch_monitor: butterpollo_media_policy::launch_monitor::Prepared,
     /// A topology fixture keeps lifecycle tests independent of the real desktop.
     #[cfg(any(test, feature = "test-support"))]
     layout_snapshot: Option<Vec<(String, bool)>>,
@@ -155,6 +176,7 @@ impl Prepared {
             mode,
             display_hdr,
             client_display: None,
+            launch_options: Default::default(),
             virtual_layout: None,
             layout_owner: None,
             inherited_layout: None,
@@ -164,6 +186,7 @@ impl Prepared {
             screens: None,
             identity: None,
             joined: false,
+            launch_monitor: Default::default(),
             #[cfg(any(test, feature = "test-support"))]
             layout_snapshot: None,
             #[cfg(test)]
@@ -198,4 +221,100 @@ impl Prepared {
             |display| display.capture_target(),
         )
     }
+}
+
+#[cfg(target_os = "linux")]
+fn has_preparation(
+    app: &butterpollo_session::state::App,
+    config: &butterpollo_config::config::Config,
+) -> bool {
+    app.prep.iter().any(|cmd| !cmd.r#do.is_empty())
+        || (!crate::process::app_bool(app, "exclude-global-prep-cmd", false)
+            && config.get("global_prep_cmd", "[]").trim() != "[]")
+}
+
+/// Linux preparation commands may create the very connector we are about to
+/// select. Keep the ordinary order for virtual displays and private sessions.
+#[cfg(target_os = "linux")]
+pub(crate) fn command_output(
+    h: &Shared,
+    launch: &mut crate::state::Launch,
+    app: &butterpollo_session::state::App,
+    resume: bool,
+) -> anyhow::Result<Option<String>> {
+    command_output_with(
+        h,
+        launch,
+        app,
+        resume,
+        butterpollo_win_display::display::ensure_virtual_display_available,
+        |output| {
+            butterpollo_win_display::display::off_before_commands(output, || h.launch_stopped())
+        },
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn command_output_with(
+    h: &Shared,
+    launch: &mut crate::state::Launch,
+    app: &butterpollo_session::state::App,
+    resume: bool,
+    available: impl FnOnce() -> bool,
+    off: impl FnOnce(&str) -> bool,
+) -> anyhow::Result<Option<String>> {
+    let previous = {
+        let current = h.current_app.lock().unwrap();
+        if let Some(game) = current.as_ref() {
+            if game.id != launch.app_id || game.command_monitor.is_none() {
+                return Ok(None);
+            }
+            game.command_monitor.clone()
+        } else {
+            None
+        }
+    };
+    if previous.is_none() && (resume || !has_preparation(app, &h.config.read().unwrap())) {
+        return Ok(None);
+    }
+    let config = crate::stream::effective_config(h, launch)?;
+    let choice = virtual_dd::display_output_override(launch, Some(app));
+    let output = policy::physical_output(h, launch, &config, choice);
+    if output.starts_with("window:") || butterpollo_session::background::enabled(&config) {
+        return Ok(None);
+    }
+    let mode =
+        |default_virtual| virtual_display_mode(&config, &launch.client, Some(app), default_virtual);
+    let request = virtual_dd::virtual_display_request(
+        launch,
+        Some(app),
+        &config,
+        client_display(launch),
+        false,
+        mode(true),
+        choice,
+    );
+    // Only the implicit virtual-display default yields to an off connector.
+    // Once prep enables it, the same decision has to survive negotiation and resume.
+    if choice.is_none()
+        && !output.is_empty()
+        && !request.output_virtual()
+        && !request.client_physical
+        && !request.client_requested
+        && !request.client_forced
+        && !request.app_requested
+        && mode(true) != mode(false)
+        && previous
+            .as_ref()
+            .map_or_else(|| off(&output), |prior| prior == &output)
+    {
+        tracing::info!(%output, "using the monitor selected for preparation commands; choose a virtual display explicitly to override it");
+        launch.options.insert(
+            HostDisplay::PARAMETER.into(),
+            HostDisplay::Physical.name().into(),
+        );
+    } else if previous.is_some() || request.uses_virtual(false, available) {
+        return Ok(None);
+    }
+    Ok(previous.is_none().then_some(output))
 }

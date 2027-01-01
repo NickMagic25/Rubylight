@@ -7,10 +7,16 @@ use super::focus::{
 use super::{RunningApp, session_processes};
 use anyhow::Result;
 use butterpollo_session::{
-    session::session_return::Owner, state::App, steam::Tracked, tray::QuitGame,
+    session::session_return::Owner,
+    state::{App, PrepCommand},
+    steam::Tracked,
+    tray::QuitGame,
 };
 use butterpollo_win_io::process::Process;
-use std::{collections::HashMap, time::Duration};
+use std::{
+    collections::HashMap,
+    time::{Duration, Instant},
+};
 
 type Watched = butterpollo_session::game_settings::Watched;
 
@@ -220,11 +226,9 @@ impl RunningApp {
         if let Some(launch) = self.playnite.take() {
             launch.stop(self.exit_timeout);
         }
-        if std::mem::take(&mut self.playnite_fullscreen) {
-            crate::playnite::close_fullscreen(self.exit_timeout);
-        }
+        self.playnite_fullscreen = false;
         if self.steam_big_picture.is_active() {
-            let steam_running = butterpollo_win_io::steam::is_running();
+            let steam_running = steam_runs();
             match self.steam_big_picture.on_terminal_teardown(steam_running) {
                 butterpollo_session::steam_big_picture::Action::Close => {
                     tracing::info!(app = %self.name, "closing stream-scoped Steam Big Picture");
@@ -289,7 +293,7 @@ impl RunningApp {
                 }
             }
         }
-        for prep in self.undo.drain(..).rev() {
+        for prep in self.undos(steam_runs) {
             if !prep.undo.is_empty() {
                 match Process::shell_leaving_children(
                     &prep.undo,
@@ -308,6 +312,18 @@ impl RunningApp {
         // The game is closed: its settings files become the device's copies and the PC's own
         // go back.
         drop(self.settings_swap.take());
+    }
+    /// The undo commands in their order, each once. One that only closes Big Picture would start
+    /// a Steam the player has quit.
+    pub(super) fn undos(&mut self, steam_runs: impl FnOnce() -> bool) -> Vec<PrepCommand> {
+        let closes = |prep: &PrepCommand| {
+            butterpollo_session::steam_big_picture::command::closes(&prep.undo)
+        };
+        let mut undo: Vec<_> = self.undo.drain(..).rev().collect();
+        if undo.iter().any(closes) && !steam_runs() {
+            undo.retain(|prep| !closes(prep));
+        }
+        undo
     }
     /// App menu command `index`, ready to start with the app's environment, and
     /// recorded so its undo runs when the app stops. None for an index the app
@@ -462,6 +478,9 @@ impl RunningApp {
         {
             return Ok(true);
         }
+        if self.big_picture_closed() {
+            return Ok(true);
+        }
         if let Some(launch) = &self.playnite {
             return Ok(launch.finished());
         }
@@ -518,20 +537,27 @@ impl RunningApp {
             }
         }
     }
-    /// Return true when the last game transport leaves an app that closes on pause.
-    pub fn connection_state(&mut self, connected: bool) -> bool {
-        if self.connected == connected {
-            return false;
+    /// Return true, once, when an app that closes on pause has had no game
+    /// transport for its close delay.
+    pub fn connection_state(&mut self, connected: bool, now: Instant) -> bool {
+        if self.connected != connected {
+            self.connected = connected;
+            self.left = (!connected && self.terminate_on_pause).then_some(now);
+            // An app closed at once runs no pause command; one that waits does.
+            let closing = self.left.is_some() && self.close_delay.is_zero();
+            if !closing && let Some(events) = &self.state_events {
+                events.send(connected);
+            }
         }
-        self.connected = connected;
-        if !connected && self.terminate_on_pause {
-            return true;
-        }
-        if let Some(events) = &self.state_events {
-            events.send(connected);
-        }
-        false
+        self.left
+            .take_if(|left| now.saturating_duration_since(*left) >= self.close_delay)
+            .is_some()
     }
+}
+
+/// Whether Steam runs. No test may command the one of the PC it runs on.
+pub(crate) fn steam_runs() -> bool {
+    !cfg!(test) && butterpollo_win_io::steam::is_running()
 }
 
 impl Drop for RunningApp {

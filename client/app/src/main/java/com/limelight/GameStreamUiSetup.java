@@ -91,6 +91,21 @@ import java.security.cert.X509Certificate;
 final class GameStreamUiSetup {
     private GameStreamUiSetup() {}
 
+    /** Recovery and DualScreen copy the intent into the new activity, including across processes. */
+    static PreferenceConfiguration streamPreferences(Game game, HostCapabilities cachedCaps,
+                                                       StreamLayers.Network startNetwork) {
+        PreferenceConfiguration config = PreferenceConfiguration.readPreferences(
+                game, game.getIntent().getStringExtra(Game.EXTRA_PC_UUID), cachedCaps,
+                AppStreamSettings.profileUuid(game.app), AppStreamSettings.profileStableId(game.app),
+                AppStreamSettings.profileId(game.app), startNetwork,
+                startNetwork == null ? null : StreamScreen.from(game.getIntent()),
+                startNetwork == null ? null : game.getIntent().getStringExtra(Game.EXTRA_STREAM_PROFILE));
+        game.getIntent().putExtra(Game.EXTRA_STREAM_NETWORK, config.layers.network.name());
+        if (config.layers.screen != null) config.layers.screen.putInto(game.getIntent());
+        game.getIntent().putExtra(Game.EXTRA_STREAM_PROFILE, config.layers.startProfile());
+        return config;
+    }
+
     /**
      * Preserves an explicit fractional stream rate (e.g. 120.04 -> 12004) in RTSP ANNOUNCE
      * {@code clientRefreshRateX100} when it matches the negotiated integer frame rate, instead of
@@ -175,17 +190,14 @@ final class GameStreamUiSetup {
         game.app.setSmallStreamInputOnly(game.getIntent().getBooleanExtra(Game.EXTRA_SMALL_STREAM_INPUT_ONLY, false));
         HostCapabilities cachedCaps = HostCapabilityCache.load(game, game.getIntent().getStringExtra(Game.EXTRA_PC_UUID));
         game.app.setHostCapabilities(cachedCaps);
-        game.prefConfig = PreferenceConfiguration.readPreferences(
-                game, game.getIntent().getStringExtra(Game.EXTRA_PC_UUID), cachedCaps,
-                AppStreamSettings.profileUuid(game.app), AppStreamSettings.profileStableId(game.app),
-                AppStreamSettings.profileId(game.app), startNetwork,
-                startNetwork == null ? null : StreamScreen.from(game.getIntent()));
+        game.prefConfig = streamPreferences(game, cachedCaps, startNetwork);
         if (DualScreen.isSecond(game.getIntent())) {
             DualScreen.configureSecond(game.prefConfig, game.getWindowManager().getDefaultDisplay());
         }
         if (SplitScreen.isSide(game.getIntent())) {
             SplitScreen.configureSide(game.prefConfig, game.getIntent());
         }
+        game.usb.streamStarts();
         GameDeviceFrameGeneration.apply(game.prefConfig, game.getIntent());
         game.tombstonePrefs = DualScreen.crashRecord(game);
         CrashAccounting.promoteUncleanStreamExit(game.tombstonePrefs, android.os.Process.myPid());
@@ -193,8 +205,6 @@ final class GameStreamUiSetup {
         conn.showMenuHint(game.spinner);
         game.prefConfig.packed444 = PackedFallback.effective(
                 game.prefConfig.packed444, game.getIntent().getBooleanExtra(Game.EXTRA_PACKED_OFF, false));
-        game.getIntent().putExtra(Game.EXTRA_STREAM_NETWORK, game.prefConfig.layers.network.name());
-        if (game.prefConfig.layers.screen != null) game.prefConfig.layers.screen.putInto(game.getIntent());
         HdrPolicy.setDebugHlgOnly(BuildConfig.DEBUG, game.prefConfig.debugHdrHlgOnly);
         game.overlays.showStreamLayers(game.prefConfig, startNetwork == null);
         game.streamRecovery.restoreSessionBitrate();
@@ -335,11 +345,7 @@ final class GameStreamUiSetup {
 
         boolean willStreamHdr = false;
         if (mediaStream && game.prefConfig.enableHdr) {
-            HdrPolicy.Refusal refusal = HdrPolicy.displayRefusal(
-                    game.videoOutput.getVideoDisplay(), true,
-                    // Masked as the pick is: HLG cannot stand in under "HDR10 only".
-                    HdrFormatPolicy.masked(cachedCaps == null ? 0 : cachedCaps.hdrFormats(), game.prefConfig.hdrFormat),
-                    MediaCodecDecoderRenderer.vulkanSurface(game.prefConfig, false));
+            HdrPolicy.Refusal refusal = hdrRefusal(game, cachedCaps == null ? 0 : cachedCaps.hdrFormats());
             willStreamHdr = refusal == HdrPolicy.Refusal.NONE;
             if (!willStreamHdr) game.overlays.refuseHdr(refusal);
         }
@@ -368,7 +374,8 @@ final class GameStreamUiSetup {
                     }
                 },
                 game.tombstonePrefs.getInt("CrashCount", 0), connMgr.isActiveNetworkMetered(),
-                willStreamHdr, glPrefs.glRenderer, game, game.videoOutput.getVideoDisplay());
+                willStreamHdr, glPrefs.glRenderer, game, game.videoOutput.getVideoDisplay(),
+                willStreamHdr ? game.videoOutput.refresh.modeHdrTypes(game.videoOutput.getVideoDisplay()) : null);
         game.decoderRenderer.setPackedFailureListener(game.streamRecovery::onPackedChromaFailure);
         if (mediaStream) game.decoderRenderer.setCoveringSize(game.videoOutput.coveringStreamSize());
         game.decoderRenderer.setStreamSizeListener(new MediaCodecDecoderRenderer.StreamSizeListener() {
@@ -393,6 +400,8 @@ final class GameStreamUiSetup {
         }
         game.streamHdr = willStreamHdr;
         game.videoOutput.updateHdrMaxBrightness();
+        game.videoOutput.updateHdrWindowColorMode();
+        game.videoOutput.sampleHdrDiagnostics();
 
         if (mediaStream && game.prefConfig.pyroWaveUnavailable) {
             game.messages.notice(game.getIntent().getStringExtra(Game.EXTRA_PC_UUID),
@@ -486,10 +495,7 @@ final class GameStreamUiSetup {
                 .setJoinRunning(game.streamRecovery.isJoinRunningStream())
                 .setAllowIdleSessionEnd(!game.getIntent().getBooleanExtra(Game.EXTRA_RECOVERY_MEDIA_FAILURE, false))
                 .setNeverReplace(com.limelight.console.OpenPlay.isAutoStart(game.getIntent()))
-                .setBitrate(smallStream ? NightjarPolicyJni.INPUT_ONLY_SMALL_BITRATE_KBPS : game.prefConfig.bitrate)
-                .setProbeFirstBitrate(false)
-                .setAutomaticBitrate(!smallStream && game.prefConfig.automaticBitrate)
-                .setMeasuredStart(mediaStream && !game.prefConfig.keepBitrate && game.sessionManualBitrate <= 0
+                .setStartBitrate(game.prefConfig, smallStream, mediaStream && game.sessionManualBitrate <= 0
                         && !DualScreen.isSecond(game.getIntent()) && !SplitScreen.isSide(game.getIntent()))
                 .setBitrateLimit(game.adaptation.bitrateLimitKbps())
                 .setFecChoice(game.prefConfig.fecChoice).setRateChange(!smallStream)
@@ -530,6 +536,7 @@ final class GameStreamUiSetup {
                 game.getApplicationContext().createConfigurationContext(game.getResources().getConfiguration()),
                 new ComputerDetails.AddressTuple(host, port), httpsPort, uniqueId, config,
                 PlatformBinding.getCryptoProvider(game), serverCert);
+        game.conn.setBeforeLaunch(game.usb::bringAhead);
         game.conn.prefetch();
         // From here the stream (connecting) counts as active for the decoder benchmark's
         // deferral, and a call on this device gets the lifecycle's audio/mic watch.
@@ -548,6 +555,9 @@ final class GameStreamUiSetup {
         game.controllerHandler.setRadialWheelHost(game.radialWheel);
         game.controllerHandler.setPadShortcutHost(new ControllerHandler.PadShortcutHost() {
             @Override public boolean takesPadShortcuts() { return game.keyboardInput.takesPadShortcuts(); }
+            @Override public void sendPadShortcut(com.limelight.binding.input.KeyboardShortcuts.Shortcut saved) {
+                game.keyboardInput.sendPadShortcut(saved);
+            }
             @Override public void sendPadShortcut(int[] keys) { game.keyboardInput.sendPadShortcut(keys); }
         });
         game.conn.setControllerPreparation(() -> {
@@ -616,7 +626,7 @@ final class GameStreamUiSetup {
         }
         if (MenuButton.offered(game)) {
             game.menuButton = new MenuButton(game, new MenuButton.Host() {
-                @Override public void open() { game.showStreamMenu(); }
+                @Override public void open() { game.menuActions.showStreamMenuFromButton(); }
                 @Override public float topRowBottom() {
                     return game.modernController != null && game.prefConfig.onscreenController
                             ? game.modernController.topRowBottom() : Float.NaN;
@@ -639,8 +649,7 @@ final class GameStreamUiSetup {
                     new Intent(game, UsbDriverService.class), game.usbDriverServiceConnection, Service.BIND_AUTO_CREATE);
             game.controllerHandler.usbDriverBound = game.usbDriverServiceBound;
             java.util.function.Predicate<android.hardware.usb.UsbDevice> isDeviceForwarded =
-                    dev -> (game.usbForwarding != null && game.usbForwarding.isForwarded(dev))
-                            || com.limelight.binding.usb.UsbForwarding.isForwardingDevice(dev);
+                    com.limelight.binding.usb.UsbForwarding::isForwardingDevice;
             game.usbWaveformCompanion = new com.limelight.binding.input.haptics.UsbWaveformCompanion(
                     game,
                     game.controllerHandler,
@@ -732,6 +741,19 @@ final class GameStreamUiSetup {
                 }
             });
         }, "Connecting cover").start();
+    }
+
+    /** Why the screen gets no HDR, in the mode the stream will use; NONE where it does. */
+    static HdrPolicy.Refusal hdrRefusal(Game game, int hostHdrFormats) {
+        Display display = game.videoOutput.getVideoDisplay();
+        HdrPolicy.Refusal refusal = HdrPolicy.displayRefusal(Build.VERSION.SDK_INT, true,
+                game.videoOutput.refresh.streamHdrTypes(display), HdrPolicy.anyModeHdrTypes(display),
+                // Masked as the pick is: HLG cannot stand in under "HDR10 only".
+                HdrFormatPolicy.masked(hostHdrFormats, game.prefConfig.hdrFormat),
+                MediaCodecDecoderRenderer.vulkanSurface(game.prefConfig, false));
+        // prepareDisplayForRendering switches to the mode with HDR.
+        return refusal == HdrPolicy.Refusal.MODE_WITHOUT_HDR10 && game.videoOutput.refresh.pinHdrMode(display)
+                ? HdrPolicy.Refusal.NONE : refusal;
     }
 
     private static HdrBrightness launchLuminanceWithCalibration(Game game, Display display) {

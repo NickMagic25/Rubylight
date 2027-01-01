@@ -1,0 +1,16 @@
+#!/bin/sh
+# Builds and installs the virtual display driver for the kernel $1, or for every installed one.
+# The package runs it, and /etc/kernel does for each new kernel and its headers. A driver that
+# doesn't compile must not leave a kernel's package half-installed, so this always succeeds.
+tree=/var/lib/dkms/rubylight-vdisplay/@VERSION@
+[ $# -gt 0 ] || set -- $(ls /lib/modules)
+# A kernel's package adds the path of its image, which is no kernel's name.
+for kernel; do
+	[ -d "/lib/modules/$kernel/build/include" ] || continue
+	dkms install -m rubylight-vdisplay -v @VERSION@ -k "$kernel"
+	case $? in
+	0 | 77) ;; # 77: not for this kernel, and DKMS has said why
+	*) echo "The virtual display driver was not built for the kernel $kernel, which works without it. See $tree/build/make.log." >&2 ;;
+	esac
+done
+exit 0

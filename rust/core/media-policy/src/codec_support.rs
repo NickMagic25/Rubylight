@@ -280,6 +280,8 @@ pub enum Cause {
     /// Turned off in host settings (`hevc_mode` / `av1_mode`), or left out after a crash, which
     /// has a warning of its own.
     Disabled,
+    /// The GPU has no encoder for it: a healthy PC, with nothing to repair.
+    NotOnThisGpu,
     /// Encoder probe failed to open or produce a frame.
     Failed,
 }
@@ -311,6 +313,9 @@ fn encoder_driver_label(backend: &str, adapter: &str, driver: &str) -> &'static 
     }
     if backend_lower == "amf" {
         return "AMF driver";
+    }
+    if cfg!(target_os = "macos") && backend_lower == "videotoolbox" {
+        return "Mac's video encoder";
     }
     let adapter_upper = adapter.to_ascii_uppercase();
     let driver_upper = driver.to_ascii_uppercase();
@@ -351,6 +356,16 @@ pub fn explain_with_backend(
     codec: Codec,
     outcome: &Outcome,
 ) -> Option<Unavailable> {
+    // What AMD's table says of this GPU; it knows no other vendor's.
+    let table = |driver: &str| {
+        let label = encoder_driver_label(backend, adapter, driver);
+        let engine = if label == "AMF driver" {
+            engine(adapter)
+        } else {
+            Engine::Unknown
+        };
+        (label, engine, expected(engine, codec))
+    };
     let (cause, reason) = match outcome {
         Outcome::Available => return None,
         Outcome::Disabled => (
@@ -367,9 +382,13 @@ pub fn explain_with_backend(
                 codec.label()
             ),
         ),
-        // The same words for 8 and 10 bit, which the console's warning then says once.
+        // A driver without an encoder that the GPU has is at fault.
+        Outcome::NoEncoder if table("").2 == Some(true) => {
+            let refused = Outcome::Failed("it has no encoder for this codec".into());
+            return explain_with_backend(adapter, backend, codec, &refused);
+        }
         Outcome::NoEncoder => (
-            Cause::Failed,
+            Cause::NotOnThisGpu,
             format!(
                 "{} encoding is not available: {} has no encoder for it. Nothing is wrong with the driver, and streams use another codec.",
                 family(codec),
@@ -380,6 +399,13 @@ pub fn explain_with_backend(
                 },
             ),
         ),
+        Outcome::Failed(error) if error == "the encoder produced no packets" => (
+            Cause::Failed,
+            format!(
+                "{} encoding is not available: the encoder opened but produced no packets.",
+                codec.label()
+            ),
+        ),
         // AMD's table says nothing about 4:4:4, which VCN never encodes: the
         // encoder's own words say why (NVENC's capability or AMF's 4:2:0).
         Outcome::Failed(error) if codec.yuv444 => (
@@ -388,13 +414,8 @@ pub fn explain_with_backend(
         ),
         Outcome::Failed(error) => {
             let driver = error.trim();
-            let driver_label = encoder_driver_label(backend, adapter, driver);
-            let engine = if driver_label == "AMF driver" {
-                engine(adapter)
-            } else {
-                Engine::Unknown
-            };
-            let text = match expected(engine, codec) {
+            let (driver_label, engine, expected) = table(driver);
+            let text = match expected {
                 Some(false) => format!(
                     "{} encoding is not available on this GPU: {} has no {} encoder in AMD's multimedia table. Driver: {driver}",
                     codec.label(),
@@ -416,7 +437,12 @@ pub fn explain_with_backend(
                     },
                 ),
             };
-            (Cause::Failed, text)
+            let cause = if expected == Some(false) {
+                Cause::NotOnThisGpu
+            } else {
+                Cause::Failed
+            };
+            (cause, text)
         }
     };
     Some(Unavailable {
@@ -444,13 +470,13 @@ pub fn explain_all_with_backend(
 }
 
 /// The one-line console warning for a pass where some standard codecs work and
-/// others do not. Codecs the user turned off are not a warning, and neither is
-/// a missing native 4:4:4 mode: most GPUs encode 4:2:0 only. None when
-/// nothing a user would expect is missing.
+/// others failed. Codecs the user turned off are not a warning, nor is one the
+/// GPU was built without, nor a missing native 4:4:4 mode: most GPUs encode
+/// 4:2:0 only. None when nothing a user could repair is missing.
 pub fn warning(missing: &[Unavailable]) -> Option<String> {
     let failed: Vec<&Unavailable> = missing
         .iter()
-        .filter(|m| !m.codec.yuv444 && m.cause != Cause::Disabled)
+        .filter(|m| !m.codec.yuv444 && m.cause == Cause::Failed)
         .collect();
     if failed.is_empty() {
         return None;

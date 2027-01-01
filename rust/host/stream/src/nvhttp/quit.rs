@@ -14,6 +14,12 @@ pub fn terminate_refused(h: &Shared, client: &str) -> bool {
     let Some(game) = remote_game(h) else {
         return false;
     };
+    if !same_device(&game.owner, client)
+        && (h.device_guests.guest_id(h, client).is_some()
+            || h.device_guests.quit_restricted_in(&game.generation, client))
+    {
+        return true;
+    }
     let remote_active = !h.monitors.lock().unwrap().is_empty()
         || h.sessions
             .lock()
@@ -50,8 +56,8 @@ pub(crate) fn release_parked_pads(
     };
     #[cfg(windows)]
     return pads::released(&mut pads::System::open()?, release);
-    // evdev and UHID have no numbered XInput slots to wait for.
-    #[cfg(target_os = "linux")]
+    // evdev, UHID and macOS have no numbered XInput slots to wait for.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     release().map(|_| ())
 }
 /// Stop just this player's stream. The co-op slot stays available for a

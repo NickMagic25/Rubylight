@@ -64,12 +64,72 @@ pub(super) struct Shown {
     pub(super) returned_us: u64,
     pub(super) scan: Option<race_probe::ScanReport>,
     pub(super) flip: crate::timing_csv::Flip,
-    pub(super) glass: crate::timing_csv::Glass,
     pub(super) to_glass: bool,
     pub(super) kms_displayed: bool,
 }
 
+/// The main loop keeps the input in a wait shorter than this: handing it over and taking it back
+/// costs about 20 us (measured on Wayland), and the loop reads its events right after. On macOS,
+/// `direct_motion::waits::cocoa` only reads input for waits strictly above its 500 us tail sleep
+/// (`SLEPT_NS`), so shorter waits skip rule lookup and lending locks altogether.
+#[cfg(target_os = "macos")]
+const LENDS_FROM_NS: u64 = 500_001;
+#[cfg(not(target_os = "macos"))]
+const LENDS_FROM_NS: u64 = 100_000;
+
+/// Lends `rules` for a `delay` of `ns` and takes them back. Setup time comes off the delay on both
+/// paths, so the wake is late only by teardown and scheduler jitter (around 13 us median on
+/// Wayland, higher under load). Without keys to lend (the menu has them, or the capture is gone)
+/// there are no clicks either, and it falls back to a plain delay for the remaining time.
+///
+/// Controllers stay the main loop's: they are lent on their own, around a present only
+/// (`direct_motion::DirectMotion::lend`).
+pub(super) fn delay_lent(
+    ns: u64,
+    rules: impl FnOnce() -> direct_motion::Rules,
+    lend: impl Fn(Option<direct_motion::Rules>),
+    delay: impl FnOnce(u64),
+) {
+    if ns < LENDS_FROM_NS {
+        delay(ns);
+        return;
+    }
+    let begun = Instant::now();
+    let rules = rules();
+    if rules.keys.is_none() {
+        let spent = u64::try_from(begun.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        if let Some(left) = ns.checked_sub(spent).filter(|left| *left > 0) {
+            delay(left);
+        }
+        return;
+    }
+    lend(Some(direct_motion::Rules {
+        pads: false,
+        ..rules
+    }));
+    let spent = u64::try_from(begun.elapsed().as_nanos()).unwrap_or(u64::MAX);
+    if let Some(left) = ns.checked_sub(spent).filter(|left| *left > 0) {
+        delay(left);
+    }
+    lend(None);
+}
+
 impl Streaming {
+    /// The main loop's last wait before a picture, too short for SDL's own wait for events, in
+    /// place of `SDL_DelayNS`, which reads none: keys, clicks and the pointer leave during it as
+    /// they do during a present, instead of up to 1.5 ms later. The loop changes nothing
+    /// meanwhile, and reads its events right before and after: a stream shortcut or a focus change
+    /// that comes now holds subsequent keys and clicks until the main loop handles it (pointer
+    /// motion may still pass before a menu opens).
+    pub fn delay_lending(&self, window: *mut SDL_Window, ns: u64) {
+        delay_lent(
+            ns,
+            || self.direct_rules(window),
+            |rules| self.direct_motion.presenting(rules),
+            direct_motion::delay_ns,
+        );
+    }
+
     /// `hold_for_turn` before the present lends the input, as Frame Warp's hold before its draw
     /// does: keys, clicks and controllers leave from their own threads while it waits
     /// (`direct_motion`), so Frame Warp's shift takes them in. Lent only for the wait: the draws
@@ -92,6 +152,8 @@ impl Streaming {
         let before = self.pacer.mode;
         let display_vrr = self.vrr.display_vrr();
         let now = session::now_us();
+        #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
+        let told_verdict = self.follows_verdict(renderer);
         let probe = self.race_probe.as_ref();
         if let Some(probe) = probe {
             Self::distrust_scan_line(&mut self.vrr, probe);
@@ -104,8 +166,6 @@ impl Streaming {
             .map(|kms_vrr| {
                 present::told_vrr_verdict(self.vrr.probe_tears(self.pacer.mode), kms_vrr)
             });
-        #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
-        let told_verdict = self.follows_verdict();
         #[cfg(windows)]
         let told_verdict: Option<scanline::Verdict> = None;
         let verdict = told_verdict
@@ -194,6 +254,8 @@ impl Streaming {
             && let Some(probe) = self.race_probe.as_mut()
         {
             probe.recheck();
+            #[cfg(target_os = "macos")]
+            self.follows.recheck();
         }
         if let Some(interval) = interval {
             if crate::render_device::event_pending() || self.plan.device.is_removed() {
@@ -523,7 +585,7 @@ impl Streaming {
                     if texture == self.texture.texture {
                         texture = self.texture.sdl_texture(renderer);
                     }
-                    let source = self.texture.source_rect(texture);
+                    let source = self.texture.source_rect(texture, &dst);
                     let ten_bit = self.texture.is_ten_bit_source();
                     #[cfg(windows)]
                     let lut_drawn = lut_active
@@ -556,15 +618,12 @@ impl Streaming {
                     if lut_drawn {
                         way = Way::Lut;
                     } else {
-                        let src_ptr = source.as_ref().map_or(std::ptr::null(), std::ptr::from_ref);
-                        SDL_RenderTextureRotated(
+                        frame_warp::render_flipped(
                             renderer,
                             texture,
-                            src_ptr,
+                            source.as_ref(),
                             &dst,
-                            180.0,
-                            std::ptr::null(),
-                            SDL_FLIP_NONE,
+                            &mut self.texture.warp_mesh,
                         );
                     }
                 } else if lut_active {
@@ -573,7 +632,7 @@ impl Streaming {
                     let lut_drawn = {
                         let can_direct_mat = self.texture.can_direct_materialize(texture);
                         if can_direct_mat {
-                            let source = self.texture.source_rect(texture);
+                            let source = self.texture.source_rect(texture, &dst);
                             let warp_snapshot = self.texture.warp.clone();
                             let mut warp_mesh_unused = frame_warp::Mesh::default();
                             let video_tex = &mut self.texture;
@@ -608,7 +667,7 @@ impl Streaming {
                                 );
                                 false
                             } else {
-                                let source = self.texture.source_rect(texture);
+                                let source = self.texture.source_rect(texture, &dst);
                                 self.lut.draw_video(
                                     renderer,
                                     texture,
@@ -628,7 +687,7 @@ impl Streaming {
                         if texture == self.texture.texture {
                             texture = self.texture.sdl_texture(renderer);
                         }
-                        let source = self.texture.source_rect(texture);
+                        let source = self.texture.source_rect(texture, &dst);
                         self.lut.draw_video(
                             renderer,
                             texture,
@@ -651,7 +710,7 @@ impl Streaming {
                         if texture == self.texture.texture {
                             texture = self.texture.sdl_texture(renderer);
                         }
-                        let source = self.texture.source_rect(texture);
+                        let source = self.texture.source_rect(texture, &dst);
                         frame_warp::render_texture(
                             renderer,
                             texture,
@@ -668,7 +727,7 @@ impl Streaming {
                         texture = self.texture.sdl_texture(renderer);
                     }
                     // The video texture's alignment padding stays out of the picture.
-                    let source = self.texture.source_rect(texture);
+                    let source = self.texture.source_rect(texture, &dst);
                     frame_warp::render_texture(
                         renderer,
                         texture,
@@ -708,6 +767,29 @@ impl Streaming {
         if let Some(flipped) = self.monitor_flip(renderer, draw_overlay, probe, fresh) {
             return flipped;
         }
+        let skips = probe
+            && self.skip_over_waiting
+            && !self.skipped.must_wait()
+            && self.vrr.sync != present::VrrSync::Blank
+            && self
+                .pacer
+                .skips_instead_of_waiting(self.plan.display.refresh_hz);
+        #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
+        let refresh = match self.prepare_one_waiting(renderer, skips) {
+            Ok(refresh) => refresh,
+            Err(now) => {
+                // The predicted end of a skipped draw anchors the retry on a still desktop.
+                return Flipped {
+                    kms_displayed: false,
+                    issued_us: now,
+                    returned_us: now,
+                    scan: None,
+                    refused: true,
+                    present_failed: false,
+                    device_lost: false,
+                };
+            }
+        };
         let draws = self.frame_gen_draws();
         // SAFETY: drawing on a live renderer.
         unsafe { self.draw_stream(renderer, probe, fresh) };
@@ -770,13 +852,6 @@ impl Streaming {
             .as_ref()
             .filter(|_| probe)
             .and_then(race_probe::RaceProbe::before);
-        let skips = probe
-            && self.skip_over_waiting
-            && !self.skipped.must_wait()
-            && self.vrr.sync != present::VrrSync::Blank
-            && self
-                .pacer
-                .skips_instead_of_waiting(self.plan.display.refresh_hz);
         #[cfg(target_os = "linux")]
         if probe {
             // SAFETY: a live renderer.
@@ -859,7 +934,7 @@ impl Streaming {
             } else if blank.is_some() {
                 present::NoWait::Failed
             } else {
-                self.present_one_waiting(renderer, skips)
+                self.present_one_waiting(renderer, skips, refresh)
             };
             #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "tvos")))]
             let done = if late {
@@ -1096,6 +1171,16 @@ impl Streaming {
     /// the timing CSV's row and the latencies. Both sides of a split screen count theirs after
     /// the one present that showed them.
     pub(super) fn record_shown(&mut self, p: present::Pending, at: Shown) {
+        #[cfg(target_os = "ios")]
+        if std::mem::take(&mut self.mobile.awaiting_picture)
+            && self
+                .toast
+                .as_ref()
+                .is_some_and(|(text, _)| text == tr("Reconnecting…"))
+        {
+            self.toast = None;
+            self.needs_redraw = true;
+        }
         let presented = at.returned_us;
         let w = &mut self.window;
         w.shown += 1;
@@ -1150,7 +1235,6 @@ impl Streaming {
                 due_us: p.present_us,
                 begin_us: at.begin_us,
                 flip: at.flip,
-                glass: at.glass,
             });
         }
         let host_us = self.rtp_clock.host_us(p.decoded.rtp);
@@ -1248,7 +1332,9 @@ impl Streaming {
                 self.capture_latency
                     .record_display(u64::from(shown.frame), glass_us, 0);
             }
-            self.glass_row = answer;
+            if let Some(csv) = &self.timing_csv {
+                csv.glass(answer);
+            }
         }
         let generated = self.glass.take_generated();
         if let Some(own) = self.frame_gen.as_mut() {
@@ -1359,6 +1445,13 @@ impl Streaming {
             .counters
             .replaced
             .fetch_add(u64::from(dropped), Ordering::Relaxed);
+        #[cfg(target_os = "windows")]
+        if let Some(p) = picture.as_ref()
+            && self.drain_queued_flip(now, dropped == 0 && !overdue && !p.uploaded)
+        {
+            self.skipped_picture = picture;
+            return true;
+        }
         let mut has_picture = picture.is_some();
         if has_picture && self.pacer.host_grid() {
             self.sync_host_grid(renderer);
@@ -1405,66 +1498,6 @@ impl Streaming {
             (self.glass.turn).since((self.turns && !meets).then_some(since));
             if let Some(p) = &picture {
                 self.glass.turn.shows(p.decoded.number);
-            }
-        }
-        // Attach DXGI's frame-latency waitable swapchain unconditionally so `SetMaximumFrameLatency(1)`
-        // is always enforced on Windows D3D11 (preventing hidden 3-frame queuing on NoWait fallbacks),
-        // while keeping `WaitForSingleObjectEx` strictly gated to blocking V-Sync presents (never in
-        // Immediate / HostTimes / NoWait modes), with exact 1:1 wait-per-actual-Present credit
-        // tracking and DirectMotion armed across the blocking wait.
-        #[cfg(windows)]
-        {
-            if win_directflip::directflip_enabled() {
-                let needs_probe = !self.waitable_probed
-                    || self
-                        .waitable_swapchain
-                        .as_ref()
-                        .is_some_and(|ws| !ws.matches(renderer));
-                if needs_probe {
-                    self.waitable_probed = true;
-                    // SAFETY: `renderer` is the live D3D11 renderer on the presenting thread.
-                    self.waitable_swapchain =
-                        unsafe { win_directflip::native::WaitableSwapChain::attach(renderer) };
-                    eprintln!(
-                        "nightjar: windows presentation: {}",
-                        direct::win_perf_mode_label(self.waitable_swapchain.is_some())
-                    );
-                }
-                let no_wait = self.skip_over_waiting
-                    && !self.skipped.must_wait()
-                    && self
-                        .pacer
-                        .skips_instead_of_waiting(self.plan.display.refresh_hz);
-                let waitable_allowed = win_directflip::waitable_wait_allowed(
-                    self.pacer.mode == PacingMode::Vsync,
-                    no_wait,
-                    self.vrr.sync == present::VrrSync::Blank,
-                );
-                if waitable_allowed
-                    && self
-                        .waitable_swapchain
-                        .as_ref()
-                        .is_some_and(|ws| ws.should_wait(true))
-                {
-                    // A generated picture waits for no other.
-                    if fills
-                        && !self
-                            .waitable_swapchain
-                            .as_mut()
-                            .is_some_and(|ws| ws.free_now())
-                    {
-                        self.frame_gen_refused();
-                        return false;
-                    }
-                    // SAFETY: a live renderer.
-                    let wait_window = unsafe { SDL_GetRenderWindow(renderer) };
-                    self.direct_motion
-                        .presenting(Some(self.direct_rules(wait_window)));
-                    if let Some(ws) = self.waitable_swapchain.as_mut() {
-                        ws.wait_default();
-                    }
-                    self.direct_motion.presenting(None);
-                }
             }
         }
         let begin = session::now_us();
@@ -1563,18 +1596,12 @@ impl Streaming {
         // Again before the present and its hold, which count the turn from the last picture's answer:
         // it comes at that picture's refresh, which may only just have been.
         #[cfg(target_os = "linux")]
-        let (glass_row, to_glass) = {
+        let to_glass = {
             self.take_glass_answers();
-            // The timing file has no row for a present without a picture: the next one's takes it.
-            let row = if picture.is_some() {
-                std::mem::take(&mut self.glass_row)
-            } else {
-                crate::timing_csv::Glass::default()
-            };
-            (row, self.glass.timing(session::now_us()))
+            self.glass.timing(session::now_us())
         };
         #[cfg(not(target_os = "linux"))]
-        let (glass_row, to_glass) = (crate::timing_csv::Glass::default(), false);
+        let to_glass = false;
         // The first prepare may have committed a different display mode. Apply its
         // VRR verdict before the first hold and flip. Later frames already did so above.
         #[cfg(target_os = "linux")]
@@ -1664,14 +1691,11 @@ impl Streaming {
                     .then_some((flipped.issued_us, flipped.returned_us)),
             );
         }
-        if !flipped.refused && !flipped.present_failed {
-            #[cfg(windows)]
-            if let Some(ws) = self.waitable_swapchain.as_mut() {
-                ws.note_presented();
-            }
-            if let Some(frame) = picture.as_ref().and_then(|p| p.decoded.picture.frame()) {
-                frame.mark_d3d11_flushed();
-            }
+        if !flipped.refused
+            && !flipped.present_failed
+            && let Some(frame) = picture.as_ref().and_then(|p| p.decoded.picture.frame())
+        {
+            frame.mark_d3d11_flushed();
         }
         #[cfg(target_os = "linux")]
         if by_kms && !flipped.refused {
@@ -1823,6 +1847,16 @@ impl Streaming {
         (flip.held_wait_us, flip.issued_us) = (self.held_wait_us.take(), flipped.issued_us);
         if watches {
             let refresh_us = (1_000_000.0 / self.plan.display.refresh_hz.max(1.0)) as u64;
+            #[cfg(target_os = "windows")]
+            if let Some(p) = &picture {
+                let deadline = self.deadline_us(renderer, self.plan.display.refresh_hz);
+                self.queued_flip.observe(
+                    flip,
+                    p.decoded.ready_us,
+                    refresh_us,
+                    deadline.max(0) as u64,
+                );
+            }
             self.miss_watch
                 .presented(flip.present_count, flipped.issued_us);
             if self.miss_watch.seen(flip, refresh_us) {
@@ -1845,7 +1879,6 @@ impl Streaming {
                     returned_us: presented,
                     scan,
                     flip,
-                    glass: glass_row,
                     to_glass,
                     kms_displayed: flipped.kms_displayed,
                 },

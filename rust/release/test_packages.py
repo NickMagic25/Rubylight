@@ -3,6 +3,9 @@ itself cannot be packaged, as its setup does not know --installed-by."""
 
 import json
 import re
+import shutil
+import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 from xml.etree import ElementTree
@@ -10,6 +13,7 @@ from xml.etree import ElementTree
 import packages
 
 HERE = Path(__file__).resolve().parent
+POWERSHELL = shutil.which("pwsh") or shutil.which("powershell")
 SUMS = HERE / "fixtures" / "SHA256SUMS-8.0.1.txt"
 SETUP = HERE.parent / "setup" / "src"
 VERSION = ".".join(map(str, packages.FIRST))
@@ -26,6 +30,42 @@ def rendered():
 
 
 class PackagesTest(unittest.TestCase):
+    @unittest.skipUnless(POWERSHELL, "needs PowerShell")
+    def test_chocolatey_leaves_a_newer_beta_and_replaces_a_releases_own(self):
+        # What is installed, and whether the package of 8.3.1 installs over it.
+        cases = {"": True, "8.3.0": True, "8.3.1-beta.4": True, "8.3.1-rc.70": True, "8.3.1": False,
+                 "8.3.2-beta.1": False, "8.3.2-beta.10": False, "8.3.2": False, "8.10.0": False}
+        for template in (HERE / "packages", HERE.parents[1] / "client" / "packaging"):
+            text = (template / "chocolatey/tools/chocolateyinstall.ps1.in").read_text(encoding="utf-8")
+            text = re.sub("@[A-Z0-9_]+@", "x", text.replace("@VERSION@", "8.3.1"))
+            table = ", ".join(f"'{version}'" for version in cases)
+            with tempfile.TemporaryDirectory() as folder:
+                Path(folder, "install.ps1").write_text(text, encoding="utf-8")
+                run = Path(folder, "run.ps1")
+                run.write_text(f"""
+function Get-UninstallRegistryKey {{ param($SoftwareName) if ($shown) {{ [pscustomobject]@{{ DisplayVersion = $shown }} }} }}
+function Get-PackageParameters {{ @{{}} }}
+function Install-ChocolateyPackage {{ $global:installs++ }}
+$env:ChocolateyForce = $null
+foreach ($shown in {table}) {{
+  $global:installs = 0
+  & "$PSScriptRoot/install.ps1" 6>$null
+  Write-Output "$shown=$global:installs"
+}}
+""", encoding="utf-8")
+                done = subprocess.run([POWERSHELL, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(run)],
+                                      capture_output=True, text=True, timeout=120)
+            self.assertEqual((done.stdout.split(), done.stderr), ([f"{version}={int(new)}" for version, new in cases.items()], ""))
+
+    def test_homebrew_only_when_the_mac_image_is_in_the_checksums(self):
+        files, digests = rendered()
+        cask = "homebrew/Casks/rubylight.rb"
+        self.assertNotIn(cask, files)
+        digests[f"rubylight-{VERSION}-macos-arm64.dmg"] = "ab" * 32
+        files = packages.rubylight(packages.Release(VERSION, digests, packages.REPOSITORY), "2026-12-21")
+        self.assertIn("ab" * 32, files[cask])
+        self.assertIn(f'version "{VERSION}"', files[cask])
+
     def test_a_setup_without_the_option_is_not_packaged(self):
         with self.assertRaisesRegex(ValueError, "--installed-by"):
             packages.rubylight(packages.Release("8.0.1", published(), packages.REPOSITORY), "2026-12-21")

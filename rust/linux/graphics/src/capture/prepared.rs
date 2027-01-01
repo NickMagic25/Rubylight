@@ -32,12 +32,13 @@ impl Preparing {
 pub fn prepare(
     _output: &str,
     config: &Config,
-    _ten_bit: bool,
+    hdr: bool,
     done: impl FnOnce(Instant, Duration) + Send + 'static,
 ) -> Preparing {
     let (making, ready) = mpsc::channel();
     let generation = advance();
-    if !encoder::software(config) && !crate::device_loss::DeviceLost::fatal_latched() {
+    if !encoder::software(config) && crate::device_loss::DeviceLost::selected(config).is_none() {
+        encoder::apply_gpu_priority(config);
         let adapter = config.get("adapter_name", "").to_owned();
         let pnp_id = config.get("adapter_pnp_id", "").to_owned();
         let setting = config.get("encoder", "auto").to_owned();
@@ -45,7 +46,7 @@ pub fn prepare(
             .name("encoder-prepare".into())
             .spawn(move || {
                 let began = Instant::now();
-                match encoder::prepare(&adapter, &pnp_id, &setting) {
+                match encoder::prepare(&adapter, &pnp_id, &setting, hdr) {
                     Ok(Some(device)) => {
                         let mut state = READY.lock().unwrap_or_else(|e| e.into_inner());
                         if state.0 == generation {
@@ -67,14 +68,23 @@ pub fn prepare(
     Preparing(ready)
 }
 
-fn advance() -> u64 {
+fn retire() -> (u64, Option<Vaapi>) {
     let mut state = READY.lock().unwrap_or_else(|e| e.into_inner());
     state.0 = state.0.wrapping_add(1);
     let old = state.1.take();
     let generation = state.0;
     drop(state);
-    drop(old);
-    generation
+    (generation, old)
+}
+fn advance() -> u64 {
+    retire().0
+}
+
+/// Never hold up logind's wake signal inside a driver's destructor.
+pub(crate) fn power_change() {
+    if let (_, Some(old)) = retire() {
+        std::thread::spawn(move || drop(old));
+    }
 }
 
 pub fn release() {

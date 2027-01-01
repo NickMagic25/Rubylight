@@ -212,7 +212,8 @@ final class NvConnectionLaunch {
         int kind = NightjarSessionJni.classifyLaunchFailure(false, e.getErrorCode(), reason);
         if (kind == 1 || kind == 2) {
             String text = context.getString(R.string.startup_permission_denied);
-            return new LaunchFailure(R.string.startup_permission_denied, kind == 2 ? text + "\n\n" + reason : text);
+            return new LaunchFailure(R.string.startup_permission_denied, kind == 1 ? text
+                    : NightjarSessionJni.withPcWords(text, context.getString(R.string.host_failure_reason, reason)));
         }
         if (kind == NightjarSessionJni.LAUNCH_APP_MISSING) {
             return new LaunchFailure(R.string.startup_app_missing,
@@ -273,9 +274,16 @@ final class NvConnectionLaunch {
                 context.hostCaps.has(HostCapabilities.Feature.BANDWIDTH_PROBE), wiredMbps, jniProbe);
     }
 
-    private static String targetJson(NvApp app) {
+    static int startKbps(Context app, ConnectionContext context, NvConnection.LinkProbe probe) {
+        int kbps = firstBitrateKbps(context, true, probe);
+        if (!usesMeasuredStart(context)) return kbps;
+        String network = TipBook.network(app, context.serverAddress.address);
+        return TipBook.startKbps(app, context.streamConfig.hostKey, network, kbps);
+    }
+
+    private static String targetJson(ConnectionContext context, NvApp app) {
         return "{"
-                + "\"app_id\":" + app.getAppId() + ","
+                + "\"app_id\":" + (context.launchByUuidOnly ? 0 : app.getAppId()) + ","
                 + "\"app_uuid\":" + jsonQuote(app.getAppUuid() == null ? "" : app.getAppUuid()) + ","
                 + "\"app_name\":" + jsonQuote(app.getAppName() == null ? "" : app.getAppName()) + ","
                 + "\"control\":" + app.getControl().ordinal() + ","
@@ -379,13 +387,15 @@ final class NvConnectionLaunch {
                 context.confirmReplace = confirmReplace;
                 rawError.set(null);
                 try {
+                    if (conn != null && conn.beforeLaunch != null && "launch".equals(verb)
+                            && !context.streamConfig.isAutomaticReconnect()) {
+                        context.usbLaunch = conn.beforeLaunch.applyAsLong(() -> conn.stopRequested);
+                        if (conn.stopRequested) return "{\"error\":{\"kind\":\"cancelled\",\"message\":\"stopped\"}}";
+                    }
+                    context.autoRate = null;
                     if (conn != null && "launch".equals(verb) && !confirmReplace) {
-                        context.startBitrateKbps = firstBitrateKbps(context, true, h::probeLinkMbps);
-                        if (usesMeasuredStart(context)) {
-                            String network = TipBook.network(conn.appContext, context.serverAddress.address);
-                            context.startBitrateKbps = TipBook.startKbps(conn.appContext,
-                                    context.streamConfig.hostKey, network, context.startBitrateKbps);
-                        }
+                        context.startBitrateKbps = startKbps(conn.appContext, context, h::probeLinkMbps);
+                        context.autoRate = AutoRateCheck.forLaunch(conn.appContext, context);
                         if (conn.stopRequested) return "{\"error\":{\"kind\":\"cancelled\",\"message\":\"stopped\"}}";
                     }
                     boolean started;
@@ -534,7 +544,7 @@ final class NvConnectionLaunch {
         AtomicReference<Throwable> rawError = new AtomicReference<>();
         boolean originalConfirm = context.confirmReplace;
         try {
-            String target = targetJson(context.streamConfig.getApp());
+            String target = targetJson(context, context.streamConfig.getApp());
             String opts = optsJson(context);
             String reply = NightjarSessionJni.launchAppConfirming(
                     target, opts, verb, buildHostCallback(conn, http, context, rawError));
@@ -549,7 +559,7 @@ final class NvConnectionLaunch {
         AtomicReference<Throwable> rawError = new AtomicReference<>();
         boolean originalConfirm = context.confirmReplace;
         try {
-            String target = targetJson(context.streamConfig.getApp());
+            String target = targetJson(context, context.streamConfig.getApp());
             String opts = optsJson(context);
             String reply = NightjarSessionJni.quitAndLaunch(
                     target, opts, buildHostCallback(conn, h, context, rawError));
@@ -589,7 +599,7 @@ final class NvConnectionLaunch {
         boolean originalConfirm = context.confirmReplace;
         try {
             String si = serverInfoJson(h, details, serverInfo, context.streamConfig.isJoinRunning());
-            String target = targetJson(app);
+            String target = targetJson(context, app);
             String opts = optsJson(context);
             String reply = NightjarSessionJni.launchOrResume(
                     si, target, opts, buildHostCallback(conn, h, context, rawError));

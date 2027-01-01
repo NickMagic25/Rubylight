@@ -13,7 +13,7 @@ as monitors. The host can capture the buffers committed to each one. The
 | `kernel/rubylight-vdisplay/include/uapi/rubylight_vdisplay.h` | The interface, and its reference |
 | `rust/linux/vdisplay/` | Safe Rust API, EDID builder, and a fake driver for tests without a kernel |
 | `kernel/tests/` | Tests and a benchmark that talk to the raw interface |
-| `packaging/dkms/` | The Arch/CachyOS package |
+| `packaging/dkms/` | The packages for Debian and Ubuntu, and for Arch and CachyOS |
 
 ## Why a new driver
 
@@ -33,7 +33,8 @@ EVDI or another virtual display driver.
 The DRM device exists while the module is loaded. It has 16 pipelines, each a primary plane,
 cursor plane, CRTC, encoder and connector (`Virtual-1` to `Virtual-16`), all disconnected.
 DRM cannot add a CRTC later, and a fixed set is what makes turning a display on cheap: the
-ioctl fills in modes and EDID and sends a hotplug event.
+ioctl fills in modes and EDID and sends a hotplug event. Further changes to a display within 10 ms
+share one event, so nobody can keep udev busy with them.
 
 ```
 host                         rubylight_vdisplay              compositor
@@ -172,10 +173,19 @@ the machine (`uaccess`) and the group `rubylight`. Nobody else can open it.
 
 ## Kernels
 
-Built and tested on 6.18 (LTS) and 7.3. `Kbuild` looks the interfaces up in the headers instead
-of guessing from the version number. What changed between the two:
+Tested on Ubuntu 24.04's 6.8 and 7.0, Debian 13's 6.12, 6.18 (LTS) and 7.3. It also builds for 7.4.
+`Kbuild` looks the interfaces up in the headers instead of guessing from the version
+number. What differs:
 
-- `struct drm_atomic_state` is `struct drm_atomic_commit`, and its functions with it.
+- `struct drm_atomic_state` became `struct drm_atomic_commit`, and its functions with it.
+- 7.4 creates the first state of planes and CRTCs with functions of their own instead of a reset.
+- Before 6.17, DRM looks up a framebuffer's format itself instead of handing it over.
+- Before 6.16, the functions that map a buffer have other names, and DRM doesn't tell whether a
+  DMA-BUF is the device's own: its owner and its object do.
+- Before 6.14, a driver has a date, and DRM warns if it is missing.
+- Before 6.11, there are no names for the layouts of AMD's GFX12 cards. Ubuntu's 6.8 has them.
+- Before 6.8.6, DRM itself writes a warning about `drm_kms_helper_poll_disable` at the first suspend.
+  It does no harm.
 
 A module has to be built with its kernel's compiler; the Makefile picks clang for
 CachyOS's kernels.

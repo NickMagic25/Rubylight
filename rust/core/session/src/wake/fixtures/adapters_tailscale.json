@@ -3,8 +3,8 @@
     "index": 7,
     "guid": "{875511C7-0EF5-45F7-876C-3BE50726AC42}",
     "name": "Ethernet",
-    "mac": "02:7C:16:B4:13:4F",
-    "permanent": "02:7C:16:B4:13:4F",
+    "mac": "02:3C:5A:B7:2D:6E",
+    "permanent": "02:3C:5A:B7:2D:6E",
     "hardware": true,
     "connector": true,
     "medium": "wired",
@@ -12,12 +12,12 @@
     "metric": 20,
     "ipv4": [
       [
-        "192.168.4.20",
+        "192.168.6.20",
         24
       ]
     ],
     "addresses": [
-      "192.168.4.20",
+      "192.168.6.20",
       "fe80::1c2b:3a4d:5e6f:7a8b"
     ]
   },

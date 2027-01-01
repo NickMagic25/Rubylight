@@ -132,7 +132,7 @@ fn couch_menu_chord_releases_the_game_once_before_the_kept_events() {
 }
 
 #[test]
-fn keyboard_chord_in_single_batch_releases_preceding_modifiers() {
+fn keyboard_chord_in_single_batch_keeps_text_and_releases_preceding_modifiers() {
     let f = Fixture::new();
     let (s, mut peer) = followed(&f, Role::Stream);
     let mut game = FakeGame::default();
@@ -144,6 +144,7 @@ fn keyboard_chord_in_single_batch_releases_preceding_modifiers() {
         down: true,
     };
     let mut events = vec![
+        Input::Text("the end of a paste".into()),
         key(0xA2, chord::MODIFIER_CTRL),
         key(0xA4, chord::MODIFIER_CTRL | chord::MODIFIER_ALT),
         key(chord::VK_BACK, chord::MODIFIER_CTRL | chord::MODIFIER_ALT),
@@ -151,9 +152,10 @@ fn keyboard_chord_in_single_batch_releases_preceding_modifiers() {
     let batch = apply_batch(&mut peer, Some(&mut game), &mut events, now);
     assert_eq!(batch.nav, [Nav::Opened]);
     assert!(menu::Shared::is_open(s.couch_menu.load()));
-    // The two modifier presses before Backspace are applied first and then
-    // released immediately so Ctrl and Alt never stay stuck while the menu is up.
-    assert_eq!(game.log, ["apply 2", "release"]);
+    // The text and the two modifier presses before Backspace are applied first.
+    // The release after them lets the text finish, and Ctrl and Alt never stay
+    // stuck while the menu is up.
+    assert_eq!(game.log, ["apply 3", "release"]);
 }
 
 #[test]
@@ -354,6 +356,35 @@ fn frame(origin: [u32; 2], size: [u32; 2]) -> Frame {
         scale: 1,
         rgba: vec![255; (size[0] * size[1] * 4) as usize].into(),
     }
+}
+
+#[test]
+fn clipboard_progress_cannot_switch_a_converted_picture_to_rgb() {
+    let shared = menu::Shared::new();
+    let mut video = VideoOverlay::default();
+    let banner = || Arc::new(frame([64, 64], [256, 128]));
+    assert!(shared.progress(Some(banner()), None));
+    video.poll(&shared, [1920, 1080]);
+    assert!(video.has_overlay());
+    // AMF and NVENC remember the last submitted overlay independently.
+    let mut encoder_overlay = video.for_encoder([1920, 1080]);
+    assert!(encoder_overlay.is_some());
+    video.follow_conversion(&shared, true, || encoder_overlay = None);
+    assert!(encoder_overlay.is_none());
+    assert!(!video.has_overlay());
+    let revision = shared.load();
+    assert!(!shared.progress(Some(banner()), None));
+    assert_eq!(shared.load(), revision);
+    video.poll(&shared, [1920, 1080]);
+    assert!(!video.has_overlay());
+    // A real privacy warning must still be shown.
+    shared.warning(Some(frame([64, 64], [256, 128])));
+    video.poll(&shared, [1920, 1080]);
+    assert!(video.has_overlay());
+    video.follow_conversion(&shared, true, || panic!("privacy warning"));
+    shared.warning(None);
+    video.follow_conversion(&shared, false, || panic!("ordinary RGB picture"));
+    assert!(shared.progress(Some(banner()), None));
 }
 
 #[test]
@@ -953,6 +984,83 @@ fn couch_menu_own_stream_prefers_remote_monitor_over_input_only() {
 }
 
 #[test]
+fn guest_rights_hide_pc_commands_and_recheck_a_stale_row() {
+    let f = Fixture::new();
+    let client = f.client(u32::MAX);
+    f.host.paired.write().unwrap().clients[0]
+        .extra
+        .insert("host_control".into(), true.into());
+    f.host.config.write().unwrap().values.insert(
+        "server_cmd".into(),
+        r#"[{"name":"PC","cmd":"echo test"}]"#.into(),
+    );
+    let guest = f.guest_stream(client);
+    let snap = snapshot(
+        &f.host,
+        &guest,
+        items::ITEMS,
+        "en",
+        &mut SnapshotCache::default(),
+        None,
+    );
+    assert!(snap.commands.is_empty());
+    assert!(!snap.host_control);
+    let stale = Action::RunCommand {
+        index: 0,
+        name: "old name".into(),
+    };
+    let err = act(&f.host, &guest, &stale, &strings("en", &[]).unwrap()).unwrap_err();
+    assert_eq!(err.code(), ErrorCode::PermissionRequired);
+}
+
+#[test]
+fn guest_rights_disconnect_only_the_requesting_stream() {
+    let f = Fixture::new();
+    let guest_device = f.client(u32::MAX);
+    let mut device = guest_device.clone();
+    device.uuid = "owner".into();
+    let mut game = crate::process::RunningApp::with_environment(
+        &f.host.apps.read().unwrap()[0],
+        Default::default(),
+    )
+    .unwrap();
+    game.owner = device.uuid.clone();
+    *f.host.current_app.lock().unwrap() = Some(game);
+    let owner = f.session(device, Role::Stream);
+    let guest = f.guest_stream(guest_device.clone());
+    let second = f.guest_stream(guest_device.clone().second_screen());
+    let text = strings("en", &[]).unwrap();
+    for action in [Action::EndSession, Action::CloseGame] {
+        assert!(act(&f.host, &guest, &action, &text).is_err());
+    }
+    assert!(crate::nvhttp::terminate_refused(
+        &f.host,
+        &guest_device.uuid
+    ));
+    let join = crate::multiclient::Join {
+        client: &guest_device,
+        joins_game: false,
+        plain: false,
+    };
+    assert!(matches!(
+        f.host.device_guests.gate(&f.host, &join),
+        Err(butterpollo_session::multiclient::Refusal::LeaveFirst)
+    ));
+    act(&f.host, &guest, &Action::Disconnect, &text).unwrap();
+    assert!(guest.stopping());
+    assert!(!second.stopping());
+    session_actions::session_action(
+        &f.host,
+        &guest_device.second_screen(),
+        session_actions::Action::Disconnect,
+    )
+    .unwrap();
+    assert!(second.stopping());
+    assert!(!owner.stopping());
+    assert!(f.host.current_app.lock().unwrap().is_some());
+}
+
+#[test]
 fn couch_menu_snapshot_cache_invalidates_when_current_app_changes() {
     let f = Fixture::new();
     let client = f.client(VIEW | LAUNCH | (1 << 20));
@@ -1017,4 +1125,38 @@ fn a_delayed_couch_exit_cannot_touch_the_game_or_stream_that_came_back() {
     act(&f.host, &current, &Action::CloseGame, &text).unwrap();
     assert!(current.stopping());
     assert!(f.host.current_app.lock().unwrap().is_none());
+}
+
+#[test]
+fn guest_rights_cover_an_earlier_monitor_without_disconnecting_the_other_screen() {
+    let f = Fixture::new();
+    let client = f.client(u32::MAX);
+    let monitor = f.session(client.clone(), Role::RemoteMonitor);
+    let second = f.guest_stream(client.clone().second_screen());
+    let text = strings("en", &[]).unwrap();
+    assert!(
+        !super::client(&f.host, &monitor, "")
+            .unwrap()
+            .allows(1 << 20)
+    );
+    act(&f.host, &monitor, &Action::Disconnect, &text).unwrap();
+    assert!(monitor.stopping() && !second.stopping());
+    let disconnect =
+        || session_actions::session_action(&f.host, &client, session_actions::Action::Disconnect);
+    assert_eq!(disconnect().unwrap_err().code, ErrorCode::NoSession);
+    assert!(!second.stopping());
+    let mut pending = f.launch(client.clone(), Role::Stream);
+    pending.options.insert(
+        butterpollo_session::multiclient::LAUNCH_OPTION.into(),
+        "1".into(),
+    );
+    f.host
+        .sessions
+        .lock()
+        .unwrap()
+        .pending
+        .insert(pending.id.clone(), pending);
+    disconnect().unwrap();
+    assert!(f.host.sessions.lock().unwrap().pending.is_empty());
+    assert!(!second.stopping());
 }

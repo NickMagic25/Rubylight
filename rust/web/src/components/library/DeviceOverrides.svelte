@@ -7,6 +7,7 @@
   import OverrideCascadeCards from './OverrideCascadeCards.svelte';
   import { deviceLayer } from '../devices/device';
   import { gameLayer } from './game-overrides';
+  import { layerValues } from './earlier-overrides';
   import { CASCADE_KEYS, type Layer } from './override-cascade';
   import { api, type Client } from '../../lib/api';
   import { presets } from '../../lib/stream-presets';
@@ -52,7 +53,7 @@
     const block = draft.app['device-overrides'] as Record<string, Record<string, unknown>> | undefined;
     const config = block?.[device]?.[CONFIG_KEY];
     if (!config || typeof config !== 'object') return [];
-    return Object.keys(config).filter(
+    return Object.keys(layerValues(config as Record<string, unknown>)).filter(
       (key) => key !== STREAM_PRESET && key !== FRAME_LIMIT && key !== CAPTURE_WINDOW && !CASCADE_KEYS.includes(key),
     );
   }
@@ -62,9 +63,9 @@
   /** Who decides a setting for this game on `device`, the deciding layer first (override-cascade.ts). */
   function layersOf(device: string): Layer[] {
     const client = clients.find((known) => known.uuid === device);
-    const appValues = gameLayer(draft.app);
+    const appValues = gameLayer(draft.app, client?.virtual_display_mode);
     return [
-      { id: 'pair', name: 'This game, this device', values: record(record(record(draft.app['device-overrides'])?.[device])?.[CONFIG_KEY]) },
+      { id: 'pair', name: 'This game, this device', values: layerValues(record(record(record(draft.app['device-overrides'])?.[device])?.[CONFIG_KEY])) },
       { id: 'app', name: 'This game', values: appValues },
       { id: 'device', name: client?.name ?? 'This device', values: client && deviceLayer(client) },
       { id: 'host', name: 'Host', values: host },

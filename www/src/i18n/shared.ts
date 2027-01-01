@@ -26,6 +26,7 @@ interface Shared {
       nightjarDocs: string
       releases: string
       issues: string
+      ideas: string
       security: string
       source: string
       contributors: string
@@ -45,7 +46,7 @@ export const shared: Record<Lang, Shared> = {
   en: {
     skip: 'Skip to content',
     menu: 'Menu',
-    nav: { features: 'Features', pc: 'Your PC', works: 'Devices', nightjar: 'Nightjar', docs: 'Help', source: 'GitHub', get: 'Download', main: 'Main' },
+    nav: { features: 'Features', pc: 'PC or Mac', works: 'Devices', nightjar: 'Nightjar', docs: 'Help', source: 'GitHub', get: 'Download', main: 'Main' },
     theme: { label: 'Time of day', day: 'Day' },
     language: { label: 'Diese Seite auf Deutsch', home: 'Startseite auf Deutsch', other: 'Deutsch' },
     leaves: 'leads to another site',
@@ -56,7 +57,7 @@ export const shared: Record<Lang, Shared> = {
       small: 'Legal',
       links: {
         features: 'All features',
-        pc: 'Rubylight for your PC',
+        pc: 'Rubylight for PC or Mac',
         nightjar: 'Nightjar for your screens',
         files: 'All files',
         works: 'Cards and devices',
@@ -65,6 +66,7 @@ export const shared: Record<Lang, Shared> = {
         nightjarDocs: 'Nightjar guides',
         releases: 'What’s new',
         issues: 'Report a problem',
+        ideas: 'Vote for the next features',
         security: 'Report a security problem',
         source: 'Source code',
         contributors: 'Everyone who helped',
@@ -84,7 +86,7 @@ export const shared: Record<Lang, Shared> = {
   de: {
     skip: 'Zum Inhalt springen',
     menu: 'Menü',
-    nav: { features: 'Funktionen', pc: 'Dein PC', works: 'Geräte', nightjar: 'Nightjar', docs: 'Hilfe', source: 'GitHub', get: 'Herunterladen', main: 'Hauptmenü' },
+    nav: { features: 'Funktionen', pc: 'PC oder Mac', works: 'Geräte', nightjar: 'Nightjar', docs: 'Hilfe', source: 'GitHub', get: 'Herunterladen', main: 'Hauptmenü' },
     theme: { label: 'Tageszeit', day: 'Tag' },
     language: { label: 'This page in English', home: 'Start page in English', other: 'English' },
     leaves: 'führt zu einer anderen Seite',
@@ -95,7 +97,7 @@ export const shared: Record<Lang, Shared> = {
       small: 'Rechtliches',
       links: {
         features: 'Alle Funktionen',
-        pc: 'Rubylight für deinen PC',
+        pc: 'Rubylight für PC oder Mac',
         nightjar: 'Nightjar für deine Geräte',
         files: 'Alle Dateien',
         works: 'Karten und Geräte',
@@ -104,6 +106,7 @@ export const shared: Record<Lang, Shared> = {
         nightjarDocs: 'Anleitungen zu Nightjar (Englisch)',
         releases: 'Was ist neu (Englisch)',
         issues: 'Problem melden',
+        ideas: 'Über neue Funktionen abstimmen',
         security: 'Sicherheitslücke melden',
         source: 'Quellcode',
         contributors: 'Alle, die geholfen haben',

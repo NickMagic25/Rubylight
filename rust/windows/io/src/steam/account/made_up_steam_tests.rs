@@ -384,10 +384,13 @@ fn a_running_game_keeps_steam_and_the_values_of_a_crashed_one_do_not_count() {
     assert!(only_marked(&steam.key).is_empty());
     clear_marks_in(&steam.key).unwrap();
     assert_eq!(game_runs_in(&steam.key), Some(true));
+    assert!(names_a_game_in(&steam.key));
     // The mark alone may be left from a crash: nobody knows, until the owner clears it.
     steam.plays(0);
     assert_eq!(only_marked(&steam.key).len(), 1);
     assert_eq!(game_runs_in(&steam.key), None);
+    // Without a look at the marks.
+    assert!(!names_a_game_in(&steam.key));
     clear_marks_in(&steam.key).unwrap();
     assert_eq!(
         number(&format!(r"{}\Apps\730", steam.key), "Running"),

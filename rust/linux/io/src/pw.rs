@@ -6,7 +6,7 @@ use std::{
     os::fd::{IntoRawFd, OwnedFd},
     ptr::NonNull,
     sync::{
-        Arc, Mutex, PoisonError,
+        Arc, Mutex, OnceLock, PoisonError,
         atomic::{AtomicBool, Ordering},
     },
 };
@@ -590,12 +590,8 @@ impl Connection {
             samples: sink,
             streaming: AtomicBool::new(false),
             failed: Mutex::new(None),
+            raised: OnceLock::new(),
         });
-        thread_local! {
-            // A cycle this thread misses is sound the stream misses. Not every PipeWire version
-            // raises a client's data thread itself.
-            static RAISED: crate::sched::Raised = crate::sched::Raised::realtime(20);
-        }
         unsafe extern "C" fn data(
             user: *mut c_void,
             samples: *mut f32,
@@ -603,9 +599,13 @@ impl Connection {
             channels: u32,
             first_ns: u64,
         ) {
-            RAISED.with(|_| ());
             // SAFETY: the user data outlives the stream; the buffer holds that many samples.
             unsafe {
+                // A cycle this thread misses is sound the stream misses. Not every PipeWire version
+                // raises a client's data thread itself.
+                (*user.cast::<User>())
+                    .raised
+                    .get_or_init(|| crate::sched::Helpers::current(20));
                 let samples =
                     std::slice::from_raw_parts_mut(samples, frames as usize * channels as usize);
                 (*user.cast::<User>())
@@ -723,6 +723,9 @@ struct User {
     samples: Arc<dyn Samples>,
     streaming: AtomicBool,
     failed: Mutex<Option<String>>,
+    /// PipeWire's data thread, watched while a stream needs it. The thread itself lives on, and
+    /// keeps its priority for the next stream.
+    raised: OnceLock<crate::sched::Helpers>,
 }
 pub(crate) struct Stream {
     raw: NonNull<c_void>,

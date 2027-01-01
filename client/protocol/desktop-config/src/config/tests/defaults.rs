@@ -348,6 +348,30 @@ fn zoom_steps_stay_inside_the_range_and_odd_values_snap() {
 }
 
 #[test]
+fn webos_requires_an_explicit_phase_lock_choice_after_upgrade() {
+    let dir = std::env::temp_dir().join(format!("nightjar-tv-phase-{}", std::process::id()));
+    let store = Store::at(dir.clone()).unwrap();
+    assert!(!store.webos_settings().phase_lock);
+    assert!(store.settings().phase_lock);
+    for source in [
+        r#"{"settings_version":7,"phase_lock":true}"#,
+        r#"{"settings_version":7,"phase_lock":false}"#,
+        r#"{"settings_version":8}"#,
+    ] {
+        std::fs::write(dir.join("settings.json"), source).unwrap();
+        let mut settings = store.webos_settings();
+        assert!(!settings.phase_lock);
+        for enabled in [false, true, false] {
+            settings.phase_lock = enabled;
+            store.save_settings(&settings).unwrap();
+            store.finish_saves().unwrap();
+            assert_eq!(store.webos_settings().phase_lock, enabled);
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn the_old_default_zoom_moves_to_auto_once() {
     let dir = std::env::temp_dir().join(format!("nightjar-zoom-migrate-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -355,7 +379,7 @@ fn the_old_default_zoom_moves_to_auto_once() {
     std::fs::write(dir.join("settings.json"), r#"{"ui_zoom":100}"#).unwrap();
     let mut old = store.settings();
     assert_eq!(old.ui_zoom, 0, "the old default 100 % becomes Auto");
-    assert_eq!(old.settings_version, 6);
+    assert_eq!(old.settings_version, 8);
     old.ui_zoom = 100;
     store.save_settings(&old).unwrap();
     assert_eq!(
@@ -381,7 +405,7 @@ fn the_old_default_zoom_moves_to_auto_once() {
     assert_eq!(Settings::default().ui_zoom, 0, "new installs start on Auto");
     assert_eq!(
         Settings::default().settings_version,
-        6,
+        8,
         "and do not migrate their choice later"
     );
     let _ = std::fs::remove_dir_all(&dir);
@@ -406,7 +430,7 @@ fn the_old_default_captured_mouse_mode_moves_to_automatic_once() {
         MouseMode::Automatic,
         "the old default Captured becomes Automatic"
     );
-    assert_eq!(old.settings_version, 6);
+    assert_eq!(old.settings_version, 8);
     old.mouse_mode = MouseMode::Capture;
     store.save_settings(&old).unwrap();
     assert_eq!(
@@ -452,7 +476,7 @@ fn the_old_default_hide_connection_warnings_moves_to_on_once() {
         old.hide_connection_warnings,
         "the old default false becomes true once on upgrade"
     );
-    assert_eq!(old.settings_version, 6);
+    assert_eq!(old.settings_version, 8);
     old.hide_connection_warnings = false;
     store.save_settings(&old).unwrap();
     assert!(
@@ -464,7 +488,7 @@ fn the_old_default_hide_connection_warnings_moves_to_on_once() {
         Settings::default().hide_connection_warnings,
         "new installs hide automatic stream warnings by default"
     );
-    assert_eq!(Settings::default().settings_version, 6);
+    assert_eq!(Settings::default().settings_version, 8);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -491,7 +515,7 @@ fn a_saved_lowest_latency_stays_and_is_asked_about_once_unless_it_was_chosen() {
     let load = |json: &str| {
         std::fs::write(dir.join("settings.json"), json).unwrap();
         let settings = store.settings();
-        assert_eq!(settings.settings_version, 6, "{json}");
+        assert_eq!(settings.settings_version, 8, "{json}");
         (settings.frame_pacing, settings.balanced_pacing_notice)
     };
     let latency = FramePacing::Latency;
@@ -624,7 +648,7 @@ fn keep_wifi_awake_goes_off_once_unless_it_was_chosen_before_it_was_the_default(
 #[test]
 fn retired_debug_keys_are_ignored_in_settings_and_dropped_from_overrides() {
     let parsed: Settings = serde_json::from_str(
-        r#"{"software_slices": true, "pyrowave_async_compute": true, "link_probe": true, "early_decode": true, "sops": false, "decode_queue_frames": 5, "tell_host_wireless": false, "fps": 120}"#,
+        r#"{"software_slices": true, "pyrowave_async_compute": true, "link_probe": true, "early_decode": true, "sops": false, "decode_queue_frames": 5, "tell_host_wireless": false, "steamos_dock_vrr_recovery": true, "fps": 120}"#,
     )
     .unwrap();
     assert_eq!(parsed.fps, 120);
@@ -637,6 +661,7 @@ fn retired_debug_keys_are_ignored_in_settings_and_dropped_from_overrides() {
         "sops",
         "decode_queue_frames",
         "tell_host_wireless",
+        "steamos_dock_vrr_recovery",
     ] {
         assert!(saved.get(key).is_none(), "{key} must not be serialized");
     }
@@ -1041,7 +1066,7 @@ fn files_round_trip() {
     // A settings file from an older version keeps the new fields' defaults.
     std::fs::write(dir.join("settings.json"), r#"{"fps": 90}"#).unwrap();
     assert_eq!(store.settings().fps, 90);
-    assert_eq!(store.settings().settings_version, 6);
+    assert_eq!(store.settings().settings_version, 8);
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -1137,6 +1162,7 @@ fn a_games_controller_remaps_are_kept_beside_its_settings() {
         uuid: uuid.into(),
         host_index: None,
         art_version: String::new(),
+        desktop: false,
         control,
         monitor_resume: false,
     };
@@ -1442,6 +1468,18 @@ fn swap_macos_modifiers_defaults_off_and_overrides() {
 }
 
 #[test]
+fn scroll_speed_defaults_to_unchanged_and_overrides() {
+    assert_eq!(Settings::default().scroll_speed, 100);
+    let old: Settings = serde_json::from_str("{}").unwrap();
+    assert_eq!(old.scroll_speed, 100, "an older file scrolls as before");
+    let slow: Settings = serde_json::from_str(r#"{"scroll_speed": 30}"#).unwrap();
+    assert_eq!(slow.scroll_speed, 30);
+    let mut ov = Overrides::default();
+    ov.capture(&slow, &["scroll_speed"]);
+    assert_eq!(ov.apply(&Settings::default()).scroll_speed, 30);
+}
+
+#[test]
 fn shift_wheel_vertical_defaults_off_and_overrides() {
     assert!(!Settings::default().shift_wheel_vertical);
     let old: Settings = serde_json::from_str(r#"{"fps": 60}"#).unwrap();
@@ -1723,16 +1761,78 @@ fn turn_off_native_reaches_the_effective_override() {
 }
 
 #[test]
-fn siri_remote_pointer_defaults_off_and_round_trips() {
-    assert!(!Settings::default().siri_remote_pointer);
-    let old: Settings = serde_json::from_str("{}").unwrap();
-    assert!(!old.siri_remote_pointer, "an older file gets it off");
-    let on: Settings = serde_json::from_str(r#"{"siri_remote_pointer": true}"#).unwrap();
-    assert!(on.siri_remote_pointer);
-    let saved = serde_json::to_value(&on).unwrap();
-    assert_eq!(saved["siri_remote_pointer"], serde_json::json!(true));
-    assert!(
-        !DESKTOP_OVERRIDE_KEYS.contains(&"siri_remote_pointer"),
-        "global"
-    );
+fn the_remote_is_nightjars_own_by_default_and_the_old_mouse_switch_carries_over() {
+    use nightjar_policy::siri_remote::Use;
+    let read = |json: &str| -> Settings { serde_json::from_str(json).unwrap() };
+    assert_eq!(Settings::default().siri_remote_use, Use::Default);
+    assert_eq!(read("{}").siri_remote_use, Use::Default);
+    for (kind, key) in [
+        (Use::Default, "default"),
+        (Use::Mouse, "mouse"),
+        (Use::TvRemote, "tv_remote"),
+    ] {
+        let saved = serde_json::to_value(Settings {
+            siri_remote_use: kind,
+            ..Settings::default()
+        })
+        .unwrap();
+        assert_eq!(saved["siri_remote_use"], key);
+        assert_eq!(read(&saved.to_string()).siri_remote_use, kind);
+    }
+    for (old, kind) in [
+        (r#"{"siri_remote_pointer": true}"#, Use::Mouse),
+        (r#"{"siri_remote_pointer": false}"#, Use::Default),
+        (
+            r#"{"siri_remote_pointer": true, "siri_remote_use": "tv_remote"}"#,
+            Use::TvRemote,
+        ),
+    ] {
+        let old_layer: Overrides = serde_json::from_str(old).unwrap();
+        assert_eq!(
+            old_layer.apply(&Settings::default()).siri_remote_use,
+            kind,
+            "{old}"
+        );
+    }
+    assert!(DESKTOP_OVERRIDE_KEYS.contains(&"siri_remote_use"));
+}
+
+/// Nightjar Root's two switches. Every app keeps what is saved, so settings that go through one
+/// without them (a backup, a TV that goes back to Nightjar) come out as they went in.
+#[test]
+fn nightjar_roots_switches_survive_an_app_without_them() {
+    let new = Settings::default();
+    assert!(new.webos_root_tune && new.webos_game_mode);
+    let older: Settings = serde_json::from_str("{}").unwrap();
+    assert!(older.webos_root_tune && older.webos_game_mode);
+    let changed = r#"{"webos_root_tune": false, "webos_game_mode": false}"#;
+    let mut kept: Settings = serde_json::from_str(changed).unwrap();
+    kept.fps = 90;
+    let saved = serde_json::to_value(&kept).unwrap();
+    assert_eq!(saved["webos_root_tune"], serde_json::json!(false));
+    assert_eq!(saved["webos_game_mode"], serde_json::json!(false));
+    // One TV has one of each, whatever PC or game plays.
+    for key in ["webos_root_tune", "webos_game_mode"] {
+        assert!(!DESKTOP_OVERRIDE_KEYS.contains(&key), "{key}");
+    }
+}
+
+#[test]
+fn an_apple_tv_shows_recent_games_unless_it_is_turned_off() {
+    let tv = cfg!(target_os = "tvos");
+    assert_eq!(Settings::default().games_outside, tv);
+
+    let mut saved = serde_json::Map::new();
+    super::super::migrate::games_on_the_top_shelf(&mut saved);
+    assert!(saved.is_empty(), "nothing saved follows the default");
+    saved.insert("games_outside".into(), false.into());
+    super::super::migrate::games_on_the_top_shelf(&mut saved);
+    assert_eq!(saved["games_outside"], true);
+
+    for (version, shown) in [(6, tv), (7, false)] {
+        let mut file = serde_json::json!({ "settings_version": version, "games_outside": false });
+        super::super::migrate::tidy_settings(&mut file);
+        assert_eq!(file["games_outside"], shown, "version {version}");
+        assert_eq!(file["settings_version"], 8);
+    }
 }

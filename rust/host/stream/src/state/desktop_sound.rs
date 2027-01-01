@@ -1,4 +1,4 @@
-//! Whether the virtual speakers stay after a disconnect from Desktop.
+//! Whether the virtual speakers stay after a disconnect.
 //!
 //! A game left running keeps them (`hold_sink_while_paused`, nightjar#7) until it ends. Desktop
 //! never ends, so kept for it they would leave the PC silent. They stay only for a program that
@@ -6,7 +6,7 @@
 //! (#226), and only until that program closed its sound.
 //!
 //! Whoever sits at the PC must hear it: with no stream, their own input (never what a stream or a
-//! program injects) gives the speakers back at once, whatever plays.
+//! program injects) gives the speakers back at once, whatever plays or runs.
 //!
 //! Housekeeping looks who plays before it takes `launch_transition` (`Host::listen_after_desktop`):
 //! Windows can take its time to answer, and a launch must not wait for that.
@@ -187,7 +187,7 @@ mod tests {
         }
     }
 
-    /// A host whose device was on Desktop and left at `start`.
+    /// A host whose device was on Desktop or in a game and left at `start`.
     struct Left {
         fixture: Fixture,
         start: Instant,
@@ -195,18 +195,26 @@ mod tests {
     }
     impl Left {
         fn desktop(settings: &str) -> Self {
+            Self::app(settings, &butterpollo_session::state::App::desktop())
+        }
+        fn game(settings: &str) -> Self {
+            let mut game = butterpollo_session::state::App::desktop();
+            game.cmd = "game.exe".into();
+            Self::app(settings, &game)
+        }
+        fn app(settings: &str, app: &butterpollo_session::state::App) -> Self {
             let fixture = Fixture::new();
             let host = &fixture.host;
             let pc = Arc::new(FakePc::default());
             host.lost_connections.use_pc(pc.clone());
-            *host.config.write().unwrap() = Config::parse(settings).unwrap();
-            let desktop = crate::process::RunningApp::with_environment(
-                &butterpollo_session::state::App::desktop(),
-                Default::default(),
-            )
-            .unwrap();
-            assert!(desktop.is_desktop());
-            *host.current_app.lock().unwrap() = Some(desktop);
+            // The default everywhere but on a Mac (`holds_sink_while_paused`), unless `settings`
+            // says otherwise: the first value counts.
+            let settings = format!("{settings}\nhold_sink_while_paused=true");
+            *host.config.write().unwrap() = Config::parse(&settings).unwrap();
+            let running =
+                crate::process::RunningApp::with_environment(app, Default::default()).unwrap();
+            assert_eq!(running.is_desktop(), app.cmd.is_empty());
+            *host.current_app.lock().unwrap() = Some(running);
             *host.app_audio.lock().unwrap() = Some(Arc::new(Route::detached(&host.directory)));
             let start = Instant::now();
             // The first round only notices that nobody streams.
@@ -333,6 +341,36 @@ mod tests {
     }
 
     #[test]
+    fn somebody_at_the_pc_hears_the_game_that_still_runs() {
+        let left = Left::game("dd_config_revert_delay=0");
+        // Nobody is there: the PC stays silent, for hours too.
+        assert!(left.held(0, &[]));
+        assert!(left.held(3_600_000, &[]));
+        assert!(left.pc.watching());
+        left.pc.use_it();
+        assert!(!left.held(3_600_100, &[]));
+        assert!(!left.pc.watching(), "the watch ends with the speakers");
+        assert!(left.fixture.host.current_app.lock().unwrap().is_some());
+
+        // The device returns and takes the virtual speakers anew; what was typed before counts
+        // for nothing once it leaves again.
+        let host = &left.fixture.host;
+        let stream = Arc::new(Route::detached(&host.directory));
+        *host.app_audio.lock().unwrap() = Some(stream.clone());
+        assert!(left.held(3_700_000, &[]));
+        assert!(!left.pc.watching(), "nobody is watched during a stream");
+        drop(stream);
+        assert!(left.held(3_700_100, &[]));
+        assert!(left.held(7_200_000, &[]));
+
+        // Without the setting they go by the delay alone, and nobody is watched.
+        let left = Left::game("hold_sink_while_paused=false");
+        assert!(left.held(0, &[]));
+        assert!(!left.pc.watching());
+        assert!(!left.held(3000, &[]));
+    }
+
+    #[test]
     fn what_was_typed_while_a_device_streamed_counts_for_nothing() {
         let left = Left::desktop("");
         assert!(left.held(0, &[(9, true)]));
@@ -359,6 +397,11 @@ mod tests {
         assert!(left.held(0, &[(9, true)]));
         assert!(left.held(3_600_000, &[(9, true)]));
         assert!(!left.pc.watching());
+
+        let left = Left::game("");
+        left.pc.refuses.store(true, Ordering::Release);
+        *left.fixture.host.desktop_sound.lock().unwrap() = Default::default();
+        assert!(left.held(3_600_000, &[]));
     }
 
     /// Speakers a launch has just taken are not idle: only housekeeping, which waits for the

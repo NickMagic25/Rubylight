@@ -14,13 +14,16 @@
 </script>
 
 <script lang="ts">
+  import { liveMark } from '../lib/design/live';
+
   // The state of one thing (host, device, encoder, check) as a dot and a word.
   // Use Badge for tags and counts that are not states.
-  let { status, label }: { status: Status; label?: string } = $props();
+  // wrap: in a narrow column long words take a second line, where a pill in a row keeps to one.
+  let { status, label, wrap = false }: { status: Status; label?: string; wrap?: boolean } = $props();
 </script>
 
-<span class="pill {status}" data-status={status}>
-  <span class="dot" aria-hidden="true"></span>
+<span class="pill {status}" class:wrap data-status={status}>
+  <span class="dot" class:live-mark={status === 'streaming'} use:liveMark={status === 'streaming'} aria-hidden="true"></span>
   {label ?? statusLabels[status]}
 </span>
 
@@ -43,6 +46,17 @@
     flex: none;
     border-radius: 50%;
     background: var(--muted);
+  }
+  .wrap {
+    align-items: start;
+    gap: var(--space-1-5);
+    min-width: 0;
+    hyphens: auto;
+    white-space: normal;
+  }
+  /* On the first line's middle, however many follow. */
+  .wrap .dot {
+    margin-block-start: calc((1lh - var(--space-2)) / 2);
   }
   .ready .dot,
   .streaming .dot {
@@ -73,9 +87,6 @@
   .offline .dot {
     background: none;
     box-shadow: var(--ring-hollow);
-  }
-  .streaming .dot {
-    animation: pulse var(--pulse-duration) ease-in-out infinite;
   }
   .busy .dot {
     animation: pulse calc(var(--pulse-duration) / 2) ease-in-out infinite;

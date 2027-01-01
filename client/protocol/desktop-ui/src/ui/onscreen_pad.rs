@@ -16,6 +16,7 @@ use nightjar_policy::onscreen_pad::{
     ControlId, ControlPlacement, OnScreenPadRuntime, PadBounds, PadLayout, StickVisual,
 };
 
+use crate::config::PadPreset;
 use crate::menu_style;
 use crate::strings::tr;
 use crate::theme::{obsidian_ruby as ob, semibold, space, text};
@@ -34,6 +35,7 @@ pub enum FaceGlyphStyle {
 #[derive(Clone, Debug)]
 pub struct EditorState {
     pub active: bool,
+    pub preset: Option<PadPreset>,
     pub selected: Option<ControlId>,
     pub snap_to_grid: bool,
     pub mirror: bool,
@@ -43,6 +45,7 @@ impl Default for EditorState {
     fn default() -> Self {
         Self {
             active: false,
+            preset: None,
             selected: None,
             snap_to_grid: true,
             mirror: true,
@@ -57,6 +60,7 @@ pub enum EditorAction {
     None,
     Changed,
     Reset,
+    Switch(PadPreset),
     Done,
 }
 
@@ -393,8 +397,8 @@ pub fn draw_editor(
                 }
                 if resp.dragged() {
                     let delta = resp.drag_delta();
-                    let next_cx = placement.cx + delta.x / bounds.w.max(1.0);
-                    let next_cy = placement.cy + delta.y / bounds.h.max(1.0);
+                    let next_cx = (rect.center().x - bounds.x + delta.x) / bounds.w.max(1.0);
+                    let next_cy = (rect.center().y - bounds.y + delta.y) / bounds.h.max(1.0);
                     layout.move_control(id, next_cx, next_cy, editor.snap_to_grid, editor.mirror);
                     action = EditorAction::Changed;
                 }
@@ -415,7 +419,11 @@ pub fn draw_editor(
             }
         });
 
-    let top_y = bounds.y + 8.0;
+    let top_y = if bounds.below_mm > 0. {
+        super::safe_area::safe_area(ctx).inset_rect(screen).top()
+    } else {
+        bounds.y
+    } + 8.0;
     egui::Area::new(Id::unique("nightjar-osc-editor-toolbar"))
         .order(Order::Tooltip)
         .interactable(true)
@@ -451,6 +459,29 @@ fn toolbar(
                 .font(semibold(text::CONTROL))
                 .color(super::stream_hud::inks().0),
         );
+        if let Some(current) = editor.preset {
+            ui.label(tr("For this game"));
+            for (preset, label) in [
+                (PadPreset::Default, tr("Default")),
+                (PadPreset::Compact, tr("Compact")),
+                (PadPreset::Fps, tr("Shooter")),
+            ] {
+                let selected = preset == current;
+                let tone = if selected {
+                    Tone::Selected
+                } else {
+                    Tone::Plain
+                };
+                let response = menu_style::small_button(ui, label, tone);
+                response.widget_info(|| {
+                    egui::WidgetInfo::selected(egui::Role::RadioButton, true, selected, label)
+                });
+                if response.clicked() && !selected {
+                    editor.selected = None;
+                    action = Some(EditorAction::Switch(preset));
+                }
+            }
+        }
         if let Some(chosen) = editor.selected
             && let Some(placed) = layout.controls.get(&chosen).copied()
         {
@@ -507,6 +538,7 @@ mod tests {
         let ctx = Context::default();
         crate::theme::apply(&ctx);
         let bounds = PadBounds {
+            below_mm: 0.,
             x: 40.0,
             y: 20.0,
             w: 760.0,
@@ -517,6 +549,7 @@ mod tests {
         let mut editor = EditorState {
             active: true,
             selected: Some(ControlId::LeftStick),
+            preset: Some(PadPreset::Compact),
             ..EditorState::default()
         };
         let input = egui::RawInput {

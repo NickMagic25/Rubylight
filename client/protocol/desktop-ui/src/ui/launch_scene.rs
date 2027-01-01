@@ -27,8 +27,6 @@ const ROW_LEAST: f32 = t::SIZE_ROW_HEIGHT;
 const ROW_END: f32 = 18.0;
 /// How far the line on the Control Center runs past the words' column.
 const HINT_MORE: f32 = 96.0;
-/// What the failure page keeps free over its words for the way back.
-const BACK_H: f32 = t::SIZE_TOUCH_MIN + 16.0;
 
 /// The failure page's network test.
 pub enum CardTest {
@@ -55,6 +53,9 @@ pub(crate) fn test_words(outcome: conn_test::Outcome) -> &'static str {
 pub enum Failure {
     /// A start that ended before its first picture.
     Start,
+    /// A start with HDR refused because the screen shows none: the card also offers this one
+    /// stream in SDR.
+    NoHdr,
     /// A launch rejected because the game is gone from this PC's library.
     AppMissing,
     /// A dropped stream that automatic reconnecting did not bring back.
@@ -65,7 +66,7 @@ pub enum Failure {
 
 fn failure_title(failure: Failure) -> &'static str {
     match failure {
-        Failure::Start | Failure::AppMissing => tr("The stream could not start"),
+        Failure::Start | Failure::NoHdr | Failure::AppMissing => tr("The stream could not start"),
         Failure::Reconnect => tr("Connection interrupted"),
         Failure::Stream => tr("The stream ended"),
     }
@@ -332,6 +333,7 @@ impl Launcher {
         }
         match action {
             Remedy::Retry => commands.push(Command::RetryLaunch),
+            Remedy::Sdr => commands.push(Command::RetryLaunchInSdr),
             Remedy::RefreshApps => {
                 commands.push(Command::ReadAppsAgain(host));
                 commands.push(Command::OpenApps(host));
@@ -449,7 +451,7 @@ impl Launcher {
         };
         let room = placed
             .actions
-            .with_min_x(rect.right() + space::L)
+            .with_min_x(rect.right() + crate::theme::plugin_metrics::gap(space::L))
             .with_max_x(placed.actions.right() + more);
         let hint = hint
             .as_deref()
@@ -560,12 +562,17 @@ impl FailurePage<'_> {
             picture,
             status: (!what.is_empty()).then(|| stage::Line::new(what, *ON_SURFACE).dot(*ERROR)),
             title: failure_title(self.failure),
-            lines: vec![stage::Line::new(lead, *ON_SURFACE_VARIANT).rows(usize::MAX)],
-            over: BACK_H,
+            // A line for each sentence of the text, so none ends in a word on a row of its own.
+            lines: lead
+                .lines()
+                .map(|said| stage::Line::new(said, *ON_SURFACE_VARIANT).rows(usize::MAX))
+                .collect(),
+            // No bar here: the way back stands in its place.
+            over: 0.0,
         };
         let placed = stage.show(ui);
         let (label, icon, id) = match self.primary {
-            Remedy::Retry if self.failure == Failure::Start => {
+            Remedy::Retry if matches!(self.failure, Failure::Start | Failure::NoHdr) => {
                 (tr("Try again"), Some(Icon::Refresh), "launch-retry")
             }
             Remedy::Retry => (tr("Reconnect"), Some(Icon::Refresh), "launch-retry"),
@@ -578,24 +585,39 @@ impl FailurePage<'_> {
                 Some(Icon::Sliders),
                 "launch-settings",
             ),
+            Remedy::Sdr => (tr("Play in SDR"), None, "launch-sdr"),
             Remedy::Back => (tr("Back"), None, "launch-back"),
             Remedy::Test => (tr("Test the network"), Some(Icon::Network), "launch-test"),
         };
         let face = Face::new(icon, label, Tone::Primary, Size::PLAY);
         let rect = stage_button(ui, placed.actions, &face);
         let main = button_in(ui, rect, Id::unique(id), face, true);
-        // The PC can be unpaired while the page is up: Pair takes over from the button that went.
+        // The PC state can change while the failure card is up (unpaired, app exited, wake from
+        // sleep), swapping out the primary button id; recover focus to the new primary control.
+        let focused = ui.memory(|m| m.focused());
+        let dead_focus = focused.is_some_and(|id| {
+            id != main.id
+                && id != Id::unique("launch-sdr")
+                && id != Id::unique("launch-details")
+                && id != Id::unique("launch-settings")
+                && id != Id::unique("launch-test")
+                && id != Id::unique("launch-back")
+        });
         let orphaned =
-            self.primary == Remedy::Pair && ui.memory(|memory| memory.focused().is_none());
-        let newly_back = self.primary == Remedy::Back
-            && ui.memory(|m| m.focused() != Some(Id::unique("launch-details")));
-        if first || orphaned || newly_back {
+            (self.primary == Remedy::Pair || safe_area::is_tv(ui.ctx())) && focused.is_none();
+        let newly_back =
+            self.primary == Remedy::Back && focused != Some(Id::unique("launch-details"));
+        if first || dead_focus || orphaned || newly_back {
             main.request_focus();
         }
-        if first || orphaned {
+        if first || dead_focus || orphaned {
             // Under a long reason in a low window it starts below the edge.
             let still = egui::style::ScrollAnimation::none();
-            ui.scroll_to_rect_animation(rect.expand(space::S), None, still);
+            ui.scroll_to_rect_animation(
+                rect.expand(crate::theme::plugin_metrics::gap(space::S)),
+                None,
+                still,
+            );
         }
         // The card comes without a press, with the focus on its button: a screen reader hears
         // there what happened and why.
@@ -604,9 +626,47 @@ impl FailurePage<'_> {
             node.set_description(format!("{title}. {lead}"));
         });
         let mut pressed = main.clicked().then_some(self.primary);
+        // The last button on the first one's row.
+        let mut last = rect;
+        if self.failure == Failure::NoHdr && self.primary == Remedy::Retry {
+            let face = Face::new(None, tr("Play in SDR"), Tone::Quiet, Size::STAGE);
+            let gap = crate::theme::plugin_metrics::gap(space::S);
+            let room = placed.actions.with_min_x(rect.right() + gap);
+            // Beside the first where its words fit, else under it.
+            let rect = if face.width(ui) <= room.width() {
+                last = Rect::from_center_size(
+                    pos2(room.left() + face.width(ui) / 2.0, rect.center().y),
+                    vec2(face.width(ui), Size::STAGE.height),
+                );
+                last
+            } else {
+                ui.add_space(gap);
+                let (row, _) = ui.allocate_exact_size(
+                    vec2(ui.available_width(), Size::STAGE.height),
+                    Sense::hover(),
+                );
+                stage_button(ui, row.with_max_x(placed.actions.right()), &face)
+            };
+            if button_in(ui, rect, Id::unique("launch-sdr"), face, true).clicked() {
+                pressed = Some(Remedy::Sdr);
+            }
+        }
         if self.primary == Remedy::Retry || !detail.is_empty() || self.ended.is_some() {
-            ui.add_space(space::S);
-            if error_details::expanded(ui, Id::unique("launch-details"), first) {
+            let id = Id::unique("launch-details");
+            let open = if Form::of(&ctx).is_low() {
+                // Beside the buttons: under them, it would start below the window's edge.
+                let beside = rect
+                    .with_min_x(last.right() + crate::theme::plugin_metrics::gap(space::M))
+                    .with_max_x(page.right());
+                let row = Layout::left_to_right(Align::Center);
+                let row = UiBuilder::new().max_rect(beside).layout(row);
+                ui.scope_builder(row, |ui| error_details::expanded(ui, id, first))
+                    .inner
+            } else {
+                ui.add_space(crate::theme::plugin_metrics::gap(space::S));
+                error_details::expanded(ui, id, first)
+            };
+            if open {
                 for words in self
                     .ended
                     .into_iter()
@@ -620,7 +680,7 @@ impl FailurePage<'_> {
                 }
             }
         }
-        ui.add_space(space::XXL + frame::foot(&ctx));
+        ui.add_space(crate::theme::plugin_metrics::gap(space::XXL) + frame::foot(&ctx));
         if self.primary == Remedy::Back {
             return pressed;
         }
@@ -664,7 +724,7 @@ impl FailurePage<'_> {
             running,
         );
         let rows: Vec<_> = settings.into_iter().chain([test]).collect();
-        ui.add_space(space::XS);
+        ui.add_space(crate::theme::plugin_metrics::gap(space::XS));
         let mut pressed = None;
         column(ui, t::LAYOUT_SETTINGS_MAX_WIDTH, |ui| {
             pressed = detail_rows(ui, &rows);
@@ -680,6 +740,8 @@ impl FailurePage<'_> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Remedy {
     Retry,
+    /// The same start without HDR, this once.
+    Sdr,
     Pair,
     Apps,
     RefreshApps,
@@ -749,7 +811,13 @@ fn detail_rows(ui: &mut Ui, rows: &[(Id, &str, Option<&str>, bool)]) -> Option<I
     let total: f32 = laid.iter().map(|l| l.2).sum();
     let (group, _) = ui.allocate_exact_size(vec2(width, total), Sense::hover());
     let mut shapes = Vec::new();
-    glass::group(&mut shapes, &ctx, group, t::RADIUS_GROUP, group_fill());
+    glass::group(
+        &mut shapes,
+        &ctx,
+        group,
+        crate::theme::plugin_metrics::surface(t::RADIUS_GROUP),
+        group_fill(),
+    );
     ui.painter().extend(shapes);
     let mut pressed = None;
     let mut top = group.top();
@@ -773,7 +841,14 @@ fn detail_rows(ui: &mut Ui, rows: &[(Id, &str, Option<&str>, bool)]) -> Option<I
         response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, !*busy, &said));
         let (lit, down) = hover_takes_focus(ui, &response);
         let mut lift = Vec::new();
-        lift_shapes(&mut lift, &ctx, rect, t::RADIUS_GROUP, lit, down);
+        lift_shapes(
+            &mut lift,
+            &ctx,
+            rect,
+            crate::theme::plugin_metrics::surface(t::RADIUS_GROUP),
+            lit,
+            down,
+        );
         ui.painter().extend(lift);
         let words_h = label_g.size().y + detail_g.as_ref().map_or(0.0, |d| 2.0 + d.size().y);
         let y = rect.center().y - words_h / 2.0;
@@ -796,7 +871,12 @@ fn detail_rows(ui: &mut Ui, rows: &[(Id, &str, Option<&str>, bool)]) -> Option<I
             let at = Rect::from_center_size(end, Vec2::splat(ROW_END));
             icons::paint(ui.painter(), Icon::Right, at, *ON_SURFACE_VARIANT);
         }
-        focus_ring(ui, rect, &response, radius::PANEL);
+        focus_ring(
+            ui,
+            rect,
+            &response,
+            crate::theme::plugin_metrics::surface_u8(radius::PANEL),
+        );
         if response.clicked() {
             pressed = Some(*id);
         }

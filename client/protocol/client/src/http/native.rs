@@ -10,6 +10,7 @@ use super::native_api::error::ErrorBody;
 use super::native_api::frame_generation::{
     BASE_FPS, FrameGenerationRequest, FrameGenerationStatus,
 };
+use super::native_api::launch_monitor::LaunchMonitors;
 use super::native_api::library::{UpdateReply, UpdateRequest};
 use super::native_api::monitor_switch::{StreamDisplaysResponse, SwitchDisplayRequest};
 use super::native_api::privacy_curtain::{
@@ -124,7 +125,24 @@ impl HostClient {
         };
         let method = if body.is_some() { "POST" } else { "GET" };
         let body = body.map(Body::json);
-        let response = transport::send_request(method, &request, &self.cancel, headers, body)?;
+        // The guest list is read-only. Reuse its authenticated connection only for
+        // this GET, with the same pin and advertised idle limit as serverinfo.
+        let response = if path.ends_with("/session/guests")
+            && headers.is_empty()
+            && body.is_none()
+            && let Some(tls) = &request.tls
+            && let Some(idle) = transport::idle_time(
+                request.host,
+                request.port,
+                &self.server_certificate_der().unwrap_or_default(),
+            ) {
+            self.guest_connection
+                .get_or_init(Box::default)
+                .get(&request, tls, &self.cancel, transport::After::Keep(idle))?
+                .0
+        } else {
+            transport::send_request(method, &request, &self.cancel, headers, body)?
+        };
         Ok((response, path))
     }
 
@@ -369,6 +387,17 @@ impl HostClient {
         )
     }
 
+    /// Lists the monitors a stream of this device may start on (`GET /session/launch-monitors`).
+    /// Only when the capabilities list `session.launch_monitor`.
+    pub fn launch_monitors(&self) -> Result<LaunchMonitors, Error> {
+        self.native(
+            "session/launch-monitors",
+            None,
+            MAX_JSON_BYTES,
+            READ_TIMEOUT,
+        )
+    }
+
     /// Lists active host displays eligible for live mid-stream monitor switching
     /// (`GET /session/displays`). Only when the capabilities list `session.monitor_switch`.
     pub fn session_displays(&self) -> Result<StreamDisplaysResponse, Error> {
@@ -532,10 +561,17 @@ impl HostClient {
         )
     }
 
-    /// The running game's guests and the joins waiting. Only when the capabilities list
-    /// `session.guests`.
+    /// The running game's guests and pending joins, including a friend invited
+    /// while guest joining is off.
     pub fn session_guests(&self) -> Result<SessionGuests, Error> {
-        self.native("session/guests", None, MAX_JSON_BYTES, READ_TIMEOUT)
+        let list: SessionGuests =
+            self.native("session/guests", None, MAX_JSON_BYTES, READ_TIMEOUT)?;
+        if list.quiet
+            && let Some(connection) = self.guest_connection.get()
+        {
+            connection.clear();
+        }
+        Ok(list)
     }
 
     /// Answers a join or manages a guest, as the device playing (or one with Host control).

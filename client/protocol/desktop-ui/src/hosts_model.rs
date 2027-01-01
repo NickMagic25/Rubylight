@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use nightjar_policy::away::{Advice, PathFailure, Readiness};
 use nightjar_policy::console::pictures::{self, Chosen, PcApp};
@@ -12,6 +12,7 @@ use nightjar_policy::game_info::cache::Facts;
 use nightjar_policy::game_info::job::Game as FactsGame;
 use nightjar_policy::game_info::names;
 use nightjar_policy::hosts::{PairFailureKind, invite_pc_reason, pc_pairing_reason};
+use nightjar_policy::http::native_api::launch_monitor::LaunchMonitors;
 use nightjar_policy::http::native_api::library::Library;
 use nightjar_policy::http::native_api::session::Session;
 use nightjar_policy::http::{
@@ -42,6 +43,16 @@ pub fn cover_used(ctx: &egui::Context, texture: &egui::TextureHandle) {
         d.get_temp_mut_or_default::<CoversUsed>(egui::Id::NULL)
             .0
             .insert(texture.id())
+    });
+}
+
+/// Stamp visible textures and reuse the set's allocation for the next launcher frame.
+pub fn stamp_covers(ctx: &egui::Context, used: &mut HashMap<egui::TextureId, u64>, frame: u64) {
+    ctx.data_mut(|d| {
+        let covers = d.get_temp_mut_or_default::<CoversUsed>(egui::Id::NULL);
+        for id in covers.0.drain() {
+            used.insert(id, frame);
+        }
     });
 }
 
@@ -195,6 +206,8 @@ pub struct Native {
     pub session: Option<Session>,
     /// Why the last read failed; the data above is then the last good one.
     pub error: Option<String>,
+    /// The monitors a stream may start on, where the PC lets this device choose.
+    pub launch_monitors: MonitorsRead,
     /// The PC's host update, where it lists `update`.
     pub update: Option<HostUpdate>,
     /// Devices waiting to pair, as last read, where this device may approve them.
@@ -205,6 +218,47 @@ pub struct Native {
     pub acting: bool,
     pub loading: bool,
     pub full_at: Option<Instant>,
+}
+
+/// The PC's monitors to start a stream on, read when a game's page or menu opens and never on a
+/// timer.
+#[derive(Clone, Debug, Default)]
+pub struct MonitorsRead {
+    pub list: Option<Arc<LaunchMonitors>>,
+    /// When they were last asked for, answered or not.
+    pub at: Option<Instant>,
+    pub loading: bool,
+}
+
+impl MonitorsRead {
+    /// How long an answer stands in for a page or menu that opens again.
+    pub const FRESH: Duration = Duration::from_secs(10);
+
+    /// Whether to ask now. A page that stays open asks once; `opened` says it opened just now.
+    pub fn due(&self, opened: bool, now: Instant) -> bool {
+        !self.loading
+            && self
+                .at
+                .is_none_or(|at| opened && now.saturating_duration_since(at) >= Self::FRESH)
+    }
+
+    pub fn asked(&mut self, now: Instant) {
+        self.at = Some(now);
+        self.loading = true;
+    }
+
+    /// A PC that did not answer, or no longer lets this device choose, offers no monitor: the
+    /// streams start where they did.
+    pub fn answered(&mut self, result: Result<LaunchMonitors, String>) {
+        self.loading = false;
+        self.list = match result {
+            Ok(list) => Some(Arc::new(list)),
+            Err(error) => {
+                eprintln!("nightjar: could not read the PC's monitors: {error}");
+                None
+            }
+        };
+    }
 }
 
 /// UI summary of Host Hub Sync state for one paired PC.
@@ -317,6 +371,7 @@ pub struct Host {
     pub away_advice: Option<Advice>,
     /// Whether the paired PC is set up for playing away from home, once something is known of it.
     pub away_readiness: Option<Readiness>,
+    pub private_network_hint: Option<nightjar_policy::away::PrivateNetworkHint>,
     pub checking: bool,
     pub via_remote: Option<String>,
     pub path_override: Option<InternetPath>,
@@ -345,6 +400,7 @@ impl Host {
             error: None,
             away_advice: None,
             away_readiness: None,
+            private_network_hint: None,
             checking: false,
             via_remote: None,
             path_override: None,
@@ -604,6 +660,34 @@ impl Host {
             .map(|i| i.current_game)
     }
 
+    /// Whether Quit game from here reaches what the PC runs. A PC that names its game for Quit names
+    /// it only to the device that may quit it; an older PC decides when it is asked.
+    pub fn can_quit_running(&self) -> bool {
+        self.info.as_ref().is_none_or(|info| {
+            info.capabilities
+                .confirmed_quit(info.current_game as u32)
+                .is_ok()
+        })
+    }
+
+    /// Whether the PC says that what it runs is its desktop: quitting it only ends the session.
+    pub fn runs_desktop(&self) -> bool {
+        self.running_app().is_some()
+            && self
+                .info
+                .as_ref()
+                .is_some_and(|info| info.capabilities.runs_desktop())
+    }
+
+    /// The words for quitting what the PC runs: no game closes when that is its desktop.
+    pub fn quit_label(&self) -> &'static str {
+        if self.runs_desktop() {
+            en("End session")
+        } else {
+            en("Quit game")
+        }
+    }
+
     pub fn sleep_option(&self) -> Option<Result<(), &'static str>> {
         match nightjar_policy::hosts::sleep_option(
             self.reach == Reach::Online,
@@ -678,6 +762,16 @@ impl Host {
         }
     }
 
+    /// Where the PC stands with USB devices. None while it is away, and from one that has nothing to
+    /// say about them.
+    pub fn usb_state(&self) -> Option<rubylight_native_api::usb::UsbHostState> {
+        if self.reach != Reach::Online || !self.paired() {
+            return None;
+        }
+        let native = self.native.capabilities.as_ref()?;
+        Some(native.capabilities.usb.as_ref()?.state)
+    }
+
     pub fn update_offer(&self) -> Option<&str> {
         if self.reach != Reach::Online || !self.paired() || !self.native.host_control() {
             return None;
@@ -710,6 +804,19 @@ pub enum StoreLookup {
     Failed(u32),
 }
 
+/// A player-requested lookup of one game at IGDB, by its lookup key.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum IgdbLookup {
+    #[default]
+    Ready,
+    Pending(String),
+    /// Nothing came; `refused` when IGDB did not accept the client ID or secret.
+    Failed {
+        key: String,
+        refused: bool,
+    },
+}
+
 /// The UI-level hosts list and cached game facts.
 pub struct Hosts {
     pub list: Vec<Host>,
@@ -719,6 +826,9 @@ pub struct Hosts {
     pub facts: Arc<HashMap<String, Facts>>,
     pub facts_asked: Arc<std::collections::HashSet<String>>,
     pub store_lookup: StoreLookup,
+    pub igdb_lookup: IgdbLookup,
+    /// The games a finished lookup got nothing for from IGDB.
+    pub igdb_missing: Arc<std::collections::HashSet<String>>,
     /// The picture an app (its PC, its id) would show without the one chosen for it, while a page
     /// offers both.
     pub automatic_art: Option<(u64, i32, Art)>,
@@ -740,6 +850,8 @@ impl Hosts {
             facts: Arc::new(HashMap::new()),
             facts_asked: Arc::new(std::collections::HashSet::new()),
             store_lookup: StoreLookup::Unavailable,
+            igdb_lookup: IgdbLookup::Ready,
+            igdb_missing: Arc::new(std::collections::HashSet::new()),
             automatic_art: None,
             _waker: waker,
         }
@@ -910,6 +1022,7 @@ pub fn running_app_unlisted(host: &Host, app_id: i32) -> App {
             .unwrap_or_default(),
         host_index: None,
         art_version: String::new(),
+        desktop: false,
         control: AppControl::None,
         monitor_resume: false,
     }
@@ -947,6 +1060,8 @@ pub fn pair_failure_text(advice: &str, kind: PairFailureKind, words: Option<Stri
 pub const PAIR_UNVERIFIED: &str = en(
     "The PC failed its identity check, so nothing was paired. Another device on this network may be posing as your PC: pair only on a network you trust.",
 );
+pub const PAIR_OLDER_WAY: &str =
+    en("Update Rubylight on this PC. It no longer offers the safe way to pair.");
 pub const PAIR_NETWORK: &str =
     en("Use the same network and start the PC’s streaming app. Check its firewall, then retry.");
 pub const PAIR_LINK_MISMATCH: &str = en(
@@ -1001,6 +1116,11 @@ pub const INVITE_KNOWN_PC: &str = en(
     "This invite is for a PC that is already on your list with another certificate, so Nightjar did not join it and changed nothing. If that PC was set up again, remove it from the list and open the invite again.",
 );
 pub const UNPAIR_FAILED: &str = en("Failed to unpair. The PC may still list this device.");
+/// Only this device's side of the pairing could be ended: the PC has another certificate now, or
+/// another one has its address.
+pub const UNPAIR_HERE_ONLY: &str = en(
+    "This device forgot the pairing. The PC could not be told, so it may still list this device: remove it there too.",
+);
 pub const UNPAIR_NOT_PAIRED: &str = en("Device was not paired.");
 pub const QUIT_OTHER_DEVICE: &str =
     en("Another device started this game, so it can only be quit from that device or on the PC.");

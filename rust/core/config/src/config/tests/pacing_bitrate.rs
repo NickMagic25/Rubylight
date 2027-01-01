@@ -9,6 +9,9 @@ fn packet_pacing_reads_automatic_always_off_and_a_fixed_rate() {
         ("packet_pacing=AUTO", P::Auto),
         ("packet_pacing=always", P::Always),
         ("packet_pacing=off", P::Off),
+        ("packet_pacing=none", P::Unpaced),
+        // The retired Wi-Fi switch keeps what it did.
+        ("wireless_adaptive_pacing=false", P::Off),
         ("packet_pacing=1", P::Fixed(1)),
         ("packet_pacing=80000", P::Fixed(80000)),
         ("packet_pacing=0x1388", P::Fixed(5000)),
@@ -79,6 +82,7 @@ fn a_wireless_client_gets_adaptive_pacing_on_h26x_and_av1_unless_something_owns_
             [true; 4],
         ),
         ("packet_pacing=off", off, [false; 4], off, [false; 4]),
+        ("packet_pacing=none", off, [false; 4], off, [false; 4]),
         // Always still turns it on for everything, wired or wireless.
         ("packet_pacing=always", all, [false; 4], all, [false; 4]),
         // A fixed rate owns pacing.
@@ -370,6 +374,27 @@ fn a_layer_with_some_pacing_switches_folds_over_the_layers_below() {
             "host_adaptive_pacing=true",
             serde_json::json!({"pacing_max_bitrate_kbps": 60000}),
             "60000",
+        ),
+        // Off on the host stays off for a device that only took back another switch.
+        (
+            "packet_pacing=none",
+            serde_json::json!({"host_adaptive_pacing": false}),
+            "none",
+        ),
+        (
+            "packet_pacing=none",
+            serde_json::json!({"pacing_max_bitrate_kbps": 0}),
+            "none",
+        ),
+        (
+            "packet_pacing=none",
+            serde_json::json!({"wireless_adaptive_pacing": false}),
+            "off",
+        ),
+        (
+            "packet_pacing=none",
+            serde_json::json!({"wireless_adaptive_pacing": true}),
+            "auto",
         ),
     ] {
         let layer = layer.as_object().unwrap().clone();

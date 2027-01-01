@@ -18,6 +18,34 @@ use serde_json::{Value, json};
 use crate::http::{CLIENTS, caps_from_arg, error_json, invalid_client, new_jstring, ok_json};
 use crate::native_api;
 
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarHttpJni_clientCancelAutoRate(
+    _: JNIEnv,
+    _: JClass,
+    handle: jlong,
+) {
+    if let Some(client) = CLIENTS.get(handle) {
+        client.canceller().cancel_nowait();
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarHttpJni_clientCheckAutoRate(
+    mut env: JNIEnv,
+    _: JClass,
+    handle: jlong,
+    caps_json: JString,
+    plan_json: JString,
+) -> jboolean {
+    let Some(client) = CLIENTS.get(handle) else {
+        return JNI_FALSE;
+    };
+    let caps = caps_from_arg(&mut env, &caps_json);
+    native_api::string(&mut env, &plan_json)
+        .and_then(|json| serde_json::from_str(&json).ok())
+        .is_some_and(|plan| client.check_auto_rate(&caps, &plan)) as jboolean
+}
+
 fn decode_hex16(s: &str) -> Option<[u8; 16]> {
     let bytes = s.as_bytes();
     if bytes.len() != 32 {
@@ -97,6 +125,8 @@ fn parse_launch_request(v: &Value) -> Result<LaunchRequest, Error> {
         virtual_display_scale: v["virtual_display_scale"].as_u64().unwrap_or(100) as u32,
         virtual_display_dpi: v["virtual_display_dpi"].as_u64().unwrap_or(0) as u32,
         host_display,
+        // The Android app has no monitor picker yet.
+        launch_monitor: None,
         vrr: v["vrr"].as_bool().unwrap_or(false),
         sops: v["sops"].as_bool().unwrap_or(true),
         play_local_audio: v["play_local_audio"].as_bool().unwrap_or(false),
@@ -128,8 +158,15 @@ fn parse_launch_request(v: &Value) -> Result<LaunchRequest, Error> {
         session_switch: v["session_switch"].as_bool().unwrap_or(false),
         clipboard_sync: v["clipboard_sync"].as_bool().unwrap_or(false),
         launch_curtain: v["launch_curtain"].as_bool().unwrap_or(false),
+        // Only Steam on the player's own device has a use for it, and Android has none.
+        running_game: false,
+        auto_rate: serde_json::from_value(v["auto_rate"].clone()).ok(),
         party_audio: v["party_audio"].as_bool().unwrap_or(false),
         motion_cover: v["motion_cover"].as_bool().unwrap_or(false),
+        usb_start: v["usb_launch"]
+            .as_u64()
+            .filter(|launch| *launch != 0)
+            .map(crate::usb::start_name),
         headphone_surround: v["headphone_surround"].as_bool(),
         other_screen,
         display_luminance,
@@ -138,6 +175,7 @@ fn parse_launch_request(v: &Value) -> Result<LaunchRequest, Error> {
         rtx_video: v["rtx_video"].as_bool(),
         hdr_static_only: v["hdr_static_only"].as_bool().unwrap_or(false),
         gamepad: v["gamepad"].as_str().map(str::to_owned),
+        acked_ltr: true,
     })
 }
 
@@ -195,6 +233,7 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarHttpJni_launchApp
                 "session_url": launched.rtsp_session_url,
                 "stream_address": launched.stream_address,
                 "targeted_quit": launched.targeted_quit,
+                "game_is_desktop": launched.desktop,
                 // Only a foreground game can also match the PC's current app for End session.
                 "game_quit_app_id": launched.game_target.as_ref().filter(|t| !t.separate).map(|t| t.app_id),
                 "game_quit_target": launched.game_target.map(|target| target.to_string()),
@@ -369,6 +408,12 @@ mod tests {
                 parse_launch_request(&surround).unwrap().headphone_surround,
                 Some(on)
             );
+        }
+        assert_eq!(parse_launch_request(&older).unwrap().usb_start, None);
+        for (launch, name) in [(0, None), (0xa1b2, Some("a1b2"))] {
+            let usb = json!({"ri_key_hex": key, "usb_launch": launch});
+            let request = parse_launch_request(&usb).unwrap();
+            assert_eq!(request.usb_start.as_deref(), name);
         }
         assert_eq!(parse_launch_request(&older).unwrap().other_screen, None);
         for (size, read) in [

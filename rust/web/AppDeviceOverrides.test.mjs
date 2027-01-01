@@ -146,6 +146,36 @@ test('game and device previews resolve legacy aliases once, and Reset clears the
   assert.equal(draft.record()['rtx-hdr'], undefined);
 });
 
+test('the earlier switch that forced a virtual display shows as the choice it is, and a new choice replaces it', async () => {
+  const { gameLayer, gameOverrides, resetGameOverrides, setGameOverride } = await server.ssrLoadModule('/src/components/library/game-overrides.ts');
+  const forced = () => ({ dd_activate_virtual_display: true });
+  const game = () => new AppDraft(app({ 'config-overrides': forced() }));
+  const kept = game();
+  assert.equal(gameLayer(kept.app).virtual_display_mode, 'per_client');
+  assert.equal(kept.virtualDisplay(), 'per_client');
+  assert.equal(gameOverrides(kept.app).label, '1 custom setting');
+  assert.deepEqual(kept.record()['config-overrides'], forced(), 'untouched, it goes back as stored');
+
+  // The host reads a switch left beside Off as One per device.
+  const off = game();
+  off.setVirtualDisplay('disabled');
+  assert.equal(off.record()['virtual-display-mode'], 'disabled');
+  assert.equal(off.record()['config-overrides'], undefined);
+  const row = game();
+  setGameOverride(row.app, 'virtual_display_mode', 'disabled');
+  assert.deepEqual(row.record()['config-overrides'], { virtual_display_mode: 'disabled' });
+  for (const clear of [draft => setGameOverride(draft.app, 'virtual_display_mode', undefined), draft => draft.setVirtualDisplay(''), draft => resetGameOverrides(draft.app)]) {
+    const draft = game();
+    clear(draft);
+    assert.equal(draft.record()['config-overrides'], undefined);
+    assert.equal(gameOverrides(draft.app).count, 0);
+  }
+
+  const pair = new AppDraft(app({ 'device-overrides': { tv: { 'config-overrides': forced() } } }));
+  pair.setDeviceSetting('tv', 'virtual_display_mode', 'disabled');
+  assert.deepEqual(pair.record()['device-overrides'], { tv: { 'config-overrides': { virtual_display_mode: 'disabled' } } });
+});
+
 test('game controls read and replace imported overrides without changing a device profile', async () => {
   const { gameOverrides, setGameOverride } = await server.ssrLoadModule('/src/components/library/game-overrides.ts');
   const device = { tv: { 'config-overrides': { gamepad: 'vhf_ds4' } } };
@@ -168,4 +198,28 @@ test('game controls read and replace imported overrides without changing a devic
   assert.equal(saved['couch-menu-hold-ms'], 1000);
   assert.equal(saved['config-overrides'], undefined);
   assert.deepEqual(saved['device-overrides'], device);
+});
+
+test('Custom for this game stores its own display mode even after using Display', async () => {
+  const { gameLayer, setGameOverride } = await server.ssrLoadModule('/src/components/library/game-overrides.ts');
+  const draft = new AppDraft(app({ 'virtual-display-mode': 'shared' }));
+  assert.equal(gameLayer(draft.app, 'per_client').virtual_display_mode, undefined);
+  assert.equal(gameLayer(draft.app, 'global').virtual_display_mode, 'shared');
+  setGameOverride(draft.app, 'virtual_display_mode', 'disabled');
+  assert.equal(gameLayer(draft.app, 'per_client').virtual_display_mode, 'disabled');
+  assert.equal(draft.record()['config-overrides']?.virtual_display_mode, 'disabled');
+  assert.equal(gameLayer(draft.app).virtual_display_mode, 'disabled');
+});
+
+test('older game settings count, reset and give way to a new HDR choice', async () => {
+  const { gameOverrides, resetGameOverrides, setGameOverride } = await server.ssrLoadModule('/src/components/library/game-overrides.ts');
+  const draft = new AppDraft(app({ 'config-overrides': {
+    nvenc_high_refresh: true, link_rate_adaptation: false, host_adaptive_pacing: true,
+    motion_as_ds4: false, dd_hdr_request_override: 'force_on', future_key: 42,
+  } }));
+  assert.equal(gameOverrides(draft.app).count, 5);
+  setGameOverride(draft.app, 'dd_hdr_option', 'auto');
+  assert.equal(draft.app['config-overrides'].dd_hdr_request_override, undefined);
+  resetGameOverrides(draft.app);
+  assert.deepEqual(draft.record()['config-overrides'], { future_key: 42 });
 });

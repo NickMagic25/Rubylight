@@ -10,12 +10,13 @@
 //!   and size limits, written into a private per-session temp directory, and removed
 //!   automatically when replaced or when the stream ends (`StagingGuard`).
 
+use axum::body::Bytes;
 use std::cell::Cell;
 use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{LazyLock, Mutex, mpsc};
+use std::sync::{Arc, LazyLock, Mutex, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[cfg(windows)]
@@ -252,8 +253,9 @@ const BLOB_TTL: Duration = Duration::from_secs(300);
 const MAX_OFFERS_PER_DEVICE: usize = 8;
 /// Lifetime of a clipboard file offer (1 hour).
 const OFFER_TTL: Duration = Duration::from_secs(3600);
-/// Lifetime of an in-flight chunk pull ticket.
-const TICKET_TTL: Duration = Duration::from_secs(90);
+/// Lifetime of a chunk pull ticket nobody sends for. Every arriving slice starts it again,
+/// and it outlasts the wait for the first one (`ChunkWait`).
+const TICKET_TTL: Duration = Duration::from_secs(120);
 
 pub static CLIPBOARD_BLOBS: LazyLock<ClipboardBlobs> = LazyLock::new(ClipboardBlobs::new);
 
@@ -273,11 +275,112 @@ struct StoredBlob {
     id: String,
     device: String,
     mime: String,
-    data: Vec<u8>,
+    data: Bytes,
     created_at: Instant,
 }
 
+/// One paste can span many range requests or pull tickets. They share the time of
+/// the last arrival, so that only a real stall ends an upload.
+#[derive(Clone)]
+pub(crate) struct CopyProgress {
+    pub started: Instant,
+    pub done: u64,
+    pub total: u64,
+    timing: Arc<Mutex<CopyTiming>>,
+}
+
+#[derive(Default)]
+struct CopyTiming {
+    arrived: Option<Instant>,
+    last_update: Option<Instant>,
+}
+
+impl CopyProgress {
+    pub fn new(total: u64) -> Self {
+        Self {
+            started: Instant::now(),
+            done: 0,
+            total,
+            timing: Arc::default(),
+        }
+    }
+
+    /// Something came from the device. While the host itself holds the transfer back
+    /// (`held`), the device cannot send, so its silence counts only from then on.
+    pub fn arrived(&self, held: Duration) {
+        self.timing.lock().unwrap().arrived = Some(Instant::now() + held);
+    }
+
+    /// When something last came from the device, if that was after `since`.
+    pub fn arrived_after(&self, since: Instant) -> Option<Instant> {
+        let arrived = self.timing.lock().unwrap().arrived;
+        arrived.filter(|at| *at > since)
+    }
+
+    /// Throttle the overlay across the whole paste, even for many tiny files.
+    pub fn update_due(&self, now: Instant, interval: Duration) -> bool {
+        let mut timing = self.timing.lock().unwrap();
+        if timing
+            .last_update
+            .is_some_and(|last| now.saturating_duration_since(last) < interval)
+        {
+            return false;
+        }
+        timing.last_update = Some(now);
+        true
+    }
+}
+
+/// How long the host waits for one requested chunk. A slow device or the host's own
+/// pacing may take as long as they need; silence may not.
+pub(crate) struct ChunkWait {
+    /// Until the upload starts: the device may still finish another transfer first.
+    pub start: Duration,
+    /// Without anything arriving, once it runs.
+    pub stall: Duration,
+}
+
+impl ChunkWait {
+    pub fn for_chunk(len: usize) -> Self {
+        Self {
+            // 30 s and the chunk's time at 64 KiB/s, matching Foundation Sunshine #1385.
+            start: Duration::from_secs(30 + (len as u64).div_ceil(65_536)),
+            stall: Duration::from_secs(30),
+        }
+    }
+
+    pub fn receive(
+        &self,
+        chunk: &mpsc::Receiver<Result<Vec<u8>, String>>,
+        progress: &CopyProgress,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<Vec<u8>> {
+        let asked = Instant::now();
+        loop {
+            match chunk.recv_timeout(Duration::from_millis(250).min(self.stall)) {
+                Ok(Ok(bytes)) => return Ok(bytes),
+                Ok(Err(error)) => bail!("client file chunk error: {error}"),
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    bail!("the clipboard file chunk was given up")
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+            }
+            if cancelled() {
+                bail!("clipboard sync session closed or offer superseded");
+            }
+            let (since, limit) = match progress.arrived_after(asked) {
+                Some(arrived) => (arrived, self.stall),
+                None => (asked, self.start),
+            };
+            if since.elapsed() >= limit {
+                bail!("timed out waiting for clipboard file chunk");
+            }
+        }
+    }
+}
+
 struct StoredHostOffer {
+    progress: Option<CopyProgress>,
     device: String,
     offer: FileOffer,
     /// Absolute local path for each entry in `offer.files` (`None` for directories).
@@ -286,6 +389,7 @@ struct StoredHostOffer {
 }
 
 struct PendingTicket {
+    progress: CopyProgress,
     device: String,
     expected_len: usize,
     created_at: Instant,
@@ -328,9 +432,10 @@ impl ClipboardBlobs {
         inner
             .offers
             .retain(|_, o| now.saturating_duration_since(o.created_at) < OFFER_TTL);
-        inner
-            .tickets
-            .retain(|_, t| now.saturating_duration_since(t.created_at) < TICKET_TTL);
+        inner.tickets.retain(|_, t| {
+            let used = t.progress.arrived_after(t.created_at);
+            now.saturating_duration_since(used.unwrap_or(t.created_at)) < TICKET_TTL
+        });
     }
 
     /// Stores a blob owned by `device` and returns its wire [`BlobRef`].
@@ -338,9 +443,10 @@ impl ClipboardBlobs {
         &self,
         device: &str,
         mime: &str,
-        data: Vec<u8>,
+        data: impl Into<Bytes>,
         max_bytes: usize,
     ) -> Result<BlobRef> {
+        let data = data.into();
         let cap = max_bytes.min(MAX_BLOB_BYTES);
         if data.is_empty() || data.len() > cap {
             bail!("clipboard blob size {} outside 1..={cap}", data.len());
@@ -387,8 +493,14 @@ impl ClipboardBlobs {
         })
     }
 
+    #[cfg(test)]
+    pub(crate) fn blob_count(&self, device: &str) -> usize {
+        let inner = self.inner.lock().unwrap();
+        inner.blobs.iter().filter(|b| b.device == device).count()
+    }
+
     /// Reads a blob by `id` if it belongs to `device` and has not expired.
-    pub fn get_blob(&self, device: &str, id: &str) -> Option<(String, Vec<u8>)> {
+    pub fn get_blob(&self, device: &str, id: &str) -> Option<(String, Bytes)> {
         if !is_hex_id(id, 1, 128) {
             return None;
         }
@@ -448,6 +560,7 @@ impl ClipboardBlobs {
         inner.offers.insert(
             offer.id.clone(),
             StoredHostOffer {
+                progress: None,
                 device: device.to_owned(),
                 offer: offer.clone(),
                 paths,
@@ -465,19 +578,19 @@ impl ClipboardBlobs {
     }
 
     /// Looks up a host-offered file for `device` by `offer_id` and `index`.
-    pub fn host_offer_file(
+    pub(crate) fn host_offer_file(
         &self,
         device: &str,
         offer_id: &str,
         index: usize,
-    ) -> Option<(PathBuf, u64)> {
+    ) -> Option<(PathBuf, u64, CopyProgress)> {
         if !is_hex_id(offer_id, 16, 128) {
             return None;
         }
         let now = Instant::now();
         let mut inner = self.inner.lock().unwrap();
         Self::prune_locked(&mut inner, now);
-        let stored = inner.offers.get(offer_id)?;
+        let stored = inner.offers.get_mut(offer_id)?;
         if stored.device != device {
             return None;
         }
@@ -486,14 +599,22 @@ impl ClipboardBlobs {
             return None;
         }
         let path = stored.paths.get(index)?.as_ref()?.clone();
-        Some((path, entry.size))
+        // Long, rate-limited transfers can outlive the offer's idle timeout.
+        stored.created_at = now;
+        let mut progress = stored
+            .progress
+            .get_or_insert_with(|| CopyProgress::new(stored.offer.total_size))
+            .clone();
+        progress.done = stored.offer.files[..index].iter().map(|f| f.size).sum();
+        Some((path, entry.size, progress))
     }
 
     /// Registers a one-shot chunk pull ticket for a client-to-host file transfer.
-    pub fn register_chunk_ticket(
+    pub(crate) fn register_chunk_ticket(
         &self,
         device: &str,
         expected_len: usize,
+        progress: CopyProgress,
     ) -> (String, mpsc::Receiver<Result<Vec<u8>, String>>) {
         let ticket = random_hex_64();
         let (tx, rx) = mpsc::sync_channel(1);
@@ -503,6 +624,7 @@ impl ClipboardBlobs {
         inner.tickets.insert(
             ticket.clone(),
             PendingTicket {
+                progress,
                 device: device.to_owned(),
                 expected_len: expected_len.min(MAX_FILE_CHUNK_BYTES),
                 created_at: now,
@@ -510,6 +632,24 @@ impl ClipboardBlobs {
             },
         );
         (ticket, rx)
+    }
+
+    /// Validate the ticket before charging a request against the shared budget.
+    pub(crate) fn chunk_progress(
+        &self,
+        device: &str,
+        ticket: &str,
+    ) -> Result<CopyProgress, &'static str> {
+        if !is_hex_id(ticket, 16, 128) {
+            return Err("invalid_ticket");
+        }
+        let mut inner = self.inner.lock().unwrap();
+        Self::prune_locked(&mut inner, Instant::now());
+        match inner.tickets.get(ticket) {
+            Some(entry) if entry.device != device => Err("forbidden"),
+            Some(entry) => Ok(entry.progress.clone()),
+            None => Err("not_found"),
+        }
     }
 
     /// Completes a pending chunk pull ticket uploaded by `device`.
@@ -745,7 +885,16 @@ fn staging_base_dir() -> Result<PathBuf> {
         }
         bail!("signed-in user environment has no TEMP or LOCALAPPDATA directory");
     }
-    Ok(std::env::temp_dir())
+    let base = std::env::temp_dir();
+    // Resolve only Darwin's system aliases. A link further down TMPDIR
+    // must still fail the staging directory's ancestor checks.
+    #[cfg(target_os = "macos")]
+    for alias in [Path::new("/var"), Path::new("/tmp")] {
+        if let Ok(rest) = base.strip_prefix(alias) {
+            return Ok(alias.canonicalize()?.join(rest));
+        }
+    }
+    Ok(base)
 }
 
 fn ensure_real_dir(path: &Path) -> Result<Option<fs::File>> {
@@ -1107,6 +1256,9 @@ mod tests {
             .insert_blob("dev-a", "image/png", vec![1, 2, 3, 4], 1024)
             .unwrap();
         assert_eq!(store.get_blob("dev-a", &b1.id).unwrap().1, vec![1, 2, 3, 4]);
+        let first = store.get_blob("dev-a", &b1.id).unwrap().1;
+        let second = store.get_blob("dev-a", &b1.id).unwrap().1;
+        assert_eq!(first.as_ptr(), second.as_ptr());
         assert!(store.get_blob("dev-b", &b1.id).is_none());
         assert!(
             store
@@ -1118,13 +1270,56 @@ mod tests {
         assert!(store.get_blob("dev-a", &b1.id).is_none());
 
         // Cancelling device tickets immediately wakes blocked chunk waiters.
-        let (_ticket, rx) = store.register_chunk_ticket("dev-a", 1024);
+        let (_ticket, rx) = store.register_chunk_ticket("dev-a", 1024, CopyProgress::new(1024));
         store.cancel_device_tickets("dev-a");
         assert!(
             rx.recv_timeout(Duration::from_millis(50))
                 .expect("waiter must wake immediately on cancel")
                 .is_err()
         );
+    }
+
+    #[test]
+    fn an_arriving_slice_keeps_the_ticket_of_a_slow_upload() {
+        let store = ClipboardBlobs::new();
+        let slow = CopyProgress::new(8);
+        let (ticket, rx) = store.register_chunk_ticket("dev-a", 8, slow.clone());
+        let (silent, _rx) = store.register_chunk_ticket("dev-a", 8, CopyProgress::new(8));
+        // The host holds the last slice back until long after the ticket was made.
+        slow.arrived(TICKET_TTL);
+        ClipboardBlobs::prune_locked(
+            &mut store.inner.lock().unwrap(),
+            Instant::now() + TICKET_TTL + Duration::from_secs(1),
+        );
+        let done = |ticket: &str| store.complete_chunk_ticket("dev-a", ticket, Ok(vec![7; 8]));
+        assert_eq!(done(&silent), Err("not_found"));
+        assert_eq!(done(&ticket), Ok(()));
+        assert_eq!(rx.try_recv().unwrap().unwrap(), [7; 8]);
+    }
+
+    #[test]
+    fn a_silent_device_or_a_cancel_ends_the_wait_for_a_chunk() {
+        let store = ClipboardBlobs::new();
+        let progress = CopyProgress::new(8);
+        let (_ticket, rx) = store.register_chunk_ticket("dev-a", 8, progress.clone());
+        let wait = ChunkWait {
+            start: Duration::from_millis(400),
+            stall: Duration::from_millis(50),
+        };
+        let took = |cancelled: bool| {
+            let started = Instant::now();
+            assert!(wait.receive(&rx, &progress, || cancelled).is_err());
+            started.elapsed()
+        };
+        assert!(took(false) >= wait.start, "nothing was sent yet");
+        assert!(took(true) < wait.start);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(20));
+                progress.arrived(Duration::ZERO);
+            });
+            assert!(took(false) < wait.start, "it stopped after its first slice");
+        });
     }
 
     #[test]
@@ -1143,7 +1338,7 @@ mod tests {
         let offer = store
             .register_host_offer("dev-a", std::slice::from_ref(&file))
             .unwrap();
-        let (_ticket, rx) = store.register_chunk_ticket("dev-a", 1024);
+        let (_ticket, rx) = store.register_chunk_ticket("dev-a", 1024, CopyProgress::new(1024));
 
         store.release_device_blobs("dev-a");
 
@@ -1169,7 +1364,7 @@ mod tests {
     struct TempDir(PathBuf);
     impl TempDir {
         fn new(label: &str) -> Self {
-            let dir = std::env::temp_dir().join(format!(
+            let dir = crate::state::test_support::test_temp_dir().join(format!(
                 "rl-clip-blobs-{label}-{}-{}",
                 std::process::id(),
                 &random_hex_64()[..16]
@@ -1204,7 +1399,7 @@ mod tests {
         assert_eq!(offer.files[1].path, "folder/hello.txt");
 
         assert!(store.host_offer_file("dev-a", &offer.id, 0).is_none()); // dir
-        let (path, size) = store.host_offer_file("dev-a", &offer.id, 1).unwrap();
+        let (path, size, _) = store.host_offer_file("dev-a", &offer.id, 1).unwrap();
         assert_eq!(size, 5);
         assert_eq!(fs::read(path).unwrap(), b"hello");
         assert!(store.host_offer_file("dev-b", &offer.id, 1).is_none());

@@ -1,3 +1,5 @@
+// Modified 2026-12-30 for RamazanKara/Rubylight to report Vulkan performance hints off the render thread.
+// Modified 2026-12-30 for RamazanKara/Rubylight to load HDR dataspace queries at runtime.
 #include "ndk_api.h"
 
 #include <dlfcn.h>
@@ -43,6 +45,7 @@ namespace {
         ok &= loadSymbol("AHardwareBuffer_describe", api.AHardwareBuffer_describe);
         ok &= loadSymbol("ANativeWindow_toSurface", api.ANativeWindow_toSurface);
         loadSymbol("ANativeWindow_setBuffersDataSpace", api.ANativeWindow_setBuffersDataSpace, false);
+        loadSymbol("ANativeWindow_getBuffersDataSpace", api.ANativeWindow_getBuffersDataSpace, false);
         loadSymbol("AHardwareBuffer_allocate", api.AHardwareBuffer_allocate, false);
         loadSymbol("AHardwareBuffer_isSupported", api.AHardwareBuffer_isSupported, false);
         loadSymbol("AHardwareBuffer_lock", api.AHardwareBuffer_lock, false);
@@ -78,6 +81,7 @@ namespace {
         ok &= loadSymbol("AImage_getHardwareBuffer", api.AImage_getHardwareBuffer);
         ok &= loadSymbol("AImage_getTimestamp", api.AImage_getTimestamp);
         ok &= loadSymbol("AImage_getCropRect", api.AImage_getCropRect);
+        loadSymbol("AImage_getDataSpace", api.AImage_getDataSpace, false);
 
         ok &= loadSymbol("AChoreographer_getInstance", api.AChoreographer_getInstance);
         ok &= loadSymbol("AChoreographer_postFrameCallback64", api.AChoreographer_postFrameCallback64);
@@ -87,15 +91,14 @@ namespace {
                    api.AChoreographer_unregisterRefreshRateCallback, false);
 
         // All or none of the API 33 ones
-        loadSymbol("APerformanceHint_getManager", api.APerformanceHint_getManager, false);
-        loadSymbol("APerformanceHint_createSession", api.APerformanceHint_createSession, false);
-        loadSymbol("APerformanceHint_reportActualWorkDuration", api.APerformanceHint_reportActualWorkDuration, false);
-        loadSymbol("APerformanceHint_closeSession", api.APerformanceHint_closeSession, false);
-        if (!api.APerformanceHint_createSession || !api.APerformanceHint_reportActualWorkDuration ||
-                !api.APerformanceHint_closeSession) {
-            api.APerformanceHint_getManager = nullptr;
+        loadSymbol("APerformanceHint_getManager", api.hints.getManager, false);
+        loadSymbol("APerformanceHint_createSession", api.hints.createSession, false);
+        loadSymbol("APerformanceHint_reportActualWorkDuration", api.hints.reportActualWorkDuration, false);
+        loadSymbol("APerformanceHint_closeSession", api.hints.closeSession, false);
+        if (!api.hints.createSession || !api.hints.reportActualWorkDuration ||
+                !api.hints.closeSession) {
+            api.hints.getManager = nullptr;
         }
-        loadSymbol("APerformanceHint_setThreads", api.APerformanceHint_setThreads, false);
 
         // The libraries stay loaded for the life of the process
         apiLoaded = ok;

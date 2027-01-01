@@ -2,12 +2,15 @@ package com.limelight;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 
 import com.limelight.binding.crypto.AndroidCryptoProvider;
 import com.limelight.binding.video.DecoderBenchmark;
 import com.limelight.computers.ComputerManagerListener;
 import com.limelight.computers.ComputerManagerService;
+import com.limelight.computers.HiddenDevices;
 import com.limelight.computers.HostActions;
 import com.limelight.computers.HostMenu;
 import com.limelight.console.HomeSettings;
@@ -108,6 +111,11 @@ public class PcView extends NightjarActivity implements AdapterFragmentCallbacks
         @Override public void resumePolling() { startComputerUpdates(); }
     });
     volatile ComputerManagerService.ComputerManagerBinder managerBinder;
+    private final com.limelight.computers.UsbQuestions usbQuestions = com.limelight.computers.UsbQuestions.on(this,
+            new com.limelight.computers.UsbQuestions.Page() {
+                @Override public ComputerManagerService.ComputerManagerBinder binder() { return managerBinder; }
+                @Override public String pc() { return com.limelight.console.ShellPc.uuid(PcView.this); }
+            }, this::followFormSoon);
     private boolean managerServiceBound;
     private Thread serviceWaitThread;
     private boolean freezeUpdates, runningPolling, inForeground, completeOnCreateCalled;
@@ -172,7 +180,7 @@ public class PcView extends NightjarActivity implements AdapterFragmentCallbacks
     }
 
     private void initializeViews() {
-        setContentView(R.layout.activity_pc_view);
+        setLauncherContent(R.layout.activity_pc_view);
 
         UiHelper.notifyNewRootView(this);
 
@@ -183,7 +191,7 @@ public class PcView extends NightjarActivity implements AdapterFragmentCallbacks
 
         // Set default preferences if we've never been run. They fill in what older settings don't hold.
         PreferenceConfiguration.keepEarlierPacing(this);
-        PreferenceManager.setDefaultValues(this, R.xml.preferences, false);
+        com.limelight.preferences.StreamSettingsDefaults.fill(this, PreferenceManager.getDefaultSharedPreferences(this), false);
 
         TopAppBar.configure(this, R.id.home_toolbar, getString(R.string.library_computers), 0);
         ShellBar.install(this, ShellBar.Destination.PCS);
@@ -197,6 +205,7 @@ public class PcView extends NightjarActivity implements AdapterFragmentCallbacks
 
         viewChrome.bindViews();
         findViewById(R.id.discovery_add).setOnClickListener(v -> viewActions.offerAddPc());
+        findViewById(R.id.discovery_scan).setOnClickListener(v -> viewActions.scanCode());
         findViewById(R.id.discovery_help).setOnClickListener(v -> viewActions.showPairingGuide());
         findViewById(R.id.pc_list_help).setOnClickListener(v -> viewActions.showPairingGuide());
         viewChrome.updateEmptyState();
@@ -210,10 +219,10 @@ public class PcView extends NightjarActivity implements AdapterFragmentCallbacks
         return true;
     }
 
-    /** A pairing, a wake or a failure's dialog keeps this screen until it is done; it then follows the form. */
+    /** A pairing, a wake, a failure's dialog or a question keeps this screen until it is done; it then follows the form. */
     @Override
     protected boolean holdsForm() {
-        return hostActions.hasPairingPanel() || hostActions.isWaking() || hostActions.isShowingError();
+        return hostActions.hasPairingPanel() || hostActions.isWaking() || hostActions.isShowingError() || usbQuestions.isOpen();
     }
 
     @Override
@@ -341,11 +350,11 @@ public class PcView extends NightjarActivity implements AdapterFragmentCallbacks
         managerServiceBound = bindService(new Intent(PcView.this, ComputerManagerService.class), serviceConnection,
                 Service.BIND_AUTO_CREATE);
 
-        pcGridAdapter = new PcGridAdapter(this, PreferenceConfiguration.readPreferences(this));
+        pcGridAdapter = new PcGridAdapter(launcherContext(), PreferenceConfiguration.readPreferences(this));
         // Whatever the list shows new, the frame's picker lists too. Until a PC is known it keeps the name it has.
         pcGridAdapter.registerDataSetObserver(new android.database.DataSetObserver() {
             @Override public void onChanged() {
-                if (pcGridAdapter.getCount() > 0) publishPcs();
+                if (!computers.isEmpty()) publishPcs();
             }
         });
 
@@ -561,14 +570,35 @@ public class PcView extends NightjarActivity implements AdapterFragmentCallbacks
         hostActions.wake(computer);
     }
 
+    // Keep polling and actions keyed to the same objects even while their cards are off the grid.
+    private final Map<String, ComputerObject> computers = new LinkedHashMap<>();
+    boolean showHiddenDevices;
+
     ComputerObject findComputer(String uuid) {
-        for (int i = 0; i < pcGridAdapter.getCount(); i++) {
-            ComputerObject computer = (ComputerObject) pcGridAdapter.getItem(i);
-            if (computer.details.uuid.equals(uuid)) {
-                return computer;
-            }
-        }
-        return null;
+        return computers.get(uuid);
+    }
+
+    java.util.Collection<ComputerObject> knownComputers() {
+        return computers.values();
+    }
+
+    int hiddenCount() {
+        int count = 0;
+        for (ComputerObject pc : computers.values()) if (pc.hidden) count++;
+        return count;
+    }
+
+    void setDeviceHidden(ComputerObject pc, boolean hidden) {
+        HiddenDevices.set(this, pc.details.uuid, hidden);
+        pc.hidden = hidden;
+        if (pc.details.pairState == PairState.PAIRED) com.limelight.outside.GamesOutside.syncSoon(this);
+        if (hiddenCount() == 0) showHiddenDevices = false;
+        refreshVisibility();
+    }
+
+    void refreshVisibility() {
+        pcGridAdapter.showComputers(computers.values(), showHiddenDevices);
+        viewChrome.updateEmptyState();
     }
 
     boolean isInForeground() {
@@ -586,8 +616,8 @@ public class PcView extends NightjarActivity implements AdapterFragmentCallbacks
             return;
         }
         List<ComputerDetails> gone = new ArrayList<>();
-        for (int i = 0; i < pcGridAdapter.getCount(); i++) {
-            ComputerDetails details = ((ComputerObject) pcGridAdapter.getItem(i)).details;
+        for (ComputerObject pc : computers.values()) {
+            ComputerDetails details = pc.details;
             if (binder.getComputer(details.uuid) == null) {
                 gone.add(details);
             }
@@ -599,33 +629,18 @@ public class PcView extends NightjarActivity implements AdapterFragmentCallbacks
 
     /** The manager has removed the PC; take its row, its shortcuts and its alias off this screen. */
     private void removeFromList(ComputerDetails details) {
-        for (int i = 0; i < pcGridAdapter.getCount(); i++) {
-            ComputerObject computer = (ComputerObject) pcGridAdapter.getItem(i);
-
-            if (details.uuid.equals(computer.details.uuid)) {
-                // Disable or delete shortcuts referencing this PC
-                shortcutHelper.disableComputerShortcut(details,
-                        getResources().getString(R.string.scut_deleted_pc));
-
-                pcGridAdapter.removeComputer(computer);
-                pcGridAdapter.notifyDataSetChanged();
-
-                if (pcGridAdapter.getCount() == 0) {
-                    publishPcs();
-                    // Show the "Discovery in progress" view
-                    viewChrome.updateEmptyState();
-                }
-
-                break;
-            }
-        }
+        if (computers.remove(details.uuid) == null) return;
+        shortcutHelper.disableComputerShortcut(details, getResources().getString(R.string.scut_deleted_pc));
+        if (hiddenCount() == 0) showHiddenDevices = false;
+        refreshVisibility();
+        if (pcGridAdapter.getCount() == 0) publishPcs();
     }
 
     private void publishPcs() {
         List<ComputerDetails> pcs = new ArrayList<>();
         java.util.Map<String, String> games = new java.util.HashMap<>();
-        for (int i = 0; i < pcGridAdapter.getCount(); i++) {
-            ComputerObject computer = (ComputerObject) pcGridAdapter.getItem(i);
+        for (ComputerObject computer : computers.values()) {
+            if (computer.hidden) continue;
             pcs.add(computer.details);
             if (computer.runningGame != null) games.put(computer.details.uuid, computer.runningGame.getAppName());
         }
@@ -633,18 +648,7 @@ public class PcView extends NightjarActivity implements AdapterFragmentCallbacks
     }
 
     void updateComputer(ComputerDetails details) {
-        ComputerObject existingEntry = null;
-
-        for (int i = 0; i < pcGridAdapter.getCount(); i++) {
-            ComputerObject computer = (ComputerObject) pcGridAdapter.getItem(i);
-
-            // Check if this is the same computer
-            if (details.uuid.equals(computer.details.uuid)) {
-                existingEntry = computer;
-                break;
-            }
-        }
-
+        ComputerObject existingEntry = findComputer(details.uuid);
         boolean added = existingEntry == null;
         if (existingEntry != null) {
             // Replace the information in the existing entry
@@ -653,7 +657,9 @@ public class PcView extends NightjarActivity implements AdapterFragmentCallbacks
         else {
             // Add a new entry
             existingEntry = new ComputerObject(details);
-            pcGridAdapter.addComputer(existingEntry);
+            existingEntry.hidden = HiddenDevices.keys(this).contains(details.uuid);
+            computers.put(details.uuid, existingEntry);
+            if (!existingEntry.hidden || showHiddenDevices) pcGridAdapter.addComputer(existingEntry);
         }
         if (details.state == ComputerDetails.State.ONLINE) {
             existingEntry.wakeSentAt = 0;
@@ -691,6 +697,7 @@ public class PcView extends NightjarActivity implements AdapterFragmentCallbacks
 
     public static class ComputerObject {
         public ComputerDetails details;
+        public boolean hidden;
         /** The running game from the PC's app list, once it has been found there. */
         public NvApp runningGame;
         String runningGameKey;

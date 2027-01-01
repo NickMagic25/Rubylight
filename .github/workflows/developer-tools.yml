@@ -3,18 +3,21 @@ on:
   push:
     branches: [main, 'wip/**']
     paths: ['rust/**', '!rust/**/*.md', 'client/**', '!client/**/*.md', 'client/AGENTS.md', '!client/docs/**', '!client/fastlane/**', '!client/store-assets/**', '!client/LICENSE.txt', 'tests/**', '!tests/**/*.md', 'tools/**', 'AGENTS.md', '.agents/skills/**', 'Cargo.*', 'rust-toolchain.toml', '.cargo/**', 'clippy.toml', '.config/nextest.toml', '.github/workflows/*.yml', '.github/actions/**', '.github/scripts/**']
+  # Without the label `full checks` only what a Linux runner can do (docs/building.md, "What a pull request runs").
   pull_request:
+    types: [opened, reopened, synchronize, labeled]
     paths: ['rust/**', '!rust/**/*.md', 'client/**', '!client/**/*.md', 'client/AGENTS.md', '!client/docs/**', '!client/fastlane/**', '!client/store-assets/**', '!client/LICENSE.txt', 'tests/**', '!tests/**/*.md', 'tools/**', 'AGENTS.md', '.agents/skills/**', 'Cargo.*', 'rust-toolchain.toml', '.cargo/**', 'clippy.toml', '.config/nextest.toml', '.github/workflows/*.yml', '.github/actions/**', '.github/scripts/**']
   workflow_dispatch:
 permissions:
   contents: read
 concurrency:
-  group: developer-tools-${{ github.ref }}
+  group: developer-tools-${{ github.ref }}${{ github.event.action == 'labeled' && github.event.label.name != 'full checks' && github.run_id || '' }}
   cancel-in-progress: true
 jobs:
   # Seconds: whether this commit already passed here (.github/actions/already-green), so main takes a
   # working branch's result over.
   gate:
+    if: github.event.action != 'labeled' || github.event.label.name == 'full checks'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -32,8 +35,11 @@ jobs:
   checks:
     needs: gate
     if: needs.gate.outputs.green != 'true'
-    runs-on: windows-2022
+    runs-on: ${{ github.event_name == 'pull_request' && github.event.label.name != 'full checks' && 'ubuntu-24.04' || 'windows-2022' }}
     timeout-minutes: 15
+    defaults:
+      run:
+        shell: pwsh
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
@@ -60,7 +66,7 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
   login:
     needs: gate
-    if: needs.gate.outputs.green != 'true'
+    if: needs.gate.outputs.green != 'true' && (github.event_name != 'pull_request' || github.event.label.name == 'full checks')
     # The signing login against a stand-in for SimplySign: no secrets, nothing sent. On the image of each repository's signing job.
     strategy:
       fail-fast: false
@@ -97,11 +103,13 @@ jobs:
           sudo apt-get install -y -qq --no-install-recommends ostree >/dev/null
           python -m unittest -v tools.test_ci 2>&1 | tee tests.log
           if grep -F '... skipped ' tests.log; then echo "::error::a test was skipped on Linux"; exit 1; fi
+      # Rubylight Windows runs them on Windows, which a pull request does only when asked.
+      - name: Test the release scripts
+        run: python tools/dev.py test-suite rust/release
   decky:
     needs: gate
     if: needs.gate.outputs.green != 'true'
-    # Nightjar's Steam Deck plugin as its release builds it (client/.github/workflows/release.yml),
-    # so that a broken build shows here and not on release day.
+    # Build both Quick Access plugins as their respective releases do.
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     defaults:
@@ -120,3 +128,11 @@ jobs:
           npm run build
           python3 package_plugin.py --out ../dist
           test -s ../dist/nightjar-decky.zip
+      - name: Test and package the Linux host plugin
+        working-directory: rust/decky
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          npm test
+          python3 package_plugin.py
+          test -s out/rubylight-decky.zip
+          npm run test:preview

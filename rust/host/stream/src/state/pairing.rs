@@ -213,10 +213,12 @@ impl PendingPin {
 
 /// Where a pairing request came from, as the owner reads it: loopback is this PC, which for a
 /// browser far away means a tunnel or proxy on it; an internet play tunnel's range is a device on
-/// the internet.
+/// the internet, and the built-in Tailscale's range one on that network.
 pub fn pairing_source(address: std::net::IpAddr) -> String {
     let address = address.to_canonical();
-    if rubylight_traverse::peers::tunnel_range(address) {
+    if rubylight_traverse::peers::on_tailnet(address) {
+        "a device on Tailscale".into()
+    } else if rubylight_traverse::peers::tunnel_range(address) {
         "a device over the internet".into()
     } else if address.is_loopback() {
         "this PC (a tunnel or proxy)".into()
@@ -232,7 +234,9 @@ const NOTICE_NAME_CHARS: usize = 40;
 /// the name the device chose, which is cut short so it can neither push the address out of the
 /// notice (Windows keeps 255 UTF-16 units) nor pass for it.
 pub fn pairing_notice(name: &str, address: std::net::IpAddr) -> (String, String) {
-    let text = if pairing_from_internet(address) {
+    let text = if rubylight_traverse::peers::on_tailnet(address) {
+        "wants to pair over Tailscale. Enter its PIN in the Rubylight console only if you expect it."
+    } else if pairing_from_internet(address) {
         "wants to pair from the internet. Enter its PIN in the Rubylight console only if you expect it."
     } else {
         "wants to pair. Enter the PIN it shows in the Rubylight console."

@@ -23,10 +23,116 @@ use std::{
     time::Duration,
 };
 
+// A single-address listener cannot be reached from 127.78/16 on Windows.
+// Reserve a source port for Go's explicit bind and hand the permanent WAN
+// alias to the accepting task before the bridge forwards any bytes.
+struct PairingSource {
+    alias: IpAddr,
+    _mark: crate::peers::Mark,
+    accepted: bool,
+}
+
+static PAIRING_SOURCES: std::sync::LazyLock<Mutex<HashMap<SocketAddr, PairingSource>>> =
+    std::sync::LazyLock::new(Mutex::default);
+static ACCEPTED: std::sync::Condvar = std::sync::Condvar::new();
+
+pub fn pairing_peer(source: SocketAddr) -> SocketAddr {
+    let mut sources = PAIRING_SOURCES.lock().unwrap();
+    let Some(entry) = sources.get_mut(&source) else {
+        return source;
+    };
+    entry.accepted = true;
+    ACCEPTED.notify_all();
+    SocketAddr::new(entry.alias, source.port())
+}
+
+/// Whether `source` is reserved for a device of the built-in Tailscale, whose name the host would
+/// give to whatever connects from there.
+pub(crate) fn reserved(source: SocketAddr) -> bool {
+    PAIRING_SOURCES.lock().unwrap().contains_key(&source)
+}
+
+// Called by tsnet/pairing.go. Port zero begins a reservation. Completing
+// a failed dial cancels it immediately. A successful dial waits for accept.
+#[doc(hidden)]
+pub extern "C" fn pairing_source(bind: u32, alias: u32, port: u16) -> u16 {
+    use socket2::{Domain, Socket, Type};
+    use std::net::Ipv4Addr;
+    let ip = IpAddr::V4(Ipv4Addr::from(bind));
+    if port == 0 {
+        let alias = Ipv4Addr::from(alias);
+        if !alias.octets().starts_with(&[127, 78]) || ip.is_unspecified() {
+            return 0;
+        }
+        let Ok(socket) = Socket::new(Domain::IPV4, Type::STREAM, None) else {
+            return 0;
+        };
+        if socket.bind(&SocketAddr::new(ip, 0).into()).is_err() {
+            return 0;
+        }
+        let Some(source) = socket.local_addr().ok().and_then(|a| a.as_socket()) else {
+            return 0;
+        };
+        let mut sources = PAIRING_SOURCES.lock().unwrap();
+        if sources.contains_key(&source) {
+            return 0;
+        }
+        sources.insert(
+            source,
+            PairingSource {
+                alias: alias.into(),
+                _mark: crate::peers::register(source, "tailscale-pairing"),
+                accepted: false,
+            },
+        );
+        return source.port();
+    }
+    let source = SocketAddr::new(ip, port);
+    let mut sources = PAIRING_SOURCES.lock().unwrap();
+    if alias != 0 {
+        (sources, _) = ACCEPTED
+            .wait_timeout_while(sources, Duration::from_secs(3), |entries| {
+                entries.get(&source).is_some_and(|s| !s.accepted)
+            })
+            .unwrap();
+    }
+    u16::from(sources.remove(&source).is_some_and(|s| s.accepted))
+}
+
+type MediaSources = HashMap<SocketAddr, (IpAddr, crate::peers::Mark)>;
+static MEDIA_SOURCES: std::sync::LazyLock<RwLock<MediaSources>> =
+    std::sync::LazyLock::new(RwLock::default);
+
+/// The device a media datagram came from. On a host that listens on one address, those of the
+/// built-in Tailscale's devices all come from that one, so compare this and answer `source`.
+pub fn media_peer(source: SocketAddr) -> SocketAddr {
+    let at = SocketAddr::new(source.ip().to_canonical(), source.port());
+    MEDIA_SOURCES
+        .read()
+        .unwrap()
+        .get(&at)
+        .map_or(source, |(alias, _)| SocketAddr::new(*alias, source.port()))
+}
+
+/// Called by tsnet/streaming.go on a host that listens on one address: names the device a UDP
+/// socket on it stands for before it sends its first byte, and none (0) once it is closed.
+#[doc(hidden)]
+pub extern "C" fn media_source(bind: u32, alias: u32, port: u16) {
+    use std::net::Ipv4Addr;
+    let source = SocketAddr::from((Ipv4Addr::from(bind), port));
+    let mut sources = MEDIA_SOURCES.write().unwrap();
+    if alias == 0 {
+        sources.remove(&source);
+    } else {
+        let mark = crate::peers::register(source, "tailnet");
+        sources.insert(source, (Ipv4Addr::from(alias).into(), mark));
+    }
+}
+
 /// STUN again this often: a router's public address can change.
 const STUN_EVERY: Millis = 5 * 60_000;
-/// Republish a record this often, well inside the two hours DHT nodes keep it.
-const PUBLISH_EVERY: Millis = 30 * 60_000;
+/// Republish a record this often, well inside OpenDHT's 10-minute `USER_DATA` expiration.
+const PUBLISH_EVERY: Millis = 5 * 60_000;
 /// Look for the record of a device heard from in the last [`ACTIVE_FOR`] this often,
 const POLL_EVERY: Millis = punch::HOST_POLL;
 /// and for every other device's this often. The device's punch budget covers this wait.
@@ -34,11 +140,18 @@ const POLL_IDLE: Millis = punch::HOST_POLL_IDLE;
 /// How long a device counts as active after its record last answered this host, or while it
 /// has a path open.
 const ACTIVE_FOR: Millis = 10 * 60_000;
+/// How long after its start the host counts every device as trying to connect.
+const JUST_STARTED: Millis = 2 * 60_000;
 // A record published just after a slow poll began is found within the device's punch budget:
 // the interval from that poll's start, the loop's lateness, one lookup (both windows run at
 // once), and the punches.
 const _: () =
     assert!(POLL_IDLE + punch::HOST_LOOP + crate::node::LOOKUP_DEADLINE < punch::AFTER_PUBLISH);
+// So is one published while the internet was gone and nobody answered the host.
+const _: () = assert!(
+    crate::directory::QUIET_MAX + punch::HOST_LOOP + crate::node::LOOKUP_DEADLINE
+        < punch::AFTER_PUBLISH
+);
 /// A device's path problem shows this long after the device last tried: one still trying
 /// renews it with every punch or record.
 const PATH_ERROR_FOR: Millis = 30_000;
@@ -124,7 +237,8 @@ struct DeviceState {
 }
 
 /// How often a device's record is looked for: more often while it is trying to connect, or was
-/// lately (its record answered this host, or it has a path in `open`), never while its path is
+/// lately (its record answered this host, or it has a path in `open`), and while this host has
+/// only just started, which a device may have waited for, never while its path is
 /// connected and heard from (`healthy`): a record can add nothing to that path, and a device
 /// that starts again punches through at once ([`HostService::receive`]) or, once its old path
 /// goes quiet, is found here again.
@@ -140,11 +254,13 @@ fn poll_interval(
     let heard = state
         .heard
         .is_some_and(|at| now.saturating_sub(at) < ACTIVE_FOR);
-    Some(if heard || open.contains(&state.tag) {
-        POLL_EVERY
-    } else {
-        POLL_IDLE
-    })
+    Some(
+        if heard || now < JUST_STARTED || open.contains(&state.tag) {
+            POLL_EVERY
+        } else {
+            POLL_IDLE
+        },
+    )
 }
 
 /// What starting a device's path needs, copied out of its state so no lock is held meanwhile.
@@ -919,6 +1035,9 @@ impl HostService {
 }
 
 mod worker;
+pub(crate) use worker::stun_retry_delay;
 
+#[cfg(test)]
+mod load_tests;
 #[cfg(test)]
 mod tests;

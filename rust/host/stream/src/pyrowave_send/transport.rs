@@ -22,6 +22,7 @@ pub(super) fn run(
     let pacing_config = recovery::PacingConfig::from_config(&config, true);
     let timer = Timer::new()?;
     let mut batch = Batch::default();
+    batch.gso_fallback_batches = Some(current.stats.gso_fallback_batches.clone());
     batch.dont_fragment = crate::stream::video_refuses_fragmentation();
     batch.waits = Some(Default::default());
     let mut pacer = Pacer::new(Instant::now());
@@ -180,10 +181,7 @@ pub(super) fn run(
         let line_rate = network_pacing::is_line_rate(
             batch_bps,
             route.bps,
-            network_pacing::route_is_wireless(
-                route.wireless,
-                current.client_wireless_sets_route_pacing(),
-            ),
+            pacing_config.paces_as_wireless(&current, route),
             pacing_config.manual_pacing_kbps,
         );
         let mut handed = std::mem::take(&mut frame.blocks).into_iter();
@@ -225,7 +223,7 @@ pub(super) fn run(
                 if sent_mask != 0
                     && let Some(ledger) = current.transport_ledger_for(frame.peer)
                 {
-                    ledger.record_slab_mask(
+                    ledger.record_sequential_slab(
                         chunk,
                         stride,
                         count,
@@ -346,8 +344,11 @@ pub(super) fn run(
                 },
                 sent as u64,
             );
-            if let Some(stamps) = &stamps {
-                performance.record_stages(stamps, frame.processing);
+            if let (Some(stamps), Some(claim)) = (&stamps, frame.claim) {
+                performance.record_stages(
+                    stamps,
+                    crate::video_send::moonlight_us(Some(claim.key), frame.packetized),
+                );
             }
         }
         if let Some(stamps) = &stamps {
@@ -405,7 +406,7 @@ static SEND_BUFFER_LOCK: Mutex<()> = Mutex::new(());
 pub(crate) struct SendBuffer {
     /// Payload bytes the socket can hold. The socket starts at the floor.
     size: usize,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     capped: bool,
     /// The first resize is logged at info, a refused size once at warn.
     logged: bool,
@@ -415,7 +416,7 @@ pub(crate) struct SendBuffer {
 impl Default for SendBuffer {
     fn default() -> Self {
         Self {
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             capped: false,
             size: butterpollo_win_io::net::SEND_BUFFER_DEFAULT,
             logged: false,
@@ -486,9 +487,8 @@ impl SendBuffer {
     }
 
     fn apply(&mut self, socket: &std::net::UdpSocket, bps: u64, size: usize) {
-        // Linux silently clamps SO_SNDBUF to net.core.wmem_max. Once a successful
-        // resize proved this ceiling, avoid two syscalls per picture for this stream.
-        #[cfg(target_os = "linux")]
+        // Once a resize found the kernel ceiling, avoid probing it every picture.
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         if self.capped {
             return;
         }
@@ -517,19 +517,30 @@ impl SendBuffer {
         // Record the size only once the kernel took it and read-back confirms the
         // resulting size: recording first or on read-back error would mask a partial
         // or failed resize and prevent retrying.
-        match socket.set_send_buffer_size(size) {
+        #[cfg(target_os = "macos")]
+        let resized = butterpollo_win_io::net::grow_send_buffer(&socket, kernel, size);
+        #[cfg(any(windows, target_os = "linux"))]
+        let resized = socket.set_send_buffer_size(size);
+        match resized {
             Ok(()) => {
                 let Ok(actual) = payload_capacity(&socket) else {
                     return;
                 };
                 self.size = actual;
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
                 if actual < size {
                     self.capped = true;
+                    #[cfg(target_os = "linux")]
                     tracing::debug!(
                         requested = size,
                         granted = actual,
                         "video send buffer limited by net.core.wmem_max"
+                    );
+                    #[cfg(target_os = "macos")]
+                    tracing::debug!(
+                        requested = size,
+                        granted = actual,
+                        "Darwin limited the video send buffer"
                     );
                 }
                 if !self.logged {
@@ -622,10 +633,7 @@ fn pace_with(
         pacing.manual_pacing_kbps,
         kbps,
         route.bps,
-        network_pacing::route_is_wireless(
-            route.wireless,
-            current.client_wireless_sets_route_pacing(),
-        ),
+        pacing.paces_as_wireless(current, route),
         needed,
         client,
         pacing.follow_client_link,
@@ -633,7 +641,7 @@ fn pace_with(
     let base = network_pacing::apply_recv_buf_pace_cap(
         uncapped,
         pacing.manual_pacing_kbps,
-        current.config.client_recv_buf_kib,
+        pacing.recv_buf_kib(current.config.client_recv_buf_kib),
         kbps,
         needed,
     );
@@ -738,6 +746,18 @@ mod tests {
             let socket = socket2::SockRef::from(&socket);
             socket.set_send_buffer_size(requested).unwrap();
             socket.send_buffer_size().unwrap() / 2
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            let socket = socket2::SockRef::from(&socket);
+            // Probe independently from the floor upwards, stopping at Darwin's cap.
+            for mib in 1..=(requested >> 20) {
+                if socket.set_send_buffer_size(mib << 20).is_err() {
+                    break;
+                }
+            }
+            socket.send_buffer_size().unwrap()
         }
         #[cfg(windows)]
         {
@@ -951,11 +971,51 @@ mod tests {
         ] {
             assert_eq!(excluded.burst_bps, None);
         }
+        assert_eq!(select(&session, wired, lan, off).bps, 600_000_000);
         session.configure_automatic_pacing(true);
         assert_eq!(select(&session, wired, lan, auto).burst_bps, None);
         session.configure_automatic_pacing(false);
         session.roamed("198.51.100.4".parse().unwrap(), Instant::now());
         assert_eq!(select(&session, wired, lan, auto).burst_bps, None);
+    }
+
+    /// Off in the console, whichever end is on Wi-Fi; the older `off` stays slower there.
+    #[test]
+    fn off_is_off_for_pyrowave_over_wifi_too() {
+        let fixture = Fixture::new();
+        let wired = Link {
+            bps: 1_000_000_000,
+            ..Default::default()
+        };
+        let wifi = Link {
+            wireless: true,
+            ..wired
+        };
+        let rate = |client_wireless, route, pacing: &str| {
+            let session = small_buffer_session(&fixture, client_wireless);
+            let config = Config::parse(&format!("packet_pacing = {pacing}")).unwrap();
+            let config = recovery::PacingConfig::from_config(&config, true);
+            // A device that has not measured its pace yet.
+            let client = ClientPath {
+                pace_bps: 0,
+                ..client_path(&session)
+            };
+            pace_with(
+                &session,
+                config,
+                30_000,
+                client,
+                1392,
+                route,
+                RouteScope::Lan,
+            )
+            .bps
+        };
+        let cable = rate(false, wired, "none");
+        for (client_wireless, route) in [(false, wifi), (true, wired), (true, wifi)] {
+            assert_eq!(rate(client_wireless, route, "none"), cable);
+            assert!(rate(client_wireless, route, "off") < cable / 2);
+        }
     }
 
     #[test]

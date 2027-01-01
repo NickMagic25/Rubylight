@@ -38,7 +38,7 @@ use std::{
 /// Whether the device is there the service reads itself, on every poll.
 /// Whether the host can use the display driver (a driver of another protocol
 /// left by an update that did not finish its driver step) only the host can
-/// say, so the host is asked ([`Step::AskHost`]) on two occasions only: once
+/// say. Ask on a reported timeout, otherwise once
 /// per service run, the first time the device is there, and before a repair
 /// for a device it refused, in case that was passing. Never twice within a
 /// minute, and the second at most once an hour. An ask that got no answer
@@ -81,9 +81,23 @@ impl DriverWatch {
             ..Self::default()
         }
     }
+    /// Even a forged hint can only request a fresh check. Do not interrupt
+    /// confirmation, backoff or a repair cooldown.
+    fn timeout_hint(&mut self, now: Instant) {
+        if self.asked
+            && !self.refused
+            && self.ask_again.is_none()
+            && self.quiet_until.is_none_or(|until| now >= until)
+        {
+            self.asked = false;
+        }
+    }
     /// `present`: whether the device is there now.
     fn poll(&mut self, present: bool, now: Instant) -> Step {
         if present && (!self.asked || self.ask_again.is_some_and(|at| now >= at)) {
+            // A device that just appeared may still be starting. Give it
+            // a full minute after the first refusal before confirming it.
+            self.missing_since = None;
             return Step::AskHost;
         }
         if present && !self.refused {
@@ -291,6 +305,33 @@ fn watched_drivers(install: &Path, build: Option<u32>) -> Vec<Driver> {
         .collect()
 }
 
+#[derive(Default)]
+struct Silence {
+    consecutive: u8,
+    attempted: bool,
+}
+
+impl Silence {
+    fn observed(&mut self, answer: Option<&tasks::Driver>) {
+        if matches!(answer, Some(tasks::Driver::Silent)) {
+            self.consecutive = self.consecutive.saturating_add(1);
+        } else {
+            self.consecutive = 0;
+            if matches!(answer, Some(tasks::Driver::Installed)) {
+                self.attempted = false;
+            }
+        }
+    }
+
+    fn claim(&mut self, idle: impl FnOnce() -> Option<bool>) -> bool {
+        if self.attempted || self.consecutive < 2 || idle() != Some(true) {
+            return false;
+        }
+        self.attempted = true;
+        true
+    }
+}
+
 /// Watch the drivers whose installer `install` holds, until `stop` is set;
 /// None when there is nothing to watch.
 pub fn watch(
@@ -325,6 +366,12 @@ pub fn watch(
         let mut told = [false; 2];
         // Why the host refused the display device, for the repair's log line.
         let mut refusal = String::new();
+        let hints = Signal::display_timeout()
+            .map_err(|error| {
+                tracing::warn!(%error, "cannot listen for display driver timeouts");
+            })
+            .ok();
+        let mut silence = Silence::default();
         // Until the service stops, which also ends a task that runs.
         let stopped = |interval| {
             stop.wait(interval).unwrap_or_else(|error| {
@@ -359,12 +406,22 @@ pub fn watch(
                     }
                 }
             };
+            if hints
+                .as_ref()
+                .is_some_and(|s| s.wait(Duration::ZERO).unwrap_or(false))
+                && let Some((_, display)) = watches.iter_mut().find(|(d, _)| *d == Driver::Display)
+            {
+                display.timeout_hint(Instant::now());
+            }
             let ask = |_: Driver| {
                 if stopped(Duration::ZERO) {
                     return None;
                 }
-                match tasks::virtual_display(&host, &stop) {
+                let check = tasks::virtual_display(&host, &stop);
+                silence.observed(check.as_ref().ok());
+                match check {
                     Ok(tasks::Driver::Installed) => Some(true),
+                    Ok(tasks::Driver::Silent) => Some(false),
                     Ok(tasks::Driver::Missing(reason)) => {
                         tracing::warn!(%reason, "the host cannot use the virtual display driver");
                         refusal = reason;
@@ -394,6 +451,26 @@ pub fn watch(
                     }
                     !left_out
                 });
+            }
+            if silence.consecutive > 0 && due.contains(&(Driver::Display, true)) {
+                due.retain(|(driver, _)| *driver != Driver::Display);
+                if silence.claim(|| tasks::display_idle(&setup, &stop).ok()) {
+                    tracing::warn!(
+                        "the virtual display is present but its handshake timed out again; restarting the device once"
+                    );
+                    if let Err(error) = tasks::restart_display(&stop) {
+                        tracing::warn!(%error, "the virtual display device restart failed");
+                    }
+                } else if !silence.attempted {
+                    // First actual timeout, or no positive idle answer. Confirm
+                    // the handshake again in a minute without spending a restart.
+                    if let Some((_, display)) =
+                        watches.iter_mut().find(|(d, _)| *d == Driver::Display)
+                    {
+                        display.quiet_until = None;
+                        display.missing_since = Some(Instant::now());
+                    }
+                }
             }
             for (driver, present) in &due {
                 let reason = if *present { refusal.as_str() } else { "" };

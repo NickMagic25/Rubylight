@@ -1,5 +1,6 @@
 <script lang="ts">
-  import { PERMISSION_GROUPS, type Draft } from './device';
+  import { macHost, MAC_UNAVAILABLE } from '../../lib/platform';
+  import { PERMISSION_GROUPS, usesUsb, type Draft } from './device';
 
   let {
     draft = $bindable(),
@@ -61,10 +62,19 @@
           <input type="checkbox" bind:checked={draft.allow_restart_shutdown} />
           Restart and shut down PC: from this device while nothing is running
         </label>
+        {#if macHost}
+          <p class="note">{MAC_UNAVAILABLE.usb}</p>
+        {:else}
         <label class="check">
-          <input type="checkbox" bind:checked={draft.allow_usb} />
-          USB devices: attach USB devices plugged into this device to this PC during a stream, while USB forwarding is on in Settings
+          <input type="checkbox" checked={usesUsb(draft)} onchange={(event) => (draft.allow_usb = event.currentTarget.checked)} />
+          USB devices: use a wheel, stick or drive plugged into this device on this PC while it streams
         </label>
+        {#if draft.own_device && draft.allow_usb === null}
+          <p class="note">Until you choose, USB devices follow Keyboard and Mouse.</p>
+        {:else if !draft.own_device}
+          <p class="note">This device came by an invite or is a browser, so USB devices need Keyboard and Mouse too.</p>
+        {/if}
+        {/if}
       {/if}
     </fieldset>
   {/each}

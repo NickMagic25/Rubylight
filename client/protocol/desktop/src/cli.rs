@@ -44,13 +44,17 @@ use crate::config::{
     AudioChannels, CodecPreference, DecoderPreference, FramePacing, MouseMode, Settings, WindowMode,
 };
 
+mod appearance;
+pub(crate) use appearance::appearance;
+#[cfg(not(any(target_os = "ios", target_os = "tvos")))]
+pub(crate) use appearance::appearance_args;
 mod json;
 mod launch;
 pub use json::run as run_json;
 pub use launch::{CliLaunch, HostEntry, Seen, Step, find_host};
 mod wake_relay;
 #[cfg(test)]
-use launch::{AppsSeen, HostSeen, LAUNCH_LIMIT, START_LIMIT, find_app};
+use launch::{AppsSeen, HostSeen, LAUNCH_LIMIT, START_LIMIT, USB_LIMIT, find_app};
 #[cfg(test)]
 use nightjar_core::http::AppControl;
 #[cfg(test)]

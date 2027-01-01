@@ -6,6 +6,44 @@ use crate::topology::{Kind, Mode, Node, Position};
 mod arrangement;
 mod watch;
 
+#[test]
+fn automatic_encoder_follows_the_virtual_display_when_available() {
+    use butterpollo_config::config::Config;
+    let host = Config::default();
+    let unused = || panic!("this target does not need driver discovery");
+    assert!(use_render_gpu(&host, true, None, || true));
+    assert!(!use_render_gpu(&host, false, None, unused));
+    assert!(!use_render_gpu(&host, true, None, || false));
+    assert!(!use_render_gpu(&host, true, Some(false), unused));
+    let physical = Config::parse("virtual_display_mode=disabled").unwrap();
+    assert!(!use_render_gpu(&physical, true, None, unused));
+    assert!(use_render_gpu(&physical, true, Some(true), unused));
+    let saved = Config::parse("output_name=DISPLAY2").unwrap();
+    assert!(use_render_gpu(&saved, true, None, || true));
+    assert!(use_render_gpu(&saved, true, Some(true), unused));
+    assert!(!use_render_gpu(&saved, true, Some(false), unused));
+    let physical = Config::parse("output_name=DISPLAY2\nvirtual_display_mode=disabled").unwrap();
+    assert!(!use_render_gpu(&physical, true, None, unused));
+    let named =
+        Config::parse("output_name=virtual_display\nvirtual_display_mode=disabled").unwrap();
+    assert!(use_render_gpu(&named, true, None, || true));
+    assert!(!use_render_gpu(&named, true, None, || false));
+    for setting in [
+        "adapter_name=Radeon",
+        "adapter_pnp_id=PCI",
+        "capture=ddx",
+        "capture=DXGI",
+        "capture=dda",
+    ] {
+        let config = Config::parse(setting).unwrap();
+        assert!(!use_render_gpu(&config, true, None, unused), "{setting}");
+        assert!(
+            !use_render_gpu(&config, true, Some(true), unused),
+            "{setting}"
+        );
+    }
+}
+
 fn node(id: &str, x: i32) -> Node {
     Node {
         id: id.into(),
@@ -471,6 +509,34 @@ fn unapplied_display_modes_are_visible_and_recovery_clears_them() {
     assert!(message.contains("at 60 Hz without") && message.contains("Install the driver"));
 }
 
+/// A virtual display runs at what the device's own display was measured at, so it is no news
+/// that it is a little slower than the stream's nominal rate.
+#[test]
+fn a_display_at_the_devices_measured_refresh_is_not_reported() {
+    use crate::framegen::Rate;
+    for (stream, device) in [
+        (240_000, 239_460),
+        (240_000, 238_800),
+        (120_000, 119_450),
+        (60_000, 59_870),
+    ] {
+        let display = crate::client_refresh::exact_rate(Rate(stream), Rate(device)).0;
+        assert_eq!(display, device);
+        let warnings = crate::TestWarnings::default();
+        let requested = (Some((2560, 1440)), Some(display), None);
+        let shown = (2560, 1440, display, false);
+        super::report_mode(&warnings, requested, shown, stream, None);
+        assert!(warnings.snapshot().is_empty(), "{stream} on {device}");
+    }
+    // A display that is slower than that still drops pictures.
+    for (stream, display) in [(240_000, 238_700), (120_000, 119_390), (60_000, 59_490)] {
+        let warnings = crate::TestWarnings::default();
+        let shown = (2560, 1440, display, false);
+        super::report_mode(&warnings, (None, None, None), shown, stream, None);
+        assert_eq!(warnings.snapshot()[0].code, "display_refresh");
+    }
+}
+
 #[test]
 fn refresh_matching_distinguishes_fractional_ntsc_from_integer_neighbors() {
     for (fractional, integer) in [
@@ -762,4 +828,48 @@ fn switching_rtx_hdr_during_an_hdr_stream_asks_for_the_displays_other_state() {
     let own_on = config("rtx_hdr = true\ndd_hdr_option = disabled", RTX_HDR);
     assert_eq!(change(&own, &own_on), Some(Some(false)));
     assert_eq!(change(&own_on, &own), Some(None));
+}
+
+#[test]
+fn a_display_a_game_holds_at_the_streams_rate_gets_one_notice() {
+    let warnings = crate::TestWarnings::default();
+    let mut held = super::HeldDisplay::default();
+    let mut look = |pushed, given, shown, stream| {
+        held.look(&warnings, pushed, given, shown, stream);
+        warnings.snapshot().len()
+    };
+    // The host's own rate, and a game's mode that is over again at the next look.
+    assert_eq!(look(true, Some(120_000), Some(120_000), 60_000), 0);
+    assert_eq!(look(true, Some(120_000), Some(60_000), 60_000), 0);
+    assert_eq!(look(true, Some(120_000), Some(120_000), 60_000), 0);
+    assert_eq!(look(true, Some(120_000), Some(60_000), 60_000), 0);
+    assert_eq!(look(true, Some(120_000), Some(60_000), 60_000), 1);
+    // A look that could not read the display changes nothing.
+    assert_eq!(look(true, Some(120_000), None, 60_000), 1);
+    assert_eq!(look(true, Some(120_000), Some(120_000), 60_000), 0);
+    // Slower than the stream counts too, twice its rate does not.
+    for (shown, notices) in [(60_000, 1), (240_000, 0)] {
+        look(true, Some(240_000), Some(shown), 119_880);
+        assert_eq!(
+            look(true, Some(240_000), Some(shown), 119_880),
+            notices,
+            "{shown}"
+        );
+    }
+    // The player chose the stream's own rate, or Windows Graphics Capture; or no rate is known.
+    for (pushed, given) in [
+        (true, Some(60_000)),
+        (true, Some(59_951)),
+        (false, Some(120_000)),
+        (true, None),
+    ] {
+        look(pushed, given, Some(60_000), 60_000);
+        assert_eq!(look(pushed, given, Some(60_000), 60_000), 0);
+    }
+    for _ in 0..2 {
+        held.look(&warnings, true, Some(120_000), Some(59_997), 60_000);
+    }
+    let shown = warnings.snapshot();
+    assert_eq!(shown[0].code, "display_held");
+    assert!(shown[0].message.contains("only 60 Hz"));
 }

@@ -47,6 +47,14 @@ fn main() {
 
     println!("cargo:rustc-check-cfg=cfg(pyrowave_metal)");
     println!("cargo:rerun-if-env-changed=NIGHTJAR_PYROWAVE_METAL");
+    // Apple TV at 120 Hz needs an undocumented interface, which Apple's App Store refuses. A build for
+    // the store leaves out the file that names it, and the app finds no such mode.
+    println!("cargo:rustc-check-cfg=cfg(tv_120hz)");
+    // iPhone's way to the Home Screen (`ios_bridge/home_screen.m`) is undocumented and left out alike.
+    println!("cargo:rustc-check-cfg=cfg(ios_home_screen)");
+    println!("cargo:rerun-if-env-changed=NIGHTJAR_APP_STORE");
+    let app_store = std::env::var("NIGHTJAR_APP_STORE").as_deref() == Ok("1");
+    let tv_120hz = tvos && !app_store;
     if target_os == "macos" {
         let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
         let arch = if target_arch == "aarch64" { "arm64" } else { "x86_64" };
@@ -56,6 +64,7 @@ fn main() {
             ("macos_metal_present", "src/stream/macos_metal_present.m", true),
             ("frame_gen_metal", "src/stream/frame_gen_metal.m", true),
             ("frame_gen_vt", "src/stream/frame_gen_vt.m", true),
+            ("apple_network", "src/apple_network.m", true),
             ("macos_activity", "src/stream/macos_activity.m", true),
             ("macos_system_keys", "src/stream/macos_system_keys.m", true),
             ("macos_raw_mouse", "src/stream/macos_raw_mouse.m", true),
@@ -114,6 +123,7 @@ fn main() {
         }
         for framework in [
             "AppKit",
+            "Network",
             "CoreGraphics",
             "AVFoundation",
             "CoreMedia",
@@ -182,6 +192,7 @@ fn main() {
             ("macos_metal_present", "src/stream/macos_metal_present.m", true),
             ("frame_gen_metal", "src/stream/frame_gen_metal.m", true),
             ("frame_gen_vt", "src/stream/frame_gen_vt.m", true),
+            ("apple_network", "src/apple_network.m", true),
             ("macos_activity", "src/stream/macos_activity.m", true),
             ("vt444_presenter", "src/metal/vt444_presenter.m", false),
             ("ios_bridge", "src/ios_bridge.m", true),
@@ -190,9 +201,19 @@ fn main() {
         if !tvos {
             println!("cargo:rerun-if-changed=src/ios_bridge/edge_swipe.h");
             objc_sources.push(("ios_launcher", "src/ios_bridge/launcher.m", true));
+            if !app_store {
+                println!("cargo:rustc-cfg=ios_home_screen");
+                objc_sources.push(("home_screen", "src/ios_bridge/home_screen.m", true));
+            }
+        } else {
+            objc_sources.push(("top_shelf", "src/ios_bridge/top_shelf.m", true));
         }
         if tvos {
             objc_sources.push(("ios_siri_remote", "src/ios_bridge/siri_remote.m", true));
+            if tv_120hz {
+                println!("cargo:rustc-cfg=tv_120hz");
+                objc_sources.push(("tv_mode", "src/ios_bridge/tv_mode.m", true));
+            }
         }
         let mut objects = Vec::with_capacity(objc_sources.len());
         for (name, rel, strict) in objc_sources {
@@ -219,8 +240,11 @@ fn main() {
         if !tvos {
             // The iOS app and WidgetKit extension compile the same ActivityAttributes type.
             // Rust links the app via clang, so it needs Swift's SDK and compatibility paths.
-            let swift = manifest_dir.join("src/ios_bridge/Activity.swift");
-            println!("cargo:rerun-if-changed={}", swift.display());
+            let swift = ["Activity.swift", "Shortcuts.swift"]
+                .map(|name| manifest_dir.join("src/ios_bridge").join(name));
+            for file in &swift {
+                println!("cargo:rerun-if-changed={}", file.display());
+            }
             let obj = out.join("stream_activity.o");
             let toolchain = std::path::Path::new(&clang_bin).parent().unwrap();
             let suffix = if ios_sim { "-simulator" } else { "" };
@@ -228,23 +252,31 @@ fn main() {
             let status = std::process::Command::new(toolchain.join("swiftc"))
                 .args(["-target", &target, "-sdk", &sysroot])
                 .args(["-parse-as-library", "-O", "-swift-version", "5"])
-                .args(["-module-name", "NightjarPlay", "-emit-object"])
-                // The binary supplies the weak link, so iOS 16.0 can load the app.
+                // package-ios.py describes the intents to iOS under this module name.
+                .args(["-module-name", "NightjarPlay", "-emit-object", "-whole-module-optimization"])
+                // The binary supplies the weak links, so iOS 16.0 can load the app.
                 .args(["-Xfrontend", "-disable-autolink-framework"])
                 .args(["-Xfrontend", "ActivityKit"])
-                .arg(swift)
+                .args(["-Xfrontend", "-disable-autolink-framework"])
+                .args(["-Xfrontend", "AppIntents"])
+                .args(&swift)
                 .arg("-o")
                 .arg(&obj)
                 .status()
-                .expect("compile Nightjar Live Activity");
-            assert!(status.success(), "compile Nightjar Live Activity for {sdk}");
+                .expect("compile Nightjar's Swift bridges");
+            assert!(status.success(), "compile Nightjar's Swift bridges for {sdk}");
             objects.push(obj);
             let swift_lib = toolchain.join("../lib/swift").join(sdk);
             println!("cargo:rustc-link-search=native={}", swift_lib.display());
             println!("cargo:rustc-link-search=native={sysroot}/usr/lib/swift");
         }
         let mut ar = std::process::Command::new(&ar_bin);
-        ar.arg("crs").arg(out.join("libnightjar_ios_bridges.a"));
+        // ar replaces members by name. Drop the optional bridge when switching builds.
+        let archive = out.join("libnightjar_ios_bridges.a");
+        if archive.exists() {
+            std::fs::remove_file(&archive).expect("replace iOS ObjC bridges");
+        }
+        ar.arg("crs").arg(archive);
         for obj in &objects {
             ar.arg(obj);
         }
@@ -280,9 +312,10 @@ fn main() {
         if !ios_sim {
             println!("cargo:rustc-link-lib=framework=MetalFX");
         }
-        // The TV's HDR display mode (`AVDisplayManager`).
+        // The TV's HDR display mode (`AVDisplayManager`) and its Top Shelf.
         if tvos {
             println!("cargo:rustc-link-lib=framework=AVKit");
+            println!("cargo:rustc-link-lib=framework=TVServices");
         }
         // Device motion (the gyro fallback for controllers without one) and Spotlight are iPhone
         // and iPad only.

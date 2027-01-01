@@ -15,10 +15,12 @@ use crate::modes;
 use crate::ring;
 
 mod add_pair;
+mod add_sizes;
 mod direct;
 mod frame_ring;
 mod hardware_cursor;
 pub use add_pair::AddPairRequest;
+pub use add_sizes::AddSizesRequest;
 pub use direct::{DirectRgb, SetDirectRingRequest};
 pub use frame_ring::{ClearFrameRingRequest, SetFenceRingRequest, SetFrameRingRequest};
 pub use hardware_cursor::{ClearHardwareCursorRequest, SetHardwareCursorRequest};
@@ -90,9 +92,13 @@ pub const IOCTL_CLEAR_HARDWARE_CURSOR: u32 = ctl_code(0xB0E);
 pub const IOCTL_ADD_PAIR: u32 = ctl_code(0xB0F);
 /// Install one converted generation. Requires [`CAP_DIRECT_RGB`].
 pub const IOCTL_SET_DIRECT_RING: u32 = ctl_code(0xB10);
+/// [`IOCTL_ADD`] or [`IOCTL_ADD_PAIR`] for a monitor that also lists the player's own sizes.
+/// Input [`AddSizesRequest`], output [`AddReply`]. Present when the driver reports
+/// [`CAP_OWN_SIZES`].
+pub const IOCTL_ADD_SIZES: u32 = ctl_code(0xB11);
 
 /// Every IOCTL this protocol defines, for the uniqueness test and the driver's dispatch.
-pub const ALL_IOCTLS: [u32; 17] = [
+pub const ALL_IOCTLS: [u32; 18] = [
     IOCTL_GET_INFO,
     IOCTL_ADD,
     IOCTL_REMOVE,
@@ -110,6 +116,7 @@ pub const ALL_IOCTLS: [u32; 17] = [
     IOCTL_CLEAR_HARDWARE_CURSOR,
     IOCTL_ADD_PAIR,
     IOCTL_SET_DIRECT_RING,
+    IOCTL_ADD_SIZES,
 ];
 
 /// NTSTATUS values the driver completes requests with, and the Win32 error each becomes in
@@ -257,6 +264,15 @@ pub const CAP_COPY_PRIORITY: u32 = 1 << 8;
 pub const CAP_COMPUTE_COPY: u32 = 1 << 9;
 /// The driver can accept [`SetDirectRingRequest`] on a D3D12 compute swap chain.
 pub const CAP_DIRECT_RGB: u32 = 1 << 10;
+/// [`InfoReply::caps`]: [`IOCTL_ADD_SIZES`] creates a monitor that lists sizes the host names, so
+/// no further size needs another driver. A host leaves its player's sizes out without this bit.
+pub const CAP_OWN_SIZES: u32 = 1 << 11;
+/// [`InfoReply::caps`]: a ring of converted pictures may skip those a display delivers faster than
+/// the stream (`ring::W_STREAM_RATE_MHZ`), because the driver converts the one on which motion stops
+/// by itself. A driver that skips without this bit asks the host to have it drawn again, which meant
+/// a repaint of every window on the PC. A host leaves such a driver without the stream's rate, and
+/// it converts every picture.
+pub const CAP_LAST_PICTURE: u32 = 1 << 12;
 
 /// [`IOCTL_GET_INFO`] reply.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

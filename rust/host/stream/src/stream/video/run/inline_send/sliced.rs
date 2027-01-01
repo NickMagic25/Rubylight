@@ -81,7 +81,7 @@ impl InlineSender {
                 .tag(wire_frame, claim.as_ref().map(|claim| claim.presented));
             self.abandoned_in_block = 0;
             // Slices are a 4K stream's, whose pictures do not fit a small receive buffer, and
-            // the size is unknown when the first block leaves: these keep the cap.
+            // the size is unknown when the first block leaves: with automatic pacing these keep the cap.
             let (picture, _) = self.select_route_and_pace(
                 ctx,
                 peer,
@@ -113,7 +113,7 @@ impl InlineSender {
                 self.packetizer.streamed_in_with_options(
                     std::mem::take(&mut self.slice_spare),
                     timestamp,
-                    processing,
+                    crate::video_send::moonlight_us(frame.presentation, packetize_started),
                     blocks,
                     blocks.max(ctx.s.config.slices as usize),
                     cap,
@@ -322,7 +322,10 @@ impl InlineSender {
                     sent.first_sent,
                     finished,
                 );
-                performance.record_stages(&stamps, processing);
+                performance.record_stages(
+                    &stamps,
+                    crate::video_send::moonlight_us(Some(claim.key), packetize_started),
+                );
                 ctx.s
                     .record_sent(wire_frame, timestamp, &stamps, self.start);
             }
@@ -773,7 +776,16 @@ mod tests {
         // on block 0 returns Err and aborts block 1 immediately.
         let mut fatal_sender = test_inline_sender(&session, None);
         seed_streaming(&mut fatal_sender, 2, 400 * 1008);
+        #[cfg(any(windows, target_os = "linux"))]
         let invalid_peer: SocketAddr = "[::1]:12345".parse().unwrap();
+        // Darwin can report the family mismatch as a transient route error.
+        // A connected UDP socket refuses sendto with EISCONN instead.
+        #[cfg(target_os = "macos")]
+        let invalid_peer = {
+            let peer = receiver.local_addr().unwrap();
+            socket.connect(peer).unwrap();
+            peer
+        };
         let res = fatal_sender.push_sliced_unit(
             &session,
             &f.host,

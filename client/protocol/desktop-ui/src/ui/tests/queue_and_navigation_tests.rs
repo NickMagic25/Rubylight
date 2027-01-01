@@ -857,12 +857,12 @@ fn settings_main_rows_are_androids_tiers() {
             && main_row("mouse_mode")
             && main_row("controllers")
             && main_row("controller_test")
-            && main_row("disable_rumble")
+            && main_row("rumble_feel")
             && main_row("open_on_start")
     );
     assert!(
         !main_row("ui_zoom")
-            && !main_row("usb_forwarding")
+            && !main_row("usb_auto_forwarding")
             && !main_row("swap_face_buttons")
             && !main_row("pyrowave_pace")
     );
@@ -912,7 +912,15 @@ fn settings_show_a_sections_main_rows_then_a_counted_fold() {
             f.l.settings_view.section = section;
             f.l.settings_view.more = [false; crate::ui::settings::SECTION_COUNT];
             f.settle();
-            let closed = f.l.settings_view.drawn.clone();
+            // The rows of the part chosen on the controller's picture stand on top, folded or not.
+            let studio = section == "Controller";
+            let part = f.l.settings_view.studio.part.rows();
+            let rest = |f: &Frames| {
+                let mut rows = f.l.settings_view.drawn.clone();
+                rows.retain(|(key, _)| !(studio && part.contains(key)));
+                rows
+            };
+            let closed = rest(&f);
             assert!(!closed.is_empty(), "{section} draws rows");
             let any_main = closed.iter().any(|(key, _)| main_row(key));
             assert!(
@@ -922,7 +930,7 @@ fn settings_show_a_sections_main_rows_then_a_counted_fold() {
             let more = fold(&f);
             f.l.settings_view.more = [true; crate::ui::settings::SECTION_COUNT];
             f.settle();
-            let open = f.l.settings_view.drawn.clone();
+            let open = rest(&f);
             let folded = open.iter().filter(|(_, folded)| *folded).count();
             // A section without main rows here (Advanced without a second GPU) lists its rows directly.
             if any_main && folded > 0 {
@@ -1328,6 +1336,57 @@ fn the_usbipd_notice_gives_devices_back_only_when_asked() {
     );
 }
 
+#[test]
+fn webos_game_mode_recovery_dialog_restores_or_discards_only_when_chosen() {
+    let mut f = every_state()
+        .into_iter()
+        .find(|s| s.name == "paired")
+        .unwrap()
+        .frames();
+    f.l.ask_after(Dialog::ConfirmWebosGameModeRestore);
+    f.settle();
+    let not_now = f
+        .placed
+        .iter()
+        .find(|(t, ..)| t == "Not now")
+        .map(|p| p.1)
+        .expect("Not now");
+    let commands = f.click_at(not_now.center(), egui::PointerButton::Primary);
+    assert!(commands.is_empty() && f.no_dialog());
+
+    f.l.ask(Dialog::ConfirmWebosGameModeRestore);
+    f.settle();
+    let keep = f
+        .placed
+        .iter()
+        .find(|(t, ..)| t == "Keep current")
+        .map(|p| p.1)
+        .expect("Keep current");
+    let commands = f.click_at(keep.center(), egui::PointerButton::Primary);
+    assert!(
+        commands
+            .iter()
+            .any(|c| matches!(c, Command::DiscardWebosGameModeRestore))
+            && f.no_dialog()
+    );
+
+    f.l.ask(Dialog::ConfirmWebosGameModeRestore);
+    f.settle();
+    let restore = f
+        .placed
+        .iter()
+        .find(|(t, ..)| t == "Restore")
+        .map(|p| p.1)
+        .expect("Restore");
+    let commands = f.click_at(restore.center(), egui::PointerButton::Primary);
+    assert!(
+        commands
+            .iter()
+            .any(|c| matches!(c, Command::RestoreWebosGameMode))
+            && f.no_dialog()
+    );
+}
+
 /// A Home whose saved Low latency may only be the old default, with the question open.
 fn asked_about_balanced() -> Frames {
     let mut f = Frames::new(record("Desk", true, false), Reach::Online);
@@ -1575,5 +1634,89 @@ fn keeping_another_game_open_requires_a_separate_explicit_answer() {
             action == "Quit game"
         );
         assert!(f.no_dialog());
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn input_monitoring_leaves_restart_to_macos() {
+    use crate::ui::InputMonitoringHelp::{Granted, Request, Settings};
+
+    fn click(f: &mut Frames, label: &str) -> Vec<Command> {
+        f.settle();
+        click_text(f, label)
+    }
+    let shown = |f: &Frames, words: &str| f.drawn.iter().any(|text| text.contains(words));
+
+    let mut f = Frames::new(record("Desk", true, false), Reach::Online);
+    f.l.ask(Dialog::InputMonitoring { help: Request });
+    assert!(matches!(
+        click(&mut f, "Request access").as_slice(),
+        [Command::RequestInputMonitoring]
+    ));
+    assert!(matches!(
+        f.l.dialog,
+        Dialog::InputMonitoring { help: Settings }
+    ));
+    assert!(matches!(
+        click(&mut f, "Open System Settings").as_slice(),
+        [Command::OpenInputMonitoring]
+    ));
+    assert!(matches!(
+        click(&mut f, "Show in Finder").as_slice(),
+        [Command::RevealNightjar]
+    ));
+    assert!(!shown(&f, "Restart Nightjar"));
+    assert!(click(&mut f, "Later").is_empty());
+    assert!(f.no_dialog());
+
+    // Only "Don't show this again" changes the preference, on both states without access.
+    for help in [Request, Settings] {
+        f.l.settings.input_monitoring_help_hidden = false;
+        f.l.ask(Dialog::InputMonitoring { help });
+        f.settle();
+        f.press(Key::Escape);
+        assert!(f.no_dialog());
+        assert!(!f.l.settings.input_monitoring_help_hidden);
+        f.l.ask(Dialog::InputMonitoring { help });
+        assert!(matches!(
+            click(&mut f, "Don’t show this again").as_slice(),
+            [Command::SaveSettings]
+        ));
+        assert!(f.no_dialog());
+        assert!(f.l.settings.input_monitoring_help_hidden);
+    }
+
+    f.l.ask(Dialog::InputMonitoring { help: Granted });
+    f.settle();
+    assert!(shown(&f, "Input Monitoring is on"));
+    assert!(!shown(&f, "Don’t show this again") && !shown(&f, "Show in Finder"));
+    assert!(matches!(
+        click(&mut f, "Open System Settings").as_slice(),
+        [Command::OpenInputMonitoring]
+    ));
+    assert!(click(&mut f, "Close").is_empty());
+    assert!(f.no_dialog());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn input_monitoring_later_closes_without_silencing_future_reminders() {
+    use crate::ui::InputMonitoringHelp::{Request, Settings};
+
+    for help in [Request, Settings] {
+        let mut f = Frames::new(record("Desk", true, false), Reach::Online);
+        f.l.settings.controllers = true;
+        f.l.settings.input_monitoring_help_hidden = false;
+        f.l.ask(Dialog::InputMonitoring { help });
+        f.settle();
+        assert!(click_text(&mut f, "Later").is_empty());
+        assert!(f.no_dialog());
+
+        // Even an unrelated save at shutdown must leave reminders enabled.
+        let saved = serde_json::to_vec(&f.l.settings).unwrap();
+        let restored: crate::config::Settings = serde_json::from_slice(&saved).unwrap();
+        assert!(restored.controllers);
+        assert!(!restored.input_monitoring_help_hidden);
     }
 }

@@ -134,13 +134,17 @@ impl Watch {
     }
 }
 
-/// The end of the thread counts as a failed check, also when the check itself crashed.
+/// The end of the thread counts as a failed check, also when the check itself crashed. Not
+/// once the coordinator let go of the watch: whatever it checks since is none of its business.
 struct Lost<'a>(&'a PlaybackGate<()>, &'a Shelf);
 
 impl Drop for Lost<'_> {
     fn drop(&mut self) {
-        self.0.invalidate();
         let mut board = locked(&self.1.0);
+        if board.over {
+            return;
+        }
+        self.0.invalidate();
         board.over = true;
         if !matches!(board.look, Some(Look { seen: Err(_), .. })) {
             let now = Instant::now();
@@ -342,6 +346,13 @@ impl<P: WorkstationProvider> Coordinator<P> {
             return Err(CoordinatorError::Provider(ProviderError::Unavailable));
         }
         Ok(lasts)
+    }
+
+    /// Whether the watch ended with a failed check, heard or not.
+    #[cfg(test)]
+    pub(super) fn watch_ended(&self) -> bool {
+        let watch = self.watch.as_ref();
+        watch.is_some_and(|watch| locked(&watch.shelf.0).over)
     }
 
     /// Whether a failed check or a reported change took the last good check back, however

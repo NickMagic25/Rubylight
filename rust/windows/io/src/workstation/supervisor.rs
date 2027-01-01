@@ -615,12 +615,17 @@ impl Channel for Helper {
         if reply.is_refused() {
             let mut refusal = reply.refusal();
             // Keep the original step and status searchable in support logs.
-            let mut extended_reason = None;
-            if let Some(r) = &mut refusal
-                && r.step == Some(RefusalStep::Disconnected2055)
-            {
-                r.step = Some(RefusalStep::Disconnected);
-                extended_reason = r.status.replace(2055);
+            let (mut extended_reason, mut credentials_status) = (None, None);
+            if let Some(r) = &mut refusal {
+                let detail = match r.step {
+                    Some(RefusalStep::Disconnected2055) => Some(&mut extended_reason),
+                    Some(RefusalStep::Disconnected2055Credentials) => Some(&mut credentials_status),
+                    _ => None,
+                };
+                if let Some(detail) = detail {
+                    r.step = Some(RefusalStep::Disconnected);
+                    *detail = r.status.replace(2055);
+                }
             }
             tracing::warn!(
                 stage,
@@ -633,6 +638,7 @@ impl Channel for Helper {
                 step = refusal.and_then(|r| r.step).map(RefusalStep::code),
                 status = refusal.and_then(|r| r.status),
                 extended_reason,
+                credentials_status = credentials_status.map(|status| format!("{status:#010x}")),
                 elapsed_ms = started.elapsed().as_millis() as u64,
                 "Workstation helper refused command"
             );

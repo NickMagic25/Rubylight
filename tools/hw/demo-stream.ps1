@@ -3,7 +3,7 @@
 # points an isolated test host at that one window (output_name = window:<hwnd>/<pid>@<display>, WGC), and plays the
 # clip from its start when the host's capture opens. No display mode, HDR or virtual display change.
 #   tools\hw\demo-stream.ps1 -Clip D:\testmedia\xiph-twitch\GTAV.y4m -Seconds 30 -Package <package dir>
-#       [-Profile C:\tests\game] [-Port 48623] [-Bind 192.168.4.69] [-Stage <dir>] [-Out <dir>] [-Extra 'key = value',...]
+#       [-Profile C:\tests\game] [-Port 48623] [-Bind 192.168.6.69] [-Stage <dir>] [-Out <dir>] [-Extra 'key = value',...]
 #       [-Wait <seconds for the device's stream to start, 600>]
 # The profile is an existing, paired test profile; only its output_name line changes, and it is put back at the end.
 # The stage directory needs its firewall rule already (never add one); the package is mirrored into it.
@@ -11,7 +11,7 @@
 # content.json in -Out has the player's record (real time kept, CPU), the host log is copied beside it.
 # The host needs window targets in output_name (Rubylight after 3.0.0-rc.5).
 param([Parameter(Mandatory)][string]$Clip, [Parameter(Mandatory)][int]$Seconds, [Parameter(Mandatory)][string]$Package,
-    [string]$Profile = 'C:\tests\game', [int]$Port = 48623, [string]$Bind = '192.168.4.69',
+    [string]$Profile = 'C:\tests\game', [int]$Port = 48623, [string]$Bind = '192.168.6.69',
     [string]$Stage = 'C:\src\butterpollo-release\p444\hostdir', [string]$Out = '', [string[]]$Extra = @(),
     [string]$At = '0,0', [string]$LockOwner = '', [string]$Log = 'info', [int]$Wait = 600)
 $ErrorActionPreference = 'Stop'

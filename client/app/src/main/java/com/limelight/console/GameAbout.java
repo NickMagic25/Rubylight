@@ -28,6 +28,8 @@ import java.util.List;
  */
 final class GameAbout {
     private static final int LINES = 8, TV_LINES = 3;
+    /** Between a look's fact boxes, in dp: where a page has one column, its second half begins after this. */
+    static final int BETWEEN_TILES = 12;
 
     private final Context context;
     private final PageMetrics metrics;
@@ -35,12 +37,13 @@ final class GameAbout {
     private final TextView synopsis, source;
     private final CharSequence igdb;
     private final LinearLayout store;
-    private final View fetch;
-    private Runnable lookup;
+    private final View fetchSteam, fetchIgdb;
+    private Runnable askSteam, askIgdb;
     private final View ratings, members, critics;
     private final LinearLayout facts;
     private final int lines;
     private boolean open;
+    final PluginAbout plugin;
 
     GameAbout(View view) {
         this.view = view;
@@ -52,13 +55,18 @@ final class GameAbout {
         store = view.findViewById(R.id.detail_steam);
         RowPage page = new RowPage(store);
         ViewGroup group = page.surface();
-        fetch = page.action(group, context.getString(R.string.game_info_steam_get),
+        fetchSteam = page.action(group, context.getString(R.string.game_info_steam_get),
                 context.getString(R.string.game_info_steam_disclosure), page.open(group),
-                () -> { if (lookup != null) lookup.run(); });
+                () -> { if (askSteam != null) askSteam.run(); });
+        fetchIgdb = page.action(group, context.getString(R.string.game_info_igdb_get),
+                context.getString(R.string.game_info_igdb_disclosure), page.open(group),
+                () -> { if (askIgdb != null) askIgdb.run(); });
         ratings = view.findViewById(R.id.detail_ratings);
         members = view.findViewById(R.id.detail_rating_members);
         critics = view.findViewById(R.id.detail_rating_critics);
         facts = view.findViewById(R.id.detail_facts);
+        com.limelight.ui.PluginContext look = com.limelight.ui.PluginContext.of(context);
+        plugin = look == null ? null : new PluginAbout(look, (LinearLayout) view);
         lines = metrics.form == GlassForm.TELEVISION ? TV_LINES : LINES;
         synopsis.setOnClickListener(v -> {
             open = !open;
@@ -85,12 +93,25 @@ final class GameAbout {
         fold();
     }
 
-    /** Include what the host knows even when no online source has been selected. */
-    void show(GameInfoModel.Details details, ConsoleSnapshot.Source local, boolean steam, Runnable request) {
-        lookup = steam ? null : request;
-        store.setVisibility(lookup == null ? View.GONE : View.VISIBLE);
+    /**
+     * Include what the host knows even when no online source has been selected. {@code filled}: the other source has a part in
+     * {@code details}. {@code askSteam} and {@code askIgdb} are null where that source is not offered.
+     */
+    void show(GameInfoModel.Details details, ConsoleSnapshot.Source local, boolean steam, boolean filled, Runnable askSteam, Runnable askIgdb) {
+        this.askSteam = askSteam;
+        this.askIgdb = askIgdb;
+        boolean asks = askSteam != null || askIgdb != null;
+        store.setVisibility(asks ? View.VISIBLE : View.GONE);
+        // After a press the row of the other source stands there instead, and takes the focus.
+        boolean leaves = askSteam == null && fetchSteam.isFocused() || askIgdb == null && fetchIgdb.isFocused();
+        if (askSteam != null) fetchSteam.setVisibility(View.VISIBLE);
+        if (askIgdb != null) fetchIgdb.setVisibility(View.VISIBLE);
+        if (leaves) (askSteam != null ? fetchSteam : fetchIgdb).requestFocus();
+        if (askSteam == null) fetchSteam.setVisibility(View.GONE);
+        if (askIgdb == null) fetchIgdb.setVisibility(View.GONE);
         source.setVisibility(details == null || details.isEmpty() ? View.GONE : View.VISIBLE);
-        source.setText(steam ? Stores.name("steam", null) : igdb);
+        String valve = Stores.name("steam", null);
+        source.setText(!filled ? steam ? valve : igdb : steam ? valve + " · " + igdb : igdb + " · " + valve);
         String summary = details == null ? null : details.summary;
         if (!TextUtils.equals(synopsis.getText(), summary)) open = false;
         fold();
@@ -102,19 +123,23 @@ final class GameAbout {
                         android.text.format.DateFormat.getMediumDateFormat(context).format(new java.util.Date(local.lastPlayed * 1000L)));
             }
         }
-        boolean says = lookup != null || !known.isEmpty() || details != null && !details.isEmpty();
+        boolean says = asks || !known.isEmpty() || details != null && !details.isEmpty();
         view.setVisibility(says ? View.VISIBLE : View.GONE);
+        if (plugin != null && !says) plugin.show(false);
         if (!says) return;
         synopsis.setText(summary);
         synopsis.setVisibility(TextUtils.isEmpty(summary) ? View.GONE : View.VISIBLE);
         boolean rated = details != null && rate(members, details.rating, details.ratingCount, R.string.game_info_members, R.string.game_info_ratings_count);
         boolean reviewed = details != null && rate(critics, details.aggregatedRating, details.aggregatedRatingCount, R.string.game_info_critics, R.string.game_info_reviews_count);
         ratings.setVisibility(rated || reviewed ? View.VISIBLE : View.GONE);
+        if (plugin != null) plugin.splitTime(known, this);
         fill(known);
+        if (plugin != null) plugin.show(true);
     }
 
     void loading(boolean busy) {
-        RowPage.enable(fetch, !busy);
+        RowPage.enable(fetchSteam, !busy);
+        RowPage.enable(fetchIgdb, !busy);
     }
 
     private boolean rate(View rating, Double score, Integer count, int who, int counted) {
@@ -171,6 +196,12 @@ final class GameAbout {
     private void fill(List<Fact> known) {
         facts.removeAllViews();
         facts.setVisibility(known.isEmpty() ? View.GONE : View.VISIBLE);
+        if (plugin != null) {
+            plugin.fill(facts, known, this);
+            return;
+        }
+        // What may be asked for online stands clear of the facts above it.
+        ((ViewGroup.MarginLayoutParams) store.getLayoutParams()).topMargin = known.isEmpty() ? 0 : metrics.px(16);
         int across = metrics.px(24), down = metrics.px(12);
         if (metrics.form == GlassForm.TELEVISION) {
             WrapRow line = new WrapRow(context);
@@ -201,7 +232,7 @@ final class GameAbout {
         }
     }
 
-    private View cell(Fact fact) {
+    View cell(Fact fact) {
         LinearLayout cell = new LinearLayout(context);
         cell.setOrientation(LinearLayout.VERTICAL);
         cell.setGravity(Gravity.START);

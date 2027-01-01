@@ -9,6 +9,8 @@ use butterpollo_win_io::limiter;
 thread_local! {
     /// Makes this thread's [`displays_settling`] answer true.
     pub static DISPLAYS_SETTLING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The same for [`displays_going_back`].
+    pub static DISPLAYS_GOING_BACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// A game display kept between streams, with no other holder, for tests
@@ -43,13 +45,35 @@ pub fn retained_output(host: &Shared, config: &Config, output: &str) -> Arc<Read
     active_output(host, config, output).display.clone()
 }
 
+/// A kept virtual display of its own with a known `identity`.
+#[cfg(all(test, windows))]
+pub(crate) fn retained_virtual(host: &Shared, config: &Config, identity: &str) -> Arc<Ready> {
+    let mut prepared = test_prepared(host);
+    prepared.identity = Some(identity.to_owned());
+    prepared.output = format!("output of {identity}");
+    prepared.virtual_mode = true;
+    let limiter = limiter::Lease::acquire(&host.directory, config, &prepared.framegen).unwrap();
+    Ready::prepare((prepared, limiter)).unwrap().display.clone()
+}
+
 /// A kept physical display (`identity = None`, `virtual_mode = false`), joined as a
 /// guest or owned by a physical stream.
 pub fn retained_physical(host: &Shared, config: &Config, joined: bool) -> Arc<Ready> {
+    retained_monitor(host, config, joined, Default::default())
+}
+
+/// A kept physical display whose launch named the monitor in `launch_monitor`.
+pub(crate) fn retained_monitor(
+    host: &Shared,
+    config: &Config,
+    joined: bool,
+    launch_monitor: butterpollo_media_policy::launch_monitor::Prepared,
+) -> Arc<Ready> {
     let mut prepared = test_prepared(host);
     prepared.identity = None;
     prepared.joined = joined;
     prepared.virtual_mode = false;
+    prepared.launch_monitor = launch_monitor;
     prepared.display_hdr = butterpollo_media_policy::display_policy::requested_display_hdr(
         config,
         prepared.mode.3,
@@ -57,6 +81,20 @@ pub fn retained_physical(host: &Shared, config: &Config, joined: bool) -> Arc<Re
     );
     let limiter = limiter::Lease::acquire(&host.directory, config, &prepared.framegen).unwrap();
     Ready::prepare((prepared, limiter)).unwrap().display.clone()
+}
+
+/// The display of a stream that starts on the PC's monitor `output`, or that joined the game there.
+pub(crate) fn stream_on_monitor(
+    host: &Shared,
+    config: &Config,
+    output: &str,
+    joined: bool,
+) -> StreamPreparation {
+    let mut prepared = test_prepared(host);
+    prepared.output = output.to_owned();
+    prepared.joined = joined;
+    let limiter = limiter::Lease::acquire(&host.directory, config, &prepared.framegen).unwrap();
+    Ready::prepare((prepared, limiter)).unwrap()
 }
 
 /// A kept display that is the virtual display `identity`, joined or a stream's own.
@@ -129,6 +167,7 @@ pub(crate) fn test_prepared(host: &Shared) -> Prepared {
             false,
         ),
         client_display: None,
+        launch_options: Default::default(),
         virtual_layout: Some("extended".into()),
         layout_owner: None,
         inherited_layout: Some("extended".into()),
@@ -138,6 +177,7 @@ pub(crate) fn test_prepared(host: &Shared) -> Prepared {
         screens: None,
         identity: None,
         joined: false,
+        launch_monitor: Default::default(),
         #[cfg(any(test, feature = "test-support"))]
         layout_snapshot: None,
         #[cfg(test)]

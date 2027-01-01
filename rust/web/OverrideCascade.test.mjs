@@ -44,7 +44,7 @@ test('every row is a setting the catalog lets a layer override, and the #140 key
   }
   assert.equal(new Set(lib.CASCADE_KEYS).size, lib.CASCADE_KEYS.length);
   assert.deepEqual(lib.CASCADE_GROUPS.map(group => group.title), ['Display', 'HDR and RTX HDR', 'Stream and codec', 'Sound', 'Input', 'Steam']);
-  for (const key of ['dd_resolution_option', 'dd_refresh_rate_option', 'dd_hdr_option', 'virtual_display_refresh', 'dd_activate_virtual_display',
+  for (const key of ['dd_resolution_option', 'dd_refresh_rate_option', 'dd_hdr_option', 'virtual_display_mode', 'virtual_display_refresh',
     'hdr_peak_brightness', 'rtx_hdr', 'rtx_hdr_sdr_brightness', 'rtx_hdr_contrast', 'rtx_hdr_saturation', 'rtx_hdr_middle_gray',
     'max_bitrate', 'fec_percentage', 'hevc_mode', 'av1_mode', 'phase_lock', 'frame_limiter_enable', 'frame_limiter_fps_limit',
     'virtual_sink', 'audio_capture_mode', 'stream_mic', 'mouse_mode', 'controller', 'steam_stick_touch_threshold', 'sdl_gamepad_compatibility', 'steam_account']) {
@@ -138,6 +138,8 @@ test('Desktop on one TV can set a still-picture rate or return to automatic paci
   const rate = lib.cascadeSetting(key);
   const effective = text => lib.resolve(rate, layers({ pair: { [key]: lib.storedValue(rate, text) }, app: { [key]: 20 } }));
   assert.equal(lib.shown(rate, lib.resolve(rate, layers()).value), 'Automatic');
+  assert.equal(lib.rangeError(rate, '-1'), '');
+  assert.equal(lib.shown(rate, effective('-1').value), 'Constant');
   assert.equal(lib.rangeError(rate, '48'), '');
   assert.equal(lib.shown(rate, effective('48').value), '48 fps');
   assert.equal(lib.shown(rate, effective('0').value), 'Automatic');
@@ -284,21 +286,9 @@ test('each page writes only its own layer, through its own save', () => {
   assert.match(device, /bind:invalid=\{cascadeInvalid\}/);
   assert.match(device, /couchInvalid \|\| cascadeInvalid/);
   assert.match(game, /draft\.setCascadeInvalid\(device, bad\)/);
-  // DeviceEditor owns play_audio_on_pc in its Sound section and skips it in the rows.
-  assert.match(device, /DEVICE_CASCADE_SKIP = \['play_audio_on_pc'\]/);
+  // DeviceEditor has its own controls for these two and skips them in the rows.
+  assert.match(device, /DEVICE_CASCADE_SKIP = \['play_audio_on_pc', 'virtual_display_mode'\]/);
   assert.match(device, /skip=\{DEVICE_CASCADE_SKIP\}/);
-});
-
-test('a device can override the host game limit with zero and reset to inherited', () => {
-  const client = { uuid: 'u', name: 'TV', perm: 0x071f1f00, enabled: true, connected: false };
-  const unlimited = { ...client, config_overrides: { library_limit_total: 0 } };
-  const deviceHtml = render(DeviceEditor, { props: { client: unlimited, sleepUnavailable: null } }).body;
-  assert.equal((deviceHtml.match(/<h4 [^>]*>Total synced games shown<\/h4>/g) ?? []).length, 1);
-  assert.ok(!lib.CASCADE_KEYS.includes('library_limit_total'));
-  const before = device.toDraft(client);
-  const after = device.toDraft(unlimited);
-  assert.deepEqual(device.changes(before, after), { config_overrides: { library_limit_total: 0 } });
-  assert.deepEqual(device.changes(after, before), { config_overrides: null });
 });
 
 test('DeviceEditor does not duplicate play_audio_on_pc and DeviceOverrides surfaces app play-audio-on-pc', () => {

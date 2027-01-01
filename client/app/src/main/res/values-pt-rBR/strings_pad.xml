@@ -78,6 +78,8 @@
     <string name="pad_zone_preset_custom">Área personalizada</string>
     <string name="pad_zone_auto_sprint">Corrida automática</string>
     <string name="pad_zone_deadzone">Zona morta</string>
+    <string name="pad_zone_game_deadzone">Pular a zona morta do jogo</string>
+    <string name="pad_zone_game_deadzone_hint">Aumente até que um deslize lento mal gire a câmera.</string>
     <string name="pad_zone_sensitivity">Sensibilidade</string>
     <string name="pad_zone_invert_y">Inverter Y</string>
     <string name="pad_zone_accel_linear">Curva: Linear</string>
@@ -206,4 +208,6 @@
     <string name="pad_slider_spring">Voltar ao soltar</string>
     <string name="pad_slider_lt">Gatilho esquerdo</string>
     <string name="pad_slider_rt">Gatilho direito</string>
+    <string name="title_osc_below">Controles abaixo da imagem</string>
+    <string name="summary_osc_below">A imagem sobe e diminui se for preciso, para que os controles fiquem abaixo dela sem cobrir o jogo.</string>
 </resources>

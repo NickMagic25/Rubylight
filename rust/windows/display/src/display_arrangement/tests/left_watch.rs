@@ -96,9 +96,10 @@ fn a_layout_that_did_not_go_back_keeps_its_journal_entry_however_the_hold_ended(
     assert!(!left);
     assert!(writes.lock().unwrap().is_empty());
 }
-/// Kept, the entry would be the next stream's baseline, and that of every one after it.
+/// The PC can be locked, or the monitor still waking: the host at rest tries it again, and
+/// stops after a number of refusals (`a_refused_mode_is_not_tried_for_good`).
 #[test]
-fn a_layout_a_display_refused_part_of_leaves_no_journal_entry() {
+fn a_layout_a_display_refused_part_of_keeps_its_journal_entry() {
     let _shared = SHARED_STATE.lock().unwrap();
     let refused = || -> Result<()> {
         anyhow::bail!(
@@ -117,10 +118,7 @@ fn a_layout_a_display_refused_part_of_leaves_no_journal_entry() {
         },
     );
     assert!(!left);
-    let noted = std::mem::take(&mut *writes.lock().unwrap());
-    let (last, tries) = noted.split_last().unwrap();
-    assert_eq!(*last, "journal");
-    // It had its tries first, as a monitor that is waking can take its mode a moment later.
+    let tries = std::mem::take(&mut *writes.lock().unwrap());
     assert!(tries.len() > 1 && tries.iter().all(|w| *w == "layout"));
 
     let journal = std::cell::Cell::new(false);
@@ -136,7 +134,7 @@ fn a_layout_a_display_refused_part_of_leaves_no_journal_entry() {
             Ok(())
         },
     );
-    assert!(!left && journal.get());
+    assert!(!left && !journal.get());
 }
 #[test]
 fn a_left_watch_stopped_by_the_next_launch_writes_nothing_and_is_left_again() {

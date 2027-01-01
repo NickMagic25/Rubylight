@@ -255,3 +255,30 @@ fn only_the_installed_host_sets_up_a_driver_or_speaks_of_it() {
     look(&f.host);
     assert!(told(&f.host.warnings).is_empty());
 }
+
+#[test]
+fn a_chosen_xbox_type_is_told_only_where_windows_cannot_show_it() {
+    let f = Fixture::new();
+    let h = &f.host;
+    let offered = std::cell::Cell::new(true);
+    let said = |pad: &str, missing: bool| {
+        *h.config.write().unwrap() =
+            butterpollo_config::config::Config::parse(&format!("gamepad = {pad}\n")).unwrap();
+        tell_xbox(h, || missing, || offered.get());
+        told(&h.warnings).pop().map(|(code, _)| code)
+    };
+    assert_eq!(said("vhf_xbox", false), None);
+    assert_eq!(said("vhf_xbox", true).as_deref(), Some(XBOX_UNSEEN));
+    assert_eq!(said("vhf_xbox_one", true).as_deref(), Some(XBOX_UNSEEN));
+    // Automatic takes the pad games see by itself.
+    for pad in ["auto", "xinput_x360", "vhf_ds5"] {
+        assert_eq!(said(pad, true), None, "{pad}");
+    }
+    // With an older gamepad driver, the console's one click would leave every stream without
+    // controllers.
+    offered.set(false);
+    let setup = said("vhf_xbox", true);
+    assert_eq!(setup.as_deref(), Some(XBOX_UNSEEN_SETUP));
+    assert_eq!(told(&h.warnings).len(), 1, "one or the other");
+    assert_eq!(said("auto", true), None);
+}

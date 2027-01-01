@@ -17,6 +17,7 @@
 // SHOT_PSEUDO=1 with SHOT_LOCALE=de-DE marks every translated text with ⟦ ⟧ and makes it 40 % longer.
 // SHOT_LOCALE=de-DE sets the browser locale, and with it the console's language; SHOT_STRESS=de|cjk injects German compound or CJK fixture strings.
 // SHOT_CONFIG='{"amd_usage":"auto"}' adds saved settings to the fixture's configuration.
+// SHOT_WARNINGS='[{"code":"firewall_rules","message":"…"}]' are the host's warnings: a problem, or good to know.
 // SHOT_HOME sets Home's state: fresh (nothing paired), fresh-off (and pairing off), warning (paired, audio and
 // wake need a look), ready, streaming, or paired-now (a device pairs a few seconds in; with SHOT_WAIT=7000).
 // Each gives Skybound a last-played time and the home art as its cover. SHOT_WAIT=ms waits before each shot.
@@ -40,6 +41,7 @@
 // SHOT_SET="PC name=Den;Stream audio=off" edits labelled controls first (text, a menu's words, on or off), before SHOT_CLICK.
 // SHOT_FAIL=/api/tokens,/api/config answers those with an error, SHOT_HANG=... never answers them, and
 // SHOT_DOWN=1 stops the host once the page is up (reconnecting), SHOT_DOWN=start before it (cannot connect).
+// SHOT_USB_DEVICES=needs_setup, setting_up, needs_restart, needs_administrator, ready or off is where the PC stands (/devices).
 // SHOT_LOGS=1 fills the log and its findings, SHOT_TOKENS=1 or many the API tokens, SHOT_UPDATE=1 offers a release,
 // SHOT_BROWSERS=many signs in more browsers, SHOT_NVIDIA=missing, download, ready or failed is an NVIDIA PC,
 // SHOT_MEDIA=contrast, forced or still emulates more contrast, forced colours or reduced motion.
@@ -85,13 +87,24 @@ const forms = process.env.SHOT_FORMS
   : { desktop: { width: 1440, height: 900 }, phone: { width: 390, height: 844 } };
 
 const metadata = {
-  version: '3.0.0-rc.3', host_name: 'Gaming PC', pc_address: '192.168.4.20', pc_addresses: ['192.168.4.20'],
-  paired_devices: 2, enable_pairing: false, warnings: [],
+  version: '3.0.0-rc.3', host_name: 'Gaming PC', pc_address: '192.168.6.20', pc_addresses: ['192.168.6.20'],
+  paired_devices: 2, enable_pairing: false, warnings: JSON.parse(process.env.SHOT_WARNINGS || '[]'),
   encoder_status: { state: 'ready', h264: true, hevc: true, av1: true, pyrowave: true },
   capture_status: { displays: [{ display_name: 'DISPLAY1', adapter: 'AMD Radeon RX 7900 XT' }], virtual_display_configured: true },
   gpus: [{ name: 'AMD Radeon RX 7900 XT', vendor: 0x1002, dedicated_memory: 20 << 30, luid: [1, 0], pnp_id: null }],
   virtual_display: { capable: true, ready: true }, audio_enabled: true, features: {},
 };
+/** The USB devices on this PC: with SHOT_USB_DEVICES=ready a wheel, a drive and a stick. */
+function usbList(state) {
+  const device = { class: 0, speed: 3, busid: '1-2', state: 'attached', since_unix_ms: 0, error: null };
+  return {
+    status: true, state, error: null, devices: state !== 'ready' ? [] : [
+      { ...device, id: 1, client: 'Laptop', name: 'Logitech G29', vid: 0x046d, pid: 0xc24f, port: 1 },
+      { ...device, id: 2, client: 'Laptop', name: 'SanDisk Ultra', vid: 0x0781, pid: 0x5581, port: 2 },
+      { ...device, id: 3, client: 'Pixel 9', name: 'Thrustmaster T.16000M', vid: 0x044f, pid: 0xb10a, port: 3 },
+    ],
+  };
+}
 /** The USB/IP driver check: healthy, or `SHOT_USB=repair` with something to put right. */
 function usbDoctor(state) {
   const repair = state === 'repair';
@@ -118,8 +131,8 @@ const replies = {
   '/api/metadata': metadata,
   '/api/clients/pending': { requests: [] },
   '/api/clients/list': { clients: [
-    { uuid: 'phone', name: 'Pixel 9', enabled: true, connected: true, perm: 0x071f1f00 },
-    { uuid: 'tv', name: 'Living room TV', enabled: true, connected: false, perm: 0x071f1f00, output_name_override: '{d1}',
+    { uuid: 'phone', name: 'Pixel 9', enabled: true, connected: true, own_device: true, perm: 0x071f1f00 },
+    { uuid: 'tv', name: 'Living room TV', enabled: true, own_device: true, connected: false, perm: 0x071f1f00, output_name_override: '{d1}',
       config_overrides: { max_bitrate: 40000, dd_hdr_option: 'force_off' } },
   ] },
   '/api/workstations': {
@@ -148,6 +161,7 @@ const replies = {
   ],
   '/api/apps': { apps: [
     { uuid: 'desktop', name: 'Desktop' }, { uuid: 'steam', name: 'Steam Big Picture', cmd: 'steam://open/bigpicture' },
+    { uuid: 'playnite', name: 'Playnite (Fullscreen)', 'playnite-fullscreen': true, 'image-path': 'playnite_boxart.png' },
     { uuid: 'steam-620', name: 'Skybound', 'steam-id': '620', 'synced-by': 'steam', 'config-overrides': { fec_percentage: 10 },
       'device-overrides': { tv: { 'config-overrides': { max_bitrate: 80000, hevc_mode: '2', frame_limiter_fps_limit: 60 } } } },
     { uuid: 'ashen', name: 'Ashen Crown', 'launcher-source': 'ubisoft', 'launcher-id': '13504', 'synced-by': 'launcher' },
@@ -182,7 +196,7 @@ const replies = {
     { path: '/api/apps', methods: ['GET', 'POST'] }, { path: '/api/session/status', methods: ['GET'] },
     { path: '/api/clients/list', methods: ['GET'] }, { path: '/api/logs/tail', methods: ['GET'] },
   ] },
-  '/api/usb': { status: true, devices: [] },
+  '/api/usb': usbList(process.env.SHOT_USB_DEVICES ?? 'needs_setup'),
   '/api/usb/doctor': { status: true, diagnosis: usbDoctor(process.env.SHOT_USB) },
   '/api/webhooks': { status: true, max: 8, error: null,
     events: ['pairing.paired', 'pairing.unpaired', 'app.started', 'app.stopped', 'session.started', 'session.ended'],
@@ -465,8 +479,8 @@ replies['/api/session-guests/invites'] = {
       fix: 'Lower the resolution or frame rate, or choose the Speed quality preset.', link: 'https://github.com/RamazanKara/Rubylight', setting: 'amd_quality', count: 5,
       first_seen: new Date(Date.now() - 340_000).toISOString(), last_seen: new Date(Date.now() - 52_000).toISOString(), sample: said[5][1] }];
   }
-  if (process.env.SHOT_UPDATE) Object.assign(replies['/api/updates'], { checked_at: now - 900, next_check_at: now + 2700, update_available: true, latest_version: '3.0.0',
-    update_check_interval: 3600, releases: [{ tag_name: 'v3.0.0', name: 'Rubylight 3.0', body: 'A new console.', html_url: 'https://github.com/RamazanKara/Rubylight/releases', prerelease: false, published_at: '2026-10-28T10:00:00Z' }] });
+  if (process.env.SHOT_UPDATE) Object.assign(replies['/api/updates'], { checked_at: now - 900, next_check_at: now + 85500, update_available: true, latest_version: '3.0.0',
+    update_check_interval: 86400, releases: [{ tag_name: 'v3.0.0', name: 'Rubylight 3.0', body: 'A new console.', html_url: 'https://github.com/RamazanKara/Rubylight/releases', prerelease: false, published_at: '2026-10-28T10:00:00Z' }] });
   const nvidia = process.env.SHOT_NVIDIA;
   if (nvidia) {
     metadata.gpus = [{ name: 'NVIDIA GeForce RTX 5080', vendor: 0x10de, dedicated_memory: 16 << 30, luid: [1, 0], pnp_id: null }];
@@ -513,7 +527,7 @@ function power(ready = false) {
   return {
     status: true,
     wake: { revision: 1, primary: '9c:6b:00:12:34:56', targets: [
-      { mac: '9c:6b:00:12:34:56', kind: 'ethernet', connected: true, route: true, broadcasts: ['192.168.4.255'], state: ready ? 'ready' : 'needs_setup',
+      { mac: '9c:6b:00:12:34:56', kind: 'ethernet', connected: true, route: true, broadcasts: ['192.168.6.255'], state: ready ? 'ready' : 'needs_setup',
         checks: [{ id: 'wake_enabled', state: ready ? 'ok' : 'error' }, { id: 'magic_packet', state: 'ok' }, { id: 'magic_packet_only', state: ready ? 'ok' : 'warning' }] },
       { mac: '9c:6b:00:ab:cd:ef', kind: 'wifi', connected: false, route: false, broadcasts: [], state: 'experimental', checks: [] },
     ], system: { sleep: 's3', modern_standby: false, hibernate: true, fast_startup: 'active', shutdown_wake: 'firmware_unknown' } },

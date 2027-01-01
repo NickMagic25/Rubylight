@@ -12,6 +12,7 @@ import com.limelight.nvstream.jni.MoonBridge;
 import com.limelight.preferences.OverlaySizeChoice;
 import com.limelight.preferences.PreferenceConfiguration;
 import com.limelight.ui.StreamMessages;
+import com.limelight.utils.UiHelper;
 import android.content.Intent;
 import android.content.Context;
 import android.content.ClipData;
@@ -73,7 +74,7 @@ final class GameOverlays {
     private android.view.ViewGroup customPosParent;
     private android.view.ViewTreeObserver.OnPreDrawListener pendingCustomPosPreDraw;
 
-    private final Runnable expireStreamMenuHint = () -> dismissStreamMenuHint(true);
+    private final Runnable expireStreamMenuHint = () -> dismissStreamMenuHint(false), rememberStreamMenuHint = this::streamMenuHintShown;
     private HardwareMetrics hardwareMetrics;
     private boolean hardwareMetricsPolling;
     private int hardwareMetricsGeneration;
@@ -168,17 +169,17 @@ final class GameOverlays {
                 (game.controllerHandler != null && game.controllerHandler.hasUsbControllers());
     }
 
-    // How to open the stream menu with the inputs in hand and the chosen button combination.
+    // How to get to the stream menu and out, with what was pressed last and the chosen button combination.
     String streamMenuHintText() {
-        return com.limelight.ui.StreamMenuHint.text(game, hasController(),
-                game.prefConfig.gamepadMenuCombo, game.prefConfig.gamepadQuitCombo);
+        return com.limelight.ui.StreamMenuHint.inHand(game, com.limelight.ui.InputSource.last(),
+                game.prefConfig.sendControllers && hasController(), game.prefConfig.gamepadMenuCombo, game.prefConfig.gamepadQuitCombo);
     }
 
-    // Once, on the first stream: how to open the stream menu with this device's own inputs.
+    // Once, over the first game: how to get to the stream menu and out. No warning, so hiding those does not hide it.
     void showStreamMenuHint() {
-        if ((game.prefConfig != null && game.prefConfig.disableWarnings)
-                || !game.foreground || !game.connected || game.isFinishing() || game.streamMenu != null || game.streamMenuHint == null ||
-                game.isHidingOverlays || game.callNotice.showing() || com.limelight.ui.StreamMenuHint.seen(game)) {
+        if (!game.foreground || !game.desktopWindowFocused || !game.connected || game.isFinishing() || game.streamMenu != null || game.streamMenuHint == null ||
+                game.isHidingOverlays || game.callNotice.showing() || !com.limelight.ui.StreamMenuHint.due(game) ||
+                !game.streamConnection.leavesByMenu()) {
             return;
         }
         String text = streamMenuHintText();
@@ -187,6 +188,8 @@ final class GameOverlays {
         game.streamMenuHint.setOnClickListener(view -> dismissStreamMenuHint(true));
         game.streamMenuHint.setVisibility(View.VISIBLE);
         placeStreamMenuHint();
+        game.bitrateHandler.removeCallbacks(rememberStreamMenuHint);
+        game.bitrateHandler.postDelayed(rememberStreamMenuHint, com.limelight.ui.StreamMenuHint.READ_MS);
         game.bitrateHandler.removeCallbacks(expireStreamMenuHint);
         game.bitrateHandler.postDelayed(expireStreamMenuHint, com.limelight.ui.StreamMenuHint.SHOW_MS);
     }
@@ -331,8 +334,13 @@ final class GameOverlays {
         }
     }
 
+    private void streamMenuHintShown() {
+        com.limelight.ui.StreamMenuHint.markShown(game);
+    }
+
     void dismissStreamMenuHint(boolean read) {
         game.bitrateHandler.removeCallbacks(game.showStreamMenuHint);
+        game.bitrateHandler.removeCallbacks(rememberStreamMenuHint);
         game.bitrateHandler.removeCallbacks(expireStreamMenuHint);
         if (game.streamMenuHint != null) game.streamMenuHint.setVisibility(View.GONE);
         if (read) com.limelight.ui.StreamMenuHint.markSeen(game);
@@ -751,33 +759,8 @@ final class GameOverlays {
     }
 
     private void updateCachedBattery(android.content.Intent battery) {
-        if (battery != null && battery.hasExtra(android.os.BatteryManager.EXTRA_PRESENT)
-                && !battery.getBooleanExtra(android.os.BatteryManager.EXTRA_PRESENT, true)) {
-            cachedBatteryText = null;
-            return;
-        }
-        if (battery != null && battery.getBooleanExtra(android.os.BatteryManager.EXTRA_PRESENT, false)) {
-            int level = battery.getIntExtra(android.os.BatteryManager.EXTRA_LEVEL, -1);
-            int scale = battery.getIntExtra(android.os.BatteryManager.EXTRA_SCALE, -1);
-            if (level >= 0 && scale > 0) {
-                int pct = Math.max(0, Math.min(100, (level * 100) / scale));
-                cachedBatteryText = pct + "%";
-                return;
-            }
-        }
-        android.os.BatteryManager bm = (android.os.BatteryManager) game.getSystemService(android.content.Context.BATTERY_SERVICE);
-        if (bm != null) {
-            int cap = bm.getIntProperty(android.os.BatteryManager.BATTERY_PROPERTY_CAPACITY);
-            if (cap > 0 && cap <= 100) {
-                cachedBatteryText = cap + "%";
-                return;
-            }
-            if (cap == 0 && battery != null && battery.getBooleanExtra(android.os.BatteryManager.EXTRA_PRESENT, false)) {
-                cachedBatteryText = "0%";
-                return;
-            }
-        }
-        cachedBatteryText = null;
+        int percent = UiHelper.batteryPercent(battery);
+        cachedBatteryText = percent < 0 ? null : percent + "%";
     }
 
     private String compactClockText() {
@@ -817,7 +800,11 @@ final class GameOverlays {
     private void collectOverlayObstacles(java.util.List<Rect> out) {
         if (game.externalPresentation != null) return;
         View parent = (View) game.performanceOverlayScroll.getParent();
-        if (game.modernController != null && game.prefConfig.onscreenController) game.modernController.collectVisibleBounds(out);
+        if (game.onscreenControls.lowerPad() != null) {
+            com.limelight.ui.OverlayPlacement.addVisible(game.onscreenControls.lowerPad(), parent, out);
+        } else if (game.modernController != null && game.prefConfig.onscreenController) {
+            game.modernController.collectVisibleBounds(out);
+        }
         if (game.micButton != null) com.limelight.ui.OverlayPlacement.addVisible(game.micButton, parent, out);
         if (game.menuButton != null) com.limelight.ui.OverlayPlacement.addVisible(game.menuButton, parent, out);
         if (game.gameTouchControls != null) game.gameTouchControls.collectVisibleBounds(parent, out);
@@ -918,7 +905,7 @@ final class GameOverlays {
     static String formatStreamDiagnostics(String clientVersion, int androidSdk, String deviceModel, String hardware,
                                           String engineSummary, String hostName, String hostVersion,
                                           String hostGitCommit, String hostOs, String hostGpu, String hostGpuDriver,
-                                          String appName, CharSequence debugStats) {
+                                          String pictureCheck, String appName, CharSequence debugStats) {
         StringBuilder out = new StringBuilder();
         out.append("Client\n");
         out.append("  Nightjar: ").append(clientVersion).append(" (Android API ").append(androidSdk).append(")\n");
@@ -952,7 +939,7 @@ final class GameOverlays {
         if (hostGpuDriver != null && !hostGpuDriver.trim().isEmpty()) {
             out.append("  Driver: ").append(hostGpuDriver.trim()).append('\n');
         }
-        out.append("\nStream\n");
+        out.append(pictureCheck).append("\nStream\n");
         if (appName != null && !appName.trim().isEmpty()) {
             out.append("  App: ").append(appName.trim()).append('\n');
         }
@@ -964,6 +951,22 @@ final class GameOverlays {
             }
         }
         return out.toString();
+    }
+
+    /** How the picture's size and rates compare, for the report alone: read when it is opened. */
+    private String pictureCheck() {
+        if (game.decoderRenderer == null || game.renderView == null ||
+                game.app == null || game.app.getRole() == NvApp.Role.INPUT_ONLY) {
+            return "";
+        }
+        int[] launched = {game.videoOutput.launchWidth, game.videoOutput.launchHeight};
+        int[] asked = {game.reconfigureRequester.width(), game.reconfigureRequester.height()};
+        int fpsMillihz = game.reconfigureRequester.fpsMillihz();
+        return game.decoderRenderer.pictureCheck(launched, asked,
+                game.renderView.drawnSize(game.videoOutput.getVideoDisplay()),
+                fpsMillihz > 0 ? fpsMillihz / 1000f : game.streamFps,
+                game.currentBitrate == 0 ? game.prefConfig.bitrate : game.currentBitrate,
+                game.linkNotice == null ? 0 : game.linkNotice.currentKbps);
     }
 
     String buildStreamDiagnosticsText() {
@@ -989,8 +992,10 @@ final class GameOverlays {
                 caps != null ? caps.hostOs : null,
                 caps != null ? caps.hostGpu : null,
                 caps != null ? caps.hostGpuDriver : null,
+                pictureCheck(),
                 appName,
-                hardwarePerformanceText(true));
+                // Kept current only while the overlay is on.
+                game.prefConfig.enablePerfOverlay ? hardwarePerformanceText(true) : "");
     }
 
     void showStreamDiagnostics() {

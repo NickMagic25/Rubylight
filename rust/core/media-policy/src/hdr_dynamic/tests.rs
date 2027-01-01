@@ -3,6 +3,7 @@
 use super::*;
 
 mod properties;
+mod pulsing_light;
 mod smoothing;
 
 /// MSB-first reader for the independent parsers below, written from the syntax tables
@@ -453,8 +454,9 @@ fn packed_444_carries_the_hdr10plus_of_the_420_stream_and_nothing_else() {
             Some(sample()),
         ] {
             if let Some(stats) = stats {
-                plain.sample(&stats).unwrap();
-                packed.sample(&stats).unwrap();
+                let now = Instant::now();
+                plain.sample_at(&stats, now).unwrap();
+                packed.sample_at(&stats, now).unwrap();
             }
             let units = packed.units();
             assert_eq!(&plain.units()[..units.len()], units, "{codec:?}");

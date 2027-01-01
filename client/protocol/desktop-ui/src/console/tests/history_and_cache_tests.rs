@@ -499,6 +499,7 @@ fn sources_of(pcs: &[Pc]) -> Vec<Source<'_>> {
             shared_collections: None,
             session: pc.session.as_ref(),
             host_control: pc.host_control,
+            resume_only: false,
         })
         .collect()
 }
@@ -972,6 +973,7 @@ fn pc_apps() -> Vec<nightjar_policy::http::App> {
         uuid: String::new(),
         host_index: Some(at as u32),
         art_version: String::new(),
+        desktop: false,
         control: nightjar_policy::http::AppControl::None,
         monitor_resume: false,
     })

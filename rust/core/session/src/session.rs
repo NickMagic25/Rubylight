@@ -12,6 +12,7 @@ use std::{
 };
 
 mod congestion;
+pub use congestion::{Bitrate, LeftBitrate};
 pub mod dvr_tap;
 mod fec;
 mod frame_warp;
@@ -259,7 +260,10 @@ pub struct Session<P = (), A = ()> {
     /// thread takes them when it plans a repair ([`butterpollo_media_policy::ltr::AckedRefs`]).
     pub ltr_acks: std::sync::Mutex<butterpollo_media_policy::ltr::AckedRefs>,
     pub recovery_wake: std::sync::Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
-    pub bitrate: AtomicU32,
+    pub bitrate: Bitrate,
+    /// Effective packet pacing, adaptation and frame pacing at video setup.
+    /// A path change or encoder rebuild is still the same connection.
+    pub startup_pacing: std::sync::OnceLock<[Option<String>; 3]>,
     /// Set once a client takes bitrate ownership (`take_client_bitrate_if`); host bitrate
     /// controllers (including WebRTC BWE) stand back for the rest of the stream.
     client_bitrate_owned: AtomicBool,
@@ -345,10 +349,10 @@ pub struct Session<P = (), A = ()> {
     fec_split_full: AtomicU32,
     /// Capture timing locked to the client's display, from its 0x5530 reports.
     pub phase_sync: std::sync::Mutex<butterpollo_media_policy::phase_sync::PhaseSync>,
-    /// Measures the client's display refresh from the same reports. Linux only.
+    /// Measures the client's display refresh from the same reports.
     pub client_refresh: butterpollo_media_policy::client_refresh::ClientRefresh,
-    /// Its last result in millihertz, 0 before the first: the video thread reads it for every
-    /// limit it steers, and must not wait for the devices' lock. Linux only.
+    /// Its last result in millihertz, 0 before the first. The video thread reads it, on Linux for
+    /// every limit it steers, and must not wait for the devices' lock.
     pub measured_refresh_mhz: AtomicU32,
     /// Steers the game's frame limit to the client's latch. Linux only.
     pub limit_phase: std::sync::Mutex<butterpollo_media_policy::limit_phase::LimitPhase>,
@@ -417,6 +421,9 @@ pub struct Session<P = (), A = ()> {
     /// The cursor a client that asked (0x5540) draws itself: noted by the video stream,
     /// which then leaves the pointer out, and sent by the control loop.
     pub client_cursor: butterpollo_input_policy::client_cursor::ClientCursor,
+    /// Whether the stream's first tap or mouse move found the PC's pointer on its display. Kept
+    /// here, as a connection that drops and comes back is the same stream.
+    pub first_pointer: std::sync::Mutex<butterpollo_input_policy::first_pointer::FirstPointer>,
     /// Frame Warp for a client that asked (0x5543): fed by the control thread's input,
     /// the video thread's captures and the packetizer's frame numbers, sent by the control
     /// loop.
@@ -436,6 +443,8 @@ pub struct Session<P = (), A = ()> {
     roam: std::sync::Mutex<Roam>,
     /// Roams so far, for senders that keep state about the client's path.
     roams: AtomicU32,
+    /// A new path invalidates the ANNOUNCE hints. Returning cannot restore them.
+    left_launch_path: AtomicBool,
     /// Night mode and headphone surround: the live choice and why either
     /// doesn't apply. Written through `audio_dsp::{state, apply}`.
     pub audio: butterpollo_media_policy::audio_dsp::Controls,
@@ -467,6 +476,8 @@ pub struct Session<P = (), A = ()> {
 /// The client's address after its roams.
 struct Roam {
     client: IpAddr,
+    /// Keep a move pending across any port rebinds before the first video ping.
+    path_changed: bool,
     at: Option<Instant>,
     /// Destination confirmed by the latest video ping. Cleared on every
     /// roam, including a port change behind the same NAT.
@@ -535,7 +546,8 @@ impl<P, A> Session<P, A> {
             invalidation_pending: AtomicBool::new(false),
             ltr_acks: Default::default(),
             recovery_wake: Default::default(),
-            bitrate: AtomicU32::new(bitrate),
+            bitrate: Bitrate::new(bitrate),
+            startup_pacing: Default::default(),
             client_bitrate_owned: AtomicBool::new(false),
             link_rate: Default::default(),
             link_sent: butterpollo_media_policy::link_control::SentLog::new(started),
@@ -595,6 +607,7 @@ impl<P, A> Session<P, A> {
             text_input: Default::default(),
             keyboard_layout: Default::default(),
             client_cursor: Default::default(),
+            first_pointer: Default::default(),
             frame_warp: FrameWarpState::new(picture, started),
             media_epoch: Default::default(),
             timing_record: Default::default(),
@@ -604,10 +617,12 @@ impl<P, A> Session<P, A> {
             encoder_focus_state: Default::default(),
             roam: std::sync::Mutex::new(Roam {
                 client: launch_peer,
+                path_changed: false,
                 at: None,
                 video_peer: None,
             }),
             roams: AtomicU32::new(0),
+            left_launch_path: AtomicBool::new(false),
             audio: Default::default(),
             audio_haptics: Default::default(),
             // The control peer stores what the stream allows when it
@@ -676,21 +691,34 @@ impl<P, A> Session<P, A> {
     /// The client proved it moved to `client` (`crate::roaming`). Its media pings come
     /// from there from now on.
     pub fn roamed(&self, client: IpAddr, now: Instant) {
-        *self.roam.lock().unwrap() = Roam {
-            client: client.to_canonical(),
-            at: Some(now),
-            video_peer: None,
-        };
+        self.roamed_with_scope(client, now, false);
+    }
+    /// Off the LAN, a router can hide an address change behind a port change.
+    pub fn roamed_with_scope(&self, client: IpAddr, now: Instant, off_lan: bool) {
+        let client = client.to_canonical();
+        let mut roam = self.roam.lock().unwrap();
+        let changed = off_lan || client != roam.client;
+        if changed {
+            self.left_launch_path.store(true, Ordering::Release);
+            roam.path_changed = true;
+        }
+        roam.client = client;
+        roam.at = Some(now);
+        roam.video_peer = None;
         self.roams.fetch_add(1, Ordering::AcqRel);
+        drop(roam);
+        if changed {
+            self.set_wifi_keepawake_ms(0);
+        }
     }
     /// How often the client roamed.
     pub fn roams(&self) -> u32 {
         self.roams.load(Ordering::Acquire)
     }
-    /// The client's link hint (`pyrowaveLinkMbps`), 0 once it roamed: the hint came
+    /// The client's link hint (`pyrowaveLinkMbps`), 0 after a path change: the hint came
     /// with the ANNOUNCE and describes the path the client left.
     pub fn client_link_mbps(&self) -> u32 {
-        if self.roams() == 0 {
+        if !self.left_launch_path.load(Ordering::Acquire) {
             self.config.pyrowave_client_link_mbps
         } else {
             0
@@ -698,12 +726,12 @@ impl<P, A> Session<P, A> {
     }
     /// The wireless hint, like the link speed, describes only the ANNOUNCE path.
     pub fn client_wireless(&self) -> bool {
-        self.roams() == 0 && self.config.client_wireless
+        self.config.client_wireless && !self.left_launch_path.load(Ordering::Acquire)
     }
-    /// The client's pace hint (`pyrowavePaceMbps`), 0 once it roamed, as
+    /// The client's pace hint (`pyrowavePaceMbps`), 0 after a path change, as
     /// [`Self::client_link_mbps`].
     pub fn client_pace_mbps(&self) -> u32 {
-        if self.roams() == 0 {
+        if !self.left_launch_path.load(Ordering::Acquire) {
             self.config.pyrowave_client_pace_mbps
         } else {
             0
@@ -759,7 +787,13 @@ impl<P, A> Session<P, A> {
     /// The client's video now takes the path it roamed to: what pacing learned about
     /// the old path no longer holds. The automatic pacing estimate starts over and
     /// the keyframe-loss guard starts over without the old path's latch.
-    pub fn new_network_path(&self) {
+    /// Returns false for a LAN port-only rebind. Fence feedback from the previous
+    /// socket in either case, but keep the same path's pacing and rate estimates.
+    pub fn new_network_path(&self) -> bool {
+        let changed = {
+            let mut roam = self.roam.lock().unwrap();
+            roam.at.is_none() || std::mem::take(&mut roam.path_changed)
+        };
         let mut feedback = self.fec_report_sync.lock().unwrap();
         let now = Instant::now();
         feedback.roamed = true;
@@ -774,6 +808,9 @@ impl<P, A> Session<P, A> {
         {
             let _congestion = self.congestion.lock().unwrap();
             self.transport_sent.new_path(now);
+            if !changed {
+                return false;
+            }
             self.congestion_pacing_bps.store(0, Ordering::Release);
         }
         // Advance `path_epoch` while holding `keyframe_loss` and reset it first,
@@ -802,6 +839,7 @@ impl<P, A> Session<P, A> {
             self.pace_was_fast.store(false, Ordering::Release);
             self.launch.warnings.clear("network_keyframe_loss");
         }
+        true
     }
     /// Since when a stream without its client's media ping has waited for one: the
     /// stream's `start`, or the last roam, which drops the old path's media addresses.
@@ -997,15 +1035,16 @@ impl<P, A> Session<P, A> {
     /// encoder reads the two without the controllers' lock, so they are written in the
     /// order that gives a frame in between too little, never a bitrate without its split.
     fn store_limited(&self, current: u32, applied: u32, full: Option<u32>) {
-        if full.is_none() {
+        let Some(full) = full else {
             self.fec_split_full.store(0, Ordering::Release);
-        }
+            // Also where the last step already reached the host's ceiling, which can move.
+            self.bitrate.lift_limit();
+            return;
+        };
         if applied != current {
-            self.bitrate.store(applied, Ordering::Release);
+            self.bitrate.limit(applied);
         }
-        if let Some(full) = full {
-            self.fec_split_full.store(full, Ordering::Release);
-        }
+        self.fec_split_full.store(full, Ordering::Release);
     }
     /// Moves the split after an accepted statistical FEC report instead of
     /// waiting for the next fence: at the first report, which replaces the

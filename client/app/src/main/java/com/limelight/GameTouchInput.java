@@ -1,6 +1,7 @@
 package com.limelight;
 
 import android.annotation.SuppressLint;
+import android.os.Build;
 import android.os.SystemClock;
 import android.view.InputDevice;
 import android.view.MotionEvent;
@@ -38,6 +39,7 @@ final class GameTouchInput {
     private boolean hadExternalMouse;
 
     private int desktopHeldButtons;
+    private final float[] desktopMotionScale = new float[2];
     private MouseDeltaAccumulator desktopDeltaX = new MouseDeltaAccumulator();
     private MouseDeltaAccumulator desktopDeltaY = new MouseDeltaAccumulator();
     private MouseDeltaAccumulator desktopScrollV = new MouseDeltaAccumulator();
@@ -80,6 +82,9 @@ final class GameTouchInput {
     /** Called on the UI thread when input devices are added, changed, or removed. */
     void onInputDevicesChanged() {
         if (game.prefConfig == null) return;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.CINNAMON_BUN || physicalTouchpad.hasNativeMouseButtons()) {
+            physicalTouchpad.cancelIfDisconnected();
+        }
         boolean externalMouse = hasExternalMouse();
         boolean externalMouseRemoved = hadExternalMouse && !externalMouse;
         hadExternalMouse = externalMouse;
@@ -125,6 +130,9 @@ final class GameTouchInput {
         }
         if (game.inputCaptureProvider != null && game.grabbedInput) {
             if (showSystem) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.CINNAMON_BUN || physicalTouchpad.hasNativeMouseButtons()) {
+                    physicalTouchpad.cancelTouchpad();
+                }
                 game.inputCaptureProvider.showCursor();
             } else {
                 game.inputCaptureProvider.hideCursor();
@@ -425,10 +433,7 @@ final class GameTouchInput {
         if (enabled) {
             game.showOnscreenController();
         } else {
-            if (game.modernController != null) {
-                game.modernController.finishEditing(false);
-                game.modernController.hide();
-            }
+            game.hideOnscreenControllers();
         }
         // The microphone button's default place follows the on-screen controller's top row.
         if (game.micButton != null) game.micButton.place();
@@ -493,6 +498,7 @@ final class GameTouchInput {
             game.inputCaptureProvider.enableCapture();
         }
         else {
+            if (game.coverControls != null) game.coverControls.release();
             if (game.gameTouchControls != null) game.gameTouchControls.releaseInput();
             cancelTouchInput();
             game.keyboardInput.releaseKeyboardInput();
@@ -532,7 +538,7 @@ final class GameTouchInput {
             boolean inputOnly = game.app != null && game.app.getRole() == com.limelight.nvstream.http.NvApp.Role.INPUT_ONLY;
             float[] scale = com.limelight.binding.input.touch.RelativeTouchContext.motionScale(
                     game.prefConfig.width, game.prefConfig.height,
-                    game.streamView.getWidth(), game.streamView.getHeight(), 1f / zoom, inputOnly);
+                    game.streamView.getWidth(), game.streamView.getHeight(), 1f / zoom, inputOnly, desktopMotionScale);
             dx *= scale[0];
             dy *= scale[1];
             game.trackpadPointer.stopMomentum();
@@ -603,15 +609,19 @@ final class GameTouchInput {
     // NB: View is only present if called from a view callback
     boolean handleMotionEvent(View view, MotionEvent event) {
         com.limelight.binding.input.InputArrival.note(game.conn, event);
+        game.screenHold.noteInput(event);
         if (game.streamView != null && game.prefConfig != null) {
             game.keyboardInput.noteStreamPress(view, event);
         }
         return routeMotionEvent(view, event);
     }
 
+    private boolean pressedBeside;
+
     private boolean routeMotionEvent(View view, MotionEvent event) {
         // A button pressed on the magnifier stays its own where the pointer has left it.
         if (game.magnifier.takes(event)) return true;
+        if (pressedBesidePicture(view, event)) return true;
         if (game.gameTouchControls != null && game.gameTouchControls.isEditing() &&
                 (event.getSource() & InputDevice.SOURCE_CLASS_POINTER) != 0) return true;
         if (game.streamView != null && game.desktopGestures != null && game.prefConfig != null &&
@@ -655,6 +665,11 @@ final class GameTouchInput {
                  (eventSource & InputDevice.SOURCE_MOUSE_RELATIVE) == InputDevice.SOURCE_MOUSE_RELATIVE)
         {
             if (GameMouseInput.isMouseOrNonFingerEvent(event, eventSource)) {
+                if (eventSource == InputDevice.SOURCE_TOUCHPAD
+                        && GamePhysicalTouchpad.isCapturedClick(Build.VERSION.SDK_INT,
+                                event.getActionMasked(), event.getActionButton())) {
+                    return physicalTouchpad.handleCapturedClick(event);
+                }
                 float mouseOffsetX = transformed ? coordOffsetX
                         : (view != null ? GameNativeTouchSender.getStreamViewOffsetX(game, view) : 0f);
                 float mouseOffsetY = transformed ? coordOffsetY
@@ -726,6 +741,10 @@ final class GameTouchInput {
     }
 
     private boolean routeTouch(View view, MotionEvent event) {
+        // Beside the picture only a finger still counts: it moves the pointer as on a touchpad, or taps with others.
+        if (event.getActionMasked() == MotionEvent.ACTION_DOWN && besidePicture(view, event)
+                && (GameMouseInput.isMouseOrNonFingerEvent(event, event.getSource())
+                || !(TouchMode.isRelative(touchMode()) || fingerTouch.sendsNativeTouch()))) return false;
         if (game.streamView != null) {
             game.keyboardInput.noteStreamPress(view, event);
         }
@@ -748,6 +767,26 @@ final class GameTouchInput {
             }
         }
         return routeMotionEvent(view, event);
+    }
+
+    /** Above the controls, a pointer that is not on the picture. A captured mouse has no place on the screen. */
+    private boolean besidePicture(View view, MotionEvent event) {
+        if (view == null || game.streamView == null || !game.streamView.abovePad()
+                || (game.inputCaptureProvider != null && game.inputCaptureProvider.eventHasRelativeMouseAxes(event))) return false;
+        float x = event.getX() + GameNativeTouchSender.getStreamViewOffsetX(game, view);
+        float y = event.getY() + GameNativeTouchSender.getStreamViewOffsetY(game, view);
+        return x < 0 || y < 0 || x >= game.streamView.getWidth() || y >= game.streamView.getHeight();
+    }
+
+    /**
+     * Android tells a mouse button's press apart from the touch: one that began beside the picture stays away from
+     * the PC until every button is up. A press during a drag that began on the picture belongs to it.
+     */
+    private boolean pressedBesidePicture(View view, MotionEvent event) {
+        if (event.getButtonState() == 0) pressedBeside = false;
+        else if (event.getActionMasked() == MotionEvent.ACTION_BUTTON_PRESS && !mouseInput.holdsButton()
+                && (event.getSource() & InputDevice.SOURCE_CLASS_POINTER) != 0 && besidePicture(view, event)) pressedBeside = true;
+        return pressedBeside;
     }
 
     private void noteTouchArrivals(MotionEvent event, long received, long processingMs) {

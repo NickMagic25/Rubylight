@@ -41,6 +41,16 @@ thread_local! {
     static DRIVER_GUARDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static LAYOUT_WRITES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
+/// Submits a layout as it is, and only where Windows refuses that lets it adjust the modes. With
+/// `SDC_ALLOW_CHANGES` it retimes displays nobody asked it to: a monitor beside the virtual display
+/// fell from 120 to 60 Hz when that one was placed or got another refresh.
+fn exactly_or_adjusted(submit: &mut dyn FnMut(SET_DISPLAY_CONFIG_FLAGS) -> i32) -> i32 {
+    let exact = SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG;
+    match submit(exact) {
+        0 => 0,
+        _ => submit(exact | SDC_ALLOW_CHANGES),
+    }
+}
 impl Topology {
     /// A query, fallback or positioning failure cannot undo an earlier CCD
     /// commit. Finish verification even on error, retaining the layout error.
@@ -119,6 +129,14 @@ impl Topology {
             })
             .collect()
     }
+    /// The rotation of the active display on one of `routes`.
+    pub(super) fn rotation_at(&self, routes: &[Route]) -> Option<u32> {
+        self.paths
+            .iter()
+            .map(|p| &p.targetInfo)
+            .find(|target| routes.contains(&(target.adapterId, target.id)))
+            .map(|target| target.rotation.0 as u32)
+    }
     pub(super) fn set_rotations(
         &mut self,
         rotations: &std::collections::BTreeMap<String, u32>,
@@ -127,6 +145,16 @@ impl Topology {
             rotations,
             |topology| Ok(topology.identified_monitors(false).monitors),
             Self::restore,
+            Self::commit_rotation,
+        )
+    }
+
+    /// Turns one display. The others keep their timing, as with [`Self::set_mode_rate`].
+    pub(super) fn turn_alone(id: &str, rotation: u32) -> Result<()> {
+        Self::query()?.apply_rotations(
+            &std::collections::BTreeMap::from([(id.to_owned(), rotation)]),
+            |topology| Ok(topology.identified_monitors(false).monitors),
+            |topology| topology.submit(exactly_or_adjusted),
             Self::commit_rotation,
         )
     }
@@ -310,7 +338,7 @@ impl Topology {
         if !moved {
             return Ok(());
         }
-        self.restore()
+        self.submit(exactly_or_adjusted)
             .with_context(|| format!("placing {placed:?}"))?;
         super::end_trace::committed("positions", false);
         Ok(())
@@ -372,16 +400,21 @@ impl Topology {
         bail!("display topology is changing")
     }
     pub fn restore(&self) -> Result<()> {
+        self.submit(|submit| {
+            submit(SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES)
+        })
+    }
+    /// Has Windows take this layout in the way `how` asks for it.
+    fn submit(
+        &self,
+        how: impl FnOnce(&mut dyn FnMut(SET_DISPLAY_CONFIG_FLAGS) -> i32) -> i32,
+    ) -> Result<()> {
         let (paths, modes) = super::hotplug::referenced_modes(&self.paths, &self.modes)?;
         let modes = (!modes.is_empty()).then_some(modes.as_slice());
-        // SAFETY: The owned path and compacted mode slices remain valid for this synchronous display configuration call.
-        unsafe {
-            check(SetDisplayConfig(
-                Some(&paths),
-                modes,
-                SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES,
-            ))
-        }?;
+        check(how(&mut |flags| {
+            // SAFETY: The owned path and compacted mode slices remain valid for this synchronous display configuration call.
+            unsafe { SetDisplayConfig(Some(&paths), modes, flags) }
+        }))?;
         // Position, rotation, clone and mode changes can all renegotiate
         // other paths because Windows is allowed to adjust this layout.
         Self::layout_written();
@@ -469,7 +502,7 @@ impl Topology {
                 Ok((topology, monitors))
             },
             mode,
-            Self::restore,
+            |topology| topology.submit(exactly_or_adjusted),
             |name, next| apply_mode_with(name, next, CDS_TYPE(0)),
         )
     }

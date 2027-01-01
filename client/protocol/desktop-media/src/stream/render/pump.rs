@@ -28,7 +28,7 @@ const SWITCH_GRACE: Duration = Duration::from_secs(1);
 /// `SWITCH_GRACE` after a change the one before it.
 pub(in crate::stream) struct StreamSizes {
     /// The size last sent to the PC; the stream menu's unapplied edits are not.
-    asked: (i32, i32),
+    pub(in crate::stream) asked: (i32, i32),
     /// The negotiated size, then each size asked for that the PC confirmed.
     current: (i32, i32),
     /// The size before `current`, and when `current` was confirmed.
@@ -261,31 +261,30 @@ pub(super) fn exclusive_fullscreen(renderer: *mut SDL_Renderer) -> bool {
 
 impl Streaming {
     pub(in crate::stream) fn init_usb(
-        avail: nightjar_core::http::Availability,
+        offer: crate::usb::Offer,
         settings: &Settings,
         shared: &pipeline::Shared,
         session: &mut Session,
     ) -> (Option<crate::usb::Panel>, Option<&'static str>) {
-        let usb_refused = if settings.usb_forwarding {
-            crate::usb::refusal(avail)
-        } else {
-            None
-        };
+        let usb_refused = crate::usb::refusal(offer);
         if let Some(why) = usb_refused {
-            eprintln!("nightjar: USB forwarding is on, but no USB devices are offered: {why}");
+            eprintln!("nightjar: no USB devices are offered: {why}");
         }
-        let usb = if settings.usb_forwarding && usb_refused.is_none() {
+        let ahead = shared.take_usb_ahead(offer);
+        let usb = if offer.availability.is_supported() {
             lock(&shared.host_client).clone()
         } else {
             None
         }
         .map(|host| {
-            crate::usb::Panel::new(
-                session.usb_forwarder(host, || {}),
-                settings.usb_auto_forwarding,
-                settings.usb_auto.clone(),
-                settings.usb_ignored.clone(),
-            )
+            ahead.unwrap_or_else(|| {
+                crate::usb::Panel::new(
+                    session.usb_forwarder(host, || {}),
+                    settings.usb_auto_forwarding,
+                    settings.usb_auto.clone(),
+                    settings.usb_ignored.clone(),
+                )
+            })
         });
         (usb, usb_refused)
     }
@@ -321,10 +320,10 @@ impl Streaming {
             self.shared
                 .usb_pending
                 .store(false, std::sync::atomic::Ordering::Release);
-            let avail = crate::usb::availability(&self.plan.info.capabilities, Some(native));
-            self.facts.usb = avail;
+            let offer = crate::usb::offer(&self.plan.info.capabilities, Some(native));
+            self.facts.usb = offer;
             let (usb, usb_refused) =
-                Self::init_usb(avail, &self.settings, &self.shared, &mut self.session);
+                Self::init_usb(offer, &self.settings, &self.shared, &mut self.session);
             self.usb = usb;
             self.usb_refused = usb_refused;
             self.needs_redraw = true;
@@ -342,6 +341,13 @@ impl Streaming {
                 }
             }
         }
+        self.pump_pictures();
+        self.check_mode_and_clock();
+    }
+
+    /// Just the decoder handoff, safe even inside a window move. All device changes,
+    /// notifications and microphone work stay on the ordinary loop.
+    pub(in crate::stream) fn pump_pictures(&mut self) {
         let mut frames = std::mem::take(&mut self.taken_frames);
         std::mem::swap(&mut *lock(&self.shared.frames), &mut frames);
         if !frames.is_empty()
@@ -425,6 +431,9 @@ impl Streaming {
             self.pacer.accept(decoded);
         }
         self.taken_frames = frames;
+    }
+
+    fn check_mode_and_clock(&mut self) {
         if self
             .pending_mode
             .is_some_and(|(_, at)| at.elapsed() >= Duration::from_secs(5))
@@ -517,7 +526,7 @@ impl Streaming {
         let repeat = self
             .frame_warp
             .as_ref()
-            .filter(|_| seen)
+            .filter(|warp| seen && warp.allows_repeat(self.pacer.mode == PacingMode::Vsync))
             .and_then(|warp| warp.repeat_due_us(refresh_period_us(self.active_refresh_hz())));
         let mut due = match (due, repeat) {
             (Some(due), Some(repeat)) => Some(due.min(repeat)),

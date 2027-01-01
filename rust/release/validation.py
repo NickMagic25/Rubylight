@@ -78,8 +78,7 @@ validation = dict(
     real_client=json.loads(args.real_client.read_text(encoding='utf-8-sig')) if args.real_client else 'skipped')
 if args.installed:
     installed = json.loads((work / 'elevated' / 'installed.json').read_text(encoding='utf-8-sig'))
-    expected_version = re.sub(r'-rc\.\d+$', '', version) if str(installed.get('setup', '')).startswith('rubylight-rc-setup-') else version
-    assert installed['setup_exit'] == 0 and installed['reported_version'] == expected_version, installed
+    assert installed['setup_exit'] == 0 and installed['reported_version'] == version, installed
     assert installed['host_sha256'] == host_sha256, 'the installed host is not this release'
     validation['installation'] = installed
     self_test = work / 'elevated' / 'display-self-test.json'

@@ -14,6 +14,7 @@ use wayland_client::{
     Connection, Dispatch, Proxy, QueueHandle, WEnum, delegate_noop,
     protocol::{
         wl_buffer::WlBuffer,
+        wl_callback::{self, WlCallback},
         wl_output::{self, WlOutput},
         wl_registry::{self, WlRegistry},
         wl_shm::{self, WlShm},
@@ -123,6 +124,8 @@ pub(crate) struct State {
     pub failed: bool,
     trouble: Option<Error>,
     pub returns: Arc<Returns>,
+    /// The last round trip has come back.
+    pub answered: bool,
     /// `returns` was asked to tell of a free buffer.
     asked: bool,
 }
@@ -153,6 +156,7 @@ impl State {
             failed: false,
             trouble: None,
             returns: Arc::new(Returns::new()?),
+            answered: false,
             asked: false,
         })
     }
@@ -764,6 +768,19 @@ impl Dispatch<ZwlrScreencopyFrameV1, ()> for State {
         }
     }
 }
+impl Dispatch<WlCallback, ()> for State {
+    fn event(
+        state: &mut Self,
+        _: &WlCallback,
+        _: wl_callback::Event,
+        (): &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        state.answered = true;
+    }
+}
+
 delegate_noop!(State: ignore WlShm);
 delegate_noop!(State: ignore WlBuffer);
 delegate_noop!(State: WlShmPool);

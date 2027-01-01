@@ -77,7 +77,7 @@ pub(super) fn is_narrow(ctx: &Context) -> bool {
 
 /// The colour every page stands on. A TV's is a step darker by night: its room is dark.
 pub(super) fn canvas(ctx: &Context) -> Color32 {
-    if safe_area::is_tv(ctx) && look() == Look::Night {
+    if safe_area::is_tv(ctx) && look() == Look::Night && crate::theme::plugin::palette().is_none() {
         t::COLOR_CANVAS_TV
     } else {
         *NIGHT
@@ -165,9 +165,11 @@ pub(super) fn has_bottom_bar(ctx: &Context) -> bool {
 const HINTS_H: f32 = 38.0;
 /// Between the hints' line and the window's bottom.
 const HINTS_AT: f32 = 18.0;
-/// The last of the page over the hints, in which what goes on below dissolves: a line of text, so none is
-/// cut in half right over them.
+/// The last of a TV's page over the hints, in which what goes on beneath them darkens.
 pub(super) const HINTS_FADE: f32 = 24.0;
+/// The last of any other page over the hints, in which what goes on below dissolves: most of a line of
+/// text, so none is cut in half right over them.
+pub(super) const FOOT_FADE: f32 = 16.0;
 
 fn hints_id() -> Id {
     Id::unique("frame-hints")
@@ -190,6 +192,30 @@ pub(super) fn hints_at(ctx: &Context) -> Option<f32> {
 /// room so high that a page ending over it looks cut off. High contrast keeps plain ground under them.
 pub(super) fn runs_under_hints(ctx: &Context) -> bool {
     Form::of(ctx) == Form::Tv && hints_at(ctx).is_some() && !crate::theme::high_contrast()
+}
+
+/// How far over the page's end what has the focus comes to rest, so its own words are never in the fade
+/// over the button hints.
+pub(crate) fn focus_foot(ctx: &Context) -> f32 {
+    if hints_at(ctx).is_none() {
+        0.0
+    } else if runs_under_hints(ctx) {
+        HINTS_FADE
+    } else {
+        FOOT_FADE
+    }
+}
+
+/// Where the fade over a controller's button hints starts, from the window's top. A handheld plans its first
+/// shelf for them whether they show or not, so nothing moves when a controller is picked up.
+pub(super) fn over_hints(ctx: &Context) -> f32 {
+    ctx.content_rect().height() - hints_foot(ctx) - FOOT_FADE
+}
+
+/// Whether words that end at `bottom` are drawn. Covers go on beneath a TV's button hints, words do not: a
+/// heading or a fact there would only run into them.
+pub(super) fn shows_words(ctx: &Context, bottom: f32) -> bool {
+    !runs_under_hints(ctx) || bottom <= page_rect(ctx).bottom() + 0.5
 }
 
 /// Between a TV's last names and the button hints.
@@ -230,16 +256,87 @@ pub(crate) fn foot(ctx: &Context) -> f32 {
     if has_bottom_bar(ctx) {
         t::SIZE_TAB_BAR_HEIGHT + safe
     } else if hints_at(ctx).is_some() {
-        HINTS_H - HINTS_AT + safe.max(HINTS_AT)
+        hints_foot(ctx)
     } else {
         0.0
     }
 }
 
+/// What a page counts on at its foot: a phone's destinations, else a line of button hints whether they show or not, so
+/// nothing moves when a controller is picked up.
+pub(super) fn planned_foot(ctx: &Context) -> f32 {
+    if has_bottom_bar(ctx) {
+        foot(ctx)
+    } else {
+        hints_foot(ctx)
+    }
+}
+
+/// What the button hints take of the window's bottom.
+fn hints_foot(ctx: &Context) -> f32 {
+    HINTS_H - HINTS_AT + safe_area::safe_area(ctx).bottom.max(HINTS_AT)
+}
+
+/// The anchored trial bar is measured after laying out its translated actions.
+/// Its height is independent of the normal tab bar, which never moves.
+pub(super) fn trial_room(ctx: &Context, room: f32) {
+    let key = Id::unique("look-footer");
+    let last = ctx
+        .data_mut(|d| d.remove_temp::<f32>(key))
+        .unwrap_or_default();
+    if room > 0. {
+        ctx.data_mut(|d| d.insert_temp(key, room));
+    }
+    if (room - last).abs() > 0.5 {
+        ctx.request_discard("trial bar height changed");
+    }
+}
+
+fn dock_id() -> Id {
+    Id::unique("frame-dock")
+}
+
+/// Says how high the stage is that Home has over a phone's destinations, 0 for none. It counts as the page's foot while
+/// Home is drawn.
+pub(super) fn set_dock(ctx: &Context, height: f32) {
+    let moved = (dock(ctx) - height).abs() > 0.5;
+    let pass = ctx.cumulative_pass_nr();
+    ctx.data_mut(|d| d.insert_temp(dock_id(), (pass, height)));
+    if moved {
+        ctx.request_discard("the stage over the destinations changed its height");
+    }
+}
+
+/// Another page than Home has the whole foot, from its first picture on.
+pub(super) fn clear_dock(ctx: &Context) {
+    ctx.data_mut(|d| d.remove_temp::<(u64, f32)>(dock_id()));
+}
+
+pub(super) fn dock(ctx: &Context) -> f32 {
+    let pass = ctx.cumulative_pass_nr();
+    ctx.data(|d| d.get_temp::<(u64, f32)>(dock_id()))
+        .filter(|(drawn, _)| drawn + 1 >= pass)
+        .map_or(0.0, |(_, height)| height)
+}
+
+/// Whether `rect` is on the stage over the destinations. It stands still, so the page does not scroll to it.
+pub(crate) fn in_dock(ctx: &Context, rect: Rect) -> bool {
+    dock(ctx) > 0.0 && rect.center().y >= page_rect(ctx).bottom()
+}
+
+/// Bottom inset for scrolling pages and notices. A trial has its own measured
+/// height, separate from the permanent navigation used to size a grid.
+pub(crate) fn page_foot(ctx: &Context) -> f32 {
+    let room = ctx
+        .data(|d| d.get_temp::<f32>(Id::unique("look-footer")))
+        .unwrap_or_default();
+    foot(ctx).max(room) + dock(ctx)
+}
+
 /// The part of the window a page scrolls in: all of it but what is fixed at the foot.
 pub(super) fn page_rect(ctx: &Context) -> Rect {
     let full = ctx.content_rect();
-    full.with_max_y((full.bottom() - foot(ctx)).max(full.top() + 1.0))
+    full.with_max_y((full.bottom() - page_foot(ctx)).max(full.top() + 1.0))
 }
 
 #[cfg(test)]

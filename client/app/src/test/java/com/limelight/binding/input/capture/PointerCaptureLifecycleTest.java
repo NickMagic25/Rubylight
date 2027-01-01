@@ -6,6 +6,7 @@ import android.os.Looper;
 import android.view.InputDevice;
 import android.view.View;
 
+import org.junit.After;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.robolectric.Robolectric;
@@ -24,13 +25,42 @@ import static org.robolectric.Shadows.shadowOf;
 public class PointerCaptureLifecycleTest {
     @Implements(InputDevice.class)
     public static class Mouse {
+        static int sources = InputDevice.SOURCE_MOUSE;
+
         @Implementation protected static int[] getDeviceIds() { return new int[]{1}; }
         @Implementation protected static InputDevice getDevice(int id) {
             return Shadow.newInstanceOf(InputDevice.class);
         }
         @Implementation protected boolean supportsSource(int source) {
-            return source == InputDevice.SOURCE_MOUSE;
+            return (sources & source) == source;
         }
+    }
+
+    @After
+    public void plainMouseAgain() {
+        Mouse.sources = InputDevice.SOURCE_MOUSE;
+    }
+
+    /** A keyboard cover may call itself a touchscreen as well; Samsung's pen device does too, but names no touchpad. */
+    @Test
+    public void aKeyboardCoverThatAlsoReportsATouchscreenIsCaptured() {
+        int penDevice = InputDevice.SOURCE_TOUCHSCREEN | InputDevice.SOURCE_KEYBOARD | InputDevice.SOURCE_MOUSE;
+        assertEquals(0, capturesWith(penDevice));
+        assertEquals(1, capturesWith(penDevice | InputDevice.SOURCE_TOUCHPAD));
+        assertEquals(1, capturesWith(penDevice | InputDevice.SOURCE_TOUCHPAD | InputDevice.SOURCE_JOYSTICK));
+        assertEquals("a screen with a touchpad source has no keyboard", 0, capturesWith(
+                InputDevice.SOURCE_TOUCHSCREEN | InputDevice.SOURCE_TOUCHPAD | InputDevice.SOURCE_MOUSE));
+    }
+
+    private static int capturesWith(int sources) {
+        Mouse.sources = sources;
+        Activity activity = Robolectric.buildActivity(Activity.class).setup().get();
+        CaptureView view = new CaptureView(activity);
+        AndroidNativePointerCaptureProvider provider = new AndroidNativePointerCaptureProvider(activity, view);
+        provider.enableCapture();
+        int requests = view.requests;
+        provider.disableCapture();
+        return requests;
     }
 
     private static class CaptureView extends View {
@@ -38,6 +68,21 @@ public class PointerCaptureLifecycleTest {
         CaptureView(android.content.Context context) { super(context); }
         @Override public void requestPointerCapture() { requests++; }
         @Override public boolean hasWindowFocus() { return true; }
+    }
+
+    @Test
+    public void legacyCaptureUsesTheSameRequestAfterFocusAndDeviceChanges() {
+        Activity activity = Robolectric.buildActivity(Activity.class).setup().get();
+        CaptureView view = new CaptureView(activity);
+        AndroidNativePointerCaptureProvider provider = new AndroidNativePointerCaptureProvider(activity, view);
+        provider.enableCapture();
+        provider.onWindowFocusChanged(false);
+        provider.onWindowFocusChanged(true);
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(1));
+        assertEquals(2, view.requests);
+        provider.onInputDeviceAdded(2);
+        assertEquals(3, view.requests);
+        provider.disableCapture();
     }
 
     @Test

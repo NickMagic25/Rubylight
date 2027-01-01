@@ -1,6 +1,7 @@
 # Build in this repository. Only the build output under srcdir goes into the package.
 pkgname=rubylight
-pkgver=$(sed -n 's/^version = "\(.*\)"/\1/p' "$startdir/../../Cargo.toml")
+# makepkg takes no hyphen, and pacman sorts 8.3.2beta.1 before 8.3.2, but 8.3.2_beta.1 after it.
+pkgver=$(sed -n 's/^version = "\(.*\)"/\1/p' "$startdir/../../Cargo.toml" | tr -d -)
 pkgrel=1
 pkgdesc='Game streaming host for Nightjar, Moonlight and web browsers'
 arch=(x86_64)
@@ -38,5 +39,5 @@ build() {
 }
 
 package() {
-  "$startdir/../linux/stage.sh" "$srcdir" "$pkgdir" "$pkgver"
+  "$startdir/../linux/stage.sh" "$srcdir" "$pkgdir"
 }

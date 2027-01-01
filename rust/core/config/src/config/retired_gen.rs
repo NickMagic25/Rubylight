@@ -120,6 +120,21 @@ pub const REMOVED_KEYS: &[&str] = &[
     "dd_mode_remapping",
     "mcp_troubleshooting_timeout_minutes",
     "mcp_troubleshooting_restore",
+    "pyrowave_critical_fec_percentage",
+    "limit_framerate",
+    "nvenc_h264_cavlc",
+    "amd_coder",
+    "library_limit_total",
+    "library_limit_steam",
+    "library_limit_epic",
+    "library_limit_battlenet",
+    "library_limit_ea",
+    "library_limit_ubisoft",
+    "library_limit_gog",
+    "library_limit_microsoft",
+    "library_limit_local",
+    "library_limit_rom",
+    "library_limit_playnite",
 ];
 
 /// Prefixes of retired FFmpeg-only Quick Sync and software encoder knobs.
@@ -138,6 +153,13 @@ pub const FOLDED_KEYS: &[&str] = &[
     "dd_config_revert_on_disconnect",
     "nvenc_enable_min_qp",
     "auto_update",
+    "dd_activate_virtual_display",
+    "dd_snapshot_restore_hotkey_modifiers",
+    "motion_as_ds4",
+    "touchpad_as_ds4",
+    "nvenc_high_refresh",
+    "remote_monitor_terminate_on_first_request",
+    "remote_monitor_confirm_app_replacement",
 ];
 
 /// Minimum QP keys and their old defaults when the retired switch was on.

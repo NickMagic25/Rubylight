@@ -10,7 +10,10 @@ on:
     paths: ['client/**', '!client/**/*.md', '!client/docs/**', '!client/fastlane/**', '!client/store-assets/**', '!client/LICENSE.txt', '!client/.github/**', '.config/nextest.toml', '.github/workflows/nightjar-android.yml']
   # Same paths as push, so a pull request is gated before it lands. Nothing here
   # publishes: pre-releases are workflow_dispatch-only in the client original.
+  # The app itself is built only when the maintainer asks with the label `full checks` (docs/building.md, "What a pull
+  # request runs").
   pull_request:
+    types: [opened, reopened, synchronize, labeled]
     paths: ['client/**', '!client/**/*.md', '!client/docs/**', '!client/fastlane/**', '!client/store-assets/**', '!client/LICENSE.txt', '!client/.github/**', '.config/nextest.toml', '.github/workflows/nightjar-android.yml']
   # Weekly, so that main's caches stay fresh when its pushes were tested before (already-green).
   schedule:
@@ -19,7 +22,7 @@ on:
 
 # A newer push to the same branch (including main and wip/**) supersedes any in-flight run.
 concurrency:
-  group: nightjar-android-${{ github.ref }}${{ github.event_name == 'schedule' && '-weekly' || '' }}
+  group: nightjar-android-${{ github.ref }}${{ github.event_name == 'schedule' && '-weekly' || '' }}${{ github.event.action == 'labeled' && github.event.label.name != 'full checks' && github.run_id || '' }}
   cancel-in-progress: true
 
 permissions:
@@ -44,6 +47,7 @@ defaults:
 jobs:
   # Seconds: whether this commit already passed here (.github/actions/already-green).
   gate:
+    if: github.event.action != 'labeled' || github.event.label.name == 'full checks'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -87,6 +91,10 @@ jobs:
     # The Windows/Linux client: Linux build and unit tests (SDL3 is built from source).
     # 24.04 for its glslang-tools 15.1.0, which rebuilds the PQ pass's SPIR-V byte for byte.
     runs-on: ubuntu-24.04
+    # All pull requests together get one runner for this and for desktop-lint, so that a release finds the others free.
+    concurrency:
+      group: ${{ github.event_name == 'pull_request' && 'pull-request-desktop' || format('{0}-desktop', github.run_id) }}
+      queue: max
     timeout-minutes: 45
     env:
       # The dev profile aborts on a panic as the release does, but tests always unwind: with a program in the same
@@ -160,6 +168,10 @@ jobs:
     needs: gate
     if: needs.gate.outputs.green != 'true'
     runs-on: ubuntu-24.04
+    # As desktop.
+    concurrency:
+      group: ${{ github.event_name == 'pull_request' && 'pull-request-desktop' || format('{0}-desktop-lint', github.run_id) }}
+      queue: max
     timeout-minutes: 45
     env:
       # The dev profile aborts on a panic as the release does, but tests always unwind: with a program in the same
@@ -197,8 +209,12 @@ jobs:
   # by side; together they took 26-32 minutes as one job.
   build:
     needs: gate
-    if: needs.gate.outputs.green != 'true'
+    if: needs.gate.outputs.green != 'true' && (github.event_name != 'pull_request' || github.event.label.name == 'full checks')
     runs-on: ubuntu-latest
+    # All pull requests together get one runner for this and for lint, as desktop.
+    concurrency:
+      group: ${{ github.event_name == 'pull_request' && 'pull-request-app' || format('{0}-build', github.run_id) }}
+      queue: max
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -331,6 +347,10 @@ jobs:
     needs: gate
     if: needs.gate.outputs.green != 'true'
     runs-on: ubuntu-latest
+    # As build.
+    concurrency:
+      group: ${{ github.event_name == 'pull_request' && 'pull-request-app' || format('{0}-lint', github.run_id) }}
+      queue: max
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -380,6 +400,10 @@ jobs:
     if: needs.gate.outputs.green != 'true'
     name: unit-tests (${{ matrix.shard }}/4)
     runs-on: ubuntu-latest
+    # All pull requests together get two runners for this, as desktop.
+    concurrency:
+      group: ${{ github.event_name == 'pull_request' && (matrix.shard < 3 && 'pull-request-tests-1' || 'pull-request-tests-2') || format('{0}-unit-tests-{1}', github.run_id, matrix.shard) }}
+      queue: max
     timeout-minutes: 45
     strategy:
       fail-fast: false
@@ -433,7 +457,12 @@ jobs:
           workspaces: 'client/protocol -> target'
           key: ${{ env.DEPENDENCY_CACHE }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      # The Rust workspace tests already run in parallel in the build job (via nextest).
+      # Otherwise the build job tests the shared crates, which a pull request gets only with the label `full checks`.
+      - uses: taiki-e/install-action@2b545d4fd42fdd72ed2a44eab8fedd1850e8f731 # nextest
+        if: github.event_name == 'pull_request' && github.event.label.name != 'full checks'
+      - name: Test the shared Rust crates
+        if: github.event_name == 'pull_request' && github.event.label.name != 'full checks'
+        run: bash protocol/build-android.sh --tests-only
       - name: Check all native regressions with sanitizers
         env:
           TEST_NATIVE_SKIP_WORKSPACE_TESTS: '1'

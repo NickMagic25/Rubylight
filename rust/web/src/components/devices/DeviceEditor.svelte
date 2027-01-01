@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { linuxHost } from '../../lib/platform';
+  import { linuxHost, macHost, windowsHost } from '../../lib/platform';
   import { onMount, tick, untrack } from 'svelte';
   import Badge from '../Badge.svelte';
   import Button from '../Button.svelte';
@@ -14,7 +14,7 @@
   import DeviceDisplayOverrides from './DeviceDisplayOverrides.svelte';
   import { errorMessage as reason } from '../../lib/errors';
   import OverrideCascadeCards from '../library/OverrideCascadeCards.svelte';
-  import { CASCADE_GROUPS, setCount } from '../library/override-cascade';
+  import { CASCADE_KEYS, setCount } from '../library/override-cascade';
   import DeviceFoldersSection from './DeviceFoldersSection.svelte';
   import DevicePermissions from './DevicePermissions.svelte';
   import { accessOf, coopJoinAfterAccess, coopJoinAfterSwitch, withAccess, type Access } from './access';
@@ -36,6 +36,7 @@
   import { readFolders, type SharedFolder } from '../../lib/shared-folders';
   import { session } from '../../lib/session.svelte';
   import { presets } from '../../lib/stream-presets';
+  import { cardFor } from '../settings/values';
 
   let {
     client,
@@ -78,7 +79,7 @@
   // Custom permissions, or a granted Host control, Sleep PC or USB devices, open the section.
   // Nothing closes it again: unticking a box must not snap it shut under the cursor.
   const granted = () =>
-    accessOf(draft.perm) === 'custom' || draft.host_control || draft.pairing_approve || draft.allow_sleep || draft.allow_restart_shutdown || draft.allow_usb;
+    accessOf(draft.perm) === 'custom' || draft.host_control || draft.pairing_approve || draft.allow_sleep || draft.allow_restart_shutdown || draft.allow_usb === true;
   let permissionsOpen = $state(untrack(granted));
   $effect(() => {
     if (granted()) permissionsOpen = true;
@@ -96,7 +97,7 @@
       draft.perm = withAccess(draft.perm, next);
       // A preset decides co-op too (Play games and Everything join, Watch only does not),
       // except that a device turned off stays off.
-      if (!linuxHost) draft.coop_join = coopJoinAfterAccess(draft.coop_join, draft.perm);
+      if (windowsHost) draft.coop_join = coopJoinAfterAccess(draft.coop_join, draft.perm);
     }
   }
 
@@ -170,6 +171,8 @@
   }
 
   onMount(() => {
+    loadHostConfig();
+    if (macHost) return;
     api.displays
       .devices()
       .then((list) => (displays = list))
@@ -184,7 +187,6 @@
         profiles = [];
         profilesError = `Could not list color profiles: ${reason(error)}`;
       });
-    loadHostConfig();
   });
 
   const profileOptions = $derived.by(() => {
@@ -234,15 +236,9 @@
   let presetOpen = $state(untrack(() => presetUnknown));
   const gamepadUnknown = $derived(draft.gamepad !== '' && !GAMEPAD_OPTIONS.some((option) => option.value === draft.gamepad));
   let controllerOpen = $state(untrack(() => gamepadUnknown));
-  // A list is requested before a game is selected. Only devices can change its total.
-  const deviceGroups = [
-    ...CASCADE_GROUPS,
-    { id: 'library', title: 'Game list limits', keys: ['library_limit_total'] },
-  ];
-  const deviceKeys = deviceGroups.flatMap((group) => group.keys);
-  const DEVICE_CASCADE_SKIP = ['play_audio_on_pc'] as const;
+  const DEVICE_CASCADE_SKIP = ['play_audio_on_pc', 'virtual_display_mode'] as const;
   let streamOpen = $state(
-    untrack(() => setCount(deviceKeys.filter((key) => !DEVICE_CASCADE_SKIP.includes(key as (typeof DEVICE_CASCADE_SKIP)[number])), draft.other_overrides) > 0),
+    untrack(() => setCount(CASCADE_KEYS.filter((key) => !DEVICE_CASCADE_SKIP.includes(key as (typeof DEVICE_CASCADE_SKIP)[number])), draft.other_overrides) > 0),
   );
   let soundOpen = $state(untrack(() => Object.values(draft.audio).some((value) => value !== '') || draft.audio_sink !== ''));
   const openWithUnknown = $derived(
@@ -353,7 +349,7 @@
   <section>
     <h3>Permissions</h3>
     <AccessChoice legend="This device can" custom value={access} onchange={chooseAccess} />
-    {#if !linuxHost}
+    {#if windowsHost}
       <Toggle
         label="Can join co-op games"
         hint={launches
@@ -385,13 +381,13 @@
   </section>
   </details>
 
+  {#if !macHost}
   <details class="override" bind:open={streamOpen}><summary>Stream settings {#if cascadeInvalid}<Badge tone="danger">Needs fixing</Badge>{/if}</summary>
   <section>
     <p class="note">A game’s custom setting takes priority. Choose “Use default” to follow the PC.</p>
     {#key cascadeReset}
       <OverrideCascadeCards
         id="{uid}-cascade"
-        groups={deviceGroups}
         layers={[
           { id: 'device', name: draft.name.trim() || 'This device', values: draft.other_overrides },
           { id: 'host', name: 'Host', values: hostConfig },
@@ -409,6 +405,7 @@
   </section>
   </details>
 
+  {/if}
   <details class="override" bind:open={soundOpen}><summary>Sound</summary>
   <section>
     <div class="form-grid">
@@ -421,9 +418,12 @@
       <TristateField
         label="Keep PC audio playing"
         id="{uid}-play-audio-on-pc"
-        hint="Keep audio playing on this PC's speakers while streaming to this device instead of muting them with virtual speakers."
+        hint={macHost
+          ? "Keep audio playing on this Mac's speakers while streaming to this device instead of muting them."
+          : "Keep audio playing on this PC's speakers while streaming to this device instead of muting them with virtual speakers."}
         bind:value={draft.audio.play_audio_on_pc}
       />
+      {#if !macHost}
       <Field
         label="Audio output device"
         id="{uid}-audio-sink"
@@ -440,22 +440,26 @@
           {/each}
         </select>
       </Field>
+      {/if}
       <TristateField
         label="Night mode"
         id="{uid}-night"
         hint="Reduces loud spikes and boosts quiet dialogue for this device."
         bind:value={draft.audio.audio_night_mode}
       />
+      {#if !macHost}
       <TristateField
         label="Headphone surround"
         id="{uid}-surround"
         hint="Converts PC surround sound into directional stereo audio for headphones on this device. Turn off for speakers."
         bind:value={draft.audio.audio_headphone_surround}
       />
+      {/if}
     </div>
   </section>
   </details>
 
+  {#if !macHost}
   <details class="override" bind:open={couchOpen}><summary>Couch menu {#if couchInvalid}<Badge tone="danger">Needs fixing</Badge>{/if}</summary>
   <section>
     <DeviceCouchOverrides {uid} bind:draft {openWithUnknown} {chordUnknown} {holdInvalid} {cornerInvalid} />
@@ -487,7 +491,7 @@
   </section>
   </details>
 
-  {#if !linuxHost || draft.ltr_frames}
+  {#if (!linuxHost && cardFor('amf', session.metadata)) || draft.ltr_frames}
   <details class="override" bind:open={encoderOpen}><summary>Encoder for this device {#if ltrUnknown}<Badge tone="danger">Needs fixing</Badge>{/if}</summary>
   <section>
     <div class="form-grid">
@@ -600,6 +604,8 @@
     </p>
   </section>
   </details>
+
+  {/if}
 
   <!-- Nothing to save, no bar, as on a game's page. -->
   {#if hasEdits || saving}

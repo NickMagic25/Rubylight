@@ -52,7 +52,7 @@ import java.util.concurrent.atomic.AtomicLong;
 @RunWith(RobolectricTestRunner.class)
 @Config(sdk = 29, application = Application.class)
 public class PairingApprovalTest {
-    private static final NativePairing.Request TV = new NativePairing.Request("a1", "TV", "192.168.4.116", 3);
+    private static final NativePairing.Request TV = new NativePairing.Request("a1", "TV", "192.168.6.116", 3);
 
     private static ComputerDetails pc(String uuid) {
         ComputerDetails details = new ComputerDetails();
@@ -342,7 +342,7 @@ public class PairingApprovalTest {
     }
 
     private static PairingWatch.Waiting named(String name) {
-        return new PairingWatch.Waiting(pc("pc"), new NativePairing.Request("a1", name, "192.168.4.116", 3));
+        return new PairingWatch.Waiting(pc("pc"), new NativePairing.Request("a1", name, "192.168.6.116", 3));
     }
 
     @Test
@@ -373,7 +373,7 @@ public class PairingApprovalTest {
             Spanned spanned = (Spanned) from;
             StyleSpan[] bold = spanned.getSpans(0, from.length(), StyleSpan.class);
             assertEquals(1, bold.length);
-            assertEquals("192.168.4.116",
+            assertEquals("192.168.6.116",
                     from.subSequence(spanned.getSpanStart(bold[0]), spanned.getSpanEnd(bold[0])).toString());
             dialog.dismiss();
         }
@@ -603,7 +603,122 @@ public class PairingApprovalTest {
             TextView message = shown.findViewById(android.R.id.message);
             assertTrue(message.getText().toString(), message.getText().toString().contains("PC"));
             assertTrue(message.getText().toString(), message.getText().toString().contains("Nightjar"));
+            assertEquals(controller.get().getString(R.string.webui_refresh), shown.getButton(AlertDialog.BUTTON_POSITIVE).getText().toString());
+            assertTrue(shown.getButton(AlertDialog.BUTTON_NEGATIVE).isEnabled());
             shown.dismiss();
         }
+    }
+
+    private static final String REQUEST = "{\"id\":\"a1\",\"name\":\"TV\",\"address\":\"host\",\"age_seconds\":3}";
+    private static final String FAILURE = "{\"error\":{\"kind\":\"api\",\"message\":\"Try later\",\"http_status\":503,\"code\":\"busy\"}}";
+
+    private static String requests(String rows) {
+        return "{\"ok\":{\"requests\":[" + rows + "]}}";
+    }
+
+    /** Hold the main-thread reply while the remote can still press Refresh or Back. */
+    private static final class Refresh {
+        final List<Runnable> replies = new ArrayList<>();
+        final List<AlertDialog> shown = new ArrayList<>();
+        String reply = requests("");
+        final AlertDialog empty;
+        final View button;
+
+        Refresh(ToolbarIconTintTest.Screen screen) {
+            PairingDialogs dialogs = new PairingDialogs(screen, (title, message) -> {
+                throw new AssertionError(message);
+            }, Runnable::run, replies::add, () -> {
+                throw new AssertionError("unexpected approval");
+            }, shown::add);
+            dialogs.showRequests(pc("pc"), () -> api((op, argument) -> {
+                assertEquals("pairing.requests", op);
+                return reply;
+            }));
+            deliver();
+            empty = shown.get(0);
+            button = empty.getButton(AlertDialog.BUTTON_POSITIVE);
+        }
+
+        void deliver() {
+            assertEquals(1, replies.size());
+            replies.remove(0).run();
+            idle();
+        }
+    }
+
+    @Test
+    public void refreshOpensThePinOrDeviceListOnce() {
+        for (boolean many : new boolean[] {false, true}) {
+            try (ActivityController<ToolbarIconTintTest.Screen> controller =
+                         Robolectric.buildActivity(ToolbarIconTintTest.Screen.class).setup().visible()) {
+                Refresh refresh = new Refresh(controller.get());
+                refresh.reply = requests(many ? REQUEST + "," + REQUEST.replace("a1", "b2") : REQUEST);
+                refresh.button.performClick();
+                assertFalse(refresh.button.isEnabled());
+                assertTrue(refresh.empty.getButton(AlertDialog.BUTTON_NEGATIVE).isEnabled());
+                refresh.button.performClick();
+                refresh.deliver();
+                assertFalse(refresh.empty.isShowing());
+                assertEquals(2, refresh.shown.size());
+                AlertDialog next = refresh.shown.get(1);
+                if (many) {
+                    assertEquals(2, next.getListView().getCount());
+                } else {
+                    assertNotNull(next.findViewById(R.id.pairing_pin_pad));
+                    assertFalse(next.getButton(AlertDialog.BUTTON_POSITIVE).isEnabled());
+                }
+                next.dismiss();
+            }
+        }
+    }
+
+    @Test
+    public void aFailedRefreshCanBeRetriedInPlace() {
+        try (ActivityController<ToolbarIconTintTest.Screen> controller =
+                     Robolectric.buildActivity(ToolbarIconTintTest.Screen.class).setup().visible()) {
+            Refresh refresh = new Refresh(controller.get());
+            TextView message = refresh.empty.findViewById(android.R.id.message);
+            String original = message.getText().toString();
+            refresh.reply = FAILURE;
+            refresh.button.performClick();
+            refresh.deliver();
+            assertTrue(message.getText().toString().contains("Try later"));
+            assertTrue(refresh.button.isEnabled());
+            refresh.reply = requests("");
+            refresh.button.performClick();
+            refresh.deliver();
+            assertEquals(original, message.getText().toString());
+            assertTrue(refresh.empty.isShowing());
+            assertEquals(1, refresh.shown.size());
+            refresh.empty.dismiss();
+        }
+    }
+
+    @Test
+    public void dismissingDuringRefreshDropsBothSuccessAndFailure() {
+        for (String reply : List.of(requests(REQUEST), FAILURE)) {
+            try (ActivityController<ToolbarIconTintTest.Screen> controller =
+                         Robolectric.buildActivity(ToolbarIconTintTest.Screen.class).setup().visible()) {
+                Refresh refresh = new Refresh(controller.get());
+                refresh.reply = reply;
+                refresh.button.performClick();
+                refresh.empty.cancel();
+                refresh.deliver();
+                assertEquals(1, refresh.shown.size());
+                assertFalse(refresh.button.isEnabled());
+            }
+        }
+    }
+
+    @Test
+    public void destroyingTheActivityDropsTheRefresh() {
+        ActivityController<ToolbarIconTintTest.Screen> controller =
+                Robolectric.buildActivity(ToolbarIconTintTest.Screen.class).setup().visible();
+        Refresh refresh = new Refresh(controller.get());
+        refresh.reply = requests(REQUEST);
+        refresh.button.performClick();
+        controller.pause().stop().destroy();
+        refresh.deliver();
+        assertEquals(1, refresh.shown.size());
     }
 }

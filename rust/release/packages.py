@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Writes the Rubylight host's winget, Scoop and Chocolatey files from a release's SHA256SUMS.
+"""Writes the Rubylight host's winget, Scoop, Chocolatey and Homebrew files from a release's SHA256SUMS.
 
   packages.py --version 8.1.0 --sha256sums SHA256SUMS --out packages
 
@@ -132,7 +132,17 @@ def rubylight(release: Release, released: str) -> dict[str, str]:
             "DOCS": DOCS,
         },
     )
+    dmg = f"rubylight-{version}-macos-arm64.dmg"
+    if dmg in release.digests:
+        files["homebrew/Casks/rubylight.rb"] = homebrew(release)
     return files
+
+
+def homebrew(release: Release) -> str:
+    """The Mac disk image can be published separately from the other packages."""
+    digest = release.sha256(f"rubylight-{release.version}-macos-arm64.dmg")
+    return folder(ROOT / "packaging/macos/homebrew", "Casks",
+                  {"VERSION": release.version, "SHA256": digest})["Casks/rubylight.rb"]
 
 
 def main() -> None:

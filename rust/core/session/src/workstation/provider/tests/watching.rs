@@ -132,6 +132,16 @@ pub(super) fn until(what: &str, mut done: impl FnMut() -> bool) {
     }
 }
 
+fn recover(pc: &mut Pc) {
+    let request = AttachRequest {
+        device: start_request(LockPolicy::Continue).device,
+        role: Role::Control,
+        path: AccessPath::Lan,
+        presentation: pc.owner.presentation,
+    };
+    pc.host.recover(request).unwrap();
+}
+
 /// A window that has a new picture at every look.
 pub(super) struct Moving(pub(super) Arc<AtomicUsize>);
 
@@ -489,19 +499,25 @@ fn a_second_window_shares_the_watch_and_a_recovered_session_gets_a_new_one() {
         "a new window doesn't hide the failed check"
     );
     pc.seen.fails.store(false, Ordering::SeqCst);
-    pc.host
-        .recover(AttachRequest {
-            device: start_request(LockPolicy::Continue).device,
-            role: Role::Control,
-            path: AccessPath::Lan,
-            presentation: pc.owner.presentation,
-        })
-        .unwrap();
+    recover(&mut pc);
     pc.host.keep_isolation_watched().unwrap();
     until("a new watch", || {
         pc.host.recent_isolation().unwrap();
         watchers(&pc.seen) == 2
     });
+}
+
+#[test]
+fn what_the_old_watch_found_doesnt_block_a_recovered_session_again() {
+    let mut pc = watched();
+    pc.seen.fails.store(true, Ordering::SeqCst);
+    until("the watch ends", || pc.host.watch_ended());
+    // Somebody else noticed it, too, and nobody asked the watch.
+    assert!(pc.host.still_isolated().is_err());
+    pc.seen.fails.store(false, Ordering::SeqCst);
+    recover(&mut pc);
+    pc.host.keep_isolation_watched().unwrap();
+    pc.host.recent_isolation().unwrap();
 }
 
 #[test]

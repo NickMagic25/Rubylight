@@ -122,7 +122,20 @@ pub(super) fn send_clipboard_and_focus_updates(
 ) {
     // The text field notice for a client that asked (0x553B): reliable,
     // the newest focus at most every 50 ms.
-    if !h.device_guests.full_access(s) {
+    let access = h.device_guests.full_access(s);
+    if p.clipboard_sync
+        .needs_refresh(h.config_version.load(Ordering::Acquire), access)
+    {
+        let allowed = if access {
+            p.config(h, s)
+                .map(|config| clipboard_sync::allowed(&config, &s.launch))
+                .unwrap_or_default()
+        } else {
+            clipboard_sync::Allowed::default()
+        };
+        p.clipboard_sync.refresh(allowed);
+    }
+    if !access {
         p.focus_watch = None;
     } else if s.text_input.queued() {
         let notice = s.text_input.take(Instant::now());
@@ -165,10 +178,11 @@ pub(super) fn send_clipboard_and_focus_updates(
             &frame,
         ) {
             Ok(message) => {
-                if let Err(e) = host
-                    .peer_mut(peer_id)
-                    .send(0, &Packet::new(message, PacketKind::Reliable))
-                {
+                let peer = host.peer_mut(peer_id);
+                if let Err(e) = peer.send(
+                    peer.bulk_channel(),
+                    &Packet::new(message, PacketKind::Reliable),
+                ) {
                     tracing::warn!(error = %e, "clipboard sync frame not sent");
                 }
             }

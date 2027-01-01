@@ -147,10 +147,11 @@ Add `pub const RUBYLIGHT_71_CONTROL_IDS: RangeInclusive<u16> = 0x5550..=0x555F;`
 | `0x5555` | `copilot::COPILOT_MESSAGE_TYPE` | W3 co-pilot | Bidirectional | Reliable | Join, leave and state of a co-pilot: a second device's controller merged into an existing player slot. |
 | `0x5556` | `access::ACCESS_UPDATE_MESSAGE_TYPE` | W5 expiring access | Host → Client | Reliable | `{remaining_s: u32 (0 = permanent), grants: u32, warning: u8 (none, five_minutes, one_minute, ended)}`. |
 | `0x5557` | `glass_clock::GLASS_CLOCK_MESSAGE_TYPE` | W4 glass clock | Client → Host | Unreliable, 1 Hz | Client on-glass present samples (p50/p95 decode-to-glass, unshown count, estimate flag) so host statistics show the whole path. |
-| `0x5558`, `0x555A..=0x555D` | *(Held for designs in work)* | Headroom | — | — | Keep unused in the range test until their designs land. |
+| `0x5558`, `0x555A..=0x555C` | *(Held for designs in work)* | Headroom | — | — | Keep unused in the range test until their designs land. |
 | `0x5559` *(in code)* | `motion_cover::MOTION_COVER_MESSAGE_TYPE` | Motion cover | Bidirectional | Request reliable, moves unreliable | One camera move (a homography, 16 bytes) per picture, the last six with every frame, so a client that lost pictures keeps the last whole one moving. |
+| `0x555D` *(in code)* | `running_game::RUNNING_GAME_MESSAGE_TYPE` | [Running game](../control-messages.md#0x555d-running-game-5-bytes) | Host → Client | Reliable, ordered | The Steam store number of the game that runs, 0 for none. |
 | `0x555E` | `screen_change::SCREEN_CHANGE_MESSAGE_TYPE` | [37 · Fold display](37-fold-display.md) | Bidirectional | Reliable, ordered | Select a predeclared panel, cancel or return the result. Desktop only. No change to `0x5532`. |
-| `0x555F` | *(Free for future reservations)* | Headroom | — | — | Keep unused in the range test. |
+| `0x555F` | `guests_changed::GUESTS_CHANGED_MESSAGE_TYPE` | [Guest changes](../control-messages.md#0x555f-guests-changed-1-byte) | Host to client | Reliable, ordered | Refresh the guest list. No guest data. |
 
 ### 10.2 Video Header Bits & Input Magics
 
@@ -185,12 +186,16 @@ All fields are filled from `rust/core/media-policy/src/extensions.rs` (`Offered`
 | Motion cover | `MotionCoverVersion` *(in code)* | `1` | `a=x-rl-control:0x5559` *(in code)* | Launch `rlMotionCover=1` *(in code)* |
 | W5 Request Access | `RequestAccessVersion` | `1` | *(none)* | HTTPS routes in §10.5 |
 | [37 · Fold display](37-fold-display.md) · `Feature::ScreenChange` / `SCREEN_CHANGE` | `ScreenChangeVersion` | `1` | Add `0x555E` to `a=x-rl-control` only for an accepted launch | Launch or resume `rlScreenChange=1` and `rlOtherScreen=<w>x<h>` in stream orientation. No ANNOUNCE change. |
+| [Guest changes](../multiclient.md) · `Feature::GuestsChanged` / `GUESTS_CHANGED` | `GuestsChangedVersion` | `1` | Add `0x555F` to `a=x-rl-control` only for an accepted stream | Launch or resume with `rlGuestsChanged=1`. No ANNOUNCE change. |
 
 The private display driver also has `CAP_COPY_PRIORITY = 1 << 8` and the add flag `ADD_FLAG_COPY_PRIORITY = 1 << 2`: the host sends the flag only to a driver with the capability, which a driver that won't raise the priority leaves out, and both protocol versions stay unchanged.
+
+The private display driver also has `CAP_OWN_SIZES = 1 << 11` and `IOCTL_ADD_SIZES = ctl_code(0xB11)` for the player's own display sizes (`virtual_display_sizes`): the paired ADD, a count and room for eight sizes, 156 bytes. Only a host that sees the capability sends it. The ADD layouts and both protocol versions stay unchanged.
 
 Design 37 also reserves private display driver `CAP_ADD_PAIR = 1 << 7` and `IOCTL_ADD_PAIR = ctl_code(0xB0F)` for one alternate size at monitor arrival. Keep the existing ADD layout and both protocol versions unchanged. No input magic, native API feature or route.
 
 [Direct RGB](47-direct-rgb.md) reserves private display driver `CAP_DIRECT_RGB = 1 << 10`, `IOCTL_SET_DIRECT_RING = ctl_code(0xB10)` and ring `STATUS_DIRECT_UNAVAILABLE = 8`. Only a host that sees the capability may request a converted generation. The existing fence ring, client features and protocol versions stay unchanged.
+`CAP_LAST_PICTURE = 1 << 12` says that the driver converts the last picture itself when motion stops on a skipped one. The host gives the stream's rate (`W_STREAM_RATE_MHZ`) to a converted ring only with it, so a driver without it skips nothing. Ring status and protocol versions stay unchanged.
 For these peers, slot zero's first reserved word (`W_SLOTS + 6`) coordinates shader preparation on the RGB generation. It is zero at initialization. The host writes 1 to request preparation and the driver answers 2 when ready or 3 on refusal. Before retiring RGB the host claims 2 → 4 atomically. The driver can revoke 2 → 3 if the source changes first. The header remains 648 bytes.
 
 ### 10.4 Native API v1 Features & Routes (`client/protocol/native-api/src/`, `rust/host/web/src/native_api/`)
@@ -583,3 +588,16 @@ uses the same prefix and echoes the challenge in peer_session. An authenticated
 Close on a provider path can carry the four bytes `RLN1` to request native
 reselection when a membership ends. Native paths ignore this hint. The existing
 tunnel framing, Moonlight protocol and native STUN/DHT messages stay unchanged.
+
+## 14. Monitor chosen at launch ([`48-launch-monitor.md`](48-launch-monitor.md))
+
+Preserves `PROTOCOL_VERSION` and `API_VERSION = 1`. Allocates **no control message ID** and no `/serverinfo` element.
+
+| Surface | Reservation | Notes |
+| --- | --- | --- |
+| Native API feature | `LAUNCH_MONITOR = "session.launch_monitor"` | Listed to a device with Launch and Keyboard, never to a guest of an invitation. |
+| Native API route | `GET /session/launch-monitors` | `launch` and Keyboard. Read-only. |
+| `/launch`, `/resume` | `rlLaunchMonitor=<id>` (`launch_monitor::LAUNCH_OPTION`) | One launch's monitor. Ignored by hosts that do not know it. |
+| Launch warning | `launch_monitor_unavailable` (`launch_warning::LAUNCH_MONITOR_UNAVAILABLE`) | The named monitor is not on. The stream shows the usual display. |
+| Launch warning | `launch_monitor_not_allowed` (`launch_warning::LAUNCH_MONITOR_NOT_ALLOWED`) | The launch names a monitor, but its device may not choose one. The stream shows the usual display. |
+| `HostCapabilities::Feature` | `LaunchMonitor`, in Rust only so far | Proven by the native feature and Launch. The Android app does not offer the choice yet, so Java's `HostCapabilities` does not list it. |

@@ -18,7 +18,10 @@ use std::{
 
 mod auth;
 mod codec_probe;
+mod config_version;
 mod desktop_sound;
+#[cfg(windows)]
+pub(crate) mod display_codec;
 pub mod encoder_starts;
 pub mod graphics_check;
 mod library_file;
@@ -28,6 +31,8 @@ pub(crate) mod lost_connection;
 pub(crate) mod pace_memory;
 mod packed_probe;
 mod pairing;
+#[cfg(any(windows, test))]
+mod pyrowave_cache;
 mod pyrowave_gate;
 mod rehearsal_note;
 #[cfg(any(test, feature = "test-support"))]
@@ -99,7 +104,7 @@ pub struct Host {
     pub started_config: Config,
     /// What [`Host::config_snapshot`] last handed out.
     config_snapshot: Mutex<Option<Arc<Config>>>,
-    pub config_version: std::sync::atomic::AtomicU64,
+    pub config_version: config_version::ConfigVersion,
     pub config_save: Mutex<()>,
     pub port_override: Option<u16>,
     pub identity: Identity,
@@ -117,6 +122,7 @@ pub struct Host {
     pub apps: RwLock<Vec<App>>,
     /// The app library file as the host last read or wrote it; see [`Host::reload_apps`].
     apps_stamp: Mutex<Option<FileStamp>>,
+    legacy_cleanup_retry: lifecycle::LegacyCleanupRetry,
     pub sessions: Mutex<Sessions>,
     pub controller_sessions: crate::controller_sessions::Pool,
     pub hardware_metrics: Mutex<Option<std::sync::mpsc::SyncSender<crate::telemetry::Request>>>,
@@ -176,8 +182,12 @@ pub struct Host {
     /// stopped left, or one that needed a signed-in user's session left,
     /// which wait to be probed.
     packed_probe_pending: std::sync::atomic::AtomicU8,
+    /// Settings saves may check only these modes while a disconnected game is open.
+    packed_requested: std::sync::atomic::AtomicU8,
     /// Probes in a row that found the signed-in user's session not ready.
     packed_session_waits: std::sync::atomic::AtomicU8,
+    /// Failed GPU checks have a shorter budget than sign-in waits.
+    packed_failures: std::sync::atomic::AtomicU8,
     /// Packed 4:4:4 modes whose codec the startup probe did not find, warned
     /// about once each.
     packed_codec_missing: std::sync::atomic::AtomicU8,
@@ -192,6 +202,8 @@ pub struct Host {
     /// One optional child probe at a time: packed 4:4:4 at startup or after
     /// a save, and PyroWave probed again.
     optional_probe: Mutex<()>,
+    #[cfg(windows)]
+    display_codecs: display_codec::DisplayCodecs,
     /// The encoder focus check per codec and bit depth, indexed by
     /// [`butterpollo_media_policy::encoder_focus::support_index`].
     focus_support: Mutex<[butterpollo_media_policy::encoder_focus::Support; 5]>,
@@ -221,12 +233,14 @@ pub struct Host {
     pub power: crate::power_action::PowerActions,
     /// Each paired client's `GET /bandwidth-probe` cooldown and budget.
     pub bandwidth_probes: Mutex<butterpollo_media_policy::bandwidth_probe::Limiter>,
+    pub(crate) auto_rate: crate::auto_rate::Checks,
     /// `/pyrowave-bandwidth-probe`'s cooldown and budget per client.
     pub pyrowave_probes: Mutex<butterpollo_media_policy::bandwidth_probe::Limiter>,
     /// File transfer uploads and downloads, all paced together.
     pub file_transfers: crate::file_transfers::Transfers,
     /// The USB devices clients forward to this host.
     pub usb: crate::usb_forward::UsbForwarding,
+    pub usb_setup: crate::usb_setup::UsbSetup,
     /// Stream DVR's running replay buffer and the clips folder's disk lock.
     pub dvr: crate::dvr_store::DvrStore,
     /// The session state machine and its journal.
@@ -255,7 +269,7 @@ pub struct Host {
             Instant,
         )>,
     >,
-    /// What still plays on an idle `app_audio` route after a disconnect from Desktop.
+    /// Who uses the PC, and what still plays, on an idle `app_audio` route after a disconnect.
     pub(crate) desktop_sound: Mutex<desktop_sound::DesktopSound>,
     /// Until when a device that was told to try its launch again in a few seconds may do so
     /// ([`crate::nvhttp::still_closing`]).
@@ -272,6 +286,7 @@ pub struct Host {
     pub monitors: Mutex<BTreeMap<String, Arc<butterpollo_win_display::display::Retained>>>,
     /// The remote monitors still being made, outside the `monitors` lock.
     pub monitors_creating: crate::remote_display::Creating,
+    pub(crate) monitors_ending: crate::remote_display::Ending,
     pub updates: Mutex<Value>,
     pub metadata: Mutex<Option<(Instant, Value)>>,
     pub serverinfo_cache: Mutex<crate::nvhttp::ServerInfoCache>,
@@ -387,6 +402,17 @@ impl Host {
                 .is_some_and(|runtime| runtime.is_busy())
     }
 
+    /// Live check for the media socket. Never reopen the recovery journal
+    /// here. The idle worker checks it before offering a test.
+    pub(crate) fn workstation_in_use(&self) -> bool {
+        self.work_setup.is_busy()
+            || !self
+                .work_runtime
+                .0
+                .try_read()
+                .is_ok_and(|slot| slot.as_ref().is_none_or(|runtime| !runtime.is_busy()))
+    }
+
     pub(crate) fn workstation_busy_with_admission_held(&self) -> bool {
         self.work_setup.is_busy()
             || crate::workstation::services::cleanup_pending_at(&self.directory)
@@ -432,8 +458,10 @@ impl Host {
         &self.maintain_wake
     }
 
-    /// Notifies WebRTC signalling connections that paired clients changed.
+    /// Notifies WebRTC signalling connections and streams when paired clients change.
     pub fn notify_webrtc_clients_changed(&self) {
+        // Granting or revoking Host control also changes who manages the guest list.
+        self.device_guests.changed();
         self.webrtc_clients_epoch
             .send_modify(|n| *n = n.wrapping_add(1));
     }

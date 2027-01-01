@@ -6,6 +6,8 @@
 
 use std::ffi::c_void;
 
+use nightjar_policy::hosts::announced_addresses;
+
 #[cfg(target_os = "ios")]
 pub mod launcher;
 pub mod monitor;
@@ -26,6 +28,10 @@ pub struct DisplayInfo {
     pub safe_right: f32,
     pub is_pad: bool,
     pub reduce_motion: bool,
+    /// The window asked about covers the device's own screen, to half a point in width and in
+    /// height. False on Apple TV, on another screen, for a window beside other apps and without a
+    /// window.
+    pub fills_screen: bool,
     pub valid: bool,
 }
 
@@ -39,17 +45,25 @@ pub struct NetworkInfo {
     pub wired: bool,
     pub expensive: bool,
     pub constrained: bool,
+    pub generation: u64,
+    pub adapter: [u8; 16],
 }
 
 #[cfg(any(target_os = "ios", target_os = "tvos"))]
 mod ffi {
-    use super::{DisplayInfo, NetworkInfo};
+    use super::DisplayInfo;
     use std::ffi::{c_char, c_void};
+
+    unsafe extern "C" {
+        pub fn nj_ios_text_field_editing(ui_window: *mut c_void) -> bool;
+    }
 
     #[cfg(target_os = "ios")]
     unsafe extern "C" {
         pub fn nj_ios_is_foldable(ui_window: *mut c_void) -> bool;
         pub fn nj_ios_known_foldable() -> bool;
+        #[cfg(ios_home_screen)]
+        pub fn nj_ios_go_home() -> bool;
         pub fn nj_ios_regain_key(ui_window: *mut c_void) -> bool;
         pub fn nj_ios_match_screen_scale(ui_window: *mut c_void) -> bool;
         pub fn nj_ios_touch_radius(touch: *mut c_void) -> f32;
@@ -59,13 +73,24 @@ mod ffi {
         pub fn nj_ios_fold_division(ui_window: *mut c_void, out_rect: *mut f32) -> bool;
         pub fn nj_ios_orientations_changed(ui_window: *mut c_void, stay_sideways: bool);
         pub fn nj_ios_window_turned(ui_window: *mut c_void);
-        pub fn nj_ios_text_field_editing(ui_window: *mut c_void) -> bool;
         pub fn nj_ios_pick_files(
             extension: *const c_char,
             many: bool,
             done: unsafe extern "C" fn(*mut c_void, *const *const c_char, usize),
             userdata: *mut c_void,
         );
+    }
+
+    #[cfg(target_os = "tvos")]
+    unsafe extern "C" {
+        pub fn nj_tv_top_shelf_show(
+            games: *const c_char,
+            images: *const *const c_char,
+            pictures: *const *const u8,
+            lens: *const usize,
+            count: usize,
+        ) -> bool;
+        pub fn nj_tv_top_shelf_clear();
     }
 
     unsafe extern "C" {
@@ -108,8 +133,6 @@ mod ffi {
             az: *mut f32,
             rotation: *mut i32,
         ) -> bool;
-        pub fn nj_ios_network_start();
-        pub fn nj_ios_network_read(out: *mut NetworkInfo) -> bool;
         pub fn nj_ios_pasteboard_change_count() -> i64;
         pub fn nj_ios_pasteboard_has_strings() -> bool;
         pub fn nj_ios_pasteboard_has_image() -> bool;
@@ -141,6 +164,8 @@ mod ffi {
         pub fn nj_ios_take_pencil_taps() -> u32;
         pub fn nj_ios_search_show(games: *const c_char);
         pub fn nj_ios_search_take_press(buf: *mut c_char, cap: usize) -> usize;
+        #[cfg(target_os = "ios")]
+        pub fn nj_ios_take_shortcut() -> i32;
         pub fn nj_ios_qr_scan_start(cancel: *const c_char) -> bool;
         pub fn nj_ios_qr_scan_problem() -> i32;
         pub fn nj_ios_qr_scan_take(buf: *mut c_char, cap: usize) -> usize;
@@ -444,6 +469,20 @@ pub fn fold_division(ui_window: *mut c_void) -> Option<nightjar_policy::panel_fo
     }
 }
 
+/// Leaves Nightjar for the Home Screen of an iPhone or iPad. The main thread's. Nothing elsewhere, nor
+/// in a build for Apple's App Store (`build.rs`).
+pub fn go_home() {
+    #[cfg(ios_home_screen)]
+    {
+        // SAFETY: called on the main thread, as UIKit wants.
+        let left = unsafe { ffi::nj_ios_go_home() };
+        eprintln!(
+            "nightjar: to the Home Screen: {}",
+            if left { "asked" } else { "not possible" }
+        );
+    }
+}
+
 /// Returns whether iOS Accessibility Reduce Motion is enabled.
 pub fn reduces_motion() -> bool {
     #[cfg(any(target_os = "ios", target_os = "tvos"))]
@@ -544,6 +583,93 @@ pub fn request_orientation(
     }
 }
 
+/// Refcounted owner state for iOS/tvOS `AVAudioSession` and SDL's `EXTERNAL_AUDIO_SESSION` latch.
+///
+/// Multiple `Connecting` attempts (e.g. a cancelled attempt still draining its worker thread while
+/// a fresh attempt starts) and `Streaming` sessions can overlap briefly. Tracking active holds
+/// guarantees an ending attempt never deactivates a newer attempt's `AVAudioSession` or clears
+/// `EXTERNAL_AUDIO_SESSION`, while dropping any cancelled/reaped attempt releases its hold cleanly
+/// with zero leaks.
+#[derive(Default)]
+struct AudioSessionTracker {
+    active_holds: usize,
+}
+
+impl AudioSessionTracker {
+    fn acquire(&mut self) {
+        self.active_holds = self.active_holds.saturating_add(1);
+    }
+
+    /// Returns `true` when the last active hold was released and `AVAudioSession` should deactivate.
+    fn release(&mut self) -> bool {
+        if self.active_holds == 0 {
+            return false;
+        }
+        self.active_holds -= 1;
+        self.active_holds == 0
+    }
+}
+
+fn audio_session_tracker() -> &'static std::sync::Mutex<AudioSessionTracker> {
+    static TRACKER: std::sync::OnceLock<std::sync::Mutex<AudioSessionTracker>> =
+        std::sync::OnceLock::new();
+    TRACKER.get_or_init(|| std::sync::Mutex::new(AudioSessionTracker::default()))
+}
+
+/// RAII hold on the shared iOS/tvOS `AVAudioSession` configuration.
+///
+/// Acquired by `Connecting::start`, transferred into `Streaming` on success, and released on
+/// background pause, stream end, or drop of any cancelled/failed/reaped attempt. Only deactivates
+/// `AVAudioSession` and clears `EXTERNAL_AUDIO_SESSION` when the last live hold releases.
+pub struct AudioSessionGuard {
+    held: bool,
+}
+
+impl AudioSessionGuard {
+    /// Acquires a hold and configures `AVAudioSession` for playback (and optional mic capture).
+    pub fn acquire(with_mic: bool, allow_bluetooth: bool) -> Self {
+        let mut tracker = audio_session_tracker()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        tracker.acquire();
+        configure_audio_session(with_mic, allow_bluetooth);
+        Self { held: true }
+    }
+
+    /// Reconfigures `AVAudioSession` (re-acquiring the hold if previously released for background).
+    pub fn reconfigure(&mut self, with_mic: bool, allow_bluetooth: bool) {
+        let mut tracker = audio_session_tracker()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !self.held {
+            tracker.acquire();
+            self.held = true;
+        }
+        configure_audio_session(with_mic, allow_bluetooth);
+    }
+
+    /// Releases this hold; deactivates `AVAudioSession` only when no other live attempt or stream
+    /// holds it.
+    pub fn release(&mut self) {
+        if !self.held {
+            return;
+        }
+        self.held = false;
+        let mut tracker = audio_session_tracker()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if tracker.release() {
+            deactivate_audio_session();
+        }
+    }
+}
+
+impl Drop for AudioSessionGuard {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
 /// Configures and activates `AVAudioSession` for low-latency playback (and optional mic capture).
 pub fn configure_audio_session(with_mic: bool, allow_bluetooth: bool) -> bool {
     #[cfg(any(target_os = "ios", target_os = "tvos"))]
@@ -586,8 +712,8 @@ pub fn audio_route_generation() -> u64 {
     }
 }
 
-/// What the sound comes out of: 1 headphones, 2 the device's own speakers, 3 other speakers, 0 for
-/// Bluetooth and USB, which may be either.
+/// What the sound comes out of: 1 headphones, 2 the device's own speakers, 3 other speakers,
+/// 4 mono hands-free audio, 5 Bluetooth stereo on iOS, 0 for USB or an unknown route.
 #[cfg(any(target_os = "ios", target_os = "tvos"))]
 pub fn audio_route() -> i32 {
     // SAFETY: reads the shared `AVAudioSession`'s route.
@@ -638,7 +764,8 @@ pub fn stop_haptics() {
     }
 }
 
-/// Fires a crisp tactile feedback click (`0` light, `1` medium, `2` rigid) for on-screen buttons.
+/// Fires a crisp tactile feedback click (`0` light, `1` medium, `2` rigid, `3` an error, `4` heavy) for
+/// on-screen buttons and the launcher.
 pub fn tap_haptic(style: i32) {
     #[cfg(any(target_os = "ios", target_os = "tvos"))]
     // SAFETY: Dispatches `UIImpactFeedbackGenerator` on main queue.
@@ -703,25 +830,31 @@ pub fn read_device_motion() -> Option<DeviceMotion> {
     }
 }
 
+#[cfg(target_vendor = "apple")]
+unsafe extern "C" {
+    fn nj_ios_network_start();
+    fn nj_ios_network_read(out: *mut NetworkInfo) -> bool;
+}
+
 /// Starts the background `NWPathMonitor` watcher.
 pub fn start_network_monitor() {
-    #[cfg(any(target_os = "ios", target_os = "tvos"))]
+    #[cfg(target_vendor = "apple")]
     // SAFETY: Idempotent `NWPathMonitor` startup.
     unsafe {
-        ffi::nj_ios_network_start();
+        nj_ios_network_start();
     }
 }
 
 /// Reads the latest `NWPathMonitor` status.
 pub fn read_network_info() -> Option<NetworkInfo> {
-    #[cfg(any(target_os = "ios", target_os = "tvos"))]
+    #[cfg(target_vendor = "apple")]
     {
         let mut info = NetworkInfo::default();
         // SAFETY: `info` is a valid stack struct.
-        let ok = unsafe { ffi::nj_ios_network_read(&mut info) };
+        let ok = unsafe { nj_ios_network_read(&mut info) };
         ok.then_some(info)
     }
-    #[cfg(not(any(target_os = "ios", target_os = "tvos")))]
+    #[cfg(not(target_vendor = "apple"))]
     {
         None
     }
@@ -918,12 +1051,12 @@ pub fn keyboard_height() -> f32 {
 
 /// Whether SDL's text field has the keyboard, also while iOS says that one hid. Main thread only.
 pub fn text_field_editing(ui_window: *mut c_void) -> bool {
-    #[cfg(target_os = "ios")]
+    #[cfg(any(target_os = "ios", target_os = "tvos"))]
     {
         // SAFETY: the app's live window, or null, on the main thread.
         unsafe { ffi::nj_ios_text_field_editing(ui_window) }
     }
-    #[cfg(not(target_os = "ios"))]
+    #[cfg(not(any(target_os = "ios", target_os = "tvos")))]
     {
         let _ = ui_window;
         false
@@ -1124,6 +1257,56 @@ pub fn show_in_search(games: &str) {
     }
 }
 
+/// Whether this device has a Top Shelf: Apple TV.
+pub const fn has_top_shelf() -> bool {
+    cfg!(target_os = "tvos")
+}
+
+/// Shows games on the Apple TV's Top Shelf in place of those before: a JSON list of
+/// `{"title", "link", "image"}`, where `image` names the file of one of `pictures`, each a name and
+/// its bytes. False when the app was signed without the folder it shares with its extension. Any
+/// thread, one at a time.
+pub fn show_on_top_shelf(games: &str, pictures: &[(String, Vec<u8>)]) -> bool {
+    #[cfg(target_os = "tvos")]
+    {
+        let names: Result<Vec<_>, _> = pictures
+            .iter()
+            .map(|(name, _)| std::ffi::CString::new(name.as_str()))
+            .collect();
+        let (Ok(games), Ok(names)) = (std::ffi::CString::new(games), names) else {
+            return false;
+        };
+        let images: Vec<_> = names.iter().map(|name| name.as_ptr()).collect();
+        let bytes: Vec<_> = pictures.iter().map(|(_, bytes)| bytes.as_ptr()).collect();
+        let lens: Vec<_> = pictures.iter().map(|(_, bytes)| bytes.len()).collect();
+        // SAFETY: NUL-terminated strings and three arrays of `count` entries, whose pointers and
+        // lengths are those of live slices, all read before the call returns.
+        unsafe {
+            ffi::nj_tv_top_shelf_show(
+                games.as_ptr(),
+                images.as_ptr(),
+                bytes.as_ptr(),
+                lens.as_ptr(),
+                pictures.len(),
+            )
+        }
+    }
+    #[cfg(not(target_os = "tvos"))]
+    {
+        let _ = (games, pictures);
+        false
+    }
+}
+
+/// Takes the games off the Top Shelf, also those an earlier run left there.
+pub fn clear_top_shelf() {
+    #[cfg(target_os = "tvos")]
+    // SAFETY: a call without arguments.
+    unsafe {
+        ffi::nj_tv_top_shelf_clear();
+    }
+}
+
 /// Takes the link of the game that was pressed in the device's search, if one was since the last call.
 pub fn take_search_press() -> Option<String> {
     #[cfg(any(target_os = "ios", target_os = "tvos"))]
@@ -1137,6 +1320,16 @@ pub fn take_search_press() -> Option<String> {
     #[cfg(not(any(target_os = "ios", target_os = "tvos")))]
     {
         None
+    }
+}
+
+/// What Siri or a shortcut asked for since the last call: 1 to continue the last game, 2 for the
+/// games, 3 for the PCs, 0 for nothing. Main thread only.
+#[cfg(target_os = "ios")]
+pub fn take_shortcut() -> i32 {
+    // SAFETY: a call without arguments, on the main thread.
+    unsafe {
+        ffi::nj_ios_take_shortcut()
     }
 }
 
@@ -1220,7 +1413,7 @@ pub fn stop_bonjour_browser() {
 }
 
 /// Drains newly resolved `_nvstream._tcp` hosts as `(name, addresses, port)` tuples.
-pub fn poll_bonjour_hosts() -> Vec<(String, Vec<std::net::IpAddr>, u16)> {
+pub fn poll_bonjour_hosts() -> Vec<(String, Vec<String>, u16)> {
     #[cfg(any(target_os = "ios", target_os = "tvos"))]
     {
         let mut buf = [0u8; 16_384];
@@ -1238,25 +1431,13 @@ pub fn poll_bonjour_hosts() -> Vec<(String, Vec<std::net::IpAddr>, u16)> {
     }
 }
 
-fn parse_bonjour_ip(ip_str: &str) -> Option<std::net::IpAddr> {
-    use std::net::{IpAddr, Ipv6Addr};
-    if let Ok(ip) = ip_str.parse::<IpAddr>() {
-        return Some(ip);
-    }
-    let (addr, zone) = ip_str.split_once('%')?;
-    if zone.is_empty() {
-        return None;
-    }
-    addr.parse::<Ipv6Addr>().ok().map(IpAddr::V6)
-}
-
 /// Parses tab-separated `name\tip\tport` lines emitted by `nj_ios_bonjour_poll`, grouping
-/// addresses by `(name, port)`, filtering loopback, and ordering IPv4 before IPv6.
-pub fn parse_bonjour_poll_lines(raw: &str) -> Vec<(String, Vec<std::net::IpAddr>, u16)> {
+/// addresses by `(name, port)`, without loopback and in the order they are tried. A link-local IPv6
+/// address keeps its zone (`fe80::1%en0`): without it nothing can connect there.
+pub fn parse_bonjour_poll_lines(raw: &str) -> Vec<(String, Vec<String>, u16)> {
     use std::collections::BTreeMap;
-    use std::net::IpAddr;
 
-    let mut grouped: BTreeMap<(String, u16), Vec<IpAddr>> = BTreeMap::new();
+    let mut grouped: BTreeMap<(String, u16), Vec<String>> = BTreeMap::new();
     for line in raw.lines() {
         let mut parts = line.split('\t');
         let Some(name) = parts.next().map(str::trim).filter(|s| !s.is_empty()) else {
@@ -1268,36 +1449,25 @@ pub fn parse_bonjour_poll_lines(raw: &str) -> Vec<(String, Vec<std::net::IpAddr>
         let Some(port_str) = parts.next().map(str::trim) else {
             continue;
         };
-        let Some(ip) = parse_bonjour_ip(ip_str) else {
-            continue;
-        };
-        if ip.is_loopback() {
-            continue;
-        }
         let Ok(port) = port_str.parse::<u16>() else {
             continue;
         };
         if port == 0 {
             continue;
         }
-        let addrs = grouped.entry((name.to_owned(), port)).or_default();
-        if !addrs.contains(&ip) {
-            addrs.push(ip);
-        }
+        let addresses = grouped.entry((name.to_owned(), port)).or_default();
+        addresses.push(ip_str.to_owned());
     }
     grouped
         .into_iter()
-        .map(|((name, port), mut addresses)| {
-            addresses.sort_by_key(|a| !a.is_ipv4());
-            (name, addresses, port)
-        })
+        .map(|((name, port), addresses)| (name, announced_addresses(addresses), port))
+        .filter(|(_, addresses, _)| !addresses.is_empty())
         .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
     /// The second file of a name may replace the picker's first copy, which still waits to be sent.
     #[test]
@@ -1413,7 +1583,7 @@ mod tests {
 
     #[test]
     fn ios_audio_configure_gates_voice_chat_on_bluetooth_and_pins_builtin_mic() {
-        let bridge = include_str!("ios_bridge.m");
+        let bridge = include_str!("ios_bridge.m").replace("\r\n", "\n");
         assert!(
             bridge.contains("(with_mic && allow_bluetooth)\n            ? AVAudioSessionModeVoiceChat\n            : AVAudioSessionModeDefault"),
             "ModeVoiceChat implicitly enables Bluetooth HFP and must only be used when allow_bluetooth is true"
@@ -1424,7 +1594,9 @@ mod tests {
         assert!(bridge.contains("[session setPreferredInput:builtin_mic error:&err]"));
         assert!(bridge.contains("[session setPreferredInput:nil error:&err]"));
         assert!(bridge.contains("AVAudioSessionRouteChangeNotification"));
+        assert!(bridge.contains("AVAudioSessionMediaServicesWereResetNotification"));
         assert!(bridge.contains("g_audio_prefer_builtin_mic"));
+        assert!(bridge.contains("UIBackgroundTaskIdentifier expired = my_task;"));
     }
 
     #[test]
@@ -1448,12 +1620,32 @@ mod tests {
         assert_eq!(parsed[0].2, 47989);
         assert_eq!(
             parsed[0].1,
-            vec![
-                IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50)),
-                IpAddr::V6("fe80::1".parse::<Ipv6Addr>().unwrap()),
-                IpAddr::V6("fe80::2".parse::<Ipv6Addr>().unwrap()),
-                IpAddr::V6("fe80::3".parse::<Ipv6Addr>().unwrap()),
-            ]
+            ["192.168.1.50", "fe80::1", "fe80::2%en0", "fe80::3%5"]
         );
+    }
+
+    #[test]
+    fn audio_session_tracker_avoids_overlapping_attempt_deactivation_and_leaks() {
+        let mut tracker = AudioSessionTracker::default();
+        // Attempt #1 starts.
+        tracker.acquire();
+        assert_eq!(tracker.active_holds, 1);
+        // Attempt #1 is cancelled while worker still runs, and Attempt #2 starts immediately.
+        tracker.acquire();
+        assert_eq!(tracker.active_holds, 2);
+        // Late worker / reaped Attempt #1 drops its hold: MUST NOT deactivate Attempt #2's session.
+        assert!(!tracker.release());
+        assert_eq!(tracker.active_holds, 1);
+        // Attempt #2 finishes or is reaped: last hold drops -> deactivates cleanly.
+        assert!(tracker.release());
+        assert_eq!(tracker.active_holds, 0);
+        // Redundant release never underflows or double-deactivates.
+        assert!(!tracker.release());
+
+        // Single cancelled/reaped attempt releases cleanly with no leak.
+        tracker.acquire();
+        assert_eq!(tracker.active_holds, 1);
+        assert!(tracker.release());
+        assert_eq!(tracker.active_holds, 0);
     }
 }

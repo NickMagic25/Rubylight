@@ -5,7 +5,7 @@ on:
   # so this mirrored workflow only gates pull requests and manual/prerelease dispatches.
   # Docs, store listing and artwork sources don't change the APK.
   pull_request:
-    paths-ignore: ['**/*.md', 'docs/**', 'fastlane/**', 'store-assets/**', 'LICENSE.txt', '.github/ISSUE_TEMPLATE/**', '.github/scripts/**', '.github/workflows/issue-version-check.yml', '.github/*.yml']
+    paths-ignore: ['**/*.md', 'docs/**', 'fastlane/**', 'store-assets/**', 'LICENSE.txt', '.github/ISSUE_TEMPLATE/**', '.github/DISCUSSION_TEMPLATE/**', '.github/scripts/**', '.github/workflows/issue-version-check.yml', '.github/workflows/wishes.yml', '.github/workflows/wish-list.yml', '.github/*.yml']
   workflow_dispatch:
     inputs:
       prerelease_tag:
@@ -16,6 +16,11 @@ on:
         description: Release notes for the pre-release (Markdown)
         type: string
         default: ''
+
+# A new push to a pull request stops the run of the last one. A run by hand may publish and is never stopped.
+concurrency:
+  group: android-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
@@ -116,6 +121,8 @@ jobs:
   # The APKs, lint, the JVM unit tests and the native sanitizer runs are four jobs that run side
   # by side; together they took 26-32 minutes as one job.
   build:
+    # Not for a pull request, so that a release finds the runners free. By hand it builds any branch.
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     permissions:
@@ -375,6 +382,8 @@ jobs:
     timeout-minutes: 45
     strategy:
       fail-fast: false
+      # So that a pull request leaves runners to a release.
+      max-parallel: 2
       matrix:
         shard: [1, 2, 3, 4]
     steps:
@@ -429,7 +438,12 @@ jobs:
           workspaces: 'protocol -> target'
           key: ${{ hashFiles('protocol/Cargo.toml') }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      # The Rust workspace tests already run in parallel in the build job (via nextest).
+      # Otherwise the build job tests the shared crates, which a pull request does not get.
+      - uses: taiki-e/install-action@2b545d4fd42fdd72ed2a44eab8fedd1850e8f731 # nextest
+        if: github.event_name == 'pull_request'
+      - name: Test the shared Rust crates
+        if: github.event_name == 'pull_request'
+        run: bash protocol/build-android.sh --tests-only
       - name: Check all native regressions with sanitizers
         env:
           TEST_NATIVE_SKIP_WORKSPACE_TESTS: '1'

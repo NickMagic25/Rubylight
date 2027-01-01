@@ -10,6 +10,16 @@ impl<T: Target> Dispatch<T> {
     /// Apply a pass of events in order, with one native call where the
     /// order allows; returns why events failed.
     pub fn apply_all(&mut self, events: &[Event]) -> Vec<anyhow::Error> {
+        self.apply_if_current(events, || true).unwrap_or_default()
+    }
+
+    /// Check again after waiting for another injector. An expired desktop
+    /// batch must not start a click after a different device stalled.
+    pub fn apply_if_current(
+        &mut self,
+        events: &[Event],
+        current: impl FnOnce() -> bool,
+    ) -> Option<Vec<anyhow::Error>> {
         if tracing::enabled!(target: "input_timing", tracing::Level::TRACE) {
             for e in events {
                 if let Event::Relative { x, y } = e {
@@ -41,7 +51,7 @@ impl<T: Target> Dispatch<T> {
                 }
             }
             self.flush_pad_batch();
-            return std::mem::take(&mut self.pending.errors);
+            return Some(std::mem::take(&mut self.pending.errors));
         }
         self.pending.pad_batch.clear();
         // Initialize the gamepad thread outside `SEND_ORDER` when a configured
@@ -49,6 +59,9 @@ impl<T: Target> Dispatch<T> {
         // global keyboard/mouse dispatch.
         self.ensure_gamepads_for_guide(events);
         let order = SEND_ORDER.lock().unwrap();
+        if !current() {
+            return None;
+        }
         for e in events {
             if is_gamepad_event(e) && !matches!(e, Event::Haptics(_)) {
                 if self.policy.allows(e) {
@@ -67,12 +80,16 @@ impl<T: Target> Dispatch<T> {
         drop(order);
         self.tell_clicks();
         self.flush_pad_batch();
-        std::mem::take(&mut self.pending.errors)
+        Some(std::mem::take(&mut self.pending.errors))
     }
     /// Pre-initializes `self.gamepads` outside `SEND_ORDER` when `events` will press
     /// `guide_button_hotkey`.
     pub(super) fn ensure_gamepads_for_guide(&mut self, events: &[Event]) {
-        if self.gamepads.is_some() || !self.policy.controller || !self.client_controller_allowed {
+        if self.gamepads.is_some()
+            || self.guide_pads.is_some()
+            || !self.policy.controller
+            || !self.client_controller_allowed
+        {
             return;
         }
         let Some(binding) = self.policy.guide_button_hotkey else {
@@ -201,24 +218,19 @@ impl<T: Target> Dispatch<T> {
             _ => {}
         }
         let start = self.pending.inputs.len();
-        let press = self.stage_event(e)?;
+        let staged = self.stage_event(e)?;
         let end = self.pending.inputs.len();
         if end > start {
-            let staged = match (press, e) {
-                (Some(press), _) => Staged::Press(press),
-                (None, Keyboard { down: false, .. } | MouseButton { down: false, .. }) => {
-                    Staged::Release
-                }
-                _ => Staged::Other,
-            };
-            self.pending.events.push((end, staged));
-        } else if let Some(press) = press {
+            self.pending
+                .events
+                .push((start, end, staged.unwrap_or(Staged::Other)));
+        } else if let Some(Staged::Press(press)) = staged {
             // Nothing to send, such as a key another client holds.
             self.hold(press);
         }
         Ok(())
     }
-    fn stage_event(&mut self, e: &Event) -> Result<Option<Press>> {
+    fn stage_event(&mut self, e: &Event) -> Result<Option<Staged>> {
         use Event::*;
         match e {
             Relative { x, y } => {
@@ -305,18 +317,23 @@ impl<T: Target> Dispatch<T> {
                     if virtual_route {
                         self.virtual_buttons.insert(*button);
                     }
-                    return Ok(Some(Press {
+                    return Ok(Some(Staged::Press(Press {
                         keyboard: false,
                         id: held_id,
                         source: 0,
                         flags: 0,
                         counted: !owned,
                         repeat: None,
+                        synthetic_modifiers: 0,
                         virtual_key: None,
-                    }));
+                    })));
                 }
                 // A release is recorded even when the target refuses it.
                 self.buttons.remove(button);
+                return Ok(Some(Staged::Release {
+                    keyboard: false,
+                    id: held_id,
+                }));
             }
             Scroll { amount, horizontal } => {
                 let index = usize::from(*horizontal);
@@ -352,21 +369,15 @@ impl<T: Target> Dispatch<T> {
                         .on_key(guide_binding, *key, *modifiers, *down)
                     {
                         GuideAction::PressGuide => {
-                            if let Some(pads) = &self.gamepads {
-                                pads.set_guide_override(true);
-                            }
+                            self.set_guide(true);
                             return Ok(None);
                         }
                         GuideAction::ReleaseGuideSwallow => {
-                            if let Some(pads) = &self.gamepads {
-                                pads.set_guide_override(false);
-                            }
+                            self.set_guide(false);
                             return Ok(None);
                         }
                         GuideAction::ReleaseGuideAndPass => {
-                            if let Some(pads) = &self.gamepads {
-                                pads.set_guide_override(false);
-                            }
+                            self.set_guide(false);
                         }
                         GuideAction::Swallow => return Ok(None),
                         GuideAction::Pass => {}
@@ -465,20 +476,25 @@ impl<T: Target> Dispatch<T> {
                 if *down {
                     let virtual_key =
                         T::key_route(&input).filter(|_| self.0.virtual_keyboard_ready());
-                    return Ok(Some(Press {
+                    return Ok(Some(Staged::Press(Press {
                         keyboard: true,
                         id: key,
                         source,
                         flags,
                         counted: !owned,
-                        repeat: (!owned && !is_modifier(key)).then_some(modifiers),
+                        repeat: (!owned && !is_modifier(key) && !is_lock(key)).then_some(modifiers),
+                        synthetic_modifiers: modifiers,
                         virtual_key,
-                    }));
+                    })));
                 }
                 self.keys.remove(&key);
                 self.key_flags.remove(&key);
                 self.key_pressed_at.remove(&key);
                 self.repeat_released(key);
+                return Ok(Some(Staged::Release {
+                    keyboard: true,
+                    id: key,
+                }));
             }
             Text(s) => {
                 let mut units = [0u16; 2];
@@ -512,7 +528,7 @@ impl<T: Target> Dispatch<T> {
     }
 }
 
-fn is_gamepad_event(e: &Event) -> bool {
+pub fn is_gamepad_event(e: &Event) -> bool {
     matches!(
         e,
         Event::Controller { .. }

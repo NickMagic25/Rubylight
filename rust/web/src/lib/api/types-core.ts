@@ -148,7 +148,7 @@ export interface NvidiaEnhancements {
 
 export interface Metadata {
   status: true;
-  platform: 'windows' | 'linux';
+  platform: 'windows' | 'linux' | 'macos';
   version: string;
   host_name: string;
   pc_address: string;
@@ -171,9 +171,13 @@ export interface Metadata {
     configured_backend: string;
     virtual_display_configured: boolean;
     displays: CaptureDisplay[] | null;
+    inactive_connectors?: string[] | null;
     error: string | null;
     /** The login is SteamOS' Game Mode, not a desktop. */
     game_mode?: boolean;
+    /** What a Mac still has to be allowed, in the host's words. */
+    permission?: string | null;
+    input_denied?: boolean;
   };
   /** `d3d12.note`: what Automatic does here with `virtual_display_d3d12`. Absent without the driver and from older hosts. */
   virtual_display: { capable: boolean; ready: boolean; reason: string; protocol: string; d3d12?: { note: string } };
@@ -314,8 +318,10 @@ export interface Client {
   allow_sleep?: boolean | string | null;
   /** Restart and shut down PC from this device. Sent as true or null; only a JSON true grants it. */
   allow_restart_shutdown?: boolean | null;
-  /** USB forwarding from this device. Sent as true or null; only a JSON true grants it. */
+  /** USB devices from this device: the owner's yes or no; without one an own device follows Keyboard and Mouse. */
   allow_usb?: boolean | null;
+  /** Paired by the owner: no browser and nobody who came by an invite. */
+  own_device?: boolean;
   /** Shared folder grants by folder id. Null clears them. */
   shared_folders?: Record<string, 'read' | 'write'> | null;
   do?: unknown;
@@ -334,11 +340,25 @@ export interface UsbAttachment {
   speed: number;
   busid: string;
   /** `detach_failed`: the driver kept it; detaching it again retries. */
-  state: 'waiting' | 'opening' | 'attached' | 'detaching' | 'detach_failed';
+  /** `locked`: nobody is signed in at this PC, which takes the device afterwards. */
+  state: 'locked' | 'waiting' | 'opening' | 'attached' | 'detaching' | 'detach_failed';
   /** The driver's hub port once attached. */
   port: number | null;
   since_unix_ms: number;
   error: string | null;
+}
+/** Where this PC stands with USB devices (`usb.state` of the native API). */
+export type UsbHostState =
+  'ready' | 'needs_setup' | 'setting_up' | 'needs_restart' | 'needs_administrator' | 'off';
+export interface UsbList {
+  status: true;
+  /** Null on a PC that never takes any. */
+  state: UsbHostState | null;
+  /** It is ready, and a restart is the first thing to try if a device does not appear. */
+  restart_may_help?: boolean;
+  /** Why the last set up failed. */
+  error: string | null;
+  devices: UsbAttachment[];
 }
 export type UsbipHealthStatus = 'healthy' | 'needs_repair' | 'not_installed' | 'restart_required';
 export type UsbipFindingSeverity = 'ok' | 'warning' | 'error';
@@ -482,8 +502,10 @@ export interface PlayniteStatus {
   active: boolean;
   /** Playnite was found on the host. */
   available: boolean;
-  /** The plugin is in Playnite's extensions. */
+  /** A library connector is installed. */
   installed: boolean;
+  /** The launcher script is present as well. */
+  complete: boolean;
   installed_version: string | null;
   packaged_version: string | null;
   update_available: boolean;

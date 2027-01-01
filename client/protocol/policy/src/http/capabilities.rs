@@ -23,6 +23,9 @@ const HOST_DISPLAY_MODES_VERSION: [u32; 4] = [2, 2, 1, u32::MAX];
 /// `HostCapabilities.NATIVE_PEN_BARREL_ROLL`: the `native_features` bit (16) for a host
 /// that accepts pen barrel-roll input.
 pub const NATIVE_PEN_BARREL_ROLL: u32 = 16;
+/// `HostCapabilities.NATIVE_FAILURE_REASON`: the host keeps why a stream failed
+/// ([`HostCapabilities::keeps_failure_reason`]). 32 is Java's own motion cover bit.
+pub const NATIVE_FAILURE_REASON: u32 = 64;
 
 impl Evidence {
     fn family(&self) -> Family {
@@ -111,6 +114,12 @@ impl HostCapabilities {
         self.evidence.as_ref()
     }
 
+    /// Where the host stands with USB devices from this device, once its native capabilities
+    /// said so ([`Self::with_native`]).
+    pub fn usb_state(&self) -> Option<rubylight_native_api::usb::UsbHostState> {
+        self.evidence()?.usb_state
+    }
+
     /// These capabilities with what the native API's `GET /capabilities` adds: the file
     /// transfer, USB, image clipboard, shared folder and co-op features and permissions. Read it
     /// again after every serverinfo refresh; until then those features are unknown. A host
@@ -128,6 +137,7 @@ impl HostCapabilities {
         evidence.file_download_permission = native.files.file_download;
         evidence.usb_offered = listed("usb");
         evidence.usb_permission = native.files.usb;
+        evidence.usb_state = native.capabilities.usb.as_ref().map(|usb| usb.state);
         evidence.image_clipboard_offered = listed("clipboard.image");
         evidence.folders_offered = listed("folders");
         evidence.folder_permission = native.files.shared_folders;
@@ -169,6 +179,7 @@ impl HostCapabilities {
         evidence.stream_doctor_offered = listed(rubylight_native_api::feature::STREAM_DOCTOR_V2)
             && (permissions.view || permissions.launch);
         evidence.launch_curtain_offered = listed(rubylight_native_api::feature::LAUNCH_CURTAIN);
+        evidence.auto_rate_check_offered = listed(rubylight_native_api::feature::AUTO_RATE_CHECK);
         evidence.hub_sync_offered = listed(rubylight_native_api::feature::HUB_SYNC);
         evidence.party_audio_offered = listed(rubylight_native_api::feature::AUDIO_PARTY);
         evidence.headphone_surround_offered =
@@ -181,6 +192,9 @@ impl HostCapabilities {
             && (permissions.view || permissions.launch);
         evidence.monitor_switch_offered = listed(rubylight_native_api::feature::MONITOR_SWITCH)
             && (permissions.view || permissions.launch);
+        // Naming a monitor also takes Keyboard, which the host checks before it lists this.
+        evidence.launch_monitor_offered =
+            listed(rubylight_native_api::feature::LAUNCH_MONITOR) && permissions.launch;
         // Changing it takes Launch and Host control, which the host checks and says.
         evidence.frame_generation_offered = listed(rubylight_native_api::feature::FRAME_GENERATION)
             && (permissions.view || permissions.launch);
@@ -208,6 +222,13 @@ impl HostCapabilities {
         let e = self.evidence.as_ref().filter(|e| e.paired)?;
         rubylight_native_api::session::GameTarget::parse(e.game_quit_target.as_deref()?)
             .filter(|target| !target.separate)
+    }
+
+    /// Whether what this device sees running on the PC is its desktop, which has no game to quit.
+    pub fn runs_desktop(&self) -> bool {
+        self.evidence
+            .as_ref()
+            .is_some_and(|e| e.paired && e.game_is_desktop)
     }
 
     /// Capture the game shown on Home before the request can wait in a queue.
@@ -259,6 +280,17 @@ impl HostCapabilities {
             } else {
                 0
             })
+            | (if self.keeps_failure_reason() {
+                NATIVE_FAILURE_REASON
+            } else {
+                0
+            })
+    }
+
+    /// Whether the host keeps why this device's latest stream failed (`RustHostLastFailure`), so
+    /// that an empty answer also says something: nothing went wrong there.
+    pub fn keeps_failure_reason(&self) -> bool {
+        self.evidence.as_ref().is_some_and(|e| e.failure_reason)
     }
 
     /// The host's `CursorShapeVersion` is 2: it accepts a cursor request edge above 96 and may
@@ -367,6 +399,15 @@ impl HostCapabilities {
     /// rather than Apollo's four-byte little-endian payload.
     pub fn one_byte_server_commands(&self) -> bool {
         self.is_legacy_rubylight_evidence()
+    }
+
+    /// The PC has explicitly offered a working virtual display as this device's default.
+    pub fn virtual_display_default(&self) -> bool {
+        self.has(Feature::VirtualDisplay)
+            && self
+                .evidence
+                .as_ref()
+                .is_some_and(|e| e.virtual_display_default == Some(true))
     }
 
     /// Whether the host reads the `clientWireless` RTSP route hint.

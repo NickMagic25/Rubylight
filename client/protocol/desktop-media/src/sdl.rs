@@ -14,11 +14,17 @@ mod latency;
 mod renderer;
 #[cfg(any(target_os = "tvos", test))]
 mod tv_hdr;
+#[cfg(any(target_os = "tvos", test))]
+mod tv_mode;
 
 pub use gpu_present::*;
 pub use hdr::*;
 pub use latency::*;
 pub use renderer::*;
+#[cfg(target_os = "tvos")]
+pub use tv_mode::{
+    leave_tv_mode, return_to_tv_mode, take_tv_output_change, tv_120_presets, tv_display, tv_output,
+};
 
 #[cfg(all(test, target_os = "linux"))]
 use gpu_present::set_pq_present;
@@ -45,6 +51,132 @@ pub fn wheel_turn_under_shift((x, y): (f32, f32)) -> (f32, f32) {
         (0.0, -x)
     } else {
         (x, y)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum ScrollAxis {
+    #[default]
+    Undecided,
+    Vertical,
+    Horizontal,
+    Free,
+}
+
+/// Locks a fractional trackpad scroll gesture onto its dominant axis so small sideways drift during
+/// a vertical swipe (or vertical drift during a horizontal swipe) does not emit stray cross-axis
+/// wheel events that interrupt scrolling in Windows apps (such as Windows Security and other WinUI
+/// surfaces). Whole-notch single-axis mouse wheel turns never engage a lock, and true diagonal
+/// swipes stay free on both axes.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ScrollAxisLock {
+    axis: ScrollAxis,
+    cross_accum: f32,
+    last: Option<std::time::Instant>,
+    /// What a trackpad's turn is multiplied with ([`Self::for_host`]); None leaves it.
+    trackpad: Option<f32>,
+}
+
+/// SDL counts ten points of a trackpad's scroll as one notch on macOS.
+const TRACKPAD_POINTS_PER_NOTCH: f32 = 10.0;
+
+impl ScrollAxisLock {
+    /// For a host that scrolls `points_per_notch` points of its screen for one notch
+    /// (`ScrollPointsPerNotch`, -1 where it does not say). On a Mac, a trackpad then scrolls the
+    /// page there as far as it scrolls one here, instead of a multiple of it in jumps of several
+    /// points; a mouse wheel's whole notches stay as they are.
+    pub fn for_host(points_per_notch: i32) -> Self {
+        Self {
+            trackpad: (cfg!(target_os = "macos") && points_per_notch > 0)
+                .then(|| TRACKPAD_POINTS_PER_NOTCH / points_per_notch as f32),
+            ..Self::default()
+        }
+    }
+
+    const GESTURE_GAP: std::time::Duration = std::time::Duration::from_millis(150);
+    const DOMINANCE_RATIO: f32 = 2.0;
+    const UNLOCK_CROSS_NOTCHES: f32 = 0.5;
+
+    /// Filters a wheel turn `(x, y)` in SDL notch units at timestamp `now`.
+    pub fn filter(&mut self, turn: (f32, f32), now: std::time::Instant) -> (f32, f32) {
+        let (x, y) = self.lock_axis(turn, now);
+        match self.trackpad {
+            // Only a trackpad's fractions decide an axis.
+            Some(scale) if self.axis != ScrollAxis::Undecided => (x * scale, y * scale),
+            _ => (x, y),
+        }
+    }
+
+    fn lock_axis(&mut self, (x, y): (f32, f32), now: std::time::Instant) -> (f32, f32) {
+        let x = if x.is_finite() { x } else { 0.0 };
+        let y = if y.is_finite() { y } else { 0.0 };
+        if x == 0.0 && y == 0.0 {
+            return (0.0, 0.0);
+        }
+        if self
+            .last
+            .is_some_and(|prev| now.saturating_duration_since(prev) >= Self::GESTURE_GAP)
+        {
+            self.axis = ScrollAxis::Undecided;
+            self.cross_accum = 0.0;
+        }
+        self.last = Some(now);
+        let (ax, ay) = (x.abs(), y.abs());
+        match self.axis {
+            ScrollAxis::Undecided => {
+                // Single-axis whole notches come from a discrete mouse wheel (or macOS
+                // Shift+wheel): pass straight through without locking out an immediate tilt click.
+                if (x == 0.0 && y.fract() == 0.0) || (y == 0.0 && x.fract() == 0.0) {
+                    return (x, y);
+                }
+                if ay >= Self::DOMINANCE_RATIO * ax {
+                    self.axis = ScrollAxis::Vertical;
+                    self.cross_accum = 0.0;
+                    (0.0, y)
+                } else if ax >= Self::DOMINANCE_RATIO * ay {
+                    self.axis = ScrollAxis::Horizontal;
+                    self.cross_accum = 0.0;
+                    (x, 0.0)
+                } else {
+                    self.axis = ScrollAxis::Free;
+                    self.cross_accum = 0.0;
+                    (x, y)
+                }
+            }
+            ScrollAxis::Vertical => {
+                if ax >= Self::DOMINANCE_RATIO * ay {
+                    self.cross_accum += ax;
+                    if self.cross_accum >= Self::UNLOCK_CROSS_NOTCHES {
+                        self.axis = ScrollAxis::Free;
+                        self.cross_accum = 0.0;
+                        return (x, y);
+                    }
+                    (0.0, y)
+                } else {
+                    if ay >= ax {
+                        self.cross_accum = 0.0;
+                    }
+                    (0.0, y)
+                }
+            }
+            ScrollAxis::Horizontal => {
+                if ay >= Self::DOMINANCE_RATIO * ax {
+                    self.cross_accum += ay;
+                    if self.cross_accum >= Self::UNLOCK_CROSS_NOTCHES {
+                        self.axis = ScrollAxis::Free;
+                        self.cross_accum = 0.0;
+                        return (x, y);
+                    }
+                    (x, 0.0)
+                } else {
+                    if ax >= ay {
+                        self.cross_accum = 0.0;
+                    }
+                    (x, 0.0)
+                }
+            }
+            ScrollAxis::Free => (x, y),
+        }
     }
 }
 
@@ -1441,6 +1573,8 @@ pub fn capture_screenshot(renderer: *mut SDL_Renderer) -> Result<CapturedScreens
         if surface.is_null() {
             return Err(error());
         }
+        #[cfg(windows)]
+        mark_drawn_light(renderer, surface);
         let rgba = SDL_ConvertSurface(surface, SDL_PIXELFORMAT_RGBA32);
         SDL_DestroySurface(surface);
         if rgba.is_null() {
@@ -1626,7 +1760,7 @@ fn trim_screenshots(dir: &Path) {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 #[cfg(test)]
 #[path = "pq_present_tests.rs"]

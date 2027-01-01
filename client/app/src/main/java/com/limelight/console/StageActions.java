@@ -12,9 +12,63 @@ import android.widget.LinearLayout;
 public final class StageActions extends LinearLayout {
     private boolean under, fill;
     private int gap;
+    private int circle, icon, between, drop;
+    private boolean separate, below;
+
+    /** A round Play in the middle. {@code below} puts the others in a row under it, {@code drop} pixels down: its word stands between. */
+    void center(int circle, int icon, int between, boolean below, int drop) {
+        this.circle = circle;
+        this.icon = icon;
+        this.between = between;
+        this.below = below;
+        this.drop = drop;
+    }
+
+    private void measureCenter(int width) {
+        int count = quiet();
+        // The side with more of them decides: Play stands in the middle.
+        separate = count > 0 && (below || circle + 2 * ((count + 1) / 2) * (icon + between) > width);
+        int cell = makeExact(icon);
+        getChildAt(0).measure(makeExact(circle), makeExact(circle));
+        for (int i = 1; i < getChildCount(); i++) {
+            View button = getChildAt(i);
+            if (button.getVisibility() != GONE) button.measure(cell, cell);
+        }
+        int per = Math.max(1, (width + between) / (icon + between));
+        int rows = separate ? (count + per - 1) / per : 0;
+        setMeasuredDimension(width, circle + (rows == 0 ? 0 : drop + rows * (icon + between) - between));
+    }
+
+    private static int makeExact(int px) { return MeasureSpec.makeMeasureSpec(px, MeasureSpec.EXACTLY); }
+
+    private void placeCenter(int width) {
+        int count = quiet(), step = icon + between, per = Math.max(1, (width + between) / step);
+        int before = count / 2;
+        int middle = (width - circle) / 2;
+        put(getChildAt(0), middle, 0, width);
+        int n = 0;
+        for (int i = 1; i < getChildCount(); i++) {
+            View button = getChildAt(i);
+            if (button.getVisibility() == GONE) continue;
+            if (separate) {
+                int row = n / per;
+                int first = (width - Math.min(per, count - row * per) * step + between) / 2;
+                put(button, first + n % per * step, circle + drop + row * step, width);
+            } else {
+                int x = n < before ? middle - (before - n) * step : middle + circle + between + (n - before) * step;
+                put(button, x, (circle - icon) / 2, width);
+            }
+            n++;
+        }
+    }
 
     public StageActions(Context context, AttributeSet attrs) {
         super(context, attrs);
+    }
+
+    /** Whether the quiet ones stand in a row of their own under a round Play. */
+    boolean separate() {
+        return separate;
     }
 
     /** {@code fill}: both rows are as wide as the room, a phone's. */
@@ -34,6 +88,10 @@ public final class StageActions extends LinearLayout {
 
     @Override
     protected void onMeasure(int widthSpec, int heightSpec) {
+        if (circle != 0) {
+            measureCenter(MeasureSpec.getSize(widthSpec));
+            return;
+        }
         if (!under) {
             super.onMeasure(widthSpec, heightSpec);
             return;
@@ -45,7 +103,8 @@ public final class StageActions extends LinearLayout {
         for (int i = 1; i < getChildCount(); i++) {
             View child = getChildAt(i);
             if (child.getVisibility() == GONE) continue;
-            child.measure(MeasureSpec.makeMeasureSpec(cell, fill ? MeasureSpec.EXACTLY : MeasureSpec.AT_MOST), free);
+            // GameStage gave them only the words the whole row has room for, and "Quit game" needs more than its even share of it.
+            child.measure(MeasureSpec.makeMeasureSpec(fill ? cell : room, fill ? MeasureSpec.EXACTLY : MeasureSpec.AT_MOST), free);
             wide += child.getMeasuredWidth() + gap;
             high = Math.max(high, child.getMeasuredHeight());
         }
@@ -54,6 +113,10 @@ public final class StageActions extends LinearLayout {
 
     @Override
     protected void onLayout(boolean changed, int l, int t, int r, int b) {
+        if (circle != 0) {
+            placeCenter(r - l);
+            return;
+        }
         if (!under) {
             super.onLayout(changed, l, t, r, b);
             return;

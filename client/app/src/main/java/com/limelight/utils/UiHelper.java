@@ -8,9 +8,11 @@ import android.app.GameState;
 import android.app.LocaleManager;
 import android.content.Context;
 import android.content.DialogInterface;
+import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.res.Configuration;
 import android.graphics.Color;
+import android.os.BatteryManager;
 import android.os.Build;
 import android.os.LocaleList;
 import android.view.View;
@@ -33,6 +35,18 @@ import java.util.Locale;
  * locale application, edge-to-edge root setup, and crash/quit prompts.
  */
 public class UiHelper {
+
+    /**
+     * This device's charge from the last {@link Intent#ACTION_BATTERY_CHANGED}, or -1 without a battery. Never ask
+     * {@code BatteryManager.getIntProperty()} on the UI thread instead: it waits for the battery driver, for seconds
+     * on some devices. From Moonlight V+ (qiin2333, GPL-3.0), commit a90ddfa3 (#768).
+     */
+    public static int batteryPercent(Intent battery) {
+        if (battery == null || !battery.getBooleanExtra(BatteryManager.EXTRA_PRESENT, true)) return -1;
+        int level = battery.getIntExtra(BatteryManager.EXTRA_LEVEL, -1);
+        int scale = battery.getIntExtra(BatteryManager.EXTRA_SCALE, -1);
+        return level < 0 || scale <= 0 ? -1 : Math.min(100, level * 100 / scale);
+    }
 
     public static void showDialog(Context context, android.app.Dialog dialog) {
         showDialog(context, dialog, null);
@@ -190,8 +204,9 @@ public class UiHelper {
             activity.getWindow().setNavigationBarContrastEnforced(false);
             rootView.setForceDarkAllowed(false);
         }
-        boolean light = !com.limelight.ui.AppTheme.isDark(activity) &&
-                activity.getResources().getBoolean(R.bool.light_system_bars);
+        android.content.Context page = com.limelight.ui.NightjarActivity.launcherContext(activity);
+        boolean light = !com.limelight.ui.AppTheme.isDark(page) &&
+                page.getResources().getBoolean(R.bool.light_system_bars);
         WindowInsetsControllerCompat controller = WindowCompat.getInsetsController(activity.getWindow(), rootView);
         controller.setAppearanceLightStatusBars(light);
         controller.setAppearanceLightNavigationBars(light);
@@ -216,10 +231,11 @@ public class UiHelper {
     }
 
     public static void displayQuitConfirmationDialog(Activity parent, final Runnable onYes, final Runnable onNo) {
-        displayQuitConfirmationDialog(parent, R.string.applist_quit_confirmation, onYes, onNo);
+        displayQuitConfirmationDialog(parent, R.string.applist_quit_confirmation, R.string.applist_menu_quit, onYes, onNo);
     }
 
-    public static void displayQuitConfirmationDialog(Activity parent, int message, final Runnable onYes, final Runnable onNo) {
+    /** {@code action} is the button that quits, in the words of the menu that led here. */
+    public static void displayQuitConfirmationDialog(Activity parent, int message, int action, final Runnable onYes, final Runnable onNo) {
         DialogInterface.OnClickListener dialogClickListener = new DialogInterface.OnClickListener() {
             @Override
             public void onClick(DialogInterface dialog, int which) {
@@ -242,7 +258,7 @@ public class UiHelper {
         // Cancel has the first focus: two A presses must not lose the game's unsaved progress.
         AlertDialog.Builder builder = new NavigationDialogBuilder(parent).startOnCancel();
         AlertDialog dialog = builder.setMessage(parent.getResources().getString(message))
-                .setPositiveButton(parent.getResources().getString(R.string.applist_menu_quit), dialogClickListener)
+                .setPositiveButton(parent.getResources().getString(action), dialogClickListener)
                 .setNegativeButton(parent.getResources().getString(android.R.string.cancel), dialogClickListener)
                 .setOnCancelListener(ignored -> { if (onNo != null) onNo.run(); })
                 .create();

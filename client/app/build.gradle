@@ -478,6 +478,21 @@ def packInterfaceSounds = tasks.register('packInterfaceSounds', PackInterfaceSou
     resDir.set(layout.buildDirectory.dir('generated/interfaceSoundsRes'))
 }
 
+// Only the common renderer’s Android previews enter the APK. The catalog itself lives in policy.
+abstract class PackPluginPreviews extends Sync {
+    @OutputDirectory abstract DirectoryProperty getAssetsDir()
+}
+
+def packPluginPreviews = tasks.register('packPluginPreviews', PackPluginPreviews) {
+    assetsDir.set(layout.buildDirectory.dir('generated/pluginAssets'))
+    into(assetsDir)
+    from(rootProject.file('plugins')) {
+        into 'plugins'
+        include '*/shots/phone-*.webp', '*/shots/tablet-*.webp', '*/shots/tv-*.webp'
+        includeEmptyDirs = false
+    }
+}
+
 def unitTestFastTests = project.findProperty('fastTests')?.toString()?.equalsIgnoreCase('true') ?: false
 def unitTestRubylightList = project.findProperty('rubylightTestList')
 def unitTestShardProp = project.findProperty('testShard')
@@ -596,12 +611,15 @@ android {
     namespace 'com.limelight'
 
     defaultConfig {
+        if (project.hasProperty("pluginLayoutTest")) {
+            testInstrumentationRunner "com.limelight.ui.PluginLayoutTest"
+        }
         applicationId "com.butterpollo.client"
         minSdk 25
         targetSdk 36
 
-        versionName "8.1.7"
-        versionCode = 464
+        versionName "8.3.1"
+        versionCode = 468
 
         resValue "string", "app_name", brandName
         buildConfigField "boolean", "NETWORK_SDKS", project.hasProperty('overlaySdk') ? 'true' : 'false'
@@ -611,6 +629,9 @@ android {
         // Store builds do not declare the connectedDevice wake-relay service (Play asks for a
         // manual declaration of every service type); the setting and service are GitHub-only.
         buildConfigField "boolean", "WAKE_RELAY_HOST", storeBuild ? 'false' : 'true'
+        // Store builds strip KeyboardAccessibilityService: Google Play restricts AccessibilityService
+        // declarations, so hardware keyboard interception via AccessibilityService is GitHub-only.
+        buildConfigField "boolean", "KEYBOARD_ACCESSIBILITY", storeBuild ? 'false' : 'true'
 
         externalNativeBuild {
             ndkBuild {
@@ -1319,6 +1340,7 @@ def androidRustSources = fileTree(protocolRoot) {
 }
 def buildRustEngine = tasks.register('buildRustEngine', CargoAndroidBuild) {
     sources.from(androidRustSources)
+    sources.from(fileTree(rootProject.file('plugins')) { include '*/plugin.json' })
     sources.from(fileTree('src/main/jni/moonlight-core/opus') { include '*/libopus.a' })
     if (toolchainFile.exists()) {
         sources.from(toolchainFile)
@@ -1453,6 +1475,7 @@ abstract class CargoHostBuild extends DefaultTask {
 
 def buildHostNightjarCore = tasks.register('buildHostNightjarCore', CargoHostBuild) {
     sources.from(androidRustSources)
+    sources.from(fileTree(rootProject.file('plugins')) { include '*/plugin.json' })
     if (toolchainFile.exists()) {
         sources.from(toolchainFile)
     }
@@ -1504,14 +1527,39 @@ abstract class VerifyInstallPermission extends DefaultTask {
         if (entries.service && service.'@android:foregroundServiceType'.text() != 'connectedDevice') {
             throw new GradleException('Wake relay must declare connectedDevice.')
         }
+        // KeyboardAccessibilityService is GitHub-only; store builds (-PgithubUpdates=false) must
+        // declare neither the service nor BIND_ACCESSIBILITY_SERVICE.
+        def kbServices = parsed.application.service.findAll {
+            it.'@android:name'.text() == 'com.limelight.binding.input.KeyboardAccessibilityService'
+        }
+        def hasBindAccessibility = parsed.application.service.any {
+            it.'@android:permission'.text() == 'android.permission.BIND_ACCESSIBILITY_SERVICE'
+        }
+        if (storeRelease.get()) {
+            if (!kbServices.isEmpty() || hasBindAccessibility) {
+                throw new GradleException(
+                        'The store build (-PgithubUpdates=false) still declares KeyboardAccessibilityService or BIND_ACCESSIBILITY_SERVICE.')
+            }
+        } else {
+            if (kbServices.size() != 1) {
+                throw new GradleException(
+                        "The GitHub build must declare KeyboardAccessibilityService once (found ${kbServices.size()}).")
+            }
+            if (kbServices[0].'@android:permission'.text() != 'android.permission.BIND_ACCESSIBILITY_SERVICE') {
+                throw new GradleException(
+                        'KeyboardAccessibilityService must require android.permission.BIND_ACCESSIBILITY_SERVICE.')
+            }
+        }
         stampFile.get().asFile.text = "REQUEST_INSTALL_PACKAGES ${present ? 'declared' : 'absent'}\n" +
-                "WAKE_RELAY_SERVICE ${entries.service ? 'declared' : 'absent'}\n"
+                "WAKE_RELAY_SERVICE ${entries.service ? 'declared' : 'absent'}\n" +
+                "KEYBOARD_ACCESSIBILITY_SERVICE ${kbServices.isEmpty() ? 'absent' : 'declared'}\n"
     }
 }
 
 androidComponents {
     onVariants(selector().all()) { variant ->
         variant.sources.jniLibs?.addGeneratedSourceDirectory(buildRustEngine) { it.outputDir }
+        variant.sources.assets?.addGeneratedSourceDirectory(packPluginPreviews) { it.assetsDir }
         variant.sources.res?.addGeneratedSourceDirectory(packInterfaceSounds) { it.resDir }
     }
     onVariants(selector().withBuildType('release')) { variant ->

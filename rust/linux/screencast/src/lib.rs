@@ -4,6 +4,7 @@
 //! PipeWire, in the compositor's GPU buffers or in shared memory.
 #![cfg(target_os = "linux")]
 
+mod copy;
 #[cfg(test)]
 mod early_tests;
 mod kwin;
@@ -20,8 +21,20 @@ use std::{
 };
 pub use stream::{Cursor, Error, Frame, PlaneLayout};
 
+/// Whether a capture copies the desktop's pictures while the pointer moves.
+pub enum Copying {
+    /// In this layout.
+    On(u64),
+    /// Not at all, and why: the desktop's own buffers serve.
+    Off(String),
+    /// No more, as a copy failed.
+    Failed(String),
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Options {
+    /// Called once on the PipeWire loop before it delivers pictures.
+    pub on_streaming: Option<extern "C" fn()>,
     /// The compositor's connection; `None` on X11.
     pub connection: Option<wayland_client::Connection>,
     /// The connector's name, such as `DP-1`. The first output, or the one the user picks, when
@@ -37,6 +50,8 @@ pub struct Options {
     pub modifiers: Vec<u64>,
     /// Render device selected for this cast, to import explicit synchronization points.
     pub render_node: Option<PathBuf>,
+    /// Copy pictures on that device where the desktop would lose some for want of a buffer.
+    pub copies: bool,
     /// Prefer a 10-bit BT.2020 PQ buffer when available.
     pub hdr: bool,
     /// Where the portal's permission is kept, so that it asks only once.
@@ -213,6 +228,10 @@ impl Capture {
             };
             stream::wait(self.stream.poll_fd(), timeout);
         }
+    }
+    /// News about [`Options::copies`], once each time it changes.
+    pub fn copies(&mut self) -> Option<Copying> {
+        self.stream.note()
     }
     /// Readable when [`Self::next`] has something to do.
     pub fn poll_fd(&self) -> BorrowedFd<'_> {

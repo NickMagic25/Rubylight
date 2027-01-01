@@ -51,9 +51,9 @@ impl Head {
     pub(super) fn show(self, ui: &mut Ui, pc: &Host) -> bool {
         let low = Form::of(ui.ctx()).is_low();
         let (over_title, over_line, over_actions) = if low {
-            (2.0, 4.0, space::L)
+            (2.0, 4.0, crate::theme::plugin_metrics::gap(space::L))
         } else {
-            (6.0, 8.0, space::XL)
+            (6.0, 8.0, crate::theme::plugin_metrics::gap(space::XL))
         };
         show_line(ui, &self.status, self.busy);
         ui.add_space(over_title);
@@ -77,7 +77,7 @@ fn show_line(ui: &mut Ui, line: &Line, busy: bool) {
     let set = stage::line_galley(ui, line, room);
     let (rect, response) = ui.allocate_exact_size(vec2(room, set.size().y), Sense::hover());
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &line.words));
-    stage::paint_line(ui, rect.min, line, set);
+    stage::paint_line(ui.painter(), rect.min, line, set);
     if busy {
         let dot = Rect::from_center_size(
             pos2(rect.left() + 4.0, rect.top() + t::TYPE_BODY_LINE / 2.0),
@@ -94,13 +94,18 @@ fn show_name(ui: &mut Ui, name: &str, status: &str) -> bool {
     let named = Act::new(id, tr("Details"))
         .icon(Icon::Info)
         .tone(Tone::Plain);
-    let details = if room - named.width(ui) - space::L >= NAME_LEAST {
-        named
-    } else {
-        Act::lone(id, Icon::Info, tr("Details"))
-    };
+    let details =
+        if room - named.width(ui) - crate::theme::plugin_metrics::gap(space::L) >= NAME_LEAST {
+            named
+        } else {
+            Act::lone(id, Icon::Info, tr("Details"))
+        };
     let details_w = details.width(ui);
-    let title = stage::title(ui, name, room - details_w - space::L);
+    let title = stage::title(
+        ui,
+        name,
+        room - details_w - crate::theme::plugin_metrics::gap(space::L),
+    );
     let cut = title.elided;
     let height = title.size().y.max(t::SIZE_TOUCH_MIN);
     let (rect, _) = ui.allocate_exact_size(vec2(room, height), Sense::hover());

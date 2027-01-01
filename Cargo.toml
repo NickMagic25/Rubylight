@@ -21,6 +21,9 @@ members = [
     "rust/linux/wlcapture",
     "rust/linux/screencast",
     "rust/linux/encode",
+    "rust/mac/display",
+    "rust/mac/graphics",
+    "rust/mac/io",
     "rust/host",
     "rust/host/stream",
     "rust/host/webrtc",
@@ -48,7 +51,7 @@ resolver = "3"
 rusty_enet = { path = "client/protocol/vendor/rusty_enet" }
 
 [workspace.package]
-version = "8.1.7"
+version = "8.3.1"
 edition = "2024"
 rust-version = "1.94"
 license = "GPL-3.0-only"

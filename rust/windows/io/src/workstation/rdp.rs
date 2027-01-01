@@ -17,7 +17,7 @@ use windows::{
 
 const PORT: u16 = 3389;
 
-fn setting(key: PCWSTR, name: PCWSTR) -> Result<u32> {
+pub(super) fn setting(key: PCWSTR, name: PCWSTR) -> Result<u32> {
     let mut value = 0u32;
     let mut size = size_of::<u32>() as u32;
     // SAFETY: Both strings are static and the buffer is the size of one DWORD.
@@ -34,6 +34,43 @@ fn setting(key: PCWSTR, name: PCWSTR) -> Result<u32> {
         .ok()?;
     }
     Ok(value)
+}
+
+/// Windows' service or its listener isn't there yet, and nothing else is in the way.
+/// Shortly after a restart this host can be faster than both.
+#[derive(Debug)]
+struct NotUp(&'static str);
+
+impl std::fmt::Display for NotUp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+/// Whether the same check can pass a moment later without anybody changing a setting.
+pub fn may_come_up(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<NotUp>().is_some()
+}
+
+/// The service PID alone cannot tell which DLL Windows is configured to host.
+/// RegGetValueW expands REG_EXPAND_SZ. Never load the configured DLL or
+/// resolve its path on disk. Unknown settings leave the usual checks in place.
+pub fn replacement_configured() -> bool {
+    let Some(value) = crate::steam::registry_string(
+        HKEY_LOCAL_MACHINE,
+        r"SYSTEM\CurrentControlSet\Services\TermService\Parameters",
+        "ServiceDll",
+    ) else {
+        return false;
+    };
+    crate::os_helpers::system_directory().is_ok_and(|dir| replacement(&value, &dir))
+}
+
+fn replacement(value: &str, system: &std::path::Path) -> bool {
+    let value = value.trim().trim_matches('"').replace('/', r"\");
+    let path = value.strip_prefix(r"\\?\").unwrap_or(&value);
+    std::path::Path::new(path).is_absolute()
+        && !path.eq_ignore_ascii_case(&system.join("termsrv.dll").to_string_lossy())
 }
 
 fn service_pid() -> Result<u32> {
@@ -58,7 +95,8 @@ fn service_pid() -> Result<u32> {
         QueryServiceStatusEx(*service, SC_STATUS_PROCESS_INFO, Some(data), &mut 0)?;
         ensure!(
             status.dwCurrentState == SERVICE_RUNNING && status.dwProcessId != 0,
-            "Windows Remote Desktop Services is not running"
+            anyhow::Error::msg("no service")
+                .context(NotUp("Windows Remote Desktop Services is not running"))
         );
         Ok(status.dwProcessId)
     }
@@ -192,7 +230,9 @@ fn listener(pid: u32) -> Result<()> {
     check_table!(true, true, MIB_UDP6ROW_OWNER_PID, None);
     ensure!(
         local && service_pid()? == pid,
-        "Windows Remote Desktop does not own the loopback listener"
+        anyhow::Error::msg("no listener").context(NotUp(
+            "Windows Remote Desktop does not own the loopback listener"
+        ))
     );
     Ok(())
 }
@@ -200,6 +240,37 @@ fn listener(pid: u32) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn remote_desktop_service_dll_is_compared_to_the_system_directory() {
+        let system = std::path::Path::new(r"D:\Windows\System32");
+        for value in [
+            r"D:\WINDOWS\system32\TermSrv.DLL",
+            r"\\?\D:\Windows\System32\termsrv.dll",
+            "",
+            "termsrv.dll",
+        ] {
+            assert!(!replacement(value, system));
+        }
+        for value in [r"D:\Windows\System32\TermWrap.dll", r"D:\Other\termsrv.dll"] {
+            assert!(replacement(value, system));
+        }
+    }
+
+    #[test]
+    fn only_a_missing_service_or_listener_is_worth_a_wait() {
+        for step in [
+            RefusalStep::RemoteDesktopService,
+            RefusalStep::RemoteDesktopListener,
+        ] {
+            let missing = anyhow::Error::msg("none").context(NotUp("not there"));
+            assert!(may_come_up(&missing.context(step)));
+            assert!(!may_come_up(&at(step, "another process owns it")));
+        }
+        let port = u32::from(PORT.to_be());
+        let other = inspect(&[1, 0, port, 11], 3, 1, 2, Some(0), 10).unwrap_err();
+        assert!(!may_come_up(&other));
+    }
+
     #[test]
     fn only_a_complete_table_with_exclusive_service_ownership_passes() {
         let port = u32::from(PORT.to_be());

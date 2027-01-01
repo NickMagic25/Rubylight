@@ -135,6 +135,14 @@ impl SessionThread<'_> {
         // Keep capture and display leases owned until the encoder has
         // terminated, even if a driver blocks its drop indefinitely.
         drop(pyrowave_sender);
+        tracing::info!(
+            stream_id = %s.launch.id,
+            qsv_readbacks = s.stats.qsv_readbacks.load(Ordering::Relaxed),
+            gso_fallback_batches = s.stats.gso_fallback_batches.load(Ordering::Relaxed),
+            compute_fallbacks = s.stats.compute_fallbacks.load(Ordering::Relaxed),
+            shared_capture_fallbacks = latest.as_ref().map_or(0, |source| source.fallbacks.load(Ordering::Relaxed)),
+            "video fallback totals"
+        );
         // Frees the WebRTC media port; a link the worker never took goes with it.
         drop(webrtc_sender);
         h.webrtc_links.discard(&s.launch.id);
@@ -174,7 +182,7 @@ impl SessionThread<'_> {
         // The encoders' reused frame buffers go with the last stream that used them; this
         // session's streaming scope ended above, after the encoder, capture and display leases.
         ending.step("frame buffers", || {
-            butterpollo_media_policy::frame_pool::clear_after_stream(butterpollo_win_graphics::timing::StreamingScope::active());
+            crate::idle_memory::release();
             butterpollo_win_graphics::compute::drain_retained();
         });
         if s.launch.role == Role::RemoteMonitor && !crate::remote_display::has_newer_stream(&h, &s) {

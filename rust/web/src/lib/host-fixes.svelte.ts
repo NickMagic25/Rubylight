@@ -3,7 +3,7 @@
 import { api, ApiError, type GamepadDriverStatus, type PowerStatus } from './api';
 import { failed, notify } from './feedback.svelte';
 import { marked } from './format';
-import { warningKey, type Check } from './host-readiness';
+import { warningKey, type Check, type Fix } from './host-readiness';
 import { checkPowerStatus } from './power';
 import { refreshMetadata } from './session.svelte';
 
@@ -13,6 +13,12 @@ export const fixes = $state({
   /** `warningKey`s dismissed here: hidden at once; the host keeps them hidden until their text changes. */
   dismissed: [] as string[],
 });
+
+/** What a fix that isn't a setting says when it failed. */
+const FAILED: Partial<Record<Fix['kind'], string>> = {
+  driver: 'The gamepad driver was not set up',
+  firewall: 'Windows Firewall still blocks Rubylight',
+};
 
 const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -87,6 +93,10 @@ export async function applyFix(check: Check, after?: (power: PowerStatus | null)
     }
     if (fix.kind === 'driver') {
       await driver();
+    } else if (fix.kind === 'firewall') {
+      // The rules are still there, only off: their names are how somebody undoes it.
+      const names = (await api.allowThroughFirewall()).turned_off.join(', ');
+      if (names) notify(`Turned off in Windows Firewall: ${names}`, 'ok', 0);
     } else if (fix.kind === 'retry') {
       await api.retryWarning(fix.code);
     } else {
@@ -95,7 +105,7 @@ export async function applyFix(check: Check, after?: (power: PowerStatus | null)
     await refreshMetadata().catch(() => {});
     after?.(null);
   } catch (error) {
-    failed(fix.kind === 'driver' ? 'The gamepad driver was not set up' : 'Changing the setting failed', error, 'danger');
+    failed(FAILED[fix.kind] ?? 'Changing the setting failed', error, 'danger');
   } finally {
     fixes.running = '';
   }

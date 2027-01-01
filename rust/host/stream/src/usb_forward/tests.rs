@@ -9,6 +9,8 @@ use tokio::{
     net::TcpStream,
 };
 
+mod ahead;
+mod checks;
 mod relay;
 
 const SESSION: &str = "session-1";
@@ -28,7 +30,7 @@ fn request(request_id: u32, busid: &str) -> UsbMessage {
     }
 }
 
-pub(crate) use super::test_support::{FakeVhci, Script, client};
+pub(crate) use super::test_support::{FakeVhci, Script, client, rules};
 
 fn forwarding(vhci: Arc<dyn Vhci>) -> Arc<UsbForwarding> {
     let forwarding = Arc::new(UsbForwarding::default());
@@ -58,7 +60,13 @@ fn token(messages: &[UsbMessage]) -> [u8; TOKEN_BYTES] {
 
 /// Asks for the device and returns its token.
 fn asked(forwarding: &UsbForwarding, request_id: u32) -> [u8; TOKEN_BYTES] {
-    forwarding.on_message(SESSION, &client(true), true, 4, request(request_id, BUSID));
+    forwarding.on_message(
+        SESSION,
+        &client(true),
+        2,
+        rules(4),
+        request(request_id, BUSID),
+    );
     token(&forwarding.take(SESSION, Instant::now()))
 }
 
@@ -67,38 +75,30 @@ fn attach_requests_are_refused_by_setting_permission_busid_driver_and_limit() {
     let (ready, _) = FakeVhci::new(true);
     let forwarding = forwarding(ready);
     let now = Instant::now();
-    let ask = |client: &Client, enabled: bool, limit: u8, busid: &str| {
-        forwarding.on_message(SESSION, client, enabled, limit, request(7, busid));
+    let ask = |rules: Rules, busid: &str| {
+        forwarding.on_message(SESSION, &client(true), 2, rules, request(7, busid));
         refusal(&forwarding.take(SESSION, now))
     };
+    let off = Rules {
+        enabled: false,
+        ..rules(4)
+    };
+    assert_eq!(ask(off, BUSID), Some(UsbReason::Disabled));
+    let not_allowed = Rules {
+        permitted: false,
+        ..rules(4)
+    };
+    assert_eq!(ask(not_allowed, BUSID), Some(UsbReason::Permission));
     assert_eq!(
-        ask(&client(true), false, 4, BUSID),
-        Some(UsbReason::Disabled)
-    );
-    assert_eq!(
-        ask(&client(false), true, 4, BUSID),
-        Some(UsbReason::Permission)
-    );
-    // Full control never implies USB.
-    let mut full_control = client(false);
-    full_control.perm = u32::MAX;
-    assert_eq!(
-        ask(&full_control, true, 4, BUSID),
-        Some(UsbReason::Permission)
-    );
-    let mut disabled = client(true);
-    disabled.enabled = false;
-    assert_eq!(ask(&disabled, true, 4, BUSID), Some(UsbReason::Permission));
-    assert_eq!(
-        ask(&client(true), true, 4, "-1 --remote evil"),
+        ask(rules(4), "-1 --remote evil"),
         Some(UsbReason::DeviceError)
     );
-    assert_eq!(ask(&client(true), true, 0, BUSID), Some(UsbReason::Limit));
+    assert_eq!(ask(rules(0), BUSID), Some(UsbReason::Limit));
     assert!(forwarding.list().is_empty());
 
     let (missing, _) = FakeVhci::new(false);
     let forwarding = self::forwarding(missing);
-    forwarding.on_message(SESSION, &client(true), true, 4, request(7, BUSID));
+    forwarding.on_message(SESSION, &client(true), 2, rules(4), request(7, BUSID));
     assert_eq!(
         refusal(&forwarding.take(SESSION, now)),
         Some(UsbReason::Driver)
@@ -109,15 +109,15 @@ fn attach_requests_are_refused_by_setting_permission_busid_driver_and_limit() {
 fn the_device_limit_counts_every_client() {
     let (vhci, _) = FakeVhci::new(true);
     let forwarding = forwarding(vhci);
-    forwarding.on_message("session-a", &client(true), true, 1, request(1, BUSID));
+    forwarding.on_message("session-a", &client(true), 2, rules(1), request(1, BUSID));
     token(&forwarding.take("session-a", Instant::now()));
-    forwarding.on_message("session-b", &client(true), true, 1, request(1, BUSID));
+    forwarding.on_message("session-b", &client(true), 2, rules(1), request(1, BUSID));
     assert_eq!(
         refusal(&forwarding.take("session-b", Instant::now())),
         Some(UsbReason::Limit)
     );
     // A repeated request id is ignored, not attached twice.
-    forwarding.on_message("session-a", &client(true), true, 4, request(1, BUSID));
+    forwarding.on_message("session-a", &client(true), 2, rules(4), request(1, BUSID));
     assert!(forwarding.take("session-a", Instant::now()).is_empty());
     assert_eq!(forwarding.list().len(), 1);
 }
@@ -197,7 +197,11 @@ fn a_message_queued_after_the_loops_look_is_taken_on_the_next_one() {
     assert!(forwarding.take(SESSION, now).is_empty());
     assert!(!forwarding.queued(), "a quiet pass reads the gate clear");
     // The refusal lands after the look above.
-    forwarding.on_message(SESSION, &client(true), false, 4, request(7, BUSID));
+    let off = Rules {
+        enabled: false,
+        ..rules(4)
+    };
+    forwarding.on_message(SESSION, &client(true), 2, off, request(7, BUSID));
     assert!(forwarding.queued(), "the next pass sees the answer");
     assert_eq!(
         refusal(&forwarding.take(SESSION, now)),
@@ -206,7 +210,7 @@ fn a_message_queued_after_the_loops_look_is_taken_on_the_next_one() {
     assert!(!forwarding.queued(), "the answer was taken");
     // An attachment whose tunnel has not opened keeps the gate set: its
     // failure has to be reported when its token runs out.
-    forwarding.on_message(SESSION, &client(true), true, 4, request(8, BUSID));
+    forwarding.on_message(SESSION, &client(true), 2, rules(4), request(8, BUSID));
     assert!(forwarding.queued(), "the token still waits");
     token(&forwarding.take(SESSION, now));
     assert!(forwarding.queued(), "the attachment is still to open");
@@ -232,8 +236,8 @@ fn waiting_attachments_end_with_the_client_the_console_and_the_session() {
     forwarding.on_message(
         SESSION,
         &client(true),
-        true,
-        4,
+        2,
+        rules(4),
         UsbMessage::Detach { request_id: 1 },
     );
     assert!(matches!(
@@ -265,7 +269,7 @@ fn waiting_attachments_end_with_the_client_the_console_and_the_session() {
     assert!(forwarding.claim(&token, "cert-phone", now).is_err());
 
     asked(&forwarding, 3);
-    forwarding.on_message("other", &client(true), true, 4, request(1, BUSID));
+    forwarding.on_message("other", &client(true), 2, rules(4), request(1, BUSID));
     assert!(matches!(
         forwarding.end_session(SESSION)[..],
         [
@@ -281,7 +285,7 @@ fn waiting_attachments_end_with_the_client_the_console_and_the_session() {
     assert!(forwarding.end_session(SESSION).is_empty());
 }
 
-/// A client device: answers the driver's import with the requested device.
+/// A client device: answers the import with the requested device.
 async fn serve_import(client: &mut DuplexStream, vendor: u16) {
     let mut request = [0; wire::IMPORT_REQUEST_BYTES];
     client.read_exact(&mut request).await.unwrap();
@@ -307,6 +311,82 @@ async fn serve_import(client: &mut DuplexStream, vendor: u16) {
     };
     client.write_all(&wire::import_reply(0)).await.unwrap();
     client.write_all(&device.encode().unwrap()).await.unwrap();
+}
+
+/// The device descriptor of `vid:pid` with one configuration.
+fn device_descriptor(vid: u16, pid: u16, class: [u8; 3]) -> Vec<u8> {
+    let mut out = vec![18, 1, 0x00, 0x02, class[0], class[1], class[2], 64];
+    out.extend(vid.to_le_bytes());
+    out.extend(pid.to_le_bytes());
+    out.extend([0, 1, 1, 2, 0, 1]);
+    out
+}
+
+/// A configuration whose interfaces have these classes.
+fn configuration(interfaces: &[[u8; 3]]) -> Vec<u8> {
+    let total = 9 + 9 * interfaces.len() as u16;
+    let mut out = vec![9, 2];
+    out.extend(total.to_le_bytes());
+    out.extend([interfaces.len() as u8, 1, 0, 0x80, 50]);
+    for (number, class) in (0..).zip(interfaces) {
+        out.extend([9, 4, number, 0, 0, class[0], class[1], class[2], 0]);
+    }
+    out
+}
+
+/// Answers the relay's look at the device with `device` and `configuration` until both were read
+/// whole; false when the relay closed the tunnel first.
+async fn serve_descriptors(client: &mut DuplexStream, device: &[u8], configuration: &[u8]) -> bool {
+    loop {
+        let mut head = [0; wire::HEADER_BYTES];
+        if client.read_exact(&mut head).await.is_err() {
+            return false;
+        }
+        let Some(Header::Submit {
+            base,
+            length,
+            setup,
+            ..
+        }) = Header::decode(&head)
+        else {
+            panic!("not a submit");
+        };
+        assert_eq!(
+            (base.ep, base.direction, base.devid),
+            (0, wire::DIR_IN, 0x10001)
+        );
+        let whole = match setup {
+            [0x80, 6, 0, 1, ..] => device,
+            [0x80, 6, 0, 2, ..] => configuration,
+            other => panic!("the relay asked for {other:?}"),
+        };
+        let answer = &whole[..whole.len().min(length as usize)];
+        let mut reply = Header::RetSubmit {
+            base: wire::Base {
+                seqnum: base.seqnum,
+                ..Default::default()
+            },
+            status: 0,
+            length: answer.len() as u32,
+            start_frame: 0,
+            packets: 0,
+            errors: 0,
+        }
+        .encode()
+        .to_vec();
+        reply.extend_from_slice(answer);
+        client.write_all(&reply).await.unwrap();
+        if setup[3] == 2 && answer.len() == configuration.len() {
+            return true;
+        }
+    }
+}
+
+/// A client device that is the flash drive it says it is.
+pub(crate) async fn serve_flash_drive(client: &mut DuplexStream) {
+    serve_import(client, VID).await;
+    let device = device_descriptor(VID, PID, [0; 3]);
+    assert!(serve_descriptors(client, &device, &configuration(&[[8, 6, 0x50]])).await);
 }
 
 async fn read_header<R: AsyncRead + Unpin>(from: &mut R) -> Header {
@@ -439,7 +519,30 @@ async fn attached() -> Relay {
 }
 
 async fn attached_with(script: Script) -> Relay {
+    let mut relay = opened_with(script, false).await;
+    relay.hears_attached().await;
+    relay
+}
+
+impl Relay {
+    async fn hears_attached(&mut self) {
+        assert!(matches!(
+            next(&self.forwarding).await[..],
+            [UsbMessage::Status {
+                request_id: 5,
+                state: UsbState::Attached,
+                reason: UsbReason::None
+            }]
+        ));
+        let listed = &self.forwarding.list()[0];
+        assert_eq!((listed.state, listed.port), ("attached", Some(3)));
+    }
+}
+
+/// A device the driver took in, which the PC is still `starting` or not.
+async fn opened_with(script: Script, starting: bool) -> Relay {
     let (vhci, connections) = FakeVhci::scripted(true, script);
+    vhci.starting.store(starting, Ordering::Relaxed);
     let forwarding = forwarding(vhci.clone());
     let token = asked(&forwarding, 5);
     let opened = forwarding
@@ -448,19 +551,9 @@ async fn attached_with(script: Script) -> Relay {
     let (tunnel, mut client) = tokio::io::duplex(1 << 16);
     let served = tokio::spawn({
         let forwarding = forwarding.clone();
-        async move { forwarding.serve(opened, tunnel).await }
+        async move { forwarding.serve(opened, tunnel, |_| ()).await }
     });
-    serve_import(&mut client, VID).await;
-    assert!(matches!(
-        next(&forwarding).await[..],
-        [UsbMessage::Status {
-            request_id: 5,
-            state: UsbState::Attached,
-            reason: UsbReason::None
-        }]
-    ));
-    let listed = &forwarding.list()[0];
-    assert_eq!((listed.state, listed.port), ("attached", Some(3)));
+    serve_flash_drive(&mut client).await;
     let driver = connections.recv_timeout(Duration::from_secs(5)).unwrap();
     driver.set_nonblocking(true).unwrap();
     Relay {
@@ -477,7 +570,13 @@ fn the_driver_install_check_is_reused_for_a_while() {
     let (vhci, _) = FakeVhci::new(true);
     let forwarding = forwarding(vhci.clone());
     for request_id in 1..=3 {
-        forwarding.on_message(SESSION, &client(true), true, 4, request(request_id, BUSID));
+        forwarding.on_message(
+            SESSION,
+            &client(true),
+            2,
+            rules(4),
+            request(request_id, BUSID),
+        );
         assert!(forwarding.ready());
     }
     assert_eq!(vhci.checks.load(Ordering::Relaxed), 1);

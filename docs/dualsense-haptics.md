@@ -1,6 +1,6 @@
 # DualSense waveform haptics
 
-[Rubylight docs](README.md) › [Controllers](README.md#controllers) · [Controller settings](configuration.md#controllers) · [USB forwarding](usb-forwarding.md)
+[Rubylight docs](README.md) › [Controllers](README.md#controllers) · [Controller settings](configuration.md#controllers) · [USB devices](usb-forwarding.md)
 
 Rubylight can expose a composite DualSense controller on the Windows host, including its USB audio endpoint. Games write their native haptic audio to that endpoint; Rubylight forwards the two actuator channels using Nonary's Moonlight PCM extension. Ordinary rumble, adaptive triggers, lightbar, motion, touchpad and battery reports remain available.
 
@@ -54,6 +54,10 @@ Most games send a DualSense rumble at best and often nothing. With **Settings �
 - The analysis runs on the control thread from a copy of the audio already sent; the audio path only copies a packet into a lock-free ring while a controller wants it. Audio gains no latency, and silent stretches send no haptics packets.
 - It needs what waveform forwarding needs from the client (connection feature 0x04, capability 0x8000, encrypted control with channel 8), with **Controller vibration** on and the client's haptics toggle on. USB/IP is not needed: the frames do not pass through the virtual controller, so any controller profile works.
 - A value outside these ranges in a hand-edited configuration turns the feature off for the stream with a warning on the stream card.
+
+### USB audio timing
+
+The virtual controller sends 48 microphone samples per channel each millisecond. Windows submits several transfers in advance. Each completion reports the frame of the first packet on the USB/IP root hub’s clock, so a recorder can relate its timestamps to other audio even if the PC has been running for days. Speaker and actuator audio use the same clock.
 
 ## Installer and portable packages
 

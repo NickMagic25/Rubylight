@@ -54,6 +54,63 @@ fn integrated_display() -> Vec<Display> {
     }]
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn mac_hdr_requires_capture_and_a_successful_main10_probe() {
+    let fixture = Fixture::new();
+    for codecs in [0x100, 0x300] {
+        fixture
+            .host
+            .codecs
+            .store(codecs, std::sync::atomic::Ordering::Release);
+        let value = metadata(
+            &fixture.host,
+            || Ok(hybrid_gpus()),
+            || Ok(integrated_display()),
+        )
+        .unwrap();
+        assert_eq!(
+            value["features"]["hdr"],
+            codecs == 0x300 && butterpollo_win_graphics::capture::hdr_capture_available()
+        );
+    }
+}
+
+#[test]
+fn metadata_hides_only_virtual_copies_of_a_pci_card() {
+    let fixture = Fixture::new();
+    let card = |bus: &str, device: u32, luid| {
+        let mut gpu = hybrid_gpus().remove(0);
+        gpu.pnp_id = (!bus.is_empty()).then(|| format!(r"{bus}\card\{luid}"));
+        gpu.device = device;
+        gpu.luid = (luid, 0);
+        gpu
+    };
+    let value = metadata(
+        &fixture.host,
+        || {
+            Ok(vec![
+                card("ROOT", 1, 1),
+                card("PCI", 1, 2),
+                card("pci", 1, 3),
+                card("SWD", 1, 4),
+                card("ROOT", 2, 5),
+                card("", 1, 6),
+                card("USB", 1, 7),
+            ])
+        },
+        || Ok(vec![]),
+    )
+    .unwrap();
+    let rows = value["gpus"].as_array().unwrap();
+    assert_eq!(
+        rows.iter()
+            .map(|g| g["luid"][0].as_u64().unwrap())
+            .collect::<Vec<_>>(),
+        [2, 3, 5, 6, 7]
+    );
+}
+
 #[test]
 fn metadata_lists_render_only_gpus_independently_of_display_adapters() {
     let fixture = Fixture::new();
@@ -364,6 +421,10 @@ fn metadata_keeps_gpu_and_display_enumeration_failures_separate() {
 fn metadata_distinguishes_empty_gpu_inventory_from_an_enumeration_failure() {
     let fixture = Fixture::new();
     let value = metadata(&fixture.host, || Ok(vec![]), || Ok(vec![])).unwrap();
+    assert_eq!(
+        value["capture_status"].get("permission").is_some(),
+        cfg!(target_os = "macos")
+    );
     assert_eq!(value["gpus"], json!([]));
     assert!(value["gpu_error"].is_null());
     assert_eq!(value["capture_status"]["displays"], json!([]));
@@ -852,8 +913,8 @@ fn turning_usb_forwarding_off_in_the_console_detaches_attached_devices() {
         host.usb.on_message(
             "session-1",
             &butterpollo_stream::usb_forward::test_support::client(true),
-            true,
-            4,
+            2,
+            butterpollo_stream::usb_forward::test_support::rules(4),
             rubylight_protocol::usb::UsbMessage::AttachRequest {
                 request_id,
                 vid: 0x0781,

@@ -1440,6 +1440,13 @@ impl StreamLut {
             return false;
         }
 
+        // A materialization or D3D11 LUT pass reads at native resolution. Only a
+        // direct SDL draw samples the padded texture at the final destination size.
+        let native_crop = source_rect.map(|r| SDL_FRect {
+            w: crop_w as f32,
+            h: crop_h as f32,
+            ..*r
+        });
         match backend {
             Backend::SdlGpu => {
                 let (draw_tex, draw_crop): (*mut SDL_Texture, Option<&SDL_FRect>) =
@@ -1449,13 +1456,13 @@ impl StreamLut {
                             self.materialize_into_pool(
                                 renderer,
                                 src_texture,
-                                source_rect,
+                                native_crop.as_ref(),
                                 crop_w,
                                 crop_h,
                                 mat_kind,
                                 None,
                                 plan.materialize_headroom,
-                                None,
+                                (&WarpDraw::default(), warp_mesh),
                             )
                         }) else {
                             self.note_draw_failure("SDL_GPU LUT materialization failed");
@@ -1494,15 +1501,8 @@ impl StreamLut {
                         false
                     } else {
                         let ok = if flip_180 {
-                            let crop_ptr = draw_crop.map_or(ptr::null(), std::ptr::from_ref);
-                            SDL_RenderTextureRotated(
-                                renderer,
-                                draw_tex,
-                                crop_ptr,
-                                dst,
-                                180.0,
-                                ptr::null(),
-                                SDL_FLIP_NONE,
+                            frame_warp::render_flipped(
+                                renderer, draw_tex, draw_crop, dst, warp_mesh,
                             )
                         } else {
                             frame_warp::render_texture(
@@ -1559,19 +1559,18 @@ impl StreamLut {
                             }
                             (inter, None, crop_w as f32, crop_h as f32)
                         } else {
-                            let warp_pair = has_warp.then_some((warp, warp_mesh));
                             // SAFETY: `renderer` and `src_texture` are live on this thread.
                             let Some(inter) = (unsafe {
                                 self.materialize_into_pool(
                                     renderer,
                                     src_texture,
-                                    source_rect,
+                                    native_crop.as_ref(),
                                     crop_w,
                                     crop_h,
                                     mat_kind,
                                     None,
                                     plan.materialize_headroom,
-                                    warp_pair,
+                                    (warp, warp_mesh),
                                 )
                             }) else {
                                 self.note_draw_failure("D3D11 SDL materialization failed");
@@ -1580,7 +1579,7 @@ impl StreamLut {
                             (inter, None, crop_w as f32, crop_h as f32)
                         }
                     } else {
-                        (src_texture, source_rect, tex_w, tex_h)
+                        (src_texture, native_crop.as_ref(), tex_w, tex_h)
                     };
 
                     let out_wp = match out_kind {
@@ -1777,7 +1776,7 @@ impl StreamLut {
         kind: IntermediateKind,
         white_point: Option<f32>,
         headroom: Option<f32>,
-        warp: Option<(&WarpDraw, &mut Mesh)>,
+        warp: (&WarpDraw, &mut Mesh),
     ) -> Option<*mut SDL_Texture> {
         // SAFETY: Caller guarantees `renderer` is live on this thread.
         let target =
@@ -1788,32 +1787,30 @@ impl StreamLut {
         let (drawn, restored) = unsafe {
             let previous = SDL_GetRenderTarget(renderer);
             SDL_SetGPURenderState(renderer, ptr::null_mut());
-            let drawn = if SDL_SetRenderTarget(renderer, target) {
-                if let Some((warp_draw, mesh)) = warp {
+            let drawn = if crate::sdl::set_render_target(renderer, target) {
+                let (warp_draw, mesh) = warp;
+                if !warp_draw.is_identity() {
                     SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255);
                     SDL_RenderClear(renderer);
-                    let full = SDL_FRect {
-                        x: 0.0,
-                        y: 0.0,
-                        w: width as f32,
-                        h: height as f32,
-                    };
-                    frame_warp::render_texture(
-                        renderer,
-                        src_texture,
-                        source_rect,
-                        &full,
-                        warp_draw,
-                        mesh,
-                    )
-                } else {
-                    let src_ptr = source_rect.map_or(ptr::null(), std::ptr::from_ref);
-                    SDL_RenderTexture(renderer, src_texture, src_ptr, ptr::null())
                 }
+                let full = SDL_FRect {
+                    x: 0.0,
+                    y: 0.0,
+                    w: width as f32,
+                    h: height as f32,
+                };
+                frame_warp::render_texture(
+                    renderer,
+                    src_texture,
+                    source_rect,
+                    &full,
+                    warp_draw,
+                    mesh,
+                )
             } else {
                 false
             };
-            let restored = SDL_SetRenderTarget(renderer, previous);
+            let restored = crate::sdl::set_render_target(renderer, previous);
             (drawn, restored)
         };
         if !restored {
@@ -1913,6 +1910,63 @@ fn pass_matches_renderer(pass: &GpuPass, renderer: *mut SDL_Renderer) -> bool {
 mod tests {
     use super::*;
     use nightjar_policy::color_lut::LutSlot;
+
+    /// The picture was drawn into the pass's texture at the colour scale, and from there once more.
+    #[cfg(windows)]
+    #[test]
+    fn a_calibrated_picture_has_the_white_of_the_screen_the_window_is_on_now() {
+        let mut cube = String::from("LUT_3D_SIZE 2\n");
+        for i in 0..8 {
+            cube += &format!("{} {} {}\n", i & 1, (i >> 1) & 1, i >> 2);
+        }
+        let same = nightjar_policy::color_lut::parse_cube_bytes(cube.as_bytes()).unwrap();
+        let (moved, made) = crate::sdl::tests::on_a_darker_screen(|renderer| unsafe {
+            // SAFETY: a live renderer; the texture and the pass go before it.
+            let mut lut = StreamLut::new(
+                ColorLutStore::default(),
+                PathBuf::new(),
+                String::new(),
+                String::new(),
+            );
+            let pass = lut
+                .build_or_update_pass(renderer, Backend::D3d11, &same)
+                .unwrap();
+            lut.loaded = Some(LoadedLut {
+                file_id: String::new(),
+                label: String::new(),
+                kind: LutKind::Sdr,
+                domain_min: same.domain_min,
+                domain_inv_span: same.domain_inv_span(),
+                lut_size: same.size as f32,
+                pass,
+            });
+            let picture = crate::sdl::tests::grey_yuv(renderer);
+            let whole = SDL_FRect {
+                x: 0.0,
+                y: 0.0,
+                w: 64.0,
+                h: 64.0,
+            };
+            assert!(lut.draw_video(
+                renderer,
+                picture,
+                None,
+                &whole,
+                false,
+                &WarpDraw::default(),
+                &mut Mesh::default(),
+                false,
+                None
+            ));
+            assert!(lut.pool_src.is_some(), "through a texture");
+            let shown = crate::sdl::tests::middle(renderer);
+            lut.destroy();
+            SDL_DestroyTexture(picture);
+            shown
+        });
+        assert!((made - 0.54).abs() < 0.05, "{made}");
+        assert!((moved - made).abs() < 0.01, "{moved} for {made}");
+    }
 
     #[test]
     fn lut_uniforms_match_64_byte_shader_cbuffer_layout() {

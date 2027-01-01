@@ -151,7 +151,11 @@ pub(super) fn fourcc(coded: &Negotiated) -> u32 {
 pub(super) fn coded_config(config: &Negotiated) -> Result<Negotiated> {
     config.validate()?;
     if config.yuv444 {
-        bail!("Intel Quick Sync supports only 4:2:0; turn off YUV 4:4:4 or use PyroWave for 4:4:4");
+        return Err(crate::encoder::NotOnThisGpu(
+            "Intel Quick Sync supports only 4:2:0; turn off YUV 4:4:4 or use PyroWave for 4:4:4"
+                .into(),
+        )
+        .into());
     }
     if config.codec > 2 {
         bail!("Intel Quick Sync does not encode PyroWave streams");
@@ -205,9 +209,13 @@ pub(super) struct RateFields {
 /// looked the same at 60 Mbps as at 5, blurred, and 97 % of what it wrote was padding. With 4 that
 /// still happened to a page of text at some bitrates (Intel's Linux driver, Gen 9.5, December
 /// 2026). HEVC lost next to nothing.
+///
+/// AV1 gets 5 as well since the same happened to it with 2: moving video at 1560x720 and 120 fps
+/// stayed blurred at 13 and at 31 Mbps, with 5 and 14 Mbps of picture (Arc B580, December 2026). A
+/// video slower than the stream needs the share of the repeated pictures between its own.
 fn buffered_pictures(coded: &Negotiated, stream_preset: &str) -> u64 {
     match stream_preset {
-        _ if coded.codec == 0 => 5,
+        _ if matches!(coded.codec, 0 | 2) => 5,
         "lowest_latency" => 1,
         "reference" => 5,
         _ => 2,
@@ -308,6 +316,16 @@ pub(super) fn frame_info(coded: &Negotiated) -> mfxFrameInfo {
     info
 }
 
+/// Whether the runtime can be told to keep to one quantization matrix (`AdaptiveCQM`, VPL 2.2).
+///
+/// Left to itself a runtime told of game streaming may choose among several for each picture. It
+/// then writes a PPS of about 300 bytes for each of them, and the key slice of HEVC comes behind
+/// the first packet, where Moonlight does not look for it: no picture at all (Arc B580, December
+/// 2026). H.264 repeats its PPS with every picture. AV1 has none.
+pub(super) fn has_matrix_choice(codec: u8, api_version: (u16, u16)) -> bool {
+    codec < 2 && api_version.0 == 2 && api_version.1 >= 2
+}
+
 /// Extended buffers attached to the parameters an encoder opens with.
 pub(super) struct ExtBuffers {
     coding: mfxExtCodingOption,
@@ -317,7 +335,8 @@ pub(super) struct ExtBuffers {
 }
 
 impl ExtBuffers {
-    pub(super) fn new(coded: &Negotiated) -> Self {
+    /// `one_matrix`: see [`has_matrix_choice`].
+    pub(super) fn new(coded: &Negotiated, one_matrix: bool) -> Self {
         // SAFETY: every extension buffer is a C struct of integers and arrays; zeroing gives
         // reserved fields their documented zero value before the used fields are set.
         let mut ext: Self = unsafe { zeroed() };
@@ -350,6 +369,9 @@ impl ExtBuffers {
         // LowDelayBRC is for VBR/VCM. Keep CBR and HRD options consistent.
         if coded.codec == 1 {
             ext.coding3.GPB = MFX_CODINGOPTION_OFF as u16;
+        }
+        if one_matrix {
+            ext.coding3.AdaptiveCQM = MFX_CODINGOPTION_OFF as u16;
         }
 
         ext.signal.Header = mfxExtBuffer {
@@ -682,6 +704,41 @@ mod tests {
     }
 
     #[test]
+    fn phone_stream_keeps_the_crop_and_uses_the_video_budget_at_120_hz() -> Result<()> {
+        for (codec, kbps, buffer) in [(1, 12_588, 28), (2, 30_988, 165)] {
+            let coded = Negotiated {
+                width: 1560,
+                height: 720,
+                fps: 120,
+                ..stream(codec, false, false, 0)
+            };
+            let param = video_param(&coded, kbps, "balanced", Memory::Card)?;
+            assert_eq!(
+                validate_param(&param, &coded, kbps, "balanced", Memory::Card)?,
+                kbps
+            );
+            // SAFETY: video_param populated the progressive CBR encoding members.
+            unsafe {
+                let mfx = param.__bindgen_anon_1.mfx;
+                let frame = mfx.FrameInfo;
+                let size = frame.__bindgen_anon_1.__bindgen_anon_1;
+                let enc = mfx.__bindgen_anon_1.__bindgen_anon_1;
+                assert_eq!(
+                    (size.Width, size.Height, size.CropW, size.CropH),
+                    (1568, 720, 1560, 720)
+                );
+                assert_eq!((frame.FrameRateExtN, frame.FrameRateExtD), (120_000, 1000));
+                assert_eq!(
+                    (enc.BufferSizeInKB, enc.__bindgen_anon_1.InitialDelayInKB),
+                    (buffer, buffer / 2)
+                );
+                assert_eq!((mfx.CodecLevel, mfx.LowPower), (0, 0));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn rate_fields_scale_high_bitrates_inside_16_bit_fields() {
         let hevc = stream(1, false, false, 0);
         let low = rate_fields(&hevc, 20_000, "balanced");
@@ -722,7 +779,7 @@ mod tests {
     /// With two pictures the encoder filled most of the bitrate with padding, and with less than its
     /// coarsest keyframe needs it stood still. Each new encoder of a stream works its buffer out anew.
     #[test]
-    fn h264_gets_the_buffer_its_encoder_needs_and_other_codecs_keep_theirs() {
+    fn h264_and_av1_get_the_buffer_their_encoder_needs_and_hevc_keeps_its_own() {
         for (codec, (width, height), fps, kbps, buffers) in [
             // lowest_latency, balanced, workstation, reference
             (0, (1920, 1080), 60, 20_000, [210; 4]),
@@ -736,7 +793,7 @@ mod tests {
             (0, (3840, 2160), 60, 80_000, [836; 4]),
             (1, (1920, 1080), 60, 20_000, [42, 84, 84, 210]),
             (1, (1920, 1080), 60, 3_000, [7, 14, 14, 35]),
-            (2, (3840, 2160), 60, 8_600, [18, 36, 36, 90]),
+            (2, (3840, 2160), 60, 8_600, [90; 4]),
         ] {
             let coded = Negotiated {
                 width,
@@ -909,7 +966,7 @@ mod tests {
     #[test]
     fn extended_buffers_carry_color_and_low_latency_hints() {
         let coded = coded_config(&stream(2, true, false, 0)).unwrap();
-        let mut ext = ExtBuffers::new(&coded);
+        let mut ext = ExtBuffers::new(&coded, false);
         let (ptrs, count) = ext.pointers(coded.codec, true, true, true);
         assert_eq!(count, 2);
         assert!(ptrs[..count as usize].iter().all(|p| !p.is_null()));
@@ -919,9 +976,11 @@ mod tests {
         assert_eq!(ext.signal.TransferCharacteristics, 16);
         assert_eq!(ext.signal.MatrixCoefficients, 9);
         assert_eq!(frame_info(&coded).Shift, 1);
-        let mut avc = ExtBuffers::new(&stream(0, false, false, 0));
+        let mut avc = ExtBuffers::new(&stream(0, false, false, 0), true);
         assert_eq!(avc.pointers(0, true, true, true).1, 4);
         assert_eq!(avc.coding2.RepeatPPS, MFX_CODINGOPTION_ON as u16);
+        assert_eq!(avc.coding3.AdaptiveCQM, MFX_CODINGOPTION_OFF as u16);
+        assert_eq!(ext.coding3.AdaptiveCQM, MFX_CODINGOPTION_UNKNOWN as u16);
         assert_eq!(avc.pointers(0, true, true, false).1, 3);
         assert_eq!(avc.pointers(0, true, false, false).1, 2);
         assert_eq!(avc.pointers(0, false, false, false).1, 1);

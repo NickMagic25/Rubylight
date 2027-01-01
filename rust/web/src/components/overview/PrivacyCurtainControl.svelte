@@ -4,7 +4,9 @@
   export function confirmedMode(status: PrivacyCurtainStatus | null): PrivacyCurtainMode | null {
     if (!status) return null;
     if (status.mode === 'off') return status.active ? null : 'off';
-    return status.active && status.monitors_covered > 0 ? status.mode : null;
+    const legacy = status.monitors_total === undefined && status.coverage_complete === undefined;
+    const complete = status.coverage_complete && status.monitors_total === status.monitors_covered;
+    return status.active && status.monitors_covered > 0 && (legacy || complete) ? status.mode : null;
   }
 </script>
 
@@ -79,28 +81,47 @@
   <div class="curtain-bar" role="group" aria-label="Privacy curtain">
     <span class="curtain-title">
       <span class="curtain-label">Privacy curtain</span>
-      {#if shown.active && shown.monitors_covered > 0}
+      {#if shown.mode !== 'off' && shown.monitors_total !== undefined}
+        <span class="curtain-meta" class:incomplete={!selected}>
+          {#if shown.monitors_total > 0}
+            Monitors covered {shown.monitors_covered}/{shown.monitors_total}
+          {:else}
+            Coverage unconfirmed
+          {/if}
+        </span>
+      {:else if shown.active && shown.monitors_covered > 0}
         <span class="curtain-meta">
           {shown.monitors_covered} {shown.monitors_covered === 1 ? 'display' : 'displays'}
         </span>
       {:else if shown.emergency_dismissed}
         <span class="curtain-meta">Dismissed</span>
       {/if}
+      {#if shown.mode !== 'off' && shown.dismiss_shortcut !== undefined}
+        <span class="curtain-meta">
+          {#if shown.dismiss_shortcut}
+            Dismiss curtain <kbd>{shown.dismiss_shortcut}</kbd>
+          {:else}
+            End the stream to dismiss the curtain.
+          {/if}
+        </span>
+      {/if}
     </span>
     <div class="curtain-pills">
-      {#each MODES as item (item.id)}
-        <button
-          type="button"
-          class="curtain-pill"
-          class:active={selected === item.id}
-          aria-pressed={selected === item.id}
-          disabled={busy !== null || !shown.can_toggle}
-          onclick={() => void setMode(item.id)}
-        >
-          {item.label}
-        </button>
-      {/each}
-      {#if shown.active}
+      <div class="curtain-modes">
+        {#each MODES as item (item.id)}
+          <button
+            type="button"
+            class="curtain-pill"
+            class:active={selected === item.id}
+            aria-pressed={selected === item.id}
+            disabled={busy !== null || !shown.can_toggle}
+            onclick={() => void setMode(item.id)}
+          >
+            {item.label}
+          </button>
+        {/each}
+      </div>
+      {#if shown.active || shown.monitors_covered > 0}
         <button
           type="button"
           class="curtain-pill dismiss"
@@ -115,6 +136,7 @@
 {/if}
 
 <style>
+  .curtain-meta.incomplete { color: var(--danger); }
   .curtain-bar {
     display: flex;
     flex-wrap: wrap;
@@ -147,6 +169,14 @@
     align-items: center;
     gap: var(--space-1);
   }
+  /* The modes are one choice, so they share a track, like the theme's. */
+  .curtain-modes {
+    display: flex;
+    flex-wrap: wrap;
+    min-width: 0;
+    border-radius: var(--radius);
+    background: var(--sunken);
+  }
   .curtain-pill {
     padding: var(--space-1) var(--space-4);
     border: 1px solid transparent;
@@ -154,24 +184,35 @@
     background: none;
     color: var(--ink-2);
     font-weight: var(--weight-medium);
+    /* A narrow track wraps between words, never inside one. */
+    overflow-wrap: normal;
     cursor: pointer;
   }
   @media (max-width: 520px) {
-    /* All four on one row, their words starting under the title. */
+    /* All four on one row where the words fit: the track takes what the way out leaves. */
     .curtain-pills {
-      gap: 0;
-      margin-inline-start: calc(-1 * var(--space-3));
+      flex: 1 1 100%;
+    }
+    .curtain-modes {
+      flex: 1 1 auto;
+    }
+    /* Never narrower than its words: a mode that does not fit takes the next line. */
+    .curtain-modes > .curtain-pill {
+      flex: 1 0 auto;
     }
     .curtain-pill {
-      padding-inline: var(--space-3);
+      padding-inline: var(--space-2);
     }
   }
   .curtain-pill:hover:not(:disabled):not(.active) {
-    background: var(--sunken);
+    background: var(--control);
     color: var(--ink);
   }
+  .curtain-pill:focus-visible {
+    outline-offset: -2px;
+  }
   .curtain-pill.active {
-    background: var(--control);
+    background: var(--control-hover);
     color: var(--ink);
     font-weight: var(--weight-semibold);
   }

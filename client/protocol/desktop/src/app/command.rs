@@ -141,6 +141,7 @@ impl App {
             }
             Command::WantFacts(games) => self.hosts.want_facts(games),
             Command::StoreFacts { id, fetch } => self.hosts.store_lookup(id, fetch),
+            Command::IgdbFacts(game) => self.hosts.igdb_lookup(game),
             Command::Power(offer) => {
                 // One at a time: a second confirm while logind waits on its password is dropped.
                 if self.power_request.is_none() {
@@ -198,6 +199,7 @@ impl App {
                     eprintln!("nightjar: could not save favourites: {e}");
                 }
             }
+            Command::SetDeviceHidden { key, hidden } => self.set_device_hidden(key, hidden),
             Command::SetHidden { games, hidden } => {
                 if config::set_hidden(&mut self.launcher.hidden_games, games, hidden)
                     && let Err(e) = self.store.save_hidden_games(&self.launcher.hidden_games)
@@ -227,6 +229,15 @@ impl App {
                     && pc.record.last_home_work != work
                 {
                     pc.record.last_home_work = work;
+                    self.save_hosts();
+                }
+            }
+            Command::ReadLaunchMonitors(host) => self.hosts.read_launch_monitors(host),
+            Command::PickMonitor { host, monitor } => {
+                if let Some(pc) = self.hosts.get_mut(host)
+                    && pc.record.launch_monitor != monitor
+                {
+                    pc.record.launch_monitor = monitor;
                     self.save_hosts();
                 }
             }
@@ -306,7 +317,7 @@ impl App {
                 let Some(pc) = self.hosts.get(host) else {
                     return;
                 };
-                if pc.paired() {
+                if pc.paired() && !self.hosts.renewed(host) {
                     // A start was refused as not paired before the next poll could notice: the PC is
                     // asked again, and its answer opens the pairing (`pair_added_step`).
                     self.pair_when_answered(host);
@@ -434,6 +445,7 @@ impl App {
                 self.hosts.cancel_wake();
                 self.waking.end();
                 self.away_wake.clear();
+                self.launcher.refocus();
                 // A start from the command line waits for this wake, and ends with it.
                 if let Some(cli) = self.cli.as_mut() {
                     cli.cancel();
@@ -469,10 +481,14 @@ impl App {
                 self.hosts.pc_power(host, ask, action, token, at);
             }
             Command::InstallUpdate { host } => self.hosts.install_update(host),
+            Command::SetUpUsb { host } => self.hosts.set_up_usb(host),
+            Command::LookAtUsb => self.look_at_usb(),
+            Command::PrepareUsb { at } => self.prepare_usb(at),
             Command::GiveUsbDevicesBack => {
                 #[cfg(windows)]
                 nightjar_desktop_media::usb_windows::give_back_in_background();
             }
+            Command::RestoreWebosGameMode | Command::DiscardWebosGameModeRestore => {}
             Command::Rename { host, alias } => {
                 if rename_host(&mut self.hosts, &self.store, host, &alias).is_err() {
                     self.save_failed();
@@ -881,6 +897,43 @@ Redacted logs, oldest line first; addresses, PC names, user folders, PINs and cr
                     self.launcher.message(tr("No browser could open the page. Its address is below, to open on another device."), format!("{}\n\n{e}", ui::ABOUT_SOURCE));
                 }
             }
+            #[cfg(target_os = "macos")]
+            Command::ShowInputMonitoringHelp => {
+                use nightjar_desktop_media::steam_controller_2026::input_monitoring;
+                launcher::show_input_monitoring_help(
+                    &mut self.launcher,
+                    input_monitoring::open_manually(),
+                );
+            }
+            #[cfg(target_os = "macos")]
+            Command::RequestInputMonitoring => {
+                nightjar_desktop_media::steam_controller_2026::input_monitoring::request();
+            }
+            #[cfg(target_os = "macos")]
+            Command::OpenInputMonitoring => {
+                if let Err(e) = sdl::open_url(
+                    "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent",
+                ) {
+                    eprintln!("nightjar: opening Input Monitoring failed: {e}");
+                    self.launcher.toast(tr(
+                        "Open System Settings › Privacy & Security › Input Monitoring.",
+                    ));
+                }
+            }
+            #[cfg(target_os = "macos")]
+            Command::RevealNightjar => {
+                let result = std::env::current_exe().and_then(|exe| {
+                    let path = crate::startup::app_bundle_for(&exe).unwrap_or(exe);
+                    std::process::Command::new("/usr/bin/open")
+                        .arg("-R")
+                        .arg(path)
+                        .status()
+                });
+                if !result.is_ok_and(|status| status.success()) {
+                    self.launcher
+                        .toast(tr("Could not show Nightjar in Finder."));
+                }
+            }
             // A Mac's Own Space is SDL's to decide at start (`sdl::fullscreen_spaces`).
             Command::RestartNightjar => {
                 #[cfg(target_os = "macos")]
@@ -899,10 +952,7 @@ Redacted logs, oldest line first; addresses, PC names, user folders, PINs and cr
             }
             // Android's UpdateFlow.checkNow: a toast says it asks; the answer is a toast or the notice.
             Command::CheckUpdatesNow => {
-                if self.updates.check_now() {
-                    self.launcher.update_status = self.updates.ui_status();
-                    self.launcher.toast(tr("Checking for updates…"));
-                }
+                self.check_updates_now();
             }
             Command::RemoteCheck(id) => {
                 if let Some(host) = self.hosts.get(id) {
@@ -1014,9 +1064,15 @@ Redacted logs, oldest line first; addresses, PC names, user folders, PINs and cr
                     self.launcher.message(title, body);
                 }
             }
-            // The value of `UIApplicationOpenSettingsURLString`: Nightjar's own page in Settings.
+            // iPhone and iPad: the value of `UIApplicationOpenSettingsURLString`, Nightjar's own page
+            // in Settings. A Mac: Privacy & Security, whose list has Local Network.
             Command::OpenAppSettings => {
-                if let Err(e) = sdl::open_url("app-settings:") {
+                let page = if cfg!(target_os = "macos") {
+                    "x-apple.systempreferences:com.apple.preference.security"
+                } else {
+                    "app-settings:"
+                };
+                if let Err(e) = sdl::open_url(page) {
                     eprintln!("nightjar: could not open the system's settings: {e}");
                     self.launcher.toast(e);
                 }
@@ -1063,6 +1119,7 @@ Redacted logs, oldest line first; addresses, PC names, user folders, PINs and cr
                 }
             }
             Command::Remove(host) => {
+                let key = self.hosts.get(host).map(|h| h.record.unique_id.clone());
                 let removed = remove_host(
                     &mut self.hosts,
                     &self.store,
@@ -1073,6 +1130,10 @@ Redacted logs, oldest line first; addresses, PC names, user folders, PINs and cr
                 );
                 if removed.is_err() {
                     self.save_failed();
+                }
+                // Added again it must be in sight, not only behind Show hidden.
+                if let Some(key) = key.filter(|key| self.launcher.hidden_devices.contains(key)) {
+                    self.set_device_hidden(key, false);
                 }
             }
             Command::Refresh(host) => {
@@ -1168,6 +1229,13 @@ Redacted logs, oldest line first; addresses, PC names, user folders, PINs and cr
                     self.launch(host, app, resume, kind, LaunchFrom::Retry);
                 }
             }
+            Command::RetryLaunchInSdr => {
+                if let Some((host, app, resume, kind)) = self.failed_launch.take() {
+                    self.sdr_once = true;
+                    let host = self.hosts.canonical_id(host);
+                    self.launch(host, app, resume, kind, LaunchFrom::Retry);
+                }
+            }
             Command::TestConnection => self.launcher.test_connection(self.waker.clone()),
             Command::SearchAgain => {
                 if !self.hosts.search_again() {
@@ -1191,14 +1259,11 @@ Redacted logs, oldest line first; addresses, PC names, user folders, PINs and cr
                 self.network_query = None;
                 self.launcher.refocus();
                 self.hdr_wait = None;
-                self.dock_vrr_checked = false;
-                self.dock_vrr_note = None;
                 self.steamos_vrr_overlay_note = None;
                 if self.base_probed.as_ref().is_some_and(|entry| !entry.sticky) {
                     self.base_probed = None;
                 }
                 if let Some(probe) = self.probe.take() {
-                    probe.cancel();
                     eprintln!(
                         "nightjar: the start was cancelled while its pre-launch checks ran; they finish on their own"
                     );

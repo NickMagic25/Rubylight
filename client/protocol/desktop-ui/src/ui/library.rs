@@ -172,7 +172,7 @@ fn cached_all_games_shown(
     library: &console::Merged,
     sources: &[Source<'_>],
     hosts: &Hosts,
-    settings: &Settings,
+    sort: console::Sort,
     recents: &[crate::config::Recent],
     filter: &console::LibraryFilter,
     raw_query: &str,
@@ -186,8 +186,8 @@ fn cached_all_games_shown(
         && hit.library_gen == lib_gen
         && hit.filter == *filter
         && hit.raw_query == raw_query
-        && hit.home_sort == settings.home_sort
-        && hit.home_order == settings.home_order
+        && hit.home_sort == sort.by
+        && hit.home_order == sort.order
         && hit.recents.as_slice() == recents
         && hit.genre.as_deref() == genre
         && hit.length == length
@@ -203,34 +203,28 @@ fn cached_all_games_shown(
     };
     let played = console::Played { sources, recents };
     let has_facts_filter = genre.is_some() || length.is_some();
-    let indices = console::filtered_indices(
-        pool,
-        filter,
-        console::Sort::shown(settings, entries),
-        played,
-        |idx| {
-            let meta = &pool_meta[idx];
-            if !words.is_empty() && !meta.title_lower.contains(words) {
-                return None;
-            }
-            if has_facts_filter
-                && !nightjar_policy::game_info::library::shows(
-                    hosts.facts(&meta.facts_key),
-                    genre,
-                    length,
-                )
-            {
-                return None;
-            }
-            Some(&meta.title_lower)
-        },
-    );
+    let indices = console::filtered_indices(pool, filter, sort.available(entries), played, |idx| {
+        let meta = &pool_meta[idx];
+        if !words.is_empty() && !meta.title_lower.contains(words) {
+            return None;
+        }
+        if has_facts_filter
+            && !nightjar_policy::game_info::library::shows(
+                hosts.facts(&meta.facts_key),
+                genre,
+                length,
+            )
+        {
+            return None;
+        }
+        Some(&meta.title_lower)
+    });
     let fresh = std::sync::Arc::new(AllGamesShown {
         library_gen: lib_gen,
         filter: filter.clone(),
         raw_query: raw_query.to_owned(),
-        home_sort: settings.home_sort,
-        home_order: settings.home_order,
+        home_sort: sort.by,
+        home_order: sort.order,
         recents: recents.to_vec(),
         genre: genre.map(str::to_owned),
         length,
@@ -276,7 +270,7 @@ impl Launcher {
             };
             self.focus_dialog = true;
         }
-        ui.add_space(space::S);
+        ui.add_space(crate::theme::plugin_metrics::gap(space::S));
     }
 
     /// A game of the merged library as a line of the List layout; it opens and offers as its cover does.
@@ -335,13 +329,16 @@ impl Launcher {
     /// (Android's `checkbox_small_icon_mode`): what it is on a shelf. At the default size three stand side by
     /// side on a phone and seven on a TV.
     pub(super) fn grid_cover(&self, ctx: &egui::Context) -> f32 {
+        if let Some(cells) = self.look_cells(ctx) {
+            return cells.width.floor();
+        }
         let shelf = home::cover_width(ctx);
         let least = match frame::Form::of(ctx) {
             frame::Form::Phone => 100.0,
             frame::Form::Tv => shelf - 2.0,
             frame::Form::Handheld | frame::Form::Desktop => shelf,
         };
-        least * self.settings.home_card_size.scale()
+        least * self.home_view().size.scale()
     }
 }
 

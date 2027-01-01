@@ -9,6 +9,8 @@ use nightjar_core::connect::{
 use nightjar_policy::connect_text::{HttpCauseKey, LaunchFailureKind, StageKey, StartCauseKey};
 
 mod attempts;
+mod auto_rate;
+pub use auto_rate::idle_auto_rate;
 pub use attempts::Attempts;
 mod early;
 mod failure_text;
@@ -99,8 +101,7 @@ fn stage_text(stage: Stage) -> &'static str {
     }
 }
 
-pub use nightjar_desktop_config::failure_text::{jumbo_untested_text, termination_text};
-pub use nightjar_policy::launch::host_ended_stream;
+pub use nightjar_desktop_config::failure_text::{end_text, jumbo_untested_text};
 
 pub fn connect_timeout_text() -> String {
     tr("Nightjar timed out waiting for video on this device. The graphics driver or video decoder stopped responding.").to_owned()
@@ -426,6 +427,9 @@ pub(super) fn session_config(
         } else {
             nightjar_policy::settings_catalog_gen::DECODE_QUEUE_FRAMES_DEFAULT as usize
         },
+        idr_request_interval: Duration::ZERO,
+        // Set by the caller, who knows the PC.
+        first_video_wait: Duration::ZERO,
         roaming: roaming_config(settings, watching),
         frame_warp: None,
         // Set by the caller from the host's CursorShapeVersion once serverinfo is known.
@@ -433,6 +437,7 @@ pub(super) fn session_config(
         cursor_state: false,
         // Set by the caller: once the route is known, and as it connects.
         jumbo_path: None,
+        packet_path: None,
         timeline: Default::default(),
     }
 }

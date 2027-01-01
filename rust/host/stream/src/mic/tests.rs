@@ -785,3 +785,40 @@ fn cbc_resolve_caches_multiple_sessions_and_wakes_gain_wait_immediately() {
         assert!(started.elapsed() < Duration::from_secs(2));
     });
 }
+
+/// On a host that listens on one address, the devices of the built-in Tailscale all send from it.
+#[test]
+fn a_tailnet_devices_microphone_is_taken_only_from_that_device() {
+    use butterpollo_session::session::Role;
+    use rubylight_traverse::host::media_source;
+    let f = Fixture::new();
+    let mut launch = f.launch(f.client(u32::MAX), Role::Stream);
+    launch.peer = "127.78.4.5".parse().unwrap();
+    let session = Session::new(
+        launch,
+        butterpollo_media_policy::rtsp::Negotiated {
+            mic: true,
+            ..Default::default()
+        },
+    );
+    f.host
+        .sessions
+        .lock()
+        .unwrap()
+        .active
+        .insert(session.launch.id.clone(), session.clone());
+    let counters = Arc::new(Counters::default());
+    let mut receiver = Receiver::new(f.host.clone(), counters.clone(), PathBuf::new());
+    receiver.native = false;
+    let bind = std::net::Ipv4Addr::new(192, 0, 2, 61);
+    media_source(bind.into(), 0x7f4e_0405, 50001);
+    media_source(bind.into(), 0x7f4e_0406, 50002);
+    let packet = mic::seal(&session.launch.key, session.launch.key_id, 7, 140, &[1]);
+    receiver.receive_from(&packet, (bind, 50002).into());
+    receiver.receive_from(&packet, (bind, 50003).into());
+    assert_eq!(counters.refused.load(Ordering::Relaxed), 2);
+    receiver.receive_from(&packet, (bind, 50001).into());
+    assert_eq!(counters.accepted.load(Ordering::Relaxed), 1);
+    media_source(bind.into(), 0, 50001);
+    media_source(bind.into(), 0, 50002);
+}

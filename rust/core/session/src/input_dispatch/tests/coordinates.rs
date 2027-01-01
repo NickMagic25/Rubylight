@@ -111,3 +111,111 @@ fn a_turned_portrait_display_maps_the_stream_upright() {
         "{back:?}"
     );
 }
+
+#[test]
+fn classic_fullscreen_pointer_maps_between_the_pillars() {
+    for (width, height) in [(800, 600), (1024, 768), (1440, 1080)] {
+        let display = Rect {
+            left: -width,
+            top: 0,
+            right: 0,
+            bottom: height,
+        };
+        let picture = display.picture(Some((1920, 1080)));
+        assert_eq!(picture, Some(((1920, 1080), (240, 0, 1440, 1080))));
+        assert_eq!(display.cursor([-width, 0], picture), Some((0.125, 0.)));
+        for (x, expected) in [
+            (0, -width),
+            (240, -width),
+            (960, -width / 2),
+            (1680, -1),
+            (1920, -1),
+        ] {
+            let map = super::super::coordinates::Mapping {
+                display,
+                screen: display,
+                picture,
+            };
+            assert_eq!(map.absolute(x, 540, 1920, 1080).0, [expected, height / 2]);
+        }
+    }
+}
+
+#[test]
+fn a_size_of_any_shape_takes_every_pointer_where_the_player_sees_it() {
+    // The player's own sizes: 5:4, 21:9, an upright one, a wide one on an upright phone, and
+    // one larger than the stream, which another program can still set.
+    for (size, stream) in [
+        ((1280, 1024), (1920, 1080)),
+        ((640, 480), (3440, 1440)),
+        ((1720, 720), (1920, 1080)),
+        ((720, 1280), (1920, 1080)),
+        ((1280, 720), (1080, 2400)),
+        ((2560, 1920), (1920, 1080)),
+    ] {
+        let display = Rect {
+            left: 100,
+            top: -50,
+            right: 100 + size.0,
+            bottom: -50 + size.1,
+        };
+        let picture = display.picture(Some(stream));
+        let (_, (x, y, width, height)) = picture.expect("bars around another shape");
+        // It keeps its shape within the even sizes video needs, in the middle.
+        let shape = f64::from(size.0) / f64::from(size.1);
+        let shown = f64::from(width) / f64::from(height);
+        assert!((shape / shown - 1.).abs() < 0.005, "{size:?} in {stream:?}");
+        assert!(x == 0 || y == 0);
+        assert!(
+            (stream.0 - width).abs_diff(2 * x) <= 2 && (stream.1 - height).abs_diff(2 * y) <= 2
+        );
+        for (across, down) in [(0., 0.), (0.25, 0.75), (0.5, 0.5), (1., 1.)] {
+            let seen = (
+                f64::from(x) + across * f64::from(width),
+                f64::from(y) + down * f64::from(height),
+            );
+            let wanted = [
+                100. + across * f64::from(size.0 - 1),
+                -50. + down * f64::from(size.1 - 1),
+            ];
+            let mapping = super::super::coordinates::Mapping {
+                display,
+                screen: display,
+                picture,
+            };
+            // The mouse, in whole pixels of the stream.
+            let (pixel, _) = mapping.absolute(
+                seen.0.round() as i16,
+                seen.1.round() as i16,
+                stream.0 as i16,
+                stream.1 as i16,
+            );
+            let step = (f64::from(size.0) / f64::from(width)).max(1.) + 0.5;
+            for (at, want) in pixel.into_iter().zip(wanted) {
+                assert!(
+                    (f64::from(at) - want).abs() <= step,
+                    "{size:?}: {at} {want}"
+                );
+            }
+            // Touch and pen, in fractions of the stream.
+            let touch = super::super::coordinates::on_display(
+                (seen.0 / f64::from(stream.0)) as f32,
+                (seen.1 / f64::from(stream.1)) as f32,
+                picture,
+            );
+            assert!(
+                (f64::from(touch.0) - across).abs() < 1e-4,
+                "{size:?}: {touch:?}"
+            );
+            assert!(
+                (f64::from(touch.1) - down).abs() < 1e-4,
+                "{size:?}: {touch:?}"
+            );
+        }
+        // A finger on a bar ends at the picture's edge.
+        assert_eq!(
+            super::super::coordinates::on_display(0., 0., picture),
+            (0., 0.)
+        );
+    }
+}

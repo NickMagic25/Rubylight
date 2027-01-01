@@ -12,6 +12,9 @@
   import McpSetupCard from '../components/settings/McpSetupCard.svelte';
   import PresetNote from '../components/settings/PresetNote.svelte';
   import SaveBar from '../components/settings/SaveBar.svelte';
+  import PictureRoute from '../components/settings/PictureRoute.svelte';
+  import AudioRoute from '../components/settings/AudioRoute.svelte';
+  import { displayControl, recoveryBeside, restoreChord } from '../components/settings/routing';
   import SettingRow from '../components/settings/SettingRow.svelte';
   import LanguageRow from '../components/settings/LanguageRow.svelte';
   import DisclosureMeta from '../components/settings/DisclosureMeta.svelte';
@@ -29,15 +32,18 @@
   import VulkanPanel from '../components/maintenance/VulkanPanel.svelte';
   import NvidiaPanel from '../components/maintenance/NvidiaPanel.svelte';
   import InternetPlayPanel from '../components/maintenance/InternetPlayPanel.svelte';
+  import PrivateNetworks from '../components/maintenance/PrivateNetworks.svelte';
   import WakeRelayPanel from '../components/network/WakeRelayPanel.svelte';
+  import { backAfterRestart } from '../components/maintenance/host';
   import { reason } from '../components/maintenance/util';
+  import { dvrBufferEstimate } from '../components/settings/dvr-estimate';
   import { essentialSettings } from '../components/settings/essentials';
   import { foundAs, matchesWords, searchWords } from '../components/settings/search';
   import * as page from '../components/settings/settings-page';
   import {
     applyChanges, askedFor, caution, computeChanges, currentValues, customized, effective,
     awaitingRestart, foldStatus, handSetCautions, has, isSet, normalise, reviewValue, sameValue, settingsOnly,
-    offeredHere, undoEdit, virtualDisplayUsed, withHostGates, type Edits,
+    offeredHere, toBoolean, undoEdit, virtualDisplayUsed, withHostGates, type Edits,
   } from '../components/settings/values';
   import { api, type Config, type ConfigValue, type WebSession } from '../lib/api';
   import { failed, notify } from '../lib/feedback.svelte';
@@ -51,7 +57,7 @@
   import { DEBUG_GROUP, FOLDED_GROUPS, TRAILING_GROUPS } from '../lib/schema/main';
   import { on as flagOn } from '../lib/schema/rules.gen';
   import { GAMES_PAGE_KEY_SET } from '../lib/schema/tiers';
-  import { linuxHost } from '../lib/platform';
+  import { linuxHost, windowsHost, macHost } from '../lib/platform';
   import { SETTING as PRESET, covered, presetById, presetId, presetNotice, withPreset } from '../lib/stream-presets';
   import type { Setting } from '../lib/settings-types';
 
@@ -126,6 +132,7 @@
   /** Saved settings the host still runs without, by key. */
   let awaiting = $state<string[]>([]);
   let latestLoad = 0;
+  let alive = true;
 
   let showKeys = $state(page.readShowKeys());
   function setShowKeys(show: boolean) {
@@ -167,7 +174,8 @@
   );
   const cautions = $derived(stored === null ? [] : handSetCautions(described, values, edits, config));
 
-  const visible = (setting: Setting) => page.isSettingVisible(setting, values);
+  const visible = (setting: Setting) => page.isSettingVisible(setting, values)
+    && (linuxHost || displayControl(setting.key, values, session.metadata));
   const missing = (setting: Setting) => page.isSettingMissing(setting, values);
 
   type Group = LayoutGroup;
@@ -181,15 +189,19 @@
 
   /** A setting edited inside another one's row (Setting.partOf) is listed as that row. */
   const listed = (setting: Setting): Setting => (setting.partOf ? (defaults.get(setting.partOf) ?? setting) : setting);
-  const asked = (setting: Setting) => askedFor(setting, edits, config, pending);
-  // Keep a pending control reachable if editing its parent makes it inactive.
-  const reachable = (setting: Setting) => visible(setting) || pending.has(setting.key);
+  // A compound row also owns its nested value (for example the daily update time).
+  const changedParents = $derived(new Set(described.filter((setting) =>
+    setting.partOf && askedFor(setting, edits, config, pending)).map((setting) => setting.partOf)));
+  const asked = (setting: Setting) => changedParents.has(setting.key) || askedFor(setting, edits, config, pending);
+  // Keep the rate beside a zero delay so it is clear how to turn repeat back on.
+  const listedByDefault = (setting: Setting) => visible(setting)
+    || (setting.key === 'key_repeat_frequency' && flagOn(values, 'keyboard', true));
   const layout = $derived(
     tabLayout(
       active.id,
       described.filter((setting) => !setting.partOf),
       {
-        changed: asked, visible: reachable, requested: linked?.key, automaticOpen,
+        changed: asked, visible: listedByDefault, requested: linked?.key, automaticOpen,
         revealed: new Set(Object.keys(launcherOpen).filter((name) => launcherOpen[name])),
       },
     ),
@@ -211,12 +223,28 @@
         // Installs and status, and the keys without a setting of their own.
         ...(active.id === 'picture' ? [{ name: INTEGRATIONS, settings: [] }] : []),
         ...(active.id === 'advanced' ? [{ name: CUSTOM_KEYS, settings: [] }] : []),
-      ],
+      ].filter((group) => !macHost || group.name !== INTEGRATIONS),
       folds,
     ),
   );
 
   /** The tab's sections in page order, for its sticky contents: groups, and the panels that are not settings. */
+  const isGroupOpen = (item: Group) => {
+    if (!folds(item.name)) return true;
+    const fold = foldStatus(item.settings.concat(item.automatic ?? []), edits, config, pending);
+    return (foldOpen[item.name] ?? fold.customized > 0) || fold.mustOpen;
+  };
+  const virtualSinkShown = $derived.by(() => {
+    if (browsingResults) return results.some((result) => result.settings.some((s) => s.key === 'virtual_sink' && visible(s)));
+    if (start) return essentials.some((s) => s.key === 'virtual_sink' && visible(s));
+    return tabGroups.some((item) =>
+      isGroupOpen(item) && (
+        item.settings.some((s) => s.key === 'virtual_sink' && visible(s))
+        || (!!automaticOpen[item.name] && (item.automatic ?? []).some((s) => s.key === 'virtual_sink' && visible(s)))
+      ),
+    );
+  });
+
   const sections = $derived(
     start ? [] : page.buildTabSections(active.id, active.label, tabGroups, !!debugGroup, {
       security: SECURITY,
@@ -406,6 +434,7 @@
     void load();
     // Fresh display, GPU and audio lists for the pickers.
     void loadMetadata();
+    return () => { alive = false; };
   });
 
   function edit(key: string, value: ConfigValue) { edits[key] = value; }
@@ -470,6 +499,18 @@
     const body = $state.snapshot(changes) as Config;
     // Edits made while the request is out stay unsaved.
     const submitted = $state.snapshot(edits) as Edits;
+    await saveChanges(base, body, submitted);
+  }
+
+  // This action saves only the prerequisite, leaving unrelated drafts alone.
+  async function enableInternetPlay() {
+    if (!stored || saving || restarting) return;
+    edit('internet_play', true);
+    const change = { internet_play: true };
+    await saveChanges(stored, change, change);
+  }
+
+  async function saveChanges(base: Config, body: Config, submitted: Edits) {
     sending = submitted;
     saving = true;
     saveError = '';
@@ -479,6 +520,11 @@
       stored = applyChanges(stored ?? base, body);
       for (const [key, value] of Object.entries(submitted)) {
         if (has(edits, key) && sameValue(edits[key], value)) delete edits[key];
+      }
+      // A network poll can see the saved switch before the config reload
+      // supplies restart_pending. Keep Add gated through that window too.
+      if (body.internet_play === true && result.restart_required !== false && !awaiting.includes('internet_play')) {
+        awaiting.push('internet_play');
       }
       const needsRestart = result.restart_required !== false;
       const restartNote = needsRestart || saved ? ' Restart Rubylight for earlier changes to apply.' : '';
@@ -502,8 +548,9 @@
     try {
       await api.host.restart();
       saved = false;
-      awaiting = [];
       notify('Rubylight is restarting. This console reconnects when it is back.', 'info', 8000);
+      // The restart request returns while the old process can still answer.
+      if (await backAfterRestart(() => alive) && alive) await load();
     } catch (error) {
       failed('Restart failed', error);
     } finally {
@@ -517,7 +564,9 @@
   });
 </script>
 
-{#snippet row(setting: Setting, inactive: boolean, compact = false)}
+{#snippet row(item: Setting, inactiveResult = false, compact = false)}
+  {@const inactive = inactiveResult || !visible(item)}
+  {@const setting = inactive ? page.inactiveSetting(item, defaults, values) : item}
   {@const model = page.buildRowModel(setting, defaults, edits, config, changes, invalid, values, { edit, reset, setInvalid })}
   {@const part = model.part}
   {#if setting.key === 'locale'}<LanguageRow />{/if}
@@ -535,6 +584,7 @@
     pnp={model.pnp}
     daily={model.daily}
     place={browsingResults ? placeOf(setting).group : ''}
+    still={browsingResults && review === 'all'}
     also={searching ? foundAs(setting, categoriesOf(setting), words) : undefined}
     showKey={showKeys || (searching && matchesWords(setting.key, words))}
     {inactive}
@@ -549,6 +599,20 @@
     onundo={() => { undo(setting.key); if (part) undo(part.key); }}
     oninvalid={(text) => setInvalid(setting.key, text)}
   />
+  {#if !linuxHost && setting.key === 'capture_window' && (model.value === 'window' || model.value === 'window_focus')}
+    <p class="host-note">Only Windows Graphics Capture (WGC) can capture a single window.</p>
+  {/if}
+  {#if windowsHost && !inactive && recoveryBeside(setting.key, values)}
+    {@const chord = restoreChord(values.dd_snapshot_restore_hotkey)}
+    <div class="host-note">
+      <Button size="sm" href="/settings/picture?setting=dd_snapshot_restore_hotkey">Emergency restore hotkey</Button>
+      <strong>{chord || 'Off'}</strong>
+      {#if chord}Ends all streams and restores your monitors.{/if}
+    </div>
+  {/if}
+  {#if windowsHost && !inactive && (setting.key === 'virtual_sink' ? virtualSinkShown : setting.key === 'play_audio_on_pc' && !virtualSinkShown)}
+    <AudioRoute {values} metadata={session.metadata} />
+  {/if}
   {#if setting.key === PRESET && (presetProblem || handSet.length || (!compact && preset.id !== 'balanced'))}
     <PresetNote description={compact ? '' : preset.description} problem={presetProblem} {handSet} />
   {/if}
@@ -556,6 +620,9 @@
   {#if left}<LeftOutNote check={left} />{/if}
   {#if setting.key === 'virtual_display_d3d12' && model.value === 'auto' && session.metadata?.virtual_display.d3d12}
     <p class="host-note" data-host-note>{session.metadata.virtual_display.d3d12.note}</p>
+  {/if}
+  {#if setting.key === 'dvr_ring_seconds' && flagOn(values, 'dvr_enabled', false)}
+    <p class="host-note" data-dvr-estimate>{dvrBufferEstimate(values)}</p>
   {/if}
   {#if setting.key === 'mcp_troubleshooting_enabled' && flagOn(values, 'mcp_troubleshooting_enabled', false)}
     <AssistantCard unsaved={pending.has('mcp_troubleshooting_enabled')} />
@@ -569,9 +636,12 @@
 
 {#snippet rows(group: Group)}
   <div class="rows">
+    {#if windowsHost && group.settings.some(item => item.key === 'encoder' || item.key === 'virtual_display_mode')}
+      <PictureRoute {values} metadata={session.metadata} onautomatic={() => { reset('adapter_name'); reset('adapter_pnp_id'); }} />
+    {/if}
     <!-- Keyed by object: a key may be listed in two categories. -->
     {#each group.settings as setting (setting)}
-      {@render row(setting, !visible(setting))}
+      {@render row(setting)}
     {/each}
     {#if group.automatic?.length}
       <div class="automatic">
@@ -584,7 +654,7 @@
         >
           {#if automaticOpen[group.name]}
             {#each group.automatic as setting (setting)}
-              {@render row(setting, !visible(setting))}
+              {@render row(setting)}
             {/each}
           {/if}
         </Disclosure>
@@ -606,7 +676,7 @@
     <GameSourcesPanel id={anchor} title={name} />
   {:else if active.id === 'pc' && item.name === 'Updates'}
     <!-- The update settings above the release status they act on. -->
-    <UpdatesPanel id={anchor} title={name}>
+    <UpdatesPanel id={anchor} title={name} betas={stored?.notify_pre_releases}>
       {#snippet settings()}{@render rows(item)}{/snippet}
     </UpdatesPanel>
   {:else if active.id === 'pc' && item.name === 'Sleep and wake'}
@@ -623,9 +693,9 @@
       ontoggle={(open) => (integrationsOpen = open)}
     >
       <div class="integration-panels">
-        {#if !linuxHost}<VulkanPanel />{/if}
+        {#if windowsHost}<VulkanPanel />{/if}
         <LimiterPanel />
-        {#if !linuxHost && nvidiaShown}
+        {#if windowsHost && nvidiaShown}
           <NvidiaPanel />
         {/if}
       </div>
@@ -752,6 +822,11 @@
           </section>
         {/if}
 
+        {#if macHost && active.id === 'pc'}
+          <Panel title="Language" level={3} flush><LanguageRow /></Panel>
+          <PowerPanel id={groupAnchor('Sleep and wake')} />
+        {/if}
+
         {#if tabEmpty}
           <Panel><p class="muted">None of these settings apply with the current choices.</p></Panel>
         {/if}
@@ -761,9 +836,12 @@
           </div>
         {/each}
 
-        {#if active.id === 'network'}
+        {#if active.id === 'network' && !macHost}
           <!-- Status, not settings keys: what the router mapped, how devices reach this PC and its wake relays. -->
           <InternetPlayPanel />
+          <PrivateNetworks configured={toBoolean(config.internet_play) === true}
+            awaitsRestart={awaiting.includes('internet_play')}
+            saving={saving || restarting || !stored} onenable={enableInternetPlay} onrestart={restart} />
           <WakeRelayPanel saved={stored} />
         {/if}
       {/if}

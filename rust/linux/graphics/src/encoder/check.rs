@@ -33,8 +33,18 @@ impl SharedDevice {
 
 /// What a stream reports when VA-API does not start on an AMD GPU.
 pub(super) fn amf_failed(error: anyhow::Error, adapter: &str) -> anyhow::Error {
+    let os = crate::host_diag::cached().os.as_deref().unwrap_or_default();
+    let driver = if os.starts_with("Fedora") {
+        "Mesa with codec support (mesa-va-drivers-freeworld from RPM Fusion)"
+    } else if os.starts_with("openSUSE") {
+        "Mesa-libva with codec support"
+    } else if os.starts_with("Ubuntu") || os.starts_with("Debian") {
+        "mesa-va-drivers"
+    } else {
+        "Mesa with VA-API support"
+    };
     error.context(format!(
-        "the VA-API encoder could not start on {adapter}. Check that libva-mesa-driver is installed and that this user may open the GPU's render node, or select another codec on the device"
+        "the VA-API encoder could not start on {adapter}. Check that {driver} is installed and that this user may open the GPU's render node, or select another codec on the device"
     ))
 }
 /// What a stream reports when NVENC does not start on `adapter`.
@@ -77,7 +87,7 @@ impl Encoder {
         // Vulkan's import context is the expensive part of NVENC's first launch.
         if encoder.backend == "nvenc" {
             let device = encoder.probe.as_ref().context("missing probe device")?;
-            rubylight_linux_encode::prepare_nvenc(Some(device.render_node()?))?;
+            rubylight_linux_encode::prepare_vulkan(Some(device.render_node()?))?;
         }
         if stop() {
             return Ok(None);
@@ -111,4 +121,48 @@ impl Encoder {
         let mut encoder = Self::new_options(stream, config.get("output_name", ""), config)?;
         encoder.probe_focus().map(Some)
     }
+}
+
+/// Keep ANNOUNCE's packed refusal before PLAY, without running a codec.
+pub fn packed_amd(tuning: &Config, stream: &Negotiated) -> Result<()> {
+    packed_size(stream, |size| {
+        let node = crate::capture::stream_node(tuning)?;
+        let _launch = super::amd::enter("amf", node.to_str(), false)?;
+        let display =
+            rubylight_linux_encode::Vaapi::open(node.to_str().context("missing AMD node")?)?;
+        Ok(display.packed(stream.codec == 2, stream.ten_bit(), size))
+    })
+}
+
+fn packed_size(stream: &Negotiated, ask: impl FnOnce((u32, u32)) -> Result<bool>) -> Result<()> {
+    anyhow::ensure!(
+        stream.chroma_packing != 0 && matches!(stream.codec, 1 | 2),
+        "invalid packed probe request"
+    );
+    stream.validate()?;
+    anyhow::ensure!(
+        ask(stream.coded_size())?,
+        super::interrupted::messages::UNSUPPORTED
+    );
+    Ok(())
+}
+
+#[test]
+fn amd_packed_announce_checks_the_whole_coded_surface_before_play() {
+    let stream = Negotiated {
+        width: 1920,
+        height: 1080,
+        fps: 60,
+        codec: 1,
+        bitrate_kbps: 20_000,
+        chroma_packing: rubylight_protocol::packed444::VERSION,
+        ..Default::default()
+    };
+    let small = packed_size(&stream, |(_, h)| Ok(h <= 1080)).unwrap_err();
+    assert_eq!(small.to_string(), super::interrupted::messages::UNSUPPORTED);
+    packed_size(&stream, |size| {
+        assert_eq!(size, stream.coded_size());
+        Ok(true)
+    })
+    .unwrap();
 }

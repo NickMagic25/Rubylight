@@ -141,7 +141,7 @@ const LINES: &[(&str, &str)] = &[
     ),
     (
         "roaming",
-        "2026-10-16T08:00:00.000000Z  WARN butterpollo::stream::roaming: roaming reply not sent error=Ein Socketvorgang bezog sich auf ein nicht verfügbares Netzwerk. (os error 10051) to=192.168.4.31:47999",
+        "2026-10-16T08:00:00.000000Z  WARN butterpollo::stream::roaming: roaming reply not sent error=Ein Socketvorgang bezog sich auf ein nicht verfügbares Netzwerk. (os error 10051) to=192.168.6.31:47999",
     ),
     (
         "virtual_display_driver",
@@ -166,6 +166,18 @@ const LINES: &[(&str, &str)] = &[
     (
         "firewall_blocked",
         "2026-11-01T09:12:03.000000Z  WARN butterpollo: no Windows Firewall rule allows incoming connections to the host on this network program=butterpollo.exe",
+    ),
+    (
+        "firewall_blocked",
+        "2026-12-31T09:12:03.000000Z  WARN butterpollo_core::session::warnings: Windows Firewall blocks all incoming connections on this network. Turn that off in Windows Security > Firewall & network protection, for the network marked active. Devices on the network may not find or reach this PC. code=\"firewall_blocked\"",
+    ),
+    (
+        "firewall_blocked",
+        "2026-12-31T09:12:03.000000Z  WARN butterpollo_core::session::warnings: Your organization manages Windows Firewall on this PC, so rules made here have no effect. Ask its administrator to allow Rubylight. Devices on the network may not find or reach this PC. code=\"firewall_blocked\"",
+    ),
+    (
+        "firewall_blocked",
+        "2026-12-31T09:12:03.000000Z  WARN butterpollo_core::session::warnings: Windows Firewall rule \"No TV\" blocks some connections that streams need. Devices on the network may not find or reach this PC. In Windows Defender Firewall, open Advanced settings, Inbound Rules, and allow butterpollo.exe or delete the rule that blocks it. code=\"firewall_part\"",
     ),
     (
         "virtual_display_deadline",

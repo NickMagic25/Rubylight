@@ -20,6 +20,8 @@ pub(in crate::ui) struct SettingsView {
     pub(super) profile_editor: Option<(u64, String, bool)>,
     /// The section shown while not searching; empty for the first.
     pub(in crate::ui) section: &'static str,
+    /// The Quick settings control that opened a detail section, until Back or a rail selection.
+    pub(super) return_quick_row: Option<&'static str>,
     /// The search, as typed.
     pub(in crate::ui) query: String,
     /// "Customized only" is on: the rows are the settings changed from their defaults (on a PC's,
@@ -51,6 +53,8 @@ pub(in crate::ui) struct SettingsView {
     pub(in crate::ui) confirm_reset: bool,
     /// Escape dismissed the inline confirmation. Return focus to the button that asked.
     pub(super) focus_reset: bool,
+    /// A row changed the profile in use, which is not written yet (`profile_values`).
+    pub(super) profile_changed: bool,
     /// Adding or removing an override can move the focused control on the next layout.
     pub(super) reveal_after_edit: Option<Id>,
     /// The search field had focus last frame, so Escape leaves it before it leaves the page.
@@ -71,7 +75,7 @@ pub(in crate::ui) struct SettingsView {
     pub(in crate::ui) drawn: Vec<(&'static str, bool)>,
     /// The Reset and Keep buttons of those rows, each with its row's control, and the control that Up or
     /// Down just left (`keep_to_values`).
-    pub(super) actions: Vec<(Id, Id)>,
+    pub(in crate::ui) actions: Vec<(Id, Id)>,
     pub(super) vertical_from: Option<Id>,
     /// The PC chosen for the main settings' Connection test and PyroWave frame pace, until
     /// Nightjar closes.
@@ -80,6 +84,10 @@ pub(in crate::ui) struct SettingsView {
     pub(in crate::ui) hdr_probed: bool,
     /// Previewable rows whose visual details diagram is currently expanded.
     pub(in crate::ui) open_previews: Vec<&'static str>,
+    /// The preset looked at and the way back from the one just applied.
+    pub(in crate::ui) presets: preset_cards::PresetCards,
+    /// The part chosen on the controller's picture, until Nightjar closes.
+    pub(in crate::ui) studio: controller_studio::Chosen,
 }
 
 /// Fold state is stored by its original section name. Renaming a page keeps old clients and
@@ -146,6 +154,7 @@ impl SettingsView {
         if section == QUICK_SETTINGS {
             self.hdr_probed = false;
         }
+        self.return_quick_row = None;
         self.section = section;
         self.page_open = true;
         self.page_linked = false;

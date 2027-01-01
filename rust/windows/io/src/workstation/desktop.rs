@@ -588,7 +588,9 @@ impl Rdp {
             std::thread::sleep(POLL_INTERVAL);
         }
         let event = self.events.as_ref().and_then(events::Events::disconnected);
-        disconnect_step(step, event, self.disconnect_reason(), detail)
+        disconnect_step(step, event, self.disconnect_reason(), detail, || {
+            super::sign_in::first_step()
+        })
     }
     /// Configure the connection without credentials or weakened authentication.
     fn configure(&self, allow_prompt: bool, size: Size) -> Result<()> {
@@ -637,6 +639,7 @@ fn disconnect_step(
     event: Option<i32>,
     extended: Option<i32>,
     detail: anyhow::Error,
+    credentials: impl FnOnce() -> i32,
 ) -> anyhow::Error {
     match (event, extended.filter(|&reason| reason != 0)) {
         // The helper may return only a fixed step and one number. For a failed
@@ -644,6 +647,9 @@ fn disconnect_step(
         (Some(2055), Some(reason)) if step == RefusalStep::Disconnected => detail
             .context(Number(reason))
             .context(RefusalStep::Disconnected2055),
+        (Some(2055), None) if step == RefusalStep::Disconnected => detail
+            .context(Number(credentials()))
+            .context(RefusalStep::Disconnected2055Credentials),
         (Some(reason), _) => detail.context(Number(reason)).context(step),
         (None, Some(reason)) => detail
             .context(Number(reason))
@@ -1954,6 +1960,10 @@ mod tests {
                 event,
                 extended,
                 anyhow::anyhow!("detail"),
+                || {
+                    assert_eq!(event, Some(2055), "only a refused sign-in asks");
+                    7
+                },
             );
             let refusal = classify(&error, RefusalReason::OwnerSignIn);
             (refusal.step, refusal.status)
@@ -1963,8 +1973,12 @@ mod tests {
             refusal(Some(2055), Some(5)),
             (Some(RefusalStep::Disconnected2055), Some(5))
         );
-        assert_eq!(refusal(Some(2055), Some(0)), (event, Some(2055)));
-        assert_eq!(refusal(Some(2055), None), (event, Some(2055)));
+        for extended in [None, Some(0)] {
+            assert_eq!(
+                refusal(Some(2055), extended),
+                (Some(RefusalStep::Disconnected2055Credentials), Some(7))
+            );
+        }
         assert_eq!(refusal(Some(3), Some(5)), (event, Some(3)));
         assert_eq!(
             refusal(None, Some(5)),

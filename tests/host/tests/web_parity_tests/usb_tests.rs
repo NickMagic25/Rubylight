@@ -12,8 +12,8 @@ async fn the_console_lists_forwarded_usb_devices_and_detaches_them() {
     f.host.usb.on_message(
         "usb-session",
         &client,
-        true,
-        4,
+        2,
+        butterpollo_stream::usb_forward::test_support::rules(4),
         UsbMessage::AttachRequest {
             request_id: 3,
             vid: 0x045e,
@@ -74,4 +74,55 @@ async fn the_console_lists_forwarded_usb_devices_and_detaches_them() {
     )
     .await;
     assert_eq!(listed["devices"], json!([]));
+}
+
+#[tokio::test]
+async fn the_console_names_the_restart_only_while_the_pc_is_ready() {
+    use butterpollo_stream::usb_forward::test_support::FakeVhci;
+    use std::sync::atomic::Ordering;
+    let f = Fixture::new();
+    let (pc, _) = FakeVhci::new(true);
+    pc.restart_may_help.store(true, Ordering::Relaxed);
+    f.host.usb.set_vhci(pc);
+    let list = async || {
+        let listed = request(&f, "GET", "/api/usb", Value::Null).await;
+        let listed = value(listed, StatusCode::OK).await;
+        (listed["state"].clone(), listed["restart_may_help"].clone())
+    };
+    assert_eq!(list().await, (json!("needs_setup"), json!(false)));
+    let started = request(&f, "POST", "/api/usb/setup", Value::Null).await;
+    value(started, StatusCode::OK).await;
+    assert_eq!(list().await, (json!("ready"), json!(true)));
+}
+
+#[tokio::test]
+async fn restart_and_quit_wait_for_the_usb_driver() {
+    use butterpollo_stream::usb_forward::test_support::{FakeVhci, working_driver};
+    use std::sync::atomic::Ordering;
+    let f = Fixture::new();
+    let (pc, _) = FakeVhci::new(false);
+    let (ends, installs) = std::sync::mpsc::channel();
+    *pc.installs.lock().unwrap() = Some(installs);
+    f.host.usb.set_vhci(pc);
+    let started = request(&f, "POST", "/api/usb/setup", Value::Null).await;
+    assert_eq!(value(started, StatusCode::OK).await["state"], "setting_up");
+    for path in ["/api/restart", "/api/quit"] {
+        let refused = request(&f, "POST", path, Value::Null).await;
+        let said = value(refused, StatusCode::BAD_REQUEST).await;
+        assert_eq!(said["error"], butterpollo_stream::usb_setup::RUNNING);
+        assert!(!f.host.stop.load(Ordering::Acquire), "{path}");
+    }
+    ends.send((working_driver(), Ok(()))).unwrap();
+    for _ in 0..500 {
+        if !f.host.usb_setup.running() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    value(
+        request(&f, "POST", "/api/restart", Value::Null).await,
+        StatusCode::OK,
+    )
+    .await;
+    assert!(f.host.stop.load(Ordering::Acquire));
 }

@@ -53,6 +53,52 @@ pub(super) fn store_lookup(
     })
 }
 
+/// With the player's IGDB keys a game can always be asked there again: while Steam's info comes
+/// first, or when the lookup by itself brought nothing.
+pub(super) fn igdb_lookup(
+    hosts: &crate::hosts_model::Hosts,
+    game: nightjar_policy::game_info::job::Game,
+    key: &str,
+    steam_first: bool,
+) -> Option<GameRow> {
+    use crate::hosts_model::IgdbLookup;
+    if !hosts.facts_offered()
+        || game.is_no_game()
+        || !(steam_first || hosts.igdb_missing.contains(key))
+    {
+        return None;
+    }
+    let pending = matches!(hosts.igdb_lookup, IgdbLookup::Pending(_));
+    let failed = match &hosts.igdb_lookup {
+        IgdbLookup::Failed { key: of, refused } if of == key => Some(*refused),
+        _ => None,
+    };
+    let label = if pending {
+        tr("Loading…")
+    } else if failed.is_some() {
+        tr("Try again")
+    } else {
+        tr("Get game info from IGDB")
+    };
+    let sub = match failed {
+        Some(true) => (tr("IGDB did not accept your client ID or secret."), *ERROR),
+        Some(false) => (tr("IGDB couldn’t load this game’s info."), *ERROR),
+        None => (
+            tr("This sends the game’s name or Steam ID to IGDB."),
+            *ON_SURFACE_VARIANT,
+        ),
+    };
+    Some(GameRow {
+        key: "igdb".into(),
+        label: label.to_owned(),
+        sub: Some((sub.0.to_owned(), sub.1)),
+        brief: None,
+        said: None,
+        enabled: !pending,
+        act: RowAct::Igdb(game),
+    })
+}
+
 impl Launcher {
     /// Game actions and the other copies on this PC and elsewhere.
     pub(super) fn game_rows(
@@ -212,18 +258,30 @@ impl Launcher {
         rows
     }
 
+    /// What a stream of `app` starts with now: the network's profile, then the PC's own settings and
+    /// the game's.
+    pub(super) fn stream_settings(
+        &self,
+        host: &Host,
+        app: Option<&nightjar_policy::http::App>,
+    ) -> crate::config::Settings {
+        let kind = self.network.kind(&self.profiles.home_wifi);
+        let settings = host
+            .record
+            .settings(&self.profiles.settings(&self.settings, kind));
+        match app.and_then(|a| host.record.app_settings(&a.uuid, a.id)) {
+            Some(own) => own.apply(&settings),
+            None => settings,
+        }
+    }
+
     /// Only build technical summaries when someone has opened Stream settings.
     pub(super) fn stream_controls(&self, host: &Host, state: &PlayState) -> Vec<GameRow> {
         use nightjar_policy::launch::{self, InputOnlyBlocker};
         let classic = state.classic.as_ref();
         let kind = self.network.kind(&self.profiles.home_wifi);
-        let mut settings = host
-            .record
-            .settings(&self.profiles.settings(&self.settings, kind));
+        let settings = self.stream_settings(host, classic);
         let own = classic.and_then(|a| host.record.app_settings(&a.uuid, a.id));
-        if let Some(overrides) = own {
-            settings = overrides.apply(&settings);
-        }
         let (w, h, fps, kbps) = stream_mode(&settings, self.display);
         let mut summary = console::stream_summary(w, h, fps, kbps);
         if !settings.emulated_controller.is_empty()
@@ -322,21 +380,9 @@ impl Launcher {
             act: classic.map_or(RowAct::Nothing, |app| RowAct::ControllerEditor(app.clone())),
         });
         if !self.profiles.entries.is_empty() {
-            // A profile kept for this screen decides as a network choice does.
-            let decided = self.profiles.for_screen().is_some()
-                || self.profiles.automatic
-                    && match kind {
-                        crate::network_types::Kind::Mobile => self.profiles.mobile,
-                        crate::network_types::Kind::HomeWifi => self.profiles.home,
-                        crate::network_types::Kind::Wifi => self.profiles.wifi,
-                        crate::network_types::Kind::Other => None,
-                    }
-                    .is_some();
-            let shown = if decided {
-                self.profiles.selected(kind)
-            } else {
-                self.profiles.active
-            };
+            let automatic = self.profiles.automatic_choice(kind);
+            let decided = automatic.is_some();
+            let shown = automatic.or_else(|| self.profiles.active_choice());
             let name = self
                 .profiles
                 .entries
@@ -354,14 +400,16 @@ impl Launcher {
                 act: RowAct::Profile { decided },
             });
         }
-        if let Some(app) = classic
+        if let Some((app, on)) =
+            classic.map(|app| (app, host.record.quits_on_leave(&app.uuid, app.id)))
             && launch::offers_quit_on_leave(
                 host.paired(),
                 policy_control(app.control),
                 policy_role(app.role(false)),
+                app.desktop,
+                on,
             )
         {
-            let on = host.record.quits_on_leave(&app.uuid, app.id);
             rows.push(GameRow {
                 key: "quit-on-leave".into(),
                 label: tr("Quit game when I leave").to_owned(),
@@ -441,11 +489,15 @@ impl Launcher {
             if !row.enabled && self.restore_key.as_deref() == Some(&row.key) {
                 self.restore_key = None;
             }
-            let pressed = match row.act {
+            let pressed = match &row.act {
                 RowAct::Store(id) => {
-                    clicked_for(&response, (host.id, id, row.enabled)) && row.enabled
+                    clicked_for(&response, (host.id, *id, row.enabled)) && row.enabled
                 }
-                RowAct::Streams { panel, open } => clicked_for(&response, (panel, open)),
+                RowAct::Igdb(game) => {
+                    clicked_for(&response, (host.id, &game.name, game.steam, row.enabled))
+                        && row.enabled
+                }
+                RowAct::Streams { panel, open } => clicked_for(&response, (*panel, *open)),
                 _ => response.clicked(),
             };
             if pressed {
@@ -473,7 +525,8 @@ impl Launcher {
             (None, RowAct::Nothing) => 0.0,
             (None, _) => CHEVRON - 4.0,
         };
-        let room = (width - 2.0 * ROW_PAD - trailing - space::L).max(40.0);
+        let room = (width - 2.0 * ROW_PAD - trailing - crate::theme::plugin_metrics::gap(space::L))
+            .max(40.0);
         let ink = if row.enabled { *ON_SURFACE } else { *OUTLINE };
         let set = |words: &str, font: egui::FontId, line: f32, ink: Color32, rows: usize| {
             let format = egui::TextFormat {
@@ -532,7 +585,7 @@ impl Launcher {
         }
         let ctx = ui.ctx();
         let feel = glass::feel(ctx, &response, 1.0, 1.0);
-        let r = f32::from(radius::CONTROL);
+        let r = f32::from(crate::theme::plugin_metrics::control_u8(radius::CONTROL));
         let inner = rect.shrink2(vec2(4.0, 4.0));
         let mut out = Vec::new();
         if row.enabled {
@@ -592,6 +645,7 @@ impl Launcher {
                 id: *id,
                 fetch: true,
             }),
+            RowAct::Igdb(game) => commands.push(Command::IgdbFacts(game.clone())),
             RowAct::Streams { panel, open } => {
                 ctx.data_mut(|d| d.insert_temp(*panel, !*open));
                 ctx.request_repaint();
@@ -650,7 +704,7 @@ impl Launcher {
     /// The list of profiles under their row: a click opens it, a pick is what the Profiles page's Active
     /// profile does.
     fn pick_profile(&mut self, row: &Response, commands: &mut Vec<Command>) {
-        let active = self.profiles.active;
+        let active = self.profiles.active_choice();
         let own = self.profiles.entries.iter();
         let choices: Vec<(Option<u64>, String)> =
             std::iter::once((None, tr("Main settings").to_owned()))
@@ -667,7 +721,7 @@ impl Launcher {
         if let Some(id) = picked
             && id != active
         {
-            self.profiles.active = id;
+            self.profiles.choose(id);
             commands.push(Command::SaveProfiles);
         }
     }

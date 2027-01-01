@@ -7,10 +7,15 @@
 //! Repair reuses Rubylight's bounded PnP restart (`butterpollo_win_pnp::restart_verified_devnode`)
 //! and the existing Authenticode + SHA-256 verified `drivers\usbip\install.ps1` offline package.
 
+mod first;
+
 use anyhow::{Context, Result, bail};
-use butterpollo_session::usbip_doctor::{
-    DevnodeProbe, Diagnosis, EXPECTED_VERSION, LEGACY_SERVICE_NAMES, RepairOutcome, ServiceProbe,
-    UsbipProbe, filter_legacy_entries,
+use butterpollo_session::{
+    host_service,
+    usbip_doctor::{
+        DevnodeProbe, Diagnosis, EXPECTED_VERSION, LEGACY_SERVICE_NAMES, RepairOutcome,
+        ServiceProbe, UsbipProbe, filter_legacy_entries,
+    },
 };
 use butterpollo_win_pnp::{
     RestartOutcome, devnode_status, registry_strings, restart_verified_devnode,
@@ -46,11 +51,7 @@ use windows::{
                 CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First,
                 Thread32Next,
             },
-            JobObjects::{
-                AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-                JOBOBJECT_BASIC_LIMIT_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-                JobObjectExtendedLimitInformation, SetInformationJobObject, TerminateJobObject,
-            },
+            JobObjects::{AssignProcessToJobObject, CreateJobObjectW, TerminateJobObject},
             Registry::{
                 HKEY, HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_MULTI_SZ,
                 REG_VALUE_TYPE, RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW,
@@ -67,8 +68,8 @@ use windows::{
                 SERVICE_STOPPED, StartServiceW,
             },
             Threading::{
-                CREATE_SUSPENDED, OpenThread, ResumeThread, THREAD_SUSPEND_RESUME,
-                WaitForSingleObject,
+                CREATE_BREAKAWAY_FROM_JOB, CREATE_SUSPENDED, OpenThread, ResumeThread,
+                THREAD_SUSPEND_RESUME, WaitForSingleObject,
             },
         },
     },
@@ -105,10 +106,41 @@ fn matches_vhci_devnode(hardware_ids: &[String], service: Option<&str>) -> bool 
     }) || service.is_some_and(|svc| svc.eq_ignore_ascii_case(VHCI_SERVICE_NAME))
 }
 
-fn enumerate_vhci_devnodes() -> Result<(DevInfoSet, Vec<(SP_DEVINFO_DATA, String)>)> {
-    // SAFETY: static `ROOT` enumerator literal; read-only enumeration of present root devnodes.
+/// Devices with their hardware IDs, one or all. They are good while the set lives.
+type Devnodes<Ids> = (DevInfoSet, Vec<(SP_DEVINFO_DATA, Ids)>);
+
+fn enumerate_vhci_devnodes() -> Result<Devnodes<String>> {
+    let (set, found) = enumerate_devnodes(w!("ROOT"), matches_vhci_devnode)?;
+    let named = |(device, ids): (SP_DEVINFO_DATA, Vec<String>)| {
+        let known = |id: &&String| {
+            VHCI_HARDWARE_IDS
+                .iter()
+                .any(|expected| id.eq_ignore_ascii_case(expected))
+        };
+        let id = ids.iter().find(known).or_else(|| ids.first()).cloned();
+        (
+            device,
+            id.unwrap_or_else(|| VHCI_HARDWARE_IDS[0].to_owned()),
+        )
+    };
+    Ok((set, found.into_iter().map(named).collect()))
+}
+
+/// Where usbip-win2's hubs hang in the device tree.
+pub(crate) fn vhci_nodes() -> Result<Vec<u32>> {
+    let (_set, devices) = enumerate_vhci_devnodes()?;
+    Ok(devices.iter().map(|(device, _)| device.DevInst).collect())
+}
+
+/// The devices of `enumerator` that are present and `wanted` by hardware IDs and service, each with
+/// all its hardware IDs.
+fn enumerate_devnodes(
+    enumerator: PCWSTR,
+    wanted: impl Fn(&[String], Option<&str>) -> bool,
+) -> Result<Devnodes<Vec<String>>> {
+    // SAFETY: a static enumerator literal; read-only enumeration of present devnodes.
     let handle =
-        unsafe { SetupDiGetClassDevsW(None, w!("ROOT"), None, DIGCF_ALLCLASSES | DIGCF_PRESENT)? };
+        unsafe { SetupDiGetClassDevsW(None, enumerator, None, DIGCF_ALLCLASSES | DIGCF_PRESENT)? };
     let set = DevInfoSet(handle);
     let mut matches = Vec::new();
     for index in 0..1024u32 {
@@ -124,18 +156,8 @@ fn enumerate_vhci_devnodes() -> Result<(DevInfoSet, Vec<(SP_DEVINFO_DATA, String
                 let service = registry_strings(set.0, &device, SPDRP_SERVICE)
                     .ok()
                     .and_then(|values| values.into_iter().next());
-                if matches_vhci_devnode(&hardware_ids, service.as_deref()) {
-                    let matched_hwid = hardware_ids
-                        .iter()
-                        .find(|id| {
-                            VHCI_HARDWARE_IDS
-                                .iter()
-                                .any(|expected| id.eq_ignore_ascii_case(expected))
-                        })
-                        .or_else(|| hardware_ids.first())
-                        .cloned()
-                        .unwrap_or_else(|| VHCI_HARDWARE_IDS[0].to_owned());
-                    matches.push((device, matched_hwid));
+                if wanted(&hardware_ids, service.as_deref()) {
+                    matches.push((device, hardware_ids));
                 }
             }
             Err(error) if error.code() == ERROR_NO_MORE_ITEMS.to_hresult() => break,
@@ -419,9 +441,16 @@ pub fn inspect(
         vhci_devnodes,
         legacy_vhci_leftovers,
         installer_bundle_present,
+        restart_pending: crate::service::usb_restart_pending(),
         active_streams,
         active_usb_attachments,
     }
+}
+
+/// Whether the driver runs since its first installation without the restart of Windows its installer
+/// asks for. Until that has happened, it is the first thing to try.
+pub fn restart_may_help() -> bool {
+    crate::service::usb_restart_may_help()
 }
 
 /// Execute the safe repair plan computed by [`butterpollo_session::usbip_doctor::diagnose`].
@@ -467,19 +496,46 @@ pub fn repair(install_dir: &Path, diagnosis: &Diagnosis, installed: bool) -> Res
         }
     }
 
-    repair_driver_steps(
+    let first = plan.run_installer && first::is_first(&diagnosis.probe);
+    let steps = repair_driver_steps(
         plan,
         &mut outcome,
         || set_service_demand_start("usbip2_ude"),
         || start_service("usbip2_ude"),
         restart_vhci_devnodes,
         || run_bundled_installer(install_dir),
-    )?;
+    );
     // The installer may have made the device anew.
-    outcome.restart_required |= settle_access(installed);
+    let stopped = steps.is_ok() && settle_access(installed);
+    outcome.restart_required |= stopped;
+    let first = first && steps.is_ok() && !stopped;
+    if let Some(note) = restart_note(&mut outcome, first, first::works)
+        && let Err(error) = crate::service::note_usb_restart(note)
+    {
+        tracing::warn!(error = %format!("{error:#}"), "that Windows must restart for the USB driver is not noted");
+    }
+    steps?;
 
     crate::input::invalidate_usbip_cache();
     Ok(outcome)
+}
+
+/// What to note until Windows restarts. The installer asks for a restart every time. After the `first`
+/// installation that `works` without one it may only help; after every other one Windows needs it.
+fn restart_note(
+    outcome: &mut RepairOutcome,
+    first: bool,
+    works: impl FnOnce() -> bool,
+) -> Option<&'static str> {
+    if !outcome.restart_required {
+        return None;
+    }
+    outcome.restart_required = !(first && works());
+    Some(if outcome.restart_required {
+        host_service::RESTART_USB
+    } else {
+        crate::service::RESTART_USB_MAY_HELP
+    })
 }
 
 /// Limits who may use the driver, if Rubylight installed it (`butterpollo_win_pnp::usb_driver`).
@@ -748,27 +804,18 @@ fn windows_powershell_exe() -> Result<PathBuf> {
     Ok(exe)
 }
 
+/// The installer and what it starts, to end them together when it takes too long. Only that ends
+/// them: a driver's installation cut off halfway can leave the PC's own USB devices dead, so it goes
+/// on when this host stops or crashes.
 struct InstallerJob(OwnedHandle);
 
 impl InstallerJob {
     fn new() -> Result<Self> {
-        // SAFETY: `limits` is a live local matching the passed size; the created handle is owned once.
+        // SAFETY: the created handle is owned once.
         unsafe {
-            let job = OwnedHandle::from_raw_handle(CreateJobObjectW(None, PCWSTR::null())?.0);
-            let limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION {
-                BasicLimitInformation: JOBOBJECT_BASIC_LIMIT_INFORMATION {
-                    LimitFlags: JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-                    ..Default::default()
-                },
-                ..Default::default()
-            };
-            SetInformationJobObject(
-                HANDLE(job.as_raw_handle()),
-                JobObjectExtendedLimitInformation,
-                (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
-                size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
-            )?;
-            Ok(Self(job))
+            Ok(Self(OwnedHandle::from_raw_handle(
+                CreateJobObjectW(None, PCWSTR::null())?.0,
+            )))
         }
     }
 
@@ -849,12 +896,21 @@ fn run_command_bounded(
     pipe_grace: Duration,
 ) -> Result<BoundedCommandOutput> {
     let job = InstallerJob::new()?;
-    let mut child = command
+    command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED.0)
-        .spawn()
+        .stderr(Stdio::piped());
+    let mut spawn = |flags: u32| {
+        command
+            .creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED.0 | flags)
+            .spawn()
+    };
+    // Out of the host's job, which the service ends with the host. A terminal's job may forbid that.
+    let mut child = spawn(CREATE_BREAKAWAY_FROM_JOB.0)
+        .or_else(|error| {
+            tracing::debug!(%error, "the USB driver's installer stays in the host's job");
+            spawn(0)
+        })
         .with_context(|| format!("starting {program_label}"))?;
 
     if let Err(error) = job.adopt(&child) {
@@ -1070,6 +1126,26 @@ mod tests {
     }
 
     #[test]
+    fn an_installer_goes_on_when_the_host_that_started_it_is_gone() {
+        let mut command = Command::new(r"C:\Windows\System32\ping.exe");
+        command.args(["-n", "30", "127.0.0.1"]);
+        let mut child = command
+            .stdout(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED.0)
+            .spawn()
+            .unwrap();
+        let job = InstallerJob::new().unwrap();
+        job.adopt(&child).unwrap();
+        // What the end of the host's process does with its handles.
+        drop(job);
+        std::thread::sleep(Duration::from_millis(300));
+        let ended = child.try_wait().unwrap();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(ended, None);
+    }
+
+    #[test]
     fn exited_installer_does_not_hang_if_grandchild_keeps_pipes_open() {
         let mut command = Command::new(r"C:\Windows\System32\cmd.exe");
         command.args([
@@ -1125,6 +1201,25 @@ mod tests {
         })
         .unwrap_err();
         assert!(failed.to_string().contains("stderr detail"), "{failed}");
+    }
+
+    #[test]
+    fn only_a_first_installation_that_works_goes_without_the_restart() {
+        use crate::service::RESTART_USB_MAY_HELP;
+        use host_service::RESTART_USB;
+        let after = |asked, first, works| {
+            let mut outcome = RepairOutcome {
+                restart_required: asked,
+                ..Default::default()
+            };
+            let note = restart_note(&mut outcome, first, || works);
+            (note, outcome.restart_required)
+        };
+        assert_eq!(after(true, true, true), (Some(RESTART_USB_MAY_HELP), false));
+        assert_eq!(after(true, true, false), (Some(RESTART_USB), true));
+        // A repair or a newer version.
+        assert_eq!(after(true, false, true), (Some(RESTART_USB), true));
+        assert_eq!(after(false, true, true), (None, false));
     }
 
     #[test]

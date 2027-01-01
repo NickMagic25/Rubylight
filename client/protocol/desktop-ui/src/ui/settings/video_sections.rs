@@ -3,6 +3,103 @@
 use super::*;
 use nightjar_policy::video_codec::hdr::HdrFormatChoice;
 
+/// Stream smoothness along its line: Auto beside it, then from the least delay to the smoothest.
+const SMOOTHNESS: [simple::Smoothness; 4] = [
+    simple::Smoothness::Auto,
+    simple::Smoothness::LowestDelay,
+    simple::Smoothness::Balanced,
+    simple::Smoothness::Smoothest,
+];
+
+/// What the Screen row says: the size and rate the next stream asks for, read as a stream start reads
+/// them (`stream_mode`), a profile's in `settings` already. Custom where they are not this display's own
+/// (NJ#522).
+fn next_stream(settings: &Settings, display: Display) -> String {
+    let (w, h, fps, _) = stream_mode(settings, display);
+    let own = Settings {
+        width: 0,
+        height: 0,
+        native_scale: 100,
+        fps: 0,
+        ..settings.clone()
+    };
+    let (own_w, own_h, own_fps, _) = stream_mode(&own, display);
+    if (w, h, fps) == (own_w, own_h, own_fps) {
+        return trf("{0} × {1} at {2} Hz", &[&w, &h, &fps]);
+    }
+    format!(
+        "{} \u{b7} {}",
+        tr("Custom"),
+        trf("{} × {} at {} fps", &[&w, &h, &fps])
+    )
+}
+
+/// Which smoothness was picked last, as two of them can be the same settings (Auto and Balanced on a
+/// Windows PC without variable refresh rate).
+fn smoothness_picked() -> Id {
+    Id::unique("smoothness picked last")
+}
+
+/// The settings with the choice of the Quick settings row `row` as the profile in use makes it, None where
+/// the row is not the profile's. A profile holds what a choice writes, not the choice's name, so the row
+/// says the one its values are. Its Reset goes back to what the main settings say.
+fn quick_of_profile(
+    ui: &Ui,
+    rows: &mut Rows<'_>,
+    s: &Settings,
+    row: SimpleRow,
+    display: &Display,
+    caps: &simple::Capabilities,
+    vrr: bool,
+) -> Option<Settings> {
+    let id = match row {
+        SimpleRow::Smoothness => "simple_smoothness",
+        SimpleRow::Picture => "simple_picture",
+        SimpleRow::Hdr => "simple_hdr",
+    };
+    if !rows.quick_of_profile(id) {
+        return None;
+    }
+    let main = &rows.profile.as_ref()?.main;
+    let of_main = simple_state(main, display, caps, vrr).0;
+    let under = if simple_row_custom(main, display, caps, vrr, row) {
+        en("Custom")
+    } else {
+        match row {
+            SimpleRow::Smoothness => simple_smoothness_name(of_main.smoothness),
+            SimpleRow::Picture => simple_picture_name(of_main.picture),
+            SimpleRow::Hdr => simple_hdr_name(of_main.hdr),
+        }
+    };
+    rows.releases(tr(under).to_owned());
+    let mut seen = s.clone();
+    let is = |seen: &Settings| !simple_row_custom(seen, display, caps, vrr, row);
+    match row {
+        SimpleRow::Smoothness => {
+            let picked = ui.data(|d| d.get_temp(smoothness_picked()));
+            let named = picked.into_iter().chain([s.simple_smoothness]);
+            for value in named.chain(simple::Smoothness::ALL) {
+                seen.simple_smoothness = value;
+                if is(&seen) {
+                    return Some(seen);
+                }
+            }
+            seen.simple_smoothness = s.simple_smoothness;
+        }
+        SimpleRow::Picture => {
+            for value in [s.simple_picture].into_iter().chain(simple::Picture::ALL) {
+                seen.simple_picture = value;
+                if is(&seen) {
+                    return Some(seen);
+                }
+            }
+            seen.simple_picture = s.simple_picture;
+        }
+        SimpleRow::Hdr => seen.simple_hdr = simple_effective_hdr(s),
+    }
+    Some(seen)
+}
+
 pub(super) fn draw_video_sections(
     ui: &mut Ui,
     view: &View<'_>,
@@ -11,9 +108,9 @@ pub(super) fn draw_video_sections(
     ctx: &mut SectionsCtx<'_, '_>,
 ) {
     let display = ctx.display;
+    let tv = rows.tv;
     let wayland = ctx.wayland;
     let open = ctx.open;
-    let vrr_offered = ctx.vrr_offered;
     let vrr_capable = ctx.vrr_capable;
     let mobile_shown = ctx.mobile_shown;
     let mut mobile_limit = ctx.mobile_limit;
@@ -33,9 +130,19 @@ pub(super) fn draw_video_sections(
         let caps = simple_caps(&display, ctx.hdr_display, vrr_capable);
         let windowed = crate::platform_hooks::hooks().windowed_stream(s.window_mode);
         // Stream smoothness (with contextual Pacing diagram on deliberate interaction)
-        let (mut choices, _) = simple_state(s, &display, &caps, vrr_capable);
+        let own = quick_of_profile(
+            ui,
+            rows,
+            s,
+            SimpleRow::Smoothness,
+            &display,
+            &caps,
+            vrr_capable,
+        );
+        let seen = own.as_ref().unwrap_or(s);
+        let (mut choices, _) = simple_state(seen, &display, &caps, vrr_capable);
         let smoothness_custom =
-            simple_row_custom(s, &display, &caps, vrr_capable, SimpleRow::Smoothness);
+            simple_row_custom(seen, &display, &caps, vrr_capable, SimpleRow::Smoothness);
         let smoothness_text = if smoothness_custom {
             tr("Custom")
         } else {
@@ -43,11 +150,19 @@ pub(super) fn draw_video_sections(
         };
         let pacing_pic = settings_previews::recommended_pacing_picture(s, vrr_capable, windowed);
         rows.preview_with(Preview::FramePacing, pacing_pic, smoothness_text);
+        if smoothness_custom {
+            // No stop is marked then.
+            rows.note(tr("Custom").to_owned(), *ON_SURFACE);
+        }
         rows.custom_reset(
             simple_smoothness_name(simple::Smoothness::Auto),
             smoothness_custom || choices.smoothness != simple::Smoothness::Auto,
         );
         rows.defer_reset();
+        rows.line = Some(pacing_stops::Line {
+            id: "simple-smoothness",
+            stops: SMOOTHNESS.len(),
+        });
         setting_row(
             ui,
             s,
@@ -56,27 +171,43 @@ pub(super) fn draw_video_sections(
             "Stream smoothness",
             "Auto uses VRR when available or tear-free V-Sync. Balanced paces to the stream’s rate with the newest frame. Smoothest prioritizes even motion with extra delay; Low delay turns V-Sync and VRR off to show frames immediately.",
             |ui, s| {
-                let (response, picked) = widgets::choice_with_text(
-                    ui,
-                    "simple-smoothness",
-                    smoothness_text,
-                    &mut choices.smoothness,
-                    simple::Smoothness::ALL,
-                    |value| tr(simple_smoothness_name(value)),
-                );
-                if picked {
+                let labels = SMOOTHNESS.map(|value| tr(simple_smoothness_name(value)));
+                let at = SMOOTHNESS.iter().position(|v| *v == choices.smoothness);
+                let (picked, response) = pacing_stops::Stops {
+                    id: "simple-smoothness",
+                    name: tr("Stream smoothness"),
+                    labels: &labels,
+                    current: at.filter(|_| !smoothness_custom),
+                    auto_first: true,
+                    tv,
+                }
+                .show(ui);
+                if let Some(at) = picked {
+                    choices.smoothness = SMOOTHNESS[at];
+                    ui.data_mut(|d| d.insert_temp(smoothness_picked(), choices.smoothness));
                     simple_apply_row(s, &display, &caps, choices, SimpleRow::Smoothness);
                 }
                 response
             },
         );
-        if rows.take_reset() {
+        if rows.take_reset() && !rows.release("simple_smoothness", s) {
             choices.smoothness = simple::Smoothness::Auto;
             simple_apply_row(s, &display, &caps, choices, SimpleRow::Smoothness);
         }
         // Picture quality
-        let (mut choices, _) = simple_state(s, &display, &caps, vrr_capable);
-        let picture_custom = simple_row_custom(s, &display, &caps, vrr_capable, SimpleRow::Picture);
+        let own = quick_of_profile(
+            ui,
+            rows,
+            s,
+            SimpleRow::Picture,
+            &display,
+            &caps,
+            vrr_capable,
+        );
+        let seen = own.as_ref().unwrap_or(s);
+        let (mut choices, _) = simple_state(seen, &display, &caps, vrr_capable);
+        let picture_custom =
+            simple_row_custom(seen, &display, &caps, vrr_capable, SimpleRow::Picture);
         let picture_text = if picture_custom {
             tr("Custom")
         } else {
@@ -109,12 +240,13 @@ pub(super) fn draw_video_sections(
                 response
             },
         );
-        if rows.take_reset() {
+        if rows.take_reset() && !rows.release("simple_picture", s) {
             choices.picture = simple::Picture::Auto;
             simple_apply_row(s, &display, &caps, choices, SimpleRow::Picture);
         }
-        // The screen the simple layer streams at: shows native mode and offers a direct jump to Video.
-        rows.action("simple_screen");
+        // The size and rate the next stream asks for, with a direct jump to Video, where they change.
+        const SCREEN: &str = "simple_screen";
+        rows.action(SCREEN);
         let mut jump_video = false;
         setting_row(
             ui,
@@ -122,34 +254,33 @@ pub(super) fn draw_video_sections(
             rows,
             &[],
             "Screen",
-            "Uses this display's native resolution and refresh rate. Lower them in Video if the stream stutters.",
-            |ui, _| {
+            "Use this screen’s size and refresh rate or choose your own.",
+            |ui, s| {
                 let button = button(ui, None, tr("Details"), Tone::Quiet, Size::COMPACT);
+                ctx.links.push((SCREEN, button.clone()));
                 jump_video = button.clicked();
-                ui.label(
-                    RichText::new(trf(
-                        "{0} × {1} at {2} Hz",
-                        &[
-                            &display.width,
-                            &display.height,
-                            &(display.refresh_hz.round() as u32),
-                        ],
-                    ))
-                    .color(*ON_SURFACE_VARIANT),
-                );
+                ui.label(RichText::new(next_stream(s, display)).color(*ON_SURFACE_VARIANT));
                 button
             },
         );
         if jump_video {
-            ctx.jump_section = Some(en("Video"));
+            ctx.jump_section = Some((en("Video"), Some(SCREEN)));
         }
         // HDR (with contextual HDR tone ramp on deliberate interaction)
-        let (mut choices, _) = simple_state(s, &display, &caps, vrr_capable);
-        let hdr_custom = simple_row_custom(s, &display, &caps, vrr_capable, SimpleRow::Hdr);
+        let own = quick_of_profile(ui, rows, s, SimpleRow::Hdr, &display, &caps, vrr_capable);
+        let of_profile = own.is_some();
+        let seen = own.as_ref().unwrap_or(s);
+        let (mut choices, _) = simple_state(seen, &display, &caps, vrr_capable);
+        let hdr_custom = simple_row_custom(seen, &display, &caps, vrr_capable, SimpleRow::Hdr);
+        // A profile holds the switch alone, which is no Auto (`app_types::hdr_is_auto`).
+        let hdr_name = |value| match value {
+            simple::Hdr::Auto if of_profile => tr("On"),
+            value => tr(simple_hdr_name(value)),
+        };
         let hdr_text = if hdr_custom {
             tr("Custom")
         } else {
-            tr(simple_hdr_name(choices.hdr))
+            hdr_name(choices.hdr)
         };
         let hdr_pic =
             settings_previews::recommended_hdr_picture(s, hdr_custom, choices.hdr, ctx.hdr_display);
@@ -169,15 +300,17 @@ pub(super) fn draw_video_sections(
                     hdr_text,
                     &mut choices.hdr,
                     simple::Hdr::ALL,
-                    |value| tr(simple_hdr_name(value)),
+                    hdr_name,
                 );
-                if picked {
+                if picked && of_profile {
+                    s.hdr = choices.hdr == simple::Hdr::Auto;
+                } else if picked {
                     simple_apply_row(s, &display, &caps, choices, SimpleRow::Hdr);
                 }
                 response
             },
         );
-        if rows.take_reset() {
+        if rows.take_reset() && !rows.release("simple_hdr", s) {
             choices.hdr = simple::Hdr::Off;
             simple_apply_row(s, &display, &caps, choices, SimpleRow::Hdr);
         }
@@ -423,8 +556,21 @@ pub(super) fn draw_video_sections(
             response
         },
     );
+    if ctx.hdr_switchable && !ctx.layered {
+        setting_row(
+            ui,
+            s,
+            rows,
+            &["hdr_screen_switch"],
+            "Turn on this screen’s HDR for HDR streams",
+            "Switches HDR on in Windows when a stream with HDR turned on starts, and off again afterwards. The screen may go black briefly both times. With HDR on Auto, Windows stays as it is.",
+            |ui, s| toggle(ui, &mut s.hdr_screen_switch),
+        );
+    }
     if rows.ios {
-        rows.when(s.hdr);
+        rows.requires(s.hdr, "hdr", en("HDR"), || {
+            trf("Not used without {}", &[&tr("HDR")])
+        });
         setting_row(
             ui,
             s,
@@ -433,6 +579,25 @@ pub(super) fn draw_video_sections(
             "Max brightness in HDR",
             "Temporarily raises display brightness during HDR streams for peak highlights and restores it afterward.",
             |ui, s| toggle(ui, &mut s.hdr_max_brightness),
+        );
+        setting_row(
+            ui,
+            s,
+            rows,
+            &["hdr_white_nits"],
+            "HDR white level",
+            "How many nits of an HDR picture show as normal white. Lower is brighter but blends bright detail together. Leave it on 203 unless HDR looks too dark.",
+            |ui, s| {
+                slider(
+                    ui,
+                    &mut s.hdr_white_nits,
+                    nightjar_policy::hdr_white::MIN_NITS..=nightjar_policy::hdr_white::MAX_NITS,
+                    1.0,
+                    |nits| trf("{} nits", &[&nits.round()]),
+                    |rail| rail.step_by(1.0),
+                    |field| field.suffix(" nits"),
+                )
+            },
         );
         rows.always();
     }
@@ -562,7 +727,7 @@ pub(super) fn draw_video_sections(
         rows,
         &["motion_cover"],
         "Smooth over lost frames",
-        "For weak Wi-Fi or mobile connections. When a frame is lost, the picture keeps moving with the camera instead of freezing. Edges may blur. Does nothing on a clean connection. Needs a compatible PC.",
+        "Keeps the camera moving through brief gaps on a compatible PC. Edges may blur, and direct scanout and MetalFX stay off even on a clean link.",
         |ui, s| toggle(ui, &mut s.motion_cover),
     );
     setting_row(
@@ -677,7 +842,10 @@ pub(super) fn draw_video_sections(
     rows.always();
     // Only a Wayland desktop's HDR description has the choice; Windows maps HDR itself.
     if cfg!(target_os = "linux") {
-        rows.when(s.hdr && wayland);
+        rows.when(wayland);
+        rows.requires(s.hdr, "hdr", en("HDR"), || {
+            trf("Not used without {}", &[&tr("HDR")])
+        });
         setting_row(
             ui,
             s,
@@ -872,9 +1040,35 @@ pub(super) fn draw_video_sections(
             );
         }
     }
+    // Straight to the display, without a desktop, nothing would turn the screen off.
+    rows.when(!(crate::platform_hooks::hooks().kms_active)());
+    setting_row(
+        ui,
+        s,
+        rows,
+        &["screen_timeout_minutes"],
+        "Screen during a stream",
+        "Always on keeps the screen on for the whole stream. With a time, your system's own screen timeout or screensaver takes over after that long without input, and any input keeps the screen on again. The stream keeps running.",
+        |ui, s| {
+            let current = nightjar_policy::screen_rest::choice_min(s.screen_timeout_minutes);
+            let mut minutes = current;
+            let response = widgets::choice(
+                ui,
+                "screen-timeout",
+                &mut minutes,
+                nightjar_policy::screen_rest::SCREEN_TIMEOUT_CHOICES_MIN,
+                screen_timeout_name,
+            );
+            if minutes != current {
+                s.screen_timeout_minutes = minutes;
+            }
+            response
+        },
+    );
+    rows.always();
     let windowed = crate::platform_hooks::hooks().windowed_stream(s.window_mode);
     let windowed_vrr_fallback = s.vrr && vrr_capable && windowed;
-    rows.when(vrr_offered);
+    rows.when(vrr_capable);
     if windowed_vrr_fallback {
         rows.note(
             tr("In Windowed mode, Variable refresh rate falls back to your V-Sync setting.")
@@ -916,7 +1110,9 @@ pub(super) fn draw_video_sections(
     rows.always();
     let vrr = s.vrr && vrr_capable;
     let vrr_active = vrr && !windowed;
-    rows.when(!vrr_active);
+    rows.requires(!vrr_active, "vrr", en("Variable refresh rate"), || {
+        not_used_with(tr("Variable refresh rate"))
+    });
     if !vrr_active && !s.vsync && s.frame_pacing.forces_vsync() {
         rows.note(
             trf("Not used without {}", &[&tr("V-Sync")]),
@@ -925,6 +1121,10 @@ pub(super) fn draw_video_sections(
     }
     // A main row beside Variable refresh rate, as on Android.
     rows.preview(Preview::FramePacing);
+    rows.line = Some(pacing_stops::Line {
+        id: "frame-pacing",
+        stops: FramePacing::ALL.len(),
+    });
     setting_row(
         ui,
         s,
@@ -946,16 +1146,19 @@ pub(super) fn draw_video_sections(
         },
         |ui, s| {
             let before = s.frame_pacing;
-            let mut picked = before.offered();
-            let response = Combo::from_id_salt("frame-pacing")
-                .selected_text(tr(s.frame_pacing.label()))
-                .show_ui(ui, |ui| {
-                    for &each in FramePacing::ALL {
-                        ui.selectable_value(&mut picked, each, tr(each.label()));
-                    }
-                })
-                .response;
-            if picked != before.offered() {
+            let labels: Vec<&str> = FramePacing::ALL.iter().map(|p| tr(p.label())).collect();
+            let (picked, response) = pacing_stops::Stops {
+                id: "frame-pacing",
+                name: tr("Frame pacing"),
+                labels: &labels,
+                current: FramePacing::ALL.iter().position(|p| *p == before.offered()),
+                auto_first: false,
+                tv,
+            }
+            .show(ui);
+            if let Some(picked) = picked.map(|at| FramePacing::ALL[at])
+                && picked != before.offered()
+            {
                 s.frame_pacing = picked;
             }
             // Picking a refresh-paced mode turns V-Sync on as its default; the user can still flip
@@ -1016,7 +1219,9 @@ pub(super) fn draw_video_sections(
         "Shows frames evenly on fixed displays running at two, three or four times the stream rate, such as 60 fps on a 120 Hz screen. This adds a little delay. Other refresh rates and VRR are unaffected.",
         |ui, s| toggle(ui, &mut s.fractional_vsync),
     );
-    if s.vsync {
+    if rows.tv && !rows.apple_tv {
+        rows.always();
+    } else if s.vsync {
         rows.unused(!vrr_active, with_vrr);
     } else {
         rows.applies(false, without_vsync);
@@ -1027,7 +1232,15 @@ pub(super) fn draw_video_sections(
         rows,
         &["phase_lock"],
         "Display phase lock",
-        "Reports display refresh timing to a compatible PC so frames arrive right before scanout, lowering latency and stutter. Leave on unless display refresh timing is unstable.",
+        if rows.tv && !rows.apple_tv {
+            en(
+                "On LG TVs that report their refresh rate, a compatible PC can time frames to reduce delay and stutter. Leave this off if playback gets worse.",
+            )
+        } else {
+            en(
+                "Reports display refresh timing to a compatible PC so frames arrive right before scanout, lowering latency and stutter. Leave on unless display refresh timing is unstable.",
+            )
+        },
         |ui, s| toggle(ui, &mut s.phase_lock),
     );
     rows.always();
@@ -1123,10 +1336,15 @@ pub(super) fn draw_video_sections(
         rows.reveal_preview("upscaling");
     }
     rows.always();
-    rows.when(matches!(
-        s.video_scaling,
-        crate::config::VideoScaling::Fit | crate::config::VideoScaling::Native
-    ));
+    rows.requires(
+        matches!(
+            s.video_scaling,
+            crate::config::VideoScaling::Fit | crate::config::VideoScaling::Native
+        ),
+        "video_scaling",
+        en("Video scaling"),
+        || not_used_with(tr(s.video_scaling.label())),
+    );
     let mut position_changed = false;
     setting_row(
         ui,
@@ -1225,7 +1443,12 @@ pub(super) fn draw_video_sections(
                 .response
         },
     );
-    rows.when(display_choice(s, modes).1);
+    rows.requires(
+        display_choice(s, modes).1,
+        "host_display",
+        en("PC display mode"),
+        || trf("Not used without {}", &[&tr("Virtual display")]),
+    );
     setting_row(
         ui,
         s,
@@ -1374,7 +1597,9 @@ pub(super) fn draw_codec_row(
 }
 
 pub(super) fn draw_color_rows(ui: &mut Ui, s: &mut Settings, rows: &mut Rows<'_>) {
-    rows.when(s.hdr);
+    rows.requires(s.hdr, "hdr", en("HDR"), || {
+        trf("Not used without {}", &[&tr("HDR")])
+    });
     setting_row(
         ui,
         s,
@@ -1398,7 +1623,10 @@ pub(super) fn draw_color_rows(ui: &mut Ui, s: &mut Settings, rows: &mut Rows<'_>
     );
     rows.always();
     // PyroWave's 4:4:4 is a codec of its own.
-    rows.when(!s.codec.is_pyrowave());
+    let pyrowave = super::tv::pyrowave_offered(rows.tv) && s.codec.is_pyrowave();
+    rows.requires(!pyrowave, "codec", en("Video codec"), || {
+        not_used_with(tr("PyroWave"))
+    });
     setting_row(
         ui,
         s,
@@ -1416,7 +1644,7 @@ pub(super) fn draw_color_rows(ui: &mut Ui, s: &mut Settings, rows: &mut Rows<'_>
             response
         },
     );
-    rows.when(!s.hdr && !s.codec.is_pyrowave());
+    rows.requires(!s.hdr, "hdr", en("HDR"), || not_used_with(tr("HDR")));
     setting_row(
         ui,
         s,

@@ -403,7 +403,7 @@ pub fn check(app: &App) -> anyhow::Result<()> {
 }
 
 /// A Unix path is case-sensitive. Hard links and symlinked folders still name one file.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn same_file(a: &Path, b: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
     let remote = |path: &Path| path.as_os_str().as_encoded_bytes().starts_with(br"\\");
@@ -487,19 +487,19 @@ pub fn launching_beside(
     app: &App,
     args: &HashMap<String, String>,
     swapped: &[PathBuf],
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Vec<game_files::Target>> {
     let entries = match game_files::entries(&app.extra) {
-        Ok(entries) if entries.is_empty() => return Ok(()),
+        Ok(entries) if entries.is_empty() => return Ok(Vec::new()),
         Ok(entries) => entries,
         Err(error) => {
             // Saved apps are checked; this is a hand-edited apps file.
             tracing::warn!(app = %app.name, error = format!("{error:#}"), "the app's managed game files are not usable; the game starts without them");
-            return Ok(());
+            return Ok(Vec::new());
         }
     };
     let Some(device) = args.get("clientUuid").filter(|device| !device.is_empty()) else {
         tracing::info!(app = %app.name, "managed game files apply to streams; this launch has no device, so none is changed");
-        return Ok(());
+        return Ok(Vec::new());
     };
     let fps = args
         .get("mode")
@@ -514,18 +514,12 @@ pub fn launching_beside(
         ACCESS,
         &mut report,
     );
+    #[cfg(not(target_os = "linux"))]
     if let Some(limit) = args
         .get(FRAME_LIMIT_ARG)
-        .and_then(|limit| limit.parse::<u32>().ok())
+        .and_then(|limit| limit.parse().ok())
     {
-        for target in game_files::limit_conflicts(&targets, limit) {
-            tracing::warn!(
-                key = %target,
-                value = %target.value,
-                frame_limiter = limit,
-                "a managed game file sets a frame limit other than the host's frame limiter; the lower one wins"
-            );
-        }
+        warn_frame_limit(&targets, limit);
     }
     if let Some(target) = targets
         .iter()
@@ -538,7 +532,7 @@ pub fn launching_beside(
         );
     }
     if targets.is_empty() {
-        return Ok(());
+        return Ok(Vec::new());
     }
     if let Some(report) = h.game_files.apply(&h.directory, device, &targets) {
         if !report.written.is_empty() {
@@ -546,7 +540,18 @@ pub fn launching_beside(
         }
         log_restore(&report);
     }
-    Ok(())
+    Ok(targets)
+}
+
+pub(super) fn warn_frame_limit(targets: &[game_files::Target], limit: u32) {
+    for target in game_files::limit_conflicts(targets, limit) {
+        tracing::warn!(
+            key = %target,
+            value = %target.value,
+            frame_limiter = limit,
+            "a managed game file sets a frame limit other than the host's frame limiter; the lower one wins"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -565,6 +570,14 @@ mod tests {
         #[cfg(target_os = "linux")]
         {
             let other = file.with_file_name("optiscaler.ini");
+            assert!(!same_file(file, &other));
+            std::fs::hard_link(file, &other).unwrap();
+            other
+        }
+        // APFS usually ignores case, so the other name differs in more than that.
+        #[cfg(target_os = "macos")]
+        {
+            let other = file.with_file_name("other-name.ini");
             assert!(!same_file(file, &other));
             std::fs::hard_link(file, &other).unwrap();
             other

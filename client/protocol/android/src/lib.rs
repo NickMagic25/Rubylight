@@ -48,6 +48,7 @@ mod opus;
 pub mod party_audio;
 pub mod pin;
 mod platform;
+pub mod plugin;
 pub mod policy;
 pub mod policy_connect;
 pub mod policy_input;
@@ -64,9 +65,10 @@ mod renderers;
 pub mod session_actions;
 pub mod sharp_color;
 pub mod simple_profile;
-pub mod split_screen;
 mod slab;
+pub mod sound_memory;
 pub mod spatial_sound;
+pub mod split_screen;
 pub mod stream_menu;
 pub mod stun;
 mod touchpad;
@@ -159,6 +161,7 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_startConnecti
     decode_queue_bound: jint,
     wifi_keep_awake_requested: jboolean,
     screen_rate_x100: jint,
+    ps_speaker_pcm: jboolean,
 ) -> jint {
     let Some(bridge) = bridge::get() else {
         platform::error("RustBridge.startConnection before init");
@@ -202,6 +205,7 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_startConnecti
     stream.experimental_packed_444 = packed444 == JNI_TRUE;
     stream.packed444_modes = packed444_modes as u8 & rubylight_protocol::packed444::ALL_MODES;
     stream.haptics_pcm = haptics_pcm == JNI_TRUE;
+    stream.ps_speaker_pcm = ps_speaker_pcm == JNI_TRUE;
     stream.pyrowave_records_supported = host_features & 1 != 0;
     stream.pyrowave_link_mbps = pyrowave_link_mbps.max(0);
     stream.pyrowave_pace_mbps = pyrowave_pace_mbps.max(0);
@@ -229,6 +233,8 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_startConnecti
         receive_coalescing: receive_coalescing == JNI_TRUE,
         // 0 and anything out of range keep the 15-frame bound (`video::decode_queue_bound`).
         decode_queue_bound: usize::try_from(decode_queue_bound).unwrap_or(0),
+        idr_request_interval: Duration::ZERO,
+        first_video_wait: extras::first_video_wait(host_features),
         roaming: extras::roaming_config(roaming == JNI_TRUE, roaming_metered == JNI_TRUE),
         // Shifts pictures, so not for a stream without them or one that sends no input.
         frame_warp: frame_warp::for_stream(
@@ -241,6 +247,7 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_startConnecti
         // HostCapabilities.NATIVE_CURSOR_STATE: CursorShapeVersion 3.
         cursor_state: extras::cursor_state(host_features),
         jumbo_path: engine::take_jumbo_path(),
+        packet_path: doctor_v2::take_path(),
         timeline: engine::launch(),
     };
     engine::start(
@@ -440,20 +447,20 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_frameWarpNote
 
 /// The shift for the picture queued with `pts_us`, drawn now: `out` gets uv x, uv y, px x, px y,
 /// the lens terms k.x, k.y, n.x, n.y and the shader row (`frame_warp::WARP_FLOATS` floats), and
-/// the return is the HUD mask generation, -1 without a mask or -2 to draw it as it is
-/// (also when `out` is shorter).
+/// the low word is the HUD mask generation, -1 without a mask or -2 to draw it as it is
+/// (also when `out` is shorter). Bit 32 carries the live input lead for this draw.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_frameWarpForPts(
     env: JNIEnv,
     _: JClass,
     pts_us: jlong,
     out: JFloatArray,
-) -> jint {
+) -> jlong {
     let (code, values) = frame_warp::warp_for(frame_warp::frame_for_pts(pts_us));
     if !bridge::write_floats(&env, &out, &values) {
-        return frame_warp::WARP_INACTIVE;
+        return jlong::from(frame_warp::WARP_INACTIVE as u32);
     }
-    code
+    frame_warp::gles_draw_result(code)
 }
 
 /// As `frameWarpForPts`, without counting it in the statistics: whether the GLES presenter

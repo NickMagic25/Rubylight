@@ -14,6 +14,16 @@ use crate::state::{Launch, Shared};
 /// configuration. Its AC3 and E-AC3 bits are FFmpeg's stereo probes as last
 /// run: [`probe_serverinfo_audio`] runs them first.
 pub fn offered(h: &Shared, config: &Config) -> Offered {
+    if cfg!(target_os = "macos") {
+        return Offered {
+            bandwidth_probe: bandwidth_probe(h, config),
+            pake_pairing: config.boolean("enable_pairing", true),
+            stream_dvr: true,
+            guests_changed: true,
+            quick_suspend: quick_suspend(config),
+            ..Offered::default()
+        };
+    }
     let dolby = std::env::current_exe()
         .ok()
         .and_then(|exe| crate::stream::audio_encoder::dolby_codecs_probed(exe.parent()?, 2));
@@ -23,6 +33,9 @@ pub fn offered(h: &Shared, config: &Config) -> Offered {
 /// Runs the FFmpeg probes serverinfo's [`offered`] reads, off the async task,
 /// when none is kept or a failure's retry is due.
 pub async fn probe_serverinfo_audio(_config: &Config) -> anyhow::Result<()> {
+    if cfg!(target_os = "macos") {
+        return Ok(());
+    }
     let directory = crate::stream::audio_encoder::ffmpeg_directory()?;
     if crate::stream::audio_encoder::dolby_codecs_probed(&directory, 2).is_none() {
         tokio::task::spawn_blocking(move || {
@@ -38,7 +51,43 @@ pub async fn probe_serverinfo_audio(_config: &Config) -> anyhow::Result<()> {
 /// for the launch's channels (`audio_encoder::dolby_codecs`) and `launch` the
 /// launch, whose parameters ask for the per-stream offers.
 pub fn stream_offered(h: &Shared, config: &Config, dolby: u8, launch: &Launch) -> Offered {
-    let channels = crate::stream::audio_encoder::launch_channels(&launch.options);
+    let offered = any_stream_offered(h, config, dolby, launch);
+    if cfg!(target_os = "macos") {
+        what_a_mac_has(offered)
+    } else {
+        offered
+    }
+}
+
+/// Without what only the Windows and Linux hosts can do: a device that was offered it and took it
+/// would lose the stream at its start, or wait for something that never comes. Serverinfo's
+/// [`offered`] lists none of it on a Mac either.
+fn what_a_mac_has(offered: Offered) -> Offered {
+    Offered {
+        // HDR10 needs no offer, and VideoToolbox writes no other format.
+        hdr_formats: 0,
+        packed_hdr10_plus: false,
+        usb: false,
+        // Stereo Opus. `hires_pcm` stays: it also offers repeated packets on a bad connection.
+        audio_codecs: 0,
+        surround_714: false,
+        party_audio: false,
+        party_audio_stream: false,
+        text_input: false,
+        keyboard_layout: false,
+        pen_barrel_roll: false,
+        cursor_shape: false,
+        frame_warp: false,
+        motion_cover: false,
+        motion_cover_stream: false,
+        nvidia_enhancements: 0,
+        hdr_calibration: false,
+        gamepad_override: false,
+        ..offered
+    }
+}
+
+fn any_stream_offered(h: &Shared, config: &Config, dolby: u8, launch: &Launch) -> Offered {
     // Its own statement: inside the literal the lock would last until `offer` takes it again.
     let backend = *h.probed_encoder.lock().unwrap();
     let offered = Offered {
@@ -55,11 +104,10 @@ pub fn stream_offered(h: &Shared, config: &Config, dolby: u8, launch: &Launch) -
         party_audio_stream: party_audio_stream(launch),
         motion_cover_stream: motion_cover_stream(launch),
         input_repeat_stream: input_repeat_stream(launch),
+        guests_changed_stream: guests_changed_stream(launch),
+        running_game_stream: running_game_stream(config, launch),
         screen_change_stream: crate::display_session::launch_offers_screens(h, launch, config),
         cursor_shape: cursor_shape_for_launch(h, config, launch),
-        hires_pcm: Some(rubylight_protocol::audio_ext::PcmFormat::max_for_channels(
-            channels,
-        )),
         ..offer(h, config, dolby)
     };
     if launch.isolated {
@@ -92,6 +140,8 @@ fn only_the_games_own(offered: Offered) -> Offered {
         quick_suspend: false,
         party_audio_stream: false,
         screen_change_stream: false,
+        guests_changed_stream: false,
+        running_game_stream: false,
         hdr_formats: offered.hdr_formats & rubylight_protocol::hdr::PQ,
         audio_codecs: 0,
         ..offered
@@ -112,6 +162,28 @@ pub fn motion_cover_stream(launch: &Launch) -> bool {
     use rubylight_protocol::motion_cover::{LAUNCH_PARAMETER, requested};
     requested(launch.options.get(LAUNCH_PARAMETER).map(String::as_str))
         && launch.role == butterpollo_session::session::Role::Stream
+}
+
+/// Only a full, interactive stream that negotiated the notification can receive it.
+pub fn guests_changed_stream(launch: &Launch) -> bool {
+    !launch.isolated
+        && launch.role == butterpollo_session::session::Role::Stream
+        && launch
+            .options
+            .get(rubylight_protocol::guests_changed::LAUNCH_PARAMETER)
+            .is_some_and(|v| v == "1")
+}
+
+/// The running Steam game (`0x555D`): for a launch that asked with `rlRunningGame=1`, on the
+/// stream of the device that plays at the PC. A guest, a co-op player, a background stream and a
+/// game in a session of its own hear nothing of what runs on the PC beside them.
+pub fn running_game_stream(config: &Config, launch: &Launch) -> bool {
+    use rubylight_protocol::running_game::{LAUNCH_PARAMETER, requested};
+    requested(launch.options.get(LAUNCH_PARAMETER).map(String::as_str))
+        && launch.role == butterpollo_session::session::Role::Stream
+        && launch.guest().is_none()
+        && launch.background != Some(true)
+        && !crate::pc_access::leaves_pc_alone(launch, config)
 }
 
 /// Numbered input (`0x5554`): for a launch that asked with `rlInputRepeat=1`.
@@ -197,6 +269,7 @@ fn offer(h: &Shared, config: &Config, dolby: u8) -> Offered {
         pipeline_rates: pipeline_rates(h, config),
         // `rlDisplayScale` is read on every virtual display launch.
         display_scale: true,
+        scroll_points: scroll_points(config),
         // `rlSecondScreen` is read on every launch.
         second_screen: true,
         frame_warp: frame_warp(config),
@@ -230,12 +303,20 @@ fn offer(h: &Shared, config: &Config, dolby: u8) -> Offered {
         party_audio: true,
         party_audio_stream: false,
         fec_gf16: true,
-        hires_pcm: Some(rubylight_protocol::audio_ext::PcmFormat::MAX),
+        // The capture paths guarantee 48 kHz. Keep 24-bit samples and the
+        // existing format attribute, which also advertises packet redundancy.
+        hires_pcm: Some(rubylight_protocol::audio_ext::PcmFormat {
+            rate_hz: 48_000,
+            bits: 24,
+        }),
         pake_pairing: config.boolean("enable_pairing", true),
         session_ciphers: session_ciphers(config),
         ltr_ack: true,
         input_repeat: true,
         input_repeat_stream: false,
+        guests_changed: true,
+        guests_changed_stream: false,
+        running_game_stream: false,
         hdr_calibration: true,
         gamepad_override: true,
         wifi_keepawake: true,
@@ -350,7 +431,22 @@ pub fn cursor_shape_for_launch(h: &Shared, config: &Config, launch: &Launch) -> 
     cursor_shape(h, config, Some(launch))
 }
 
+/// How far one wheel notch scrolls here, in points: known on macOS, where the host posts the
+/// scroll itself in pixels. Whole lines (`high_resolution_scrolling` off) follow no finger.
+fn scroll_points(config: &Config) -> u16 {
+    #[cfg(target_os = "macos")]
+    if config.boolean("high_resolution_scrolling", true) {
+        return butterpollo_win_io::input::PIXELS_PER_NOTCH as u16;
+    }
+    let _ = config;
+    0
+}
+
 fn cursor_shape(h: &Shared, config: &Config, launch: Option<&Launch>) -> bool {
+    // ScreenCaptureKit draws the pointer into the picture, whatever `capture` says.
+    if cfg!(target_os = "macos") {
+        return false;
+    }
     let driver_hw_cursor = h
         .vdisplay_hardware_cursor
         .load(std::sync::atomic::Ordering::Acquire);
@@ -421,21 +517,41 @@ fn virtual_display_active(
                 crate::process::app_bool(a, "virtual-display", false)
                     || crate::process::app_bool(a, "virtual-screen", false)
             }),
-            configured: mode != "disabled" || config.boolean("dd_activate_virtual_display", false),
+            configured: mode != "disabled",
             output_override,
             configured_output,
             headless: false,
         }
         .requested();
     }
-    let mode = if background {
-        "per_client"
-    } else {
-        config.virtual_display_mode(windows_11)
-    };
+    default_virtual_display(config, windows_11, None)
+}
+
+/// Before an app or a launch override is known, what this PC would give this device.
+pub(crate) fn default_virtual_display(
+    config: &Config,
+    windows_11: bool,
+    client: Option<&butterpollo_session::state::Client>,
+) -> bool {
+    let configured_output = config.get("output_name", "");
+    let output_override = client
+        .and_then(|client| client.extra.get("output_name_override"))
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.is_empty());
+    if is_window_target(configured_output) || output_override.is_some_and(is_window_target) {
+        return false;
+    }
+    let mode = client.map_or_else(
+        || config.virtual_display_mode(windows_11),
+        |client| crate::display_session::virtual_display_mode(config, client, None, windows_11),
+    );
     butterpollo_media_policy::display_policy::VirtualDisplayRequest {
-        client_forced: background,
-        configured: mode != "disabled" || config.boolean("dd_activate_virtual_display", false),
+        client_forced: butterpollo_session::background::enabled(config)
+            || client
+                .and_then(|client| client.extra.get("always_use_virtual_display"))
+                .is_some_and(|v| v == true || v == "true"),
+        configured: mode != "disabled",
+        output_override,
         configured_output,
         ..Default::default()
     }
@@ -500,6 +616,14 @@ fn rate_change(options: &std::collections::BTreeMap<String, String>) -> bool {
 /// `GET /capabilities`. The caller holds the host configuration's read lock:
 /// don't take `h.config` again.
 pub fn native_features(h: &Shared, config: &Config) -> Vec<&'static str> {
+    if cfg!(target_os = "macos") {
+        let mut features = folders_features(h, config);
+        features.push(feature::STREAM_DVR);
+        if quick_suspend(config) {
+            features.extend([feature::QUICK_SUSPEND, feature::PAUSE_AND_PLAY]);
+        }
+        return features;
+    }
     [
         usb_feature(h, config),
         clipboard_image_feature(h, config),
@@ -571,6 +695,74 @@ fn folders_features(_h: &Shared, config: &Config) -> Vec<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mac_replay_is_discoverable_and_pause_needs_consent() {
+        let f = crate::state::test_support::Fixture::new();
+        for (mode, enabled) in [("off", false), ("manual", true)] {
+            let config = Config::parse(&format!("quick_suspend = {mode}\n")).unwrap();
+            let offer = offered(&f.host, &config);
+            assert!(offer.stream_dvr);
+            assert_eq!(offer.quick_suspend, enabled);
+            let features = native_features(&f.host, &config);
+            assert!(features.contains(&feature::STREAM_DVR));
+            assert_eq!(features.contains(&feature::QUICK_SUSPEND), enabled);
+            assert_eq!(features.contains(&feature::PAUSE_AND_PLAY), enabled);
+        }
+    }
+
+    /// Everything turned on and asked for, on an encoder with 10-bit HEVC.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_mac_stream_is_offered_nothing_that_serverinfo_leaves_out() {
+        use rubylight_protocol::{audio_ext, hdr};
+        let f = crate::state::test_support::Fixture::new();
+        f.host
+            .codecs
+            .store(0x301, std::sync::atomic::Ordering::Release);
+        let config = Config::parse("capture = ddx\n").unwrap();
+        let mut launch = f.launch(
+            f.client(u32::MAX),
+            butterpollo_session::session::Role::Stream,
+        );
+        for option in ["rlPartyAudio", "rlMotionCover", "rlClipboardSync"] {
+            launch.options.insert(option.into(), "1".into());
+        }
+        let listed = offered(&f.host, &config);
+        let dolby = audio_ext::CODEC_AC3 | audio_ext::CODEC_EAC3;
+        assert_ne!(offer(&f.host, &config, dolby).hdr_formats & hdr::HLG, 0);
+        let stream = stream_offered(&f.host, &config, dolby, &launch);
+        let features = |o: &Offered| {
+            let (hdr, sound, nvidia) = (o.hdr_formats, o.audio_codecs, o.nvidia_enhancements);
+            let input = [o.text_input, o.keyboard_layout, o.pen_barrel_roll, o.usb];
+            let picture = [o.cursor_shape, o.frame_warp, o.motion_cover];
+            let party = [o.surround_714, o.party_audio, o.party_audio_stream];
+            (hdr, sound, nvidia, input, picture, party)
+        };
+        assert_eq!(features(&stream), features(&listed));
+        let lines = stream.describe_lines();
+        for attribute in [
+            hdr::DESCRIBE_ATTRIBUTE,
+            audio_ext::CODECS_DESCRIBE_ATTRIBUTE,
+            rubylight_protocol::pen::DESCRIBE_ATTRIBUTE,
+        ] {
+            assert!(!lines.contains(attribute), "{lines}");
+        }
+        assert!(stream.clipboard_sync && stream.hires_pcm.is_some());
+        // Refused with its reason before the encoder starts.
+        let mut wanted = butterpollo_media_policy::rtsp::Negotiated {
+            codec: 1,
+            hdr: true,
+            ..Default::default()
+        };
+        assert!(stream.check_announce(&wanted).is_ok());
+        wanted.hdr_format = hdr::HLG;
+        assert!(stream.check_announce(&wanted).is_err());
+        wanted.hdr_format = 0;
+        wanted.audio_channels = audio_ext::CHANNELS_714;
+        assert!(stream.check_announce(&wanted).is_err());
+    }
 
     /// Pen barrel roll is offered while the setting and native pen input are on.
     #[test]

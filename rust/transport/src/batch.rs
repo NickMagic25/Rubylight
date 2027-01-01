@@ -47,6 +47,8 @@ pub(super) const UNSEGMENTED_FOR: std::time::Duration = std::time::Duration::fro
 
 /// Per-message segmentation leaves the shared socket's options untouched.
 pub struct Batch {
+    /// Optional per-stream count of eligible batches retried or sent without segmentation.
+    pub gso_fallback_batches: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
     pub(super) offload: bool,
     /// The peer whose link refused a segmented send, and when.
     pub(super) unsegmented: Option<(SocketAddr, std::time::Instant)>,
@@ -85,7 +87,8 @@ pub struct Batch {
 impl Default for Batch {
     fn default() -> Self {
         Self {
-            offload: true,
+            offload: !cfg!(target_os = "macos"),
+            gso_fallback_batches: None,
             unsegmented: None,
             warned_offload: false,
             system_calls: 0,
@@ -134,7 +137,7 @@ impl Batch {
         wait: std::time::Duration,
         enobufs_wait: std::time::Duration,
     ) {
-        self.offload = true;
+        self.offload = !cfg!(target_os = "macos");
         self.frame = Some(FrameRetryBudget::new(wait, enobufs_wait));
     }
 
@@ -206,7 +209,7 @@ impl Batch {
         }
         if let Some(tail) = packets.get(count) {
             let len = tail.len();
-            if count < max && len > 0 && len < size && total + len <= 65507 {
+            if count < 64 && len > 0 && len < size && total + len <= limit {
                 count += 1;
             }
         }
@@ -258,7 +261,8 @@ impl Batch {
         source: &mut Option<IpAddr>,
         budget: &mut WaitBudget,
     ) -> Result<usize> {
-        if count > 1 && count <= 64 && slab.len() <= 65507 && self.segments(peer) {
+        let eligible = count > 1 && count <= 64 && slab.len() <= 65507;
+        if eligible && self.segments(peer) {
             let result;
             (result, *source) = socket.send_pinned(peer, *source, |source| {
                 self.send_segmented_contiguous(socket, slab, stride, peer, source, budget)
@@ -288,6 +292,7 @@ impl Batch {
                 },
             }
         }
+        self.count_fallback(eligible);
         self.send_datagrams(
             socket,
             slab.chunks_exact(stride).take(count),
@@ -459,15 +464,14 @@ impl Batch {
         source: &mut Option<IpAddr>,
         budget: &mut WaitBudget,
     ) -> Result<usize> {
-        if packets.len() > 1
+        let eligible = packets.len() > 1
             && packets.len() <= 64
             && !packets[0].is_empty()
             && packets[..packets.len() - 1]
                 .iter()
                 .all(|p| p.len() == packets[0].len())
-            && (1..=packets[0].len()).contains(&packets.last().unwrap().len())
-            && self.segments(peer)
-        {
+            && (1..=packets[0].len()).contains(&packets.last().unwrap().len());
+        if eligible && self.segments(peer) {
             let result;
             (result, *source) = socket.send_pinned(peer, *source, |source| {
                 self.send_segmented(socket, packets, peer, source, budget)
@@ -504,6 +508,7 @@ impl Batch {
                 },
             }
         }
+        self.count_fallback(eligible);
         self.send_datagrams(
             socket,
             packets.iter().map(Vec::as_slice),
@@ -511,6 +516,12 @@ impl Batch {
             source,
             budget,
         )
+    }
+
+    fn count_fallback(&self, eligible: bool) {
+        if eligible && let Some(counter) = &self.gso_fallback_batches {
+            counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
     }
 
     /// The GSO fallback preserves the same pacing boundary, source address
@@ -531,7 +542,7 @@ impl Batch {
         } else {
             0
         };
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         let accepted = 0;
         let mut sent = 0;
         for (index, packet) in packets.enumerate() {
@@ -625,7 +636,7 @@ pub struct Segments {
 impl Default for Segments {
     fn default() -> Self {
         Self {
-            offload: true,
+            offload: !cfg!(target_os = "macos"),
             system_calls: 0,
             segmented: None,
         }
@@ -788,6 +799,7 @@ impl Segmented {
             .is_none_or(|s| s.peer != peer || s.size != size || s.source != source)
         {
             let mut control = Ancillary::default();
+            #[cfg(not(target_os = "macos"))]
             control.segment(size);
             if let Some(ip) = source {
                 control.source(ip);
@@ -817,6 +829,8 @@ pub(super) fn send_from(
             .map_err(|e| Code(e.raw_os_error().unwrap_or(INVALID.0)));
     };
     let mut control = Ancillary::default();
+    #[cfg(target_os = "macos")]
+    crate::platform::check_source(source)?;
     control.source(source);
     send_message(
         socket,

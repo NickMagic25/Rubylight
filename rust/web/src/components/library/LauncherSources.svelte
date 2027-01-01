@@ -1,5 +1,5 @@
 <script lang="ts" module>
-  import { linuxHost } from '../../lib/platform';
+  import { posixHost } from '../../lib/platform';
   import type { LibraryDiscovery, LibrarySource } from '../../lib/api';
   import { LAUNCHER_GROUPS } from '../../lib/schema/library';
   import { groupAnchor } from '../../lib/settings-schema';
@@ -30,7 +30,7 @@
     rom: 'library_rom_auto_sync',
   };
   /** Shown order: the big launchers first, game folders and ROM folders last. */
-  export const LAUNCHER_ORDER: LibrarySource[] = linuxHost ? ['steam', 'epic', 'gog', 'local', 'rom'] : ['steam', 'epic', 'battlenet', 'microsoft', 'ea', 'ubisoft', 'gog', 'local', 'rom'];
+  export const LAUNCHER_ORDER: LibrarySource[] = posixHost ? ['steam', 'epic', 'gog', 'local', 'rom'] : ['steam', 'epic', 'battlenet', 'microsoft', 'ea', 'ubisoft', 'gog', 'local', 'rom'];
   /** Settings › Games, where the games' settings are. */
   export const GAMES_SETTINGS = '/settings/games';
   /** A launcher's options: its own group in Settings › Games, as Steam's. */
@@ -124,7 +124,7 @@
       const [found, stored, plugin] = await Promise.all([
         api.library.discovery(),
         api.config.get(),
-        linuxHost ? null : api.playnite.status().catch(() => null),
+        posixHost ? null : api.playnite.status().catch(() => null),
       ]);
       // A host that has not read its launchers yet answers without lists.
       catalog = { ...found, sources: found.sources ?? [], games: found.games ?? [] };
@@ -222,7 +222,7 @@
   /** Playnite's line, with the plugin version: the details its own bar used to show. */
   const playniteState = $derived.by(() => {
     if (!playnite?.enabled) return 'Off';
-    if (!playnite.installed) return 'Needs the Rubylight plugin in Playnite';
+    if (!playnite.installed) return 'Install the plugin to add individual games from Playnite.';
     const plugin = playnite.installed_version ? ` · plugin ${playnite.installed_version}` : '';
     if (!playnite.active) return `Syncs while Playnite runs${plugin}`;
     return `${counted(playnite.game_count, 'game')}, kept in step while Playnite runs${plugin}`;
@@ -250,13 +250,14 @@
    *  shown too, beside the other sources' result, since this is its only sync. */
   async function syncAll(announce = true): Promise<boolean> {
     syncing = true;
-    const playniteRun = playnite?.active ? api.playnite.sync().then(
+    const playniteRun = playnite?.active && playnite.enabled ? api.playnite.sync().then(
       (result) => ({ result, error: null as unknown }),
       (error: unknown) => ({ result: null, error }),
     ) : Promise.resolve(null);
     const reportPlaynite = async () => {
       const run = await playniteRun;
-      if (run?.error) failed('Syncing Playnite failed', run.error);
+      if (run?.error && playnite?.installed) failed('Syncing Playnite failed', run.error);
+      else if (run?.error && announce) notify('Install the plugin to add individual games from Playnite.');
       return run?.result ?? null;
     };
     let steamError: unknown = null;
@@ -348,13 +349,13 @@
           <span class="tile" aria-hidden="true"><LauncherMark source="playnite" /></span>
           <span class="text">
             <strong id="launcher-playnite">Playnite</strong>
-            <span class="state {playnite.enabled ? (playnite.installed ? 'ok' : 'warn') : 'muted'}">
+            <span class="state {playnite.enabled ? (playnite.installed ? 'ok' : 'muted') : 'muted'}">
               {playniteState}
             </span>
-            {#if playnite.enabled && (!playnite.installed || playnite.update_available)}
+            {#if playnite.enabled && (!playnite.complete || playnite.update_available)}
               <span class="plugin">
                 <Button size="sm" icon="download" busy={installing} disabled={syncing} onclick={installPlugin}>
-                  {playnite.installed ? 'Update plugin' : 'Install plugin'}
+                  {playnite.complete ? 'Update plugin' : 'Install plugin'}
                 </Button>
               </span>
             {/if}
@@ -369,7 +370,7 @@
     </ul>
     <p class="foot muted note">
       {syncNote}
-      {#if playnite?.active}While Playnite runs, it adds the games of every launcher.{/if}
+      {#if playnite?.active && playnite.enabled && playnite.installed}While Playnite runs, it adds the games of every launcher.{/if}
       <a href={GAMES_SETTINGS} use:link>Change this in Settings</a>
     </p>
     {#if removed.length > 0}

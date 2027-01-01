@@ -218,8 +218,37 @@ pub fn shell_command(command: &str) -> String {
     format!("xdg-open {link}{rest}")
 }
 
-/// Search PATH first. Debian's Steam launcher can be outside the user
-/// service's PATH, for both launch and graceful shutdown.
+/// Debian and Ubuntu install Steam's launcher, Gamescope and games in `/usr/games`. A sign-in's PATH
+/// has that folder and a user service's does not (#508). What the host starts looks there by name
+/// too, as Gamescope for its reaper, so the folders join this process's own PATH, after all others.
+/// Call it before the process has threads.
+pub fn adopt_games_folders() {
+    if let Some(path) = std::env::var_os("PATH")
+        && let Some(longer) = with_games_folders(&path, Path::is_dir)
+    {
+        // SAFETY: the caller is the only thread.
+        unsafe { std::env::set_var("PATH", longer) }
+    }
+}
+
+/// `path` with the games folders that are there and that it misses; `None` when it misses none.
+fn with_games_folders(
+    path: &std::ffi::OsStr,
+    there: impl Fn(&Path) -> bool,
+) -> Option<std::ffi::OsString> {
+    let mut folders: Vec<_> = std::env::split_paths(path).collect();
+    let before = folders.len();
+    for games in ["/usr/local/games", "/usr/games"].map(PathBuf::from) {
+        if there(&games) && !folders.contains(&games) {
+            folders.push(games);
+        }
+    }
+    (folders.len() > before)
+        .then(|| std::env::join_paths(folders).ok())
+        .flatten()
+}
+
+/// The program `name` in PATH, or the absolute path it is.
 pub fn find_program(name: &str) -> Option<PathBuf> {
     use std::os::unix::fs::PermissionsExt;
     let executable = |path: &PathBuf| {
@@ -232,7 +261,6 @@ pub fn find_program(name: &str) -> Option<PathBuf> {
     std::env::split_paths(&std::env::var_os("PATH")?)
         .filter(|folder| folder.is_absolute())
         .map(|folder| folder.join(name))
-        .chain((name == "steam").then(|| PathBuf::from("/usr/games/steam")))
         .find(executable)
 }
 
@@ -580,6 +608,24 @@ pub(crate) fn signal(handle: &std::os::fd::OwnedFd, number: i32) -> std::io::Res
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn games_folders_join_the_search_once_and_last() {
+        use std::ffi::{OsStr, OsString};
+        // The PATH of a user service on Debian 13, whose Gamescope is in /usr/games.
+        let service = OsStr::new("/usr/local/bin:/usr/bin");
+        let debian = |folder: &Path| folder == Path::new("/usr/games");
+        let path = with_games_folders(service, debian);
+        assert_eq!(
+            path,
+            Some(OsString::from("/usr/local/bin:/usr/bin:/usr/games"))
+        );
+        assert_eq!(with_games_folders(&path.unwrap(), debian), None);
+        let both = with_games_folders(service, |_| true).unwrap();
+        assert_eq!(both, "/usr/local/bin:/usr/bin:/usr/local/games:/usr/games");
+        // Elsewhere there is no such folder.
+        assert_eq!(with_games_folders(service, |_| false), None);
+    }
 
     #[test]
     fn command_lines_split_and_open_through_the_desktop() {

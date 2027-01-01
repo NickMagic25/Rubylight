@@ -4,6 +4,7 @@
 //! state machines, and rumble/sensor/gyro/battery policies to Android.
 
 mod arrival;
+mod below;
 mod cursor_mode;
 mod deadzone;
 mod haptics_sensor;
@@ -13,6 +14,8 @@ mod pad_shortcut;
 mod sc26;
 mod slots;
 mod state;
+mod timed;
+mod usb_devices;
 mod wheel_slots;
 
 use jni::JNIEnv;

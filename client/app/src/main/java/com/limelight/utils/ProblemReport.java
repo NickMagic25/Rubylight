@@ -2,10 +2,14 @@ package com.limelight.utils;
 
 import android.app.Activity;
 import android.content.ActivityNotFoundException;
+import android.content.BroadcastReceiver;
 import android.content.ClipData;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
+import android.hardware.usb.UsbDevice;
+import android.hardware.usb.UsbManager;
 import android.net.Uri;
 import android.os.Build;
 import android.widget.Toast;
@@ -22,13 +26,14 @@ import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.util.function.Supplier;
 
 /**
  * Collects redacted decoder, audio, microphone, controller, USB, and crash diagnostics and
  * exports or sends problem reports and latency CSVs to a paired PC.
  */
 public final class ProblemReport {
-    private static volatile String decoderDiagnostics = "No decoder configured in this app process.";
+    private static volatile Supplier<String> decoderDiagnostics = () -> "No decoder configured in this app process.";
     private static volatile String audioDiagnostics = "No audio output configured in this app process.";
     private static volatile String microphoneDiagnostics = "";
     private static volatile String streamDiagnostics = "";
@@ -40,6 +45,49 @@ public final class ProblemReport {
 
     private static final java.util.LinkedHashSet<String> USB_DRIVERS = new java.util.LinkedHashSet<>();
 
+    private static final java.util.ArrayDeque<String> USB_EVENTS = new java.util.ArrayDeque<>();
+
+    /** Observe mode changes even on the home screen. Never open devices or request access here. */
+    @android.annotation.SuppressLint("UnspecifiedRegisterReceiverFlag")
+    public static void watchUsb(Context app) {
+        IntentFilter filter = new IntentFilter(UsbManager.ACTION_USB_DEVICE_ATTACHED);
+        filter.addAction(UsbManager.ACTION_USB_DEVICE_DETACHED);
+        BroadcastReceiver receiver = new BroadcastReceiver() {
+            @Override public void onReceive(Context context, Intent intent) {
+                UsbDevice device = intent.getParcelableExtra(UsbManager.EXTRA_DEVICE);
+                if (device == null) return;
+                boolean attached = UsbManager.ACTION_USB_DEVICE_ATTACHED.equals(intent.getAction());
+                recordUsbStep(String.format(java.util.Locale.ROOT, "%s %04x:%04x%s", attached ? "attach" : "detach",
+                        device.getVendorId(), device.getProductId(), attached ? usbLayout(device) : ""));
+            }
+        };
+        // Both are protected system broadcasts. Older Android sends them without app-specific permissions.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            app.registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED);
+        } else {
+            app.registerReceiver(receiver, filter);
+        }
+    }
+
+    /** The device's own version and its interfaces (class/subclass/protocol): numbers only, never its names or serial. */
+    private static String usbLayout(UsbDevice device) {
+        StringBuilder out = new StringBuilder();
+        String version = device.getVersion();
+        if (version != null && version.matches("[0-9.]{1,8}")) out.append(" version ").append(version);
+        for (int i = 0; i < Math.min(device.getInterfaceCount(), 16); i++) {
+            android.hardware.usb.UsbInterface iface = device.getInterface(i);
+            out.append(' ').append(iface.getInterfaceClass()).append('/').append(iface.getInterfaceSubclass())
+                    .append('/').append(iface.getInterfaceProtocol());
+        }
+        return out.toString();
+    }
+
+    /** One step of a USB controller on the clock of the attach and detach lines. No names, serials or paths. */
+    public static synchronized void recordUsbStep(String step) {
+        if (USB_EVENTS.size() == 64) USB_EVENTS.removeFirst();
+        USB_EVENTS.addLast(android.os.SystemClock.elapsedRealtime() + " ms " + step);
+    }
+
     /** Keep recent selections so a report exported after leaving Controller test still includes them. */
     public static synchronized void recordUsbDriver(String summary) {
         USB_DRIVERS.remove(summary);
@@ -48,15 +96,22 @@ public final class ProblemReport {
     }
 
     static synchronized String usbDriverSection() {
-        if (USB_DRIVERS.isEmpty()) return "";
-        StringBuilder out = new StringBuilder("Recent USB controller drivers (class/subclass/protocol [directions]):\n");
+        StringBuilder out = new StringBuilder();
+        if (!USB_EVENTS.isEmpty()) {
+            out.append("Recent USB events (time since boot, vendor:product; this report at ")
+                    .append(android.os.SystemClock.elapsedRealtime()).append(" ms):\n");
+            for (String event : USB_EVENTS) out.append(event).append('\n');
+            out.append('\n');
+        }
+        if (USB_DRIVERS.isEmpty()) return out.toString();
+        out.append("Recent USB controller drivers (class/subclass/protocol [directions]):\n");
         for (String line : USB_DRIVERS) out.append(RedactedLog.redact(line)).append('\n');
         return out.append('\n').toString();
     }
 
-    public static void setDecoderDiagnostics(String diagnostics) {
+    public static void setDecoderDiagnostics(String diagnostics, Supplier<String> inputPressure) {
         // Only local codec capabilities/settings belong here, never host replies or stream metadata.
-        decoderDiagnostics = diagnostics;
+        decoderDiagnostics = () -> diagnostics + "\n" + inputPressure.get();
     }
 
     public static void setAudioDiagnostics(String diagnostics) {
@@ -366,7 +421,7 @@ public final class ProblemReport {
                 + RecentStreams.section()
                 + engineSection()
                 + streamDiagnosticsSection()
-                + "Last decoder configuration:\n" + decoderDiagnostics + "\n\n"
+                + "Last decoder configuration:\n" + decoderDiagnostics.get() + "\n\n"
                 + "Last audio configuration:\n" + audioDiagnostics + "\n\n"
                 + microphoneDiagnosticsSection()
                 + usbDriverSection()

@@ -101,6 +101,9 @@ pub struct Shared {
     lock: Mutex<()>,
     /// The published panel, from `Arc::into_raw`, or null.
     frame: AtomicPtr<Frame>,
+    warning: Mutex<Option<Arc<Frame>>>,
+    /// A cosmetic transfer notice must never force the encoder back to RGB.
+    direct_conversion: AtomicBool,
     /// Readers between loading `frame` and holding their own reference: a
     /// change frees the panel it replaced only once there are none.
     readers: AtomicUsize,
@@ -185,10 +188,11 @@ impl Shared {
         if let Some(reason) = self.refusal.lock().unwrap().clone() {
             return Err(reason);
         }
-        let changed = self.change(|state, _| {
+        let changed = self.change(|state, frame| {
             if Self::is_open(state) {
                 return None;
             }
+            *frame = Some(None);
             // Before the open bit is stored, so whoever sees it open also
             // sees this open counted.
             self.opens.fetch_add(1, Ordering::AcqRel);
@@ -206,7 +210,7 @@ impl Shared {
             if !Self::is_open(state) {
                 return None;
             }
-            *frame = Some(None);
+            *frame = Some(self.warning.lock().unwrap().clone());
             Some(0)
         });
         if changed {
@@ -214,6 +218,54 @@ impl Shared {
         }
         changed
     }
+    /// A stream warning reuses the panel wake and revision without opening the
+    /// menu or capturing input. An open menu shows the warning in its status line.
+    pub fn warning(&self, warning: Option<Frame>) {
+        self.change(|state, frame| {
+            let warning = warning.map(Arc::new);
+            *self.warning.lock().unwrap() = warning.clone();
+            if Self::is_open(state) {
+                return None;
+            }
+            *frame = Some(warning);
+            Some(0)
+        });
+    }
+
+    /// Called by the video loop. A change to direct conversion drops even a
+    /// notice that was drawn between polling the panel and taking the picture.
+    pub fn set_direct_conversion(&self, direct: bool) -> bool {
+        if self.direct_conversion.load(Ordering::Acquire) == direct {
+            return false;
+        }
+        self.direct_conversion.store(direct, Ordering::Release);
+        if direct {
+            self.progress(None, None);
+        }
+        true
+    }
+
+    /// A transfer can draw only while there is neither a menu nor a privacy
+    /// warning. Cleanup is conditional so a previous copy can't hide a new one.
+    pub fn progress(&self, next: Option<Arc<Frame>>, previous: Option<&Arc<Frame>>) -> bool {
+        self.change(|state, frame| {
+            if (next.is_some() && self.direct_conversion.load(Ordering::Acquire))
+                || (next.is_none() && self.frame.load(Ordering::Acquire).is_null())
+                || Self::is_open(state)
+                || self.warning.lock().unwrap().is_some()
+            {
+                return None;
+            }
+            if let Some(expected) = previous
+                && !self.frame().is_some_and(|f| Arc::ptr_eq(&f, expected))
+            {
+                return None;
+            }
+            *frame = Some(next);
+            Some(0)
+        })
+    }
+
     /// Publishes a newly drawn panel. Refused (returns `false`, frame
     /// dropped) once the menu has closed, so a late frame never shows.
     pub fn publish(&self, new: Frame) -> bool {
@@ -226,7 +278,7 @@ impl Shared {
             Some(Self::OPEN)
         })
     }
-    /// The published panel, if the menu is open and one was drawn. Takes no
+    /// The current menu panel or stream warning. Takes no
     /// lock: the video loop calls it.
     pub fn frame(&self) -> Option<Arc<Frame>> {
         self.readers.fetch_add(1, Ordering::SeqCst);
@@ -317,6 +369,43 @@ mod tests {
             scale: 1,
             rgba: vec![255; 288 * 272 * 4].into(),
         }
+    }
+
+    #[test]
+    fn clipboard_progress_never_hides_a_warning_menu_or_newer_copy() {
+        let shared = Shared::new();
+        let first = Arc::new(frame());
+        let next = Arc::new(frame());
+        assert!(shared.progress(Some(first.clone()), None));
+        assert!(!Shared::is_open(shared.load()));
+        assert!(shared.progress(Some(next.clone()), None));
+        assert!(!shared.progress(None, Some(&first)));
+        assert!(Arc::ptr_eq(&shared.frame().unwrap(), &next));
+        shared.warning(Some(frame()));
+        assert!(!shared.progress(None, Some(&next)));
+        assert!(!shared.progress(Some(first.clone()), None));
+        shared.warning(None);
+        shared.open().unwrap();
+        assert!(!shared.progress(Some(first.clone()), None));
+        shared.close();
+        assert!(shared.progress(Some(first.clone()), None));
+        assert!(shared.progress(None, Some(&first)));
+        assert!(shared.frame().is_none());
+    }
+
+    #[test]
+    fn privacy_curtain_warning_never_steals_input_or_hides_menu_controls() {
+        let shared = Shared::new();
+        shared.warning(Some(frame()));
+        assert!(!Shared::is_open(shared.load()));
+        assert!(shared.frame().is_some());
+        shared.open().unwrap();
+        assert!(shared.frame().is_none());
+        shared.publish(frame());
+        shared.warning(None);
+        assert!(shared.frame().is_some());
+        shared.close();
+        assert!(shared.frame().is_none());
     }
 
     #[test]

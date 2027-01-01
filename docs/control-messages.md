@@ -207,6 +207,18 @@ ownership.
 
 By default (`bitrate_adaptation`, [configuration](configuration.md#lower-bitrate-when-the-link-cannot-carry-it)) the host also lowers the bitrate when the network cannot carry the stream. It reads the same validated `0x5502` reports (frames the client could not rebuild, and the share of packets reported missing), and the standard `0x0200` periodic pings (8-byte payload beginning with little-endian 4) for freshness. The keyframe request `0x0302` and reference invalidation count as network evidence only from a client that sends no `0x5502` at all, and only when the host or the client's decode queue did not cause them. A `/bitrate` request from the client turns it off for that session.
 
+### Video progress in the periodic ping
+
+When Nightjar asks for `rlRateChange=1` and the ordinary automatic bitrate controller is active, Rubylight can advertise `a=x-rl-video.progressPing:1` in DESCRIBE. This is a separate offer from the packet timestamps used by the delay controller. Nightjar uses it only on a wireless H.264, HEVC or AV1 stream with encrypted Sunshine control. The reliable channel, 100 ms timer and eight-byte length of `0x0200` stay the same.
+
+| Offset | Width | Meaning |
+| --- | --- | --- |
+| 0 | 2 | Little-endian type 4 |
+| 2 | 4 | Latest wire frame seen by the video receiver, little-endian. A partial picture counts. Zero means unknown. |
+| 6 | 2 | Bytes `52 01` in hex for a version 1 progress sample |
+
+Without an offer or before the first frame, Nightjar uses `04 00 00 00 00 00 00 00`. Legacy clients can keep doing that. Missing or unknown markers and frame zero still refresh the control heartbeat and supply no progress evidence. A client that hands pictures to the decoder on the receive thread reports zero while its socket reader is over 50 ms behind. When the kernel records arrival times, it checks the first video packet in each read and skips keep-awake packets. Otherwise it estimates how much decoder work exceeded the time between pictures. The host compares the arrival times of regular pings with its own frame send times. No synchronized clock or acknowledgment of display is implied.
+
 ## Long-term reference acknowledgements
 
 The host reads Sunshine's `SS_LTR_FRAME_ACK` (`0x0350`, a 4-byte little-endian wire frame index) from any client: it says the client decoded that long-term reference frame. For ten seconds after a reference invalidation, an AMF repair anchors on a reference the client confirmed when one is older than the loss, and otherwise on the newest reference, as without acknowledgements. When a client opts into `rlLtrAck=1` on `/launch` (advertised by `LtrAckVersion=1` in `/serverinfo`), the host sets `extra_flags` bit `0x1` (video header byte 25) on marked LTR frames while `AckedRefs` is engaged after loss, prompting the client to send `0x0350`. Stock clients that do not opt in see byte 25 unchanged (`0`).
@@ -224,7 +236,7 @@ The second line appears only when the host offers something, and stock clients i
 | Id | Name | Crate type | Direction | Offered | Serverinfo element |
 | --- | --- | --- | --- | --- | --- |
 | `0x5539` | FEC report | `fec_report::FecReport` | client to host | always | `FecControlVersion` |
-| `0x553A` | USB forwarding | `usb::UsbMessage` | both | while `usb_forwarding` is on and the USB/IP driver is installed | none (native API feature `usb`) |
+| `0x553A` | USB forwarding | `usb::UsbMessage` | both | while USB devices are on (`usb_forwarding`) and the USB/IP driver is installed | none (native API feature `usb`) |
 | `0x553B` | Text input | `text_input::TextInputRequest`, `text_input::TextInputNotice` | both | while `keyboard` and `keyboard_follows_focus` are on (the default) | `TextInputVersion` |
 | `0x553C` | Rate change | `rate_change::RateChangeRequest`, `rate_change::RateChangeResult` | both | for a launch with `rlRateChange=1` | none |
 | `0x553D` | Pipeline rates | `pipeline_rates::PipelineRatesRequest`, `pipeline_rates::PipelineRatesReport` | both | always | `PipelineRatesVersion` |
@@ -244,6 +256,8 @@ The second line appears only when the host offers something, and stock clients i
 | `0x5548` | Launch curtain | `launch_curtain::CurtainState` | host to client | on a stream whose launch sent `rlLaunchCurtain=1`, while `launch_curtain` is on (not the default) | `LaunchCurtainVersion` |
 | `0x5554` | Numbered input and its confirmation | `input_repeat::Sender`, `input_repeat::Receiver` | both | on a stream whose launch sent `rlInputRepeat=1` | `InputRepeatVersion` |
 | `0x555E` | Screen change | `screen_change::Request`, `screen_change::Outcome` | both | on a stream whose launch named both screens (`rlScreenChange=1`, `rlOtherScreen`) and whose own virtual display lists both sizes | `ScreenChangeVersion` |
+| `0x555D` | Running game | `running_game::encode` | host to client | on a stream whose launch sent `rlRunningGame=1` | none |
+| `0x555F` | Guests changed | `guests_changed::NOTICE` | host to client | on a stream that asked with `rlGuestsChanged=1` | `GuestsChangedVersion` |
 
 `0x5508` (clipboard sync, above) goes on the same second line. `0x5506`-`0x5510` belong to other clients and hosts: Rubylight takes `0x5508` with Moonlight V+'s frame unchanged and defines nothing else there. Nightjar sends `0x5510` (FEC summary, Moonlight V+'s format) only to a host whose `DESCRIBE` has `x-ss-video[0].fecControlVersion`, which Rubylight does not send.
 
@@ -254,8 +268,8 @@ The layouts below are little-endian; byte 0 is the version, `1`.
 | Offset | Type | Field | Rule |
 | --- | --- | --- | --- |
 | 0 | u8 | version | 1 |
-| 1 | u8 | flags | 0 (reserved) |
-| 2 | u16 | reserved | 0 |
+| 1 | u8 | flags | 1 while waiting for the first HEVC keyframe after two seconds of video traffic, otherwise 0 |
+| 2 | u16 | first skipped frame | With flags 1, the first whole frame skipped while waiting for a keyframe, or 0 if unknown. Otherwise 0. |
 | 4 | u32 | seq | 0 for the stream's first report, then +1 |
 | 8 | u32 | data_shards | data shards of the video FEC blocks finished in this interval whose fate the client could see: up to the last shard that arrived in a block that recovered, all of a block that did not, and whole blocks that never arrived |
 | 12 | u32 | parity_shards | parity shards of those blocks |
@@ -263,20 +277,24 @@ The layouts below are little-endian; byte 0 is the version, `1`.
 | 20 | u16 | unrecovered_blocks | blocks that lost more shards than they had parity |
 | 22 | u16 | interval_ms | the measured interval, 250-5000 (nominally 1000) |
 
-The client sends one every second while `0x5539` is offered, from its first video block on; a second without video sends one with zero shards, which keeps the host's reports fresh. The host acts on it only when the launch asked for `rlFecPercentage=auto`, and logs it otherwise.
+The client sends one every second while `0x5539` is offered, from its first video block on; a second without video sends one with zero shards, which keeps the host's reports fresh. Only `rlFecPercentage=auto` uses it to adjust FEC. The optional HEVC diagnostic uses bytes that older hosts ignore. A zero flag also covers older clients. A Quick Sync host uses the flag to show a warning and leaves the codec alone.
 
 ### 0x553A USB forwarding
 
-Every message starts with an 8-byte header: `0 version u8`, `1 kind u8`, `2 reserved u16`, `4 request_id u32`. The client picks a non-zero `request_id`, unique per attachment in the stream, and every later message about that device carries it.
+Every message starts with an 8-byte header: `0 version u8` (2; 1 from peers before 8.3.1), `1 kind u8`, `2 reserved u16`, `4 request_id u32`. The client picks a non-zero `request_id`, unique per attachment in the stream, and every later message about that device carries it.
 
 | Kind | Direction | Body after the header | Size |
 | --- | --- | --- | --- |
 | 0 ATTACH_REQUEST | client to host | `8 vid u16`, `10 pid u16`, `12 class u8` (bDeviceClass, or the first interface's class when that is 0), `13 speed u8` (USB/IP: 1 low, 2 full, 3 high, 4 wireless, 5 super, 6 super+), `14 busid_len u8` (1-31), `15 name_len u8` (0-64), then the USB/IP busid in ASCII and the name in UTF-8 | 16 + busid + name |
 | 1 TUNNEL_READY | host to client | `8 token [u8; 16]`: open the [USB tunnel](native-api.md#usb-forwarding) within 30 s | 24 |
 | 2 DETACH | both | none. From the client: the user detached or unplugged the device. From the host: it detached the device (console, limit, end of session), so the client stops exporting it. | 8 |
-| 3 STATUS | host to client | `8 state u8` (0 attached, 1 detached, 2 refused, 3 failed), `9 reason u8` (0 none, 1 permission, 2 disabled, 3 limit, 4 driver, 5 tunnel timeout, 6 device error, 7 session end), `10 reserved u16` | 12 |
+| 3 STATUS | host to client | `8 state u8` (0 attached, 1 detached, 2 refused, 3 failed, 4 waiting), `9 reason u8` (0 none, 1 permission, 2 disabled, 3 limit, 4 driver, 5 tunnel timeout, 6 device error, 7 session end, 8 locked, 9 network adapter, 10 too many tries, 11 driver failed before the restart its installation asked for), `10 reserved u16` | 12 |
 
-Nothing attaches by itself, and every attachment ends with the session or the connection.
+**Waiting** (version 2): the PC is locked and holds the request; it answers TUNNEL_READY or refuses it once somebody signed in. The client keeps the request open and shows it, and DETACH takes it back. Meanwhile the client uses the device for the stream again, because it may be what signs in, and opens it anew on TUNNEL_READY, within the token's 30 s. A version 1 client gets neither the state nor the reasons 8 to 10: its request is refused at once instead, without a reason. Reason 11 reaches it as 4.
+
+**Before the stream**, `POST /usb/attach` ([native API](native-api.md#usb-forwarding)) carries the same messages with the same answers. The stream whose launch names the same start (`rlUsbStart`) takes over what is attached, under the `request_id`s it has.
+
+Every attachment ends with the session or the connection.
 
 ### 0x553B text input
 
@@ -309,9 +327,11 @@ The host watches the focus (UI Automation) only while a client asked and the dev
 
 A client that wants to change its bitrate or frame rate mid-stream sends `rlRateChange=1` with `/launch` or `/resume` (`0` or nothing is off; any other value fails the launch). Only then does that stream's `DESCRIBE` list `0x553c`; serverinfo has no element, so a stock client's serverinfo and `DESCRIBE` stay the same.
 
-The request (client to host, 16 bytes): `0 version`, `1 reserved u8`, `2 reserved u16`, `4 serial u32` (the client's, echoed in the answer), `8 bitrate_kbps u32` and `12 fps_millihz u32` (10000-500000), where 0 keeps a value. A request with both at 0 is invalid as a change and is the query for what the stream runs at: every host that takes 0x553C answers it without changing anything (the encoder's bitrate stays, and so do the host's link-rate and congestion controllers, which a bitrate change makes stand back). Its result carries the stream's bitrate and rate as the host counts them, the bitrate in the unit the host takes requests in, as the query changed nothing; its statuses say so in two ways (the bitrate unchanged and the rate refused as invalid, or both unchanged when the host could not load the device's configuration), and a client reads only the values. Sending that bitrate back leaves the encoder where it is on a host of either kind below, so Nightjar asks first and keeps or steers the bitrate from the answer.
+The request (client to host, 16 bytes): `0 version`, `1 reserved u8`, `2 reserved u16`, `4 serial u32` (the client's, echoed in the answer), `8 bitrate_kbps u32` and `12 fps_millihz u32` (10000-500000), where 0 keeps a value. A request with both at 0 is invalid as a change and is the query for what the stream runs at: every host that takes 0x553C answers it without changing anything (the encoder's bitrate stays, and so do the host's link-rate and congestion controllers, which a bitrate change makes stand back). Its result carries the stream's bitrate and rate as the host counts them, the bitrate in the unit the host takes requests in, as the query changed nothing; its statuses say so in two ways (the bitrate unchanged and the rate refused as invalid, or both unchanged when the host could not load the device's configuration), and a client reads only the values. Sending that bitrate back leaves the encoder where it is on a host of either kind below, so Nightjar asks first and keeps or steers the bitrate from the answer. From 8.3 on the answer to the query also names the stream's own bitrate, which can be higher than what it runs at: see `own_kbps` below.
 
-The result (host to client, 20 bytes): `0 version`, `1` 3 reserved bytes, `4 serial u32`, `8 bitrate_kbps u32` and `12 fps_millihz u32`, the values the stream runs at, then `16 bitrate_status`, `17 bitrate_reason`, `18 fps_status` and `19 fps_reason`, each a u8. Status: 0 unchanged, 1 applied, 2 clamped, 3 refused. Reason: 0 none, 1 invalid, 2 disabled (`stream_reconfigure` is off), 3 codec (PyroWave or packed 4:4:4 keep their rate), 4 host limit (`max_bitrate` and the 2 Gbps runtime cap), 5 encoder limit (the encoder's measured throughput at the stream's size), 6 encoder failed (the stream went back to its rate), 7 superseded (a later request replaced it), 255 other (such as a device configuration the host could not load); read an unknown reason as other.
+The result (host to client, 24 bytes, 20 before 8.3): `0 version`, `1` 3 reserved bytes, `4 serial u32`, `8 bitrate_kbps u32` and `12 fps_millihz u32`, the values the stream runs at, then `16 bitrate_status`, `17 bitrate_reason`, `18 fps_status` and `19 fps_reason`, each a u8, and `20 own_kbps u32`. Status: 0 unchanged, 1 applied, 2 clamped, 3 refused. Reason: 0 none, 1 invalid, 2 disabled (`stream_reconfigure` is off), 3 codec (PyroWave or packed 4:4:4 keep their rate), 4 host limit (`max_bitrate` and the 2 Gbps runtime cap), 5 encoder limit (the encoder's measured throughput at the stream's size), 6 encoder failed (the stream went back to its rate), 7 superseded (a later request replaced it), 255 other (such as a device configuration the host could not load); read an unknown reason as other.
+
+`own_kbps` is set only in the answer to the query, in the same unit: the bitrate the stream goes back to once the network allows. A stream that starts lower because the connection check found a limit gets no `0x5538` notice for it, nor while it climbs back, so `bitrate_kbps` alone would look like the stream's bitrate. A lasting limit such as `max_bitrate` is part of `own_kbps`. Read a result of fewer than 24 bytes, `own_kbps` 0 and `own_kbps` below `bitrate_kbps` as "not named": then `bitrate_kbps` is all there is. Nightjar takes `own_kbps` as the stream's bitrate, and before its automatic bitrate makes its first change (which ends the host's climb) it sends the query once more and cuts from `bitrate_kbps`.
 
 A bitrate is in the unit of the launch, in the request and in the result. A client that sent the bitrate its user set with `x-ml-video.configuredBitrateKbps` asks in that unit, and the encoder gets what a launch with the number would have: less the share for error correction (`fec_percentage`), audio and overhead, so 20000 keeps the encoder of a stream launched with 20000 at its 14988. `max_bitrate` caps the client's number, as at launch. The share is the one the launch took, whatever `fec_percentage` says by then, since the stream keeps the error correction it started with. A client that sent none asks for the encoder's own bitrate. A result names the stream's bitrate in the same unit, also when it set none: the number last asked for, else the launch's, or the lowest number that gives the encoder what it runs at when `max_bitrate` capped the launch or the host lowered the bitrate since. Rubylight 6.0.1 and older took every number as the encoder's own, so 20000 raised that encoder to 20000.
 
@@ -457,6 +477,27 @@ The host applies an event once, whichever copy comes first: from a datagram only
 
 A client uses this only when serverinfo has `InputRepeatVersion`, it sent `rlInputRepeat=1`, and `DESCRIBE` lists both `0x5554` and `a=x-rl-direct-input:1`. All others keep `0x0206` and single-packet datagrams.
 
+### 0x555D running game (5 bytes)
+
+The host says which game of the Steam store runs, so that Steam on the device can use the controller layout of that game. The client asks with `rlRunningGame=1` at launch or resume, and the host confirms by listing `0x555d` in `a=x-rl-control` in `DESCRIBE`. An older host ignores the parameter and never lists it. An older client never asks.
+
+| Offset | Type | Field | Rule |
+| --- | --- | --- | --- |
+| 0 | u8 | version | `1` |
+| 1 | u32 | app | the game's number in the Steam store, below `0x80000000`; `0` while none runs |
+
+It goes out on encrypted, reliable, ordered ENet channel 0 when the control connection starts and after each change. The number comes from the launched app while that runs, and from Steam on the PC (`RunningAppID` on Windows, Steam's own `reaper` process on Linux) for a game started during the stream. A Mac knows only the launched app. The host looks once a second, and only while a stream asked. Games added to Steam by hand have numbers above that range, which mean something on this one PC only: they count as none.
+
+Only the device that streams the desktop or the game hears it: no guest, co-op player, browser, remote monitor or second screen, and no stream that runs beside the PC's own screen. While somebody else has a game of their own on the PC (in the background, a private Gamescope display, a co-op instance or a Windows session of its own), the host names only the stream's own launched game. That holds from the start of their launch until their game ends, also while they are away. A client ignores a message that is too short or has another version, and accepts extra bytes.
+
+### 0x555F guests changed (1 byte)
+
+A version 1 host advertises `GuestsChangedVersion=1` in serverinfo. A Nightjar client that recognizes that version asks for `rlGuestsChanged=1` on a full stream launch or resume. The host confirms only on a non-isolated stream by listing `0x555f` in `a=x-rl-control` in DESCRIBE. Without that agreement, the host sends nothing and the client keeps its usual polling schedule. The protocol version is unchanged.
+
+The host sends byte `01` on encrypted, reliable, ordered ENet channel 0 after a change to the guest list, invitations, paired device permissions or host configuration. The client ignores empty messages and unknown versions, and accepts extra bytes after `01`. The message carries no names, permissions or invite tokens. It asks for a fresh authenticated [guest list](native-api.md#session). Only that list can authorize the menu to offer guest actions. A notice after a pause prompts an immediate read. Changes during a read or in the two seconds after its reply schedule one more read after that interval. This leaves time to answer the Android prompt after its one-second input guard.
+
+Nightjar reads once at stream start. A `quiet` list waits for a notice. Otherwise a 30-second fallback read also runs while a guest could join or is present. Older hosts and older clients retain their regular checks every two seconds for the manager and ten for other devices.
+
 ### 0x555E screen change (12 bytes)
 
 A foldable that switches between its two screens during a stream asks the host to give its virtual display the other screen's size (`client/protocol/core/src/screen_change.rs`). `0x5532` stays the message for the picture; this one is for the PC's display, and both sizes are named before the stream starts, so Windows sees one mode change and nothing it did not know.
@@ -567,8 +608,11 @@ Each is absent until the host offers it.
 | serverinfo | `NvidiaEnhancements` | the NVIDIA image enhancements this PC can run, as bits: 1 RTX HDR, 2 RTX Video enhancement; absent or 0 without the NVIDIA components and where neither runs |
 | serverinfo | `HdrDynamicControl` | `1`: the host reads `rlHdrDynamic` |
 | serverinfo | `DisplayScaleVersion` | the host reads `rlDisplayScale` |
+| serverinfo | `ScrollPointsPerNotch` | how many points of its screen the host scrolls for one wheel notch (120 units); a Mac host sends it while `high_resolution_scrolling` is on, so Nightjar on a Mac scrolls a trackpad as far as the fingers go. Missing means unknown |
 | serverinfo | `SecondScreenVersion` | the host reads `rlSecondScreen` |
+| serverinfo | `VirtualDisplayDefault` | `true` when this device gets a virtual display by default and the driver is ready. Nightjar uses this with `VirtualDisplayCapable` for rotation. Missing means no default advertised. A physical display choice still wins. |
 | serverinfo | `ScreenChangeVersion` | `1`: the installed virtual display driver makes a display with a second size, so a launch may name a foldable's two screens for `0x555E` |
+| serverinfo | `GuestsChangedVersion` | `1` lets a launch or resume request changes to the guest list with `rlGuestsChanged=1` |
 | serverinfo | `RustHostInternetPlayVersion` | paired only: `1` while `internet_play` is on (else `0`): the host serves `GET /internet-play/v1` on the paired port and answers hole punches ([Play over the internet](internet-play.md)) |
 | serverinfo | `ExternalIP` | paired only: the router's public IPv4 address, while `upnp` or `internet_play` is on and the host knows it (Moonlight's remote address) |
 | serverinfo | `QuickSuspendVersion` | `1` while `quick_suspend` is `manual`: the host takes `0x554B` and serves `/api/native/v1/session/suspend` and `/session/resume` (feature `session.quick_suspend`) |
@@ -580,11 +624,13 @@ Each is absent until the host offers it.
 | serverinfo | `StreamDvrVersion` | `1`: the host keeps instant-replay clips and takes `0x554A` (listed in `a=x-rl-control`); the native API lists `stream.dvr`. Whether the replay buffer runs is in `0x554A`'s host state and `GET /api/native/v1/dvr` |
 | every HTTPS request | `rlSecondScreen` | `1` marks a request of a paired device's second screen (Nightjar's Dual screen mode). On `/launch` and `/resume` it starts or resumes that screen's stream, which the host keeps beside the device's first stream as a device of its own under the same pairing, and lays the two displays out as the user left them. The second screen always has a display of its own: a virtual display beside the first screen's, also when it resumes the game the first screen plays (it never joins the game's display), or, when the device's streams show physical displays, the PC's other monitor (the same one only when there is no other). The second screen's process sends it on every other request too (`/bitrate`, `/api/abr/capabilities`, `/api/network-path`, `/api/hardware-metrics`, `/actions/clipboard`, the native API), so each reaches its own stream; without it a request is the device's first screen's. Permissions, the enabled switch and the device's settings are the device's for both screens, except the resolution and scale kept from a stream, which each screen keeps for itself; a second screen takes no Nucleus Co-op seat. Unpairing or turning the device off ends both and releases what both held. Any other value is the device itself |
 | `/launch` | `rlDisplayScale` | the Windows scale (text and interface size) of the stream's virtual display in percent, one of 100, 125, 150, 175, 200, 225, 250, 300, 350, 400, 450 or 500; anything else is refused. Sent with or without `virtualDisplay=1`, since the host may make a virtual display of its own; ignored for a stream on a physical display. It comes before the device, app and host `dd_virtual_display_scale`, is lowered, with a warning, to the largest the display's resolution allows, and a scale Windows refuses is a warning, not a failed stream. `scaleFactor` is the render size, not this |
+| `/launch`, `/resume` | `rlLaunchMonitor` | the `id` of a monitor from `GET /api/native/v1/session/launch-monitors` (or its device name): the stream starts on that monitor of the PC. Send it only with the native feature `session.launch_monitor` and for a stream of the PC's own monitor. A virtual display, one window and a background stream stay what they are. A monitor that is not on gets the usual display and the launch warning `launch_monitor_unavailable`, a device that may not choose the usual display and `launch_monitor_not_allowed`; the launch is never refused for it |
 | `/launch`, `/resume` | `rlScreenChange`, `rlOtherScreen` | `1` and the size of a foldable's other screen, `WIDTHxHEIGHT`, for `0x555E`. Send them only with `ScreenChangeVersion`; a pair the host cannot use changes nothing about the launch |
 | `/launch`, `/resume` | `rlFecPercentage` | `host` or absent keeps the host's settings, `auto` follows the `0x5539` reports, 0-255 fixes the share; anything else is refused |
 | `/launch` | `rlRtxHdr`, `rlRtxVideo` | `1` turns RTX HDR or RTX Video enhancement on for this stream and `0` off, over the app's setting; anything else or absent follows the app. Send each only when its `NvidiaEnhancements` bit is set |
 | `/launch`, `/resume` | `rlHdrDynamic` | `0` leaves HDR10+ and HDR Vivid metadata out of this stream, over `hdr_dynamic_metadata`; `1` or absent keeps the host's setting; anything else is refused. Dolby Vision RPUs still carry per-frame values. Send it only with `HdrDynamicControl` |
 | `/launch`, `/resume` | `rlSessionSwitch` | `1`: the client can start its game again by itself. When Windows moves the console to another session, for example after "I forgot my PIN", the host restarts there, and this client's `0x0109` then carries the reason `0x80030124` in place of `0x80030023`. It hears that only if the device was used in the last two minutes and the new session belongs to nobody yet or to the account that was signed in before; for two minutes, and for as long as the game it came back to is open, the next host refuses the device's launch with 503 and the field `<launchRefusal>other_account</launchRefusal>` when somebody else is signed in (hosts before 8.1.1 send no such field; show the answer's words for any value you don't know), and ends its stream when somebody else signs in. Send it only from a client that starts the game again; any other value or absent keeps the reason stock Moonlight knows |
+| `/launch`, `/resume` | `rlUsbStart` | the `start` the client gave `POST /usb/attach`: this launch's stream takes over the USB devices attached under it, and only those. 1 to 32 letters or digits; anything else, or absent, takes nothing over |
 | `/launch` | `rlConfirmReplace` | `1` closes the running game for this launch, as the user's answer to the host's 410 prompt; any other value never closes it and asks again. Absent keeps Vibepollo's rule: the same launch again within 60 seconds confirms |
 
 A host refuses an `ANNOUNCE` that picks something it did not offer, with 400 and the attribute's name.

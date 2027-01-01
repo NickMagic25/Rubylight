@@ -250,14 +250,14 @@ mod tests {
     fn reported(name: &str, local: &str) -> String {
         reported_mac(&fixture(name), local.parse().unwrap(), |_| None)
     }
-    const REALTEK: &str = "02:7C:16:B4:13:4F";
+    const REALTEK: &str = "02:3C:5A:B7:2D:6E";
 
     #[test]
     fn this_pc_reports_the_realtek_for_ethernet_vethernet_and_tailscale_routes() {
         // The Ethernet route.
-        assert_eq!(reported("this_pc", "192.168.4.20"), REALTEK);
+        assert_eq!(reported("this_pc", "192.168.6.20"), REALTEK);
         // IPv4-mapped, as a dual-stack listener sees it.
-        assert_eq!(reported("this_pc", "::ffff:192.168.4.20"), REALTEK);
+        assert_eq!(reported("this_pc", "::ffff:192.168.6.20"), REALTEK);
         // WSL's vEthernet: a Hyper-V MAC no packet wakes (the old bug).
         assert_eq!(reported("this_pc", "172.30.112.1"), REALTEK);
         // A Tailscale address on this PC: Wintun has no MAC (zeros before).
@@ -310,13 +310,13 @@ mod tests {
     #[test]
     fn wifi_is_reported_as_experimental_unless_a_wired_nic_shares_its_subnet() {
         let laptop = fixture("wifi_laptop");
-        let chosen = primary(&laptop, "192.168.4.12".parse().unwrap(), |_| None).unwrap();
+        let chosen = primary(&laptop, "192.168.6.12".parse().unwrap(), |_| None).unwrap();
         assert_eq!(chosen.adapter.medium, Medium::Wifi);
         assert!(chosen.experimental && chosen.route);
         assert_eq!(format_mac(chosen.adapter.mac), "02:E9:AA:CA:6E:C3");
         // Docked: the wired NIC on the same subnet wins over the Wi-Fi route.
         let docked = fixture("wifi_and_dock");
-        let chosen = primary(&docked, "192.168.4.12".parse().unwrap(), |_| None).unwrap();
+        let chosen = primary(&docked, "192.168.6.12".parse().unwrap(), |_| None).unwrap();
         assert_eq!(chosen.adapter.medium, Medium::Wired);
         assert!(!chosen.experimental && !chosen.route);
         // A wired NIC on another subnet doesn't.
@@ -326,7 +326,7 @@ mod tests {
                 adapter.ipv4 = vec![("10.0.0.7".parse().unwrap(), 24)];
             }
         }
-        let chosen = primary(&elsewhere, "192.168.4.12".parse().unwrap(), |_| None).unwrap();
+        let chosen = primary(&elsewhere, "192.168.6.12".parse().unwrap(), |_| None).unwrap();
         assert_eq!(chosen.adapter.medium, Medium::Wifi);
     }
 
@@ -373,7 +373,7 @@ mod tests {
     fn broadcasts_follow_each_prefix() {
         let adapter = Adapter {
             ipv4: vec![
-                ("192.168.4.20".parse().unwrap(), 24),
+                ("192.168.6.20".parse().unwrap(), 24),
                 ("10.1.2.3".parse().unwrap(), 16),
                 ("169.254.1.1".parse().unwrap(), 16),
                 ("10.9.9.9".parse().unwrap(), 32),
@@ -384,7 +384,7 @@ mod tests {
             adapter.broadcasts(),
             [
                 "10.1.255.255".parse::<Ipv4Addr>().unwrap(),
-                "192.168.4.255".parse().unwrap()
+                "192.168.6.255".parse().unwrap()
             ]
         );
     }
@@ -396,8 +396,8 @@ mod tests {
         assert!(unicast_mac([2, 0, 0, 0, 0, 1]));
         assert_eq!(format_mac(None), "00:00:00:00:00:00");
         assert_eq!(
-            format_mac(Some([4, 0x7c, 0x16, 0xb4, 0x13, 0x4f])),
-            "04:7C:16:B4:13:4F"
+            format_mac(Some([4, 0x3c, 0x5a, 0xb7, 0x2d, 0x6e])),
+            "04:3C:5A:B7:2D:6E"
         );
     }
 }

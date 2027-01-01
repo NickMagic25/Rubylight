@@ -39,11 +39,14 @@ impl SwapChainChoice {
     /// Every other word for On that a switch takes, `enabled` first, is D3D12 with the copy: it was
     /// saved before direct conversion existed.
     pub fn parse(value: &str) -> Option<Self> {
-        let word = unquote(value.trim());
-        if matches!(word, "" | "auto") {
+        let word = unquote(value.trim()).trim();
+        if word.is_empty() {
+            return Some(Self::default());
+        }
+        if word == "auto" {
             return Some(Self::Automatic);
         }
-        let bare = unquote(word.trim());
+        let bare = unquote(word);
         if [DIRECT_CONVERSION, DIRECT]
             .iter()
             .any(|direct| bare.eq_ignore_ascii_case(direct))
@@ -53,9 +56,9 @@ impl SwapChainChoice {
         parse_boolean(word).map(|on| if on { Self::On } else { Self::Off })
     }
 
-    /// Whether the driver may be asked to convert. Automatic copies.
+    /// Whether the driver may convert when the swap chain and capture support it.
     pub fn converts(self) -> bool {
-        matches!(self, Self::Direct)
+        matches!(self, Self::Automatic | Self::Direct)
     }
 }
 

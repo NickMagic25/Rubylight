@@ -3,6 +3,7 @@
   import { tick } from 'svelte';
   import { gameOverrides } from './game-overrides';
   import Badge from '../Badge.svelte';
+  import StatusPill from '../StatusPill.svelte';
   import Button from '../Button.svelte';
   import Icon from '../Icon.svelte';
   import SearchField from '../SearchField.svelte';
@@ -28,6 +29,9 @@
   } from './selection.svelte';
 
   let {
+    query = $bindable(''),
+    filter = $bindable<LibraryFilter>('all'),
+    sort = $bindable<LibrarySort>('order'),
     apps,
     status,
     offer = null,
@@ -36,6 +40,9 @@
     onstatus,
     onremoved,
   }: {
+    query?: string;
+    filter?: LibraryFilter;
+    sort?: LibrarySort;
     apps: App[];
     status: SessionStatus | null;
     offer?: PauseOffer | null;
@@ -66,9 +73,6 @@
       // Ignore storage errors in private browsing.
     }
   }
-  let query = $state('');
-  let filter = $state<LibraryFilter>('all');
-  let sort = $state<LibrarySort>('order');
   /** `launch:uuid`, `remove:uuid`, `remove-selected` or `close` while a request is out. */
   let busy = $state('');
   /** Select mode: a card picks its app for Remove instead of opening it. */
@@ -396,7 +400,7 @@
             {#if !app.uuid}
               <span class="note">Editable after a restart</span>
             {:else if isRunning}
-              {#if status?.paused}<Badge tone="warn">Paused</Badge>{:else}<Badge tone="live">Running</Badge>{/if}
+              {#if status?.paused}<Badge tone="warn">Paused</Badge>{:else}<StatusPill status="streaming" label="Running" />{/if}
             {:else if notInstalled(app)}
               <span class="note">Not installed</span>
             {:else if isLatest}
@@ -409,6 +413,7 @@
         <li
           class="card"
           class:dragging={dragging !== null && app.uuid === dragging}
+          class:plays={isRunning && !status?.paused}
           data-uuid={app.uuid}
           draggable={canReorder && !!app.uuid}
         >
@@ -772,14 +777,16 @@
   .grid.covers-grid {
     grid-template-columns: repeat(auto-fill, minmax(min(100%, 158px), 1fr));
     gap: var(--space-5) var(--space-4);
+    /* The covers are the page, not one more row of its tools. */
+    margin-block-start: var(--space-3);
     background: none;
     border-radius: 0;
     box-shadow: none;
   }
   .covers-grid .card {
     grid-template-columns: minmax(0, 1fr);
-    align-content: start;
-    align-items: start;
+    align-content: stretch;
+    align-items: stretch;
     padding: 0;
     border: 0;
     border-radius: 0;
@@ -794,14 +801,21 @@
     position: relative;
     width: 100%;
     border-radius: var(--radius);
-    transition: translate var(--duration-settle) var(--ease-settle);
+    transition: translate var(--duration-settle) var(--ease-settle), box-shadow var(--duration-base) var(--ease-standard);
+  }
+  .covers-grid .card:hover .art {
+    box-shadow: var(--shadow-raised);
+  }
+  .covers-grid .card.plays .art {
+    box-shadow: var(--ring-live);
+  }
+  .covers-grid .title {
+    flex: 1;
+    grid-template-rows: auto 1fr;
+    align-items: start;
   }
   .covers-grid .name {
-    display: -webkit-box;
-    -webkit-line-clamp: 2;
-    line-clamp: 2;
-    -webkit-box-orient: vertical;
-    overflow: hidden;
+    hyphens: auto;
   }
   /* A mark at the end of the name's line, so a game with settings of its own is no taller than the rest. */
   .covers-grid .overrides {
@@ -853,7 +867,7 @@
     position: relative;
     padding-inline-end: 0;
   }
-  .covers-grid .picked .art {
+  .covers-grid .card .picked .art {
     box-shadow: var(--ring-selected);
   }
   .covers-grid .tick {

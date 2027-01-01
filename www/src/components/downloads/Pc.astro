@@ -1,23 +1,25 @@
 ---
 /** /pc/: the page a phone sends to the PC. One button, what the PC then does for every device in the house, and the way to
  *  the first game with what people will really see. On a phone the button sends the link on, on a Linux PC there is a line to
- *  copy in its place, and on a Mac the page leads to Nightjar for it: here.ts says who gets what.
+ *  copy in its place, and on a Mac it offers both apps: here.ts says who gets what.
  *  What somebody chose elsewhere arrives in the address only: ?card=nvidia&screen=fire-tv (ids from data/works.ts). */
 import Button from '@/components/Button.astro'
 import Command from '@/components/Command.astro'
 import Data from '@/components/Data.astro'
 import Wall from '@/components/features/Wall.astro'
+import Film from '@/components/Film.astro'
 import Fold from '@/components/Fold.astro'
+import InHouse from '@/components/InHouse.astro'
 import Look from '@/components/look/Look.astro'
 import More from '@/components/More.astro'
 import Shot from '@/components/nightjar/Shot.astro'
+import PaperFrame from '@/components/PaperFrame.astro'
 import Todo from '@/components/works/Todo.astro'
 import { feature } from '@/data/features.ts'
-import { checksums, pick, releases, source, version } from '@/data/releases.ts'
+import { checksums, pick, releases, source } from '@/data/releases.ts'
 import { cards, devices, onThePc } from '@/data/works.ts'
 import { type Lang, to } from '@/i18n/routes.ts'
 import Page from '@/layouts/Page.astro'
-import AccountArt from './AccountArt.astro'
 import Dark from './Dark.astro'
 import Device from '../Device.astro'
 import { downloadText, linuxHost } from './download-text.ts'
@@ -29,13 +31,9 @@ import HereButton from './HereButton.astro'
 import OpenArt from './OpenArt.astro'
 import Orb from './Orb.astro'
 import Own from './Own.astro'
-import PairPin from './PairPin.astro'
-import PairScan from './PairScan.astro'
 import Pick from './Pick.astro'
-import PlayArt from './PlayArt.astro'
 import Qr from './Qr.astro'
 import Send from './Send.astro'
-import SetupArt from './SetupArt.astro'
 import Sky from './Sky.astro'
 import Top from './Top.astro'
 import { hill } from './paper.ts'
@@ -47,6 +45,7 @@ interface Props {
 }
 const { lang } = Astro.props
 const t = pcText[lang]
+const mac = downloadText[lang].rubylight.mac
 const setup = pick(releases, 'setup')
 if (!setup) throw new Error('no release has the setup file')
 const site = Astro.site ?? new URL('https://rubylight.de')
@@ -95,10 +94,17 @@ const { iphone } = downloadText[lang].here.on
             <p class="small">{t.linux.play} <a href={to('nightjar', lang, 'linux')}>{t.linux.nightjar}</a></p>
           </div>
         </Own>
-        <Own who={others}>
+        <Own who={['mac']}>
+          <div class="on-other">
+            <p><b>{t.other.mac}</b> {mac.needs}</p>
+            <div class="act"><Button href={to('download', lang, 'pc-mac')} kind="primary" size="large" lang={lang}>{mac.get}</Button></div>
+            <p class="small"><a href="https://github.com/kidoman">Karan Misra</a> {mac.credit}</p>
+            <p class="small"><a href={to('download', lang, 'mac')}>{downloadText[lang].mac.get}</a></p>
+          </div>
+        </Own>
+        <Own who={others.filter((who) => who !== 'mac')}>
           <div class="on-other">
             <Own who={['windows-arm']}><p><b>{t.other.arm}</b> {t.other.there} {t.other.here}</p></Own>
-            <Own who={['mac']}><p><b>{t.other.needs}</b> {t.other.there} {t.other.mac}</p></Own>
             <Own who={['steam-deck']}><p><b>{t.other.needs}</b> {t.other.there} {t.other.deck}</p></Own>
             <Own who={['chromebook']}><p><b>{t.other.needs}</b> {t.other.there}</p></Own>
             <div class="act"><HereButton lang={lang} /></div>
@@ -120,14 +126,14 @@ const { iphone } = downloadText[lang].here.on
         <h2 class="headline" id="glance-title">{glance.title[lang]}</h2>
         <div class="page"><Shot name="console-home" lang={lang} sizes="(max-width: 899px) 92vw, min(92vw, 1240px)" large /></div>
         <ul class="points" role="list">
-          {glance.features.map(feature).map(({ id, name, text }) => <li><h3><a href={to('features', lang, id)}>{name[lang]}</a></h3><p>{text[lang]}</p></li>)}
+          {glance.features.map(feature).map(({ id, name }) => <li><a href={to('features', lang, id)}>{name[lang]}</a></li>)}
         </ul>
       </div>
     </section>
 
     <section class="steps-head wrap">
       <h2 class="headline">{t.steps.heading}</h2>
-      <p class="lead">{t.steps.lead}</p>
+      <p class="lead">{t.steps.lead} <a href="/docs/macos/">{mac.guide}</a></p>
     </section>
 
     <div class="wrap way">
@@ -163,13 +169,18 @@ const { iphone } = downloadText[lang].here.on
           <span class="number" aria-hidden="true">2</span>
           <h3 class="subhead">{t.setup.title}</h3>
           {t.setup.text.map((text) => <p set:html={text} />)}
-          <p class="small quiet">{t.setup.small}</p>
         </div>
         <div>
-          <SetupArt t={t.setup} version={version(setup.release)} />
-          <dl class="asks" aria-label={t.setup.asks}>
-            {t.setup.questions.map((question) => <div><dt lang="en">{question.says}</dt><dd>{question.means}</dd></div>)}
-          </dl>
+          <InHouse lang={lang} name="start-install" large framed />
+          <div class="folds">
+            <Fold title={t.setup.adds}><p>{t.setup.small}</p></Fold>
+            <Fold title={t.setup.more}>
+              <p id="setup-options" set:html={t.setup.options} />
+              <dl class="asks" aria-labelledby="setup-options">
+                {t.setup.questions.map((question) => <div><dt lang="en">{question.says}</dt><dd>{question.means}</dd></div>)}
+              </dl>
+            </Fold>
+          </div>
         </div>
       </section>
 
@@ -197,7 +208,7 @@ const { iphone } = downloadText[lang].here.on
           {t.account.text.map((text) => <p set:html={text} />)}
           <p class="small quiet">{t.account.small}</p>
         </div>
-        <AccountArt t={t.account} />
+        <InHouse lang={lang} name="start-account" large framed />
       </section>
     </div>
 
@@ -253,8 +264,8 @@ const { iphone } = downloadText[lang].here.on
           </div>
         </div>
         <div class="either">
-          <div class="with-scan"><PairScan t={t.pair} /></div>
-          <div class="with-pin"><PairPin t={t.pair} /></div>
+          <div class="with-scan"><InHouse lang={lang} name="start-scan" large framed /></div>
+          <div class="with-pin"><InHouse lang={lang} name="start-pin" large framed /></div>
         </div>
       </section>
 
@@ -265,7 +276,7 @@ const { iphone } = downloadText[lang].here.on
           {t.play.text.map((text) => <p set:html={text} />)}
           <p class="small quiet">{t.play.small}</p>
         </div>
-        <PlayArt t={t.play} />
+        <PaperFrame><Film lang={lang} name="start-play" /></PaperFrame>
       </section>
     </div>
 
@@ -384,7 +395,7 @@ const { iphone } = downloadText[lang].here.on
 
   .fits {
     display: grid;
-    grid-template-columns: repeat(4, minmax(0, 1fr));
+    grid-template-columns: repeat(5, minmax(0, 1fr));
     gap: var(--space-5) clamp(24px, 3vw, 48px);
     padding-block-start: clamp(36px, 4vw, 60px);
   }
@@ -419,34 +430,23 @@ const { iphone } = downloadText[lang].here.on
 
   .points {
     display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-    gap: var(--space-5) clamp(24px, 4vw, 64px);
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: var(--space-3) clamp(24px, 3vw, 48px);
   }
 
-  .points li {
-    position: relative;
-  }
-
-  .points h3 {
-    font-size: var(--text-lg);
-    line-height: var(--leading-snug);
-  }
-
-  /* the whole point leads there */
-  .points h3 a::after {
-    content: '';
-    position: absolute;
-    inset: 0;
-  }
-
-  @media (hover: hover) {
-    .points li:hover h3 a {
-      text-decoration-color: currentColor;
+  @media (max-width: 1199px) {
+    .points {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
     }
   }
 
-  .points p {
-    margin-block-start: var(--space-2);
+  .points a {
+    display: inline-block;
+    padding-block: var(--space-2);
+    color: var(--ink);
+    font-size: var(--text-lg);
+    font-weight: var(--weight-semibold);
+    line-height: var(--leading-snug);
   }
 
   /* ---- the way ---- */
@@ -511,7 +511,6 @@ const { iphone } = downloadText[lang].here.on
     display: grid;
     grid-template-columns: repeat(3, minmax(0, 1fr));
     gap: var(--space-5) clamp(20px, 2.4vw, 36px);
-    margin-block-start: clamp(28px, 3vw, 44px);
   }
 
   dt {

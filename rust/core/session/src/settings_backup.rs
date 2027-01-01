@@ -161,7 +161,8 @@ fn device_identity_key(key: &str) -> bool {
             | "pairing_approve"
             | "allow_sleep"
             | "allow_restart_shutdown"
-            | "allow_usb"
+            | crate::state::USB_ANSWER_KEY
+            | crate::state::USB_MODELS_KEY
             | "coop_join"
             | "shared_folders"
             | "allow_client_commands"

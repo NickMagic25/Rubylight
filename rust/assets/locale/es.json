@@ -775,7 +775,7 @@
     "nvenc_peak_bitrate_ratio": "Multiplicador de tasa de bits pico (NVENC)",
     "nvenc_peak_bitrate_ratio_desc": "Pico máximo de tasa de bits permitido en modo variable (predeterminado 1,5×). Valores mayores mejoran escenas complejas, pero generan mayores picos de red.",
     "nvenc_rate_control_desc": "La tasa constante (CBR, predeterminada) mantiene el tráfico estable. La variable (VBR) permite picos en escenas complejas hasta el multiplicador según la calidad objetivo, lo que puede perder paquetes en enlaces débiles.",
-    "nvenc_twopass_desc": "Realiza una pasada de análisis por fotograma para repartir mejor los bits. 'quarter_res' es el predeterminado y recomendado; Desactivado puede causar picos y pérdida de paquetes.",
+    "nvenc_twopass_desc": "Realiza una pasada de análisis por fotograma para repartir mejor los bits. 'quarter_res' es el predeterminado y recomendado; Desactivado puede causar picos y pérdida de paquetes. Con AV1, 'quarter_res' equivale a Desactivado, porque enviaría mucho más que la tasa de bits elegida.",
     "nvenc_weighted_prediction_desc": "Mejora la calidad en fundidos y cambios de brillo, pero desactiva el fotograma dividido en HEVC. Requiere Direct3D 11; en Direct3D 12 retrocede con una advertencia.",
     "nvidia_virtual_display_vsync": "Forzar VSync en pantalla virtual",
     "nvidia_virtual_display_vsync_desc": "Opcional (desactivado por defecto). Activa temporalmente el VSync global de NVIDIA mientras duran las transmisiones con pantalla virtual para evitar fotogramas omitidos (como con DLSS Frame Generation). Restaura el ajuste original al terminar; los perfiles por juego y valores personalizados no se tocan. Reinicia los juegos en ejecución.",
@@ -1459,7 +1459,11 @@
       "save_clip": "Guardar clip"
     },
     "curtain_blank": "Negro",
-    "curtain_poster": "Póster"
+    "curtain_poster": "Póster",
+    "curtain_warning": "Protección incompleta. La pantalla del PC podría estar visible.",
+    "curtain_unknown": "Cobertura sin confirmar",
+    "curtain_dismiss": "Quitar la cortina",
+    "curtain_end": "Finaliza la transmisión para quitar la cortina."
   },
   "support": {
     "bundle_desc": "El paquete de soporte incluye los registros y diagnósticos del host para resolver problemas, con las direcciones, los nombres de usuarios y dispositivos y los títulos de juegos sustituidos por marcas.",

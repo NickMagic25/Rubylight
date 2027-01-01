@@ -5,7 +5,7 @@ import { createTestServer } from './test-server.mjs';
 
 // Why a browser's connection to the PC failed (issue 67): Firefox on a loopback candidate said
 // only "The connection to the host failed." five seconds after the start.
-globalThis.location = new URL('https://192.168.4.69:47990/');
+globalThis.location = new URL('https://192.168.6.69:47990/');
 globalThis.window = new EventTarget();
 const server = await createTestServer();
 const reach = await server.ssrLoadModule('/src/lib/webrtc/reach.ts');
@@ -67,7 +67,7 @@ function watching(pc, ms = 1000) {
 }
 
 test('the offer says where the browser has to send its media', () => {
-  assert.deepEqual(reach.offeredAddress(SDP('192.168.4.69', 8001)), { address: '192.168.4.69', port: 8001 });
+  assert.deepEqual(reach.offeredAddress(SDP('192.168.6.69', 8001)), { address: '192.168.6.69', port: 8001 });
   assert.deepEqual(reach.offeredAddress(SDP('fd43::5', 8002)), { address: 'fd43::5', port: 8002 });
   assert.equal(reach.offeredAddress('v=0\r\n'), null);
 });
@@ -236,12 +236,12 @@ test('a connection the page closed says nothing', async () => {
 });
 
 test('the words name the cause, the port and the fix', () => {
-  const lan = { address: '192.168.4.69', port: 8001 };
+  const lan = { address: '192.168.6.69', port: 8001 };
   const loop = { address: '127.0.0.1', port: 8001 };
   assert.match(reach.consoleFailure('no-try', loop), /loopback address, 127\.0\.0\.1.*only address.*Chrome or Edge/);
   assert.match(reach.consoleFailure('no-try', { address: '::1', port: 8001 }), /loopback/);
-  assert.match(reach.consoleFailure('no-try', lan), /192\.168\.4\.69, UDP port 8001.*extension.*VPN/);
-  assert.match(reach.consoleFailure('no-answer', lan), /did not answer at 192\.168\.4\.69, UDP port 8001.*firewall on the PC/);
+  assert.match(reach.consoleFailure('no-try', lan), /192\.168\.6\.69, UDP port 8001.*extension.*VPN/);
+  assert.match(reach.consoleFailure('no-answer', lan), /did not answer at 192\.168\.6\.69, UDP port 8001.*firewall on the PC/);
   assert.match(reach.consoleFailure('no-handshake', lan), /encrypted connection/);
   assert.match(reach.consoleFailure('lost', lan), /was lost/);
   const seat = { address: '203.0.113.7', port: 8003 };
@@ -357,7 +357,8 @@ test('both stream pages take up a later offer, but leave a running stream’s pi
 
 test('Settings keeps the submitted edits available to undo while saving', () => {
   const page = readFileSync(new URL('src/pages/Settings.svelte', import.meta.url), 'utf8');
-  assert.match(page, /const submitted = \$state\.snapshot\(edits\) as Edits;\s+sending = submitted;\s+saving = true;/);
+  assert.match(page, /const submitted = \$state\.snapshot\(edits\) as Edits;\s+await saveChanges\(base, body, submitted\);/);
+  assert.match(page, /function saveChanges\(base: Config, body: Config, submitted: Edits\) \{\s+sending = submitted;\s+saving = true;/);
 });
 
 for (const [file, refresh] of [
@@ -390,7 +391,7 @@ test('a guest’s page says why too, and offers to join again', async () => {
     stream.onended = (why) => endings.push(why);
     socket.protocol = guest.GUEST_PROTOCOL;
     socket.onopen();
-    socket.onmessage({ data: JSON.stringify({ type: 'offer', sdp: SDP('192.168.4.69', 8002), name: 'Sam', permission: 'view', codec: 'H.264' }) });
+    socket.onmessage({ data: JSON.stringify({ type: 'offer', sdp: SDP('192.168.6.69', 8002), name: 'Sam', permission: 'view', codec: 'H.264' }) });
     await settle();
     assert.deepEqual(endings, []);
     assert.ok(socket.sent.some((message) => message.type === 'answer'));

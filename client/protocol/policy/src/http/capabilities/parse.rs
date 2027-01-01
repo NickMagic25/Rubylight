@@ -102,10 +102,12 @@ impl Evidence {
             controller_identity_version: -1,
             pipeline_rates_version: -1,
             display_scale_version: -1,
+            scroll_points_per_notch: -1,
             second_screen_version: -1,
             quick_suspend_version: -1,
             stream_dvr_version: -1,
             launch_curtain_version: -1,
+            auto_rate_check_version: -1,
             party_audio_version: -1,
             nvidia_enhancements: 0,
             internet_play_version: -1,
@@ -121,6 +123,8 @@ impl Evidence {
             pairing_guide_version: -1,
             wifi_keepawake_version: -1,
             screen_change_version: -1,
+            guests_changed_version: -1,
+            guest_launch_version: -1,
             ..Default::default()
         };
         let (mut encoder, mut initial_encoder) = (false, false);
@@ -135,6 +139,7 @@ impl Evidence {
                 "Permission" => e.permission = unsigned(&text, 0xFFFF_FFFF) as i64,
                 "ServerCommand" => e.server_commands += 1,
                 "VirtualDisplayCapable" => e.virtual_display_capable = flag(&text),
+                "VirtualDisplayDefault" => e.virtual_display_default = flag(&text),
                 "VirtualDisplayDriverReady" => e.virtual_display_driver_ready = flag(&text),
                 "VirtualDisplayHDRCapable" => e.virtual_display_hdr_capable = flag(&text),
                 "FrameLimiterSupported" => e.frame_limiter = Some(flag(&text) == Some(true)),
@@ -190,12 +195,18 @@ impl Evidence {
                 }
                 "PipelineRatesVersion" => e.pipeline_rates_version = unsigned(&text, 0xFFFF) as i32,
                 "DisplayScaleVersion" => e.display_scale_version = unsigned(&text, 0xFFFF) as i32,
+                "ScrollPointsPerNotch" => {
+                    e.scroll_points_per_notch = unsigned(&text, 0xFFFF) as i32
+                }
                 "SecondScreenVersion" => e.second_screen_version = unsigned(&text, 0xFFFF) as i32,
                 "QuickSuspendVersion" => e.quick_suspend_version = unsigned(&text, 0xFFFF) as i32,
                 rubylight_protocol::stream_dvr::SERVERINFO_FIELD => {
                     e.stream_dvr_version = unsigned(&text, 0xFFFF) as i32
                 }
                 "LaunchCurtainVersion" => e.launch_curtain_version = unsigned(&text, 0xFFFF) as i32,
+                "AutoRateCheckVersion" => {
+                    e.auto_rate_check_version = unsigned(&text, 0xFFFF) as i32
+                }
                 rubylight_protocol::party_audio::SERVERINFO_FIELD => {
                     e.party_audio_version = unsigned(&text, 0xFFFF) as i32
                 }
@@ -206,6 +217,7 @@ impl Evidence {
                 rubylight_protocol::hdr::DYNAMIC_SERVERINFO_FIELD => {
                     e.hdr_dynamic_control = unsigned(&text, 0xFFFF) > 0
                 }
+                "RustHostLastFailure" => e.failure_reason = true,
                 "RustHostInternetPlayVersion" => {
                     e.internet_play_version = unsigned(&text, 0xFFFF) as i32
                 }
@@ -242,6 +254,9 @@ impl Evidence {
                 rubylight_protocol::wifi_keepawake::SERVERINFO_FIELD => {
                     e.wifi_keepawake_version = unsigned(&text, 0xFFFF) as i32
                 }
+                rubylight_protocol::guests_changed::SERVERINFO_FIELD => {
+                    e.guests_changed_version = unsigned(&text, 0xFFFF) as i32
+                }
                 rubylight_protocol::screen_change::SERVERINFO_FIELD => {
                     e.screen_change_version = unsigned(&text, 0xFFFF) as i32
                 }
@@ -249,8 +264,10 @@ impl Evidence {
                 "PowerActionVersion" => e.power_action_version = unsigned(&text, 0xFFFF) as i32,
                 "SleepSupported" => e.sleep_supported = flag(&text) == Some(true),
                 "SleepAllowed" => e.sleep_allowed = flag(&text) == Some(true),
+                "GuestLaunchVersion" => e.guest_launch_version = unsigned(&text, 0xFFFF) as i32,
                 "currentgameuuid" => e.current_game_uuid = true,
                 "GameQuitTarget" => e.game_quit_target = Some(text),
+                "GameIsDesktop" => e.game_is_desktop = text == "1",
                 _ => {}
             }
         }

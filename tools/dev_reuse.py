@@ -6,12 +6,25 @@ import dev
 import dev_handoff
 
 
+# Ephemeral session, shell, and agent harness variables that never affect build or test outputs.
+EPHEMERAL_ENV_KEYS = frozenset({
+    build_lock.LANES_ENV,
+    'SHLVL', 'PWD', 'OLDPWD', '_',
+    'TERM_SESSION_ID', 'WT_SESSION', 'INVOCATION_ID', 'JOURNAL_STREAM',
+    'SSH_CONNECTION', 'SSH_CLIENT', 'SSH_TTY',
+    'CLAUDECODE', 'GEMINI_HOME',
+})
+EPHEMERAL_ENV_PREFIXES = (
+    'CODEX_', 'ANTIGRAVITY_', 'AGY_', 'CLAUDE_', 'T3_', 'T3CODE_', 'HERMES_',
+)
+
+
 def inputs(root, args):
     # Keep environment values and machine details out of the logs. Catch in-place
     # tool updates as well as a changed PATH or a different Python interpreter.
     env = build_lock.environ_copy()
-    # Bash can change SHLVL for the last command, even in an otherwise identical invocation.
-    for key in (build_lock.LANES_ENV, 'SHLVL', 'CODEX_SESSION_ID', 'CODEX_THREAD_ID', 'CODEX_TOOL_CALL_ID'):
+    # Ignore shell depth and per-call agent/harness metadata so identical invocations reuse passes.
+    for key in [k for k in env if k in EPHEMERAL_ENV_KEYS or k.startswith(EPHEMERAL_ENV_PREFIXES)]:
         env.pop(key, None)
     home = pathlib.Path.home()
     cargo = pathlib.Path(env.get('CARGO_HOME') or home / '.cargo')
@@ -81,7 +94,7 @@ def newest(folder):
     return max((d for d in folder.iterdir() if d.is_dir()), default=None)
 
 
-def verified(root, args, proof, key, merge_base=None, paths=None, windows=None):
+def verified(root, args, proof, key, merge_base=None, paths=None, windows=None, macos=None):
     """Read only the latest local evidence, under the combined lock."""
     latest = newest(proof.parent)
     if not latest:
@@ -95,11 +108,11 @@ def verified(root, args, proof, key, merge_base=None, paths=None, windows=None):
             or scope.get('expect_head') != args.expect_head or scope.get('base_commit') != args.base_commit
             or proof.read_text() != receipt(key, data)):
         raise ValueError(f'No matching combined check receipt. Logs: {latest}')
-    if windows:
-        if dev_handoff.combine(data, root, windows)['status'] != 'passed':
-            raise ValueError('The trusted Windows run does not cover all outstanding checks.')
+    if windows or macos:
+        if dev_handoff.combine(data, root, windows, macos=macos)['status'] != 'passed':
+            raise ValueError('The trusted remote run does not cover all outstanding checks.')
     else:
-        dev_handoff.check_plan(data, root, sys.platform, args.expect_head, merge_base, paths)
+        dev_handoff.check_plan(data, root, dev_handoff.sys.platform, args.expect_head, merge_base, paths)
     if (not dev_handoff.current(data, root, None) or not unchanged(root, args, key, data)
             or newest(proof.parent) != latest):
         raise ValueError(f'Combined check superseded. Logs: {latest}')

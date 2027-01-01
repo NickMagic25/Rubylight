@@ -52,6 +52,7 @@ mod vk_direct;
 pub(super) use audio::effective_stream_gain;
 pub use audio::{
     Audio, audio_renderer, passthrough_codecs, playback_device_names, resolve_playback_device,
+    sound_period_offered,
 };
 pub(super) use audio::{AudioDecoder, NO_OUTPUT};
 pub use audio_list::{GuardedList, Lockable};
@@ -272,6 +273,9 @@ pub struct Decoder {
     vaapi_mapped: bool,
     #[cfg(target_os = "linux")]
     clock_hold: Option<std::fs::File>,
+    /// "AMD stable clocks" in the settings (`gpu_clocks::hold`).
+    #[cfg(target_os = "linux")]
+    stable_clocks: bool,
     /// The stream format Vulkan video decodes in place of a VAAPI decoder whose pictures could
     /// not be mapped: should FFmpeg take it to software, VAAPI through memory is next, not software.
     stands_in: Option<u32>,
@@ -381,6 +385,8 @@ impl Decoder {
             vaapi_mapped: false,
             #[cfg(target_os = "linux")]
             clock_hold: None,
+            #[cfg(target_os = "linux")]
+            stable_clocks: false,
             stands_in: None,
             refused: Vec::new(),
             chip: Default::default(),
@@ -884,6 +890,14 @@ impl Decoder {
         self
     }
 
+    /// Whether a stream that gains from it holds the AMD GPU's clocks
+    /// (`Settings::amd_stable_clocks`, subject to `NIGHTJAR_AMD_STABLE_CLOCKS`).
+    #[cfg(target_os = "linux")]
+    pub fn with_stable_clocks(mut self, stable_clocks: bool) -> Self {
+        self.stable_clocks = stable_clocks;
+        self
+    }
+
     /// VAAPI pictures go to the presenter as DMA-BUFs, which it imports into its textures.
     pub fn with_dmabuf(mut self, dmabuf: bool) -> Self {
         self.dmabuf = dmabuf;
@@ -965,6 +979,10 @@ impl Decoder {
         true
     }
 
+    fn try_prime(&self) -> bool {
+        !self.prime_refused && crate::kms::prime_for_stream(self.kms_planes)
+    }
+
     fn after_refusal(&mut self, attempt: Attempt, format: u32) -> Vec<Hardware> {
         if attempt == Attempt::Prime {
             self.prime_refused = true;
@@ -1011,7 +1029,7 @@ impl Decoder {
                 self.pictures(&setup),
                 rest,
                 setup.chroma_packing != 0,
-                self.kms_planes && !self.prime_refused,
+                self.try_prime(),
                 log_unavailable,
             )
         };
@@ -1139,9 +1157,6 @@ impl Decoder {
         #[cfg(target_os = "linux")]
         drop(self.clock_hold.take());
         self.generation = super::decoder_cache::generation();
-        self.shared
-            .fps_millihz
-            .store(setup.fps.max(1) as u32 * 1000, Ordering::Relaxed);
         self.pool_waiting = pool_waiting(
             self.shared.host_times.load(Ordering::Relaxed),
             self.shared.queue_limit,
@@ -1705,7 +1720,7 @@ impl Decoder {
                         }
                     };
                 }
-                media::VideoDecoder::open_stream(codec, pictures, order, setup.chroma_packing != 0, self.kms_planes && !self.prime_refused, log_unavailable).or_else(|e| {
+                media::VideoDecoder::open_stream(codec, pictures, order, setup.chroma_packing != 0, self.try_prime(), log_unavailable).or_else(|e| {
                     if setup.chroma_packing != 0 {
                         return Err(e);
                     }
@@ -1763,6 +1778,10 @@ impl Decoder {
 
 impl VideoDecoder for Decoder {
     fn setup(&mut self, setup: &VideoSetup) -> Result<(), i32> {
+        // Only here, once a session: a decoder opened again finds the rate the stream has by then.
+        self.shared
+            .fps_millihz
+            .store(setup.fps.max(1) as u32 * 1000, Ordering::Relaxed);
         self.setup_with_notice(setup, true)
     }
 

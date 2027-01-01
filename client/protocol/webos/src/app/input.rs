@@ -8,6 +8,7 @@ use nightjar_desktop_config::config::MouseMode;
 use nightjar_desktop_config::strings::{tr, trf};
 use nightjar_desktop_ui::input_source::InputSource;
 use nightjar_desktop_ui::nav_repeat;
+use nightjar_desktop_ui::ui::control_center::View;
 use nightjar_desktop_ui::ui::{Launcher, Screen};
 use rubylight_protocol::text_input::NoticeKind;
 
@@ -16,6 +17,7 @@ use crate::logf;
 use crate::pads::Action as PadAction;
 use crate::sdl::{self, Event as SdlEvent};
 use crate::text_follow::Step;
+use crate::usb_mouse::UsbMouse;
 
 use super::overlay::MenuPage;
 use super::{App, LAUNCHER_AWAKE};
@@ -135,46 +137,45 @@ impl<'a> App<'a> {
     /// or exit).
     pub(super) fn sync_stream_input_mode(&mut self) {
         let keyboard_up = self.stream_keyboard_up();
-        let desired = StreamInputMode::for_state(
+        let wanted = StreamInputMode::for_state(
             self.streaming_input() && !keyboard_up,
             self.stream_mouse_mode,
             self.stream_capture_system_keys,
+            self.avoid_sdl_cursor_hide,
         );
-        let current = self.applied_input_mode;
-        if desired == current {
-            return;
+        self.follow_input(|input, tv| input.want(wanted, tv));
+    }
+
+    /// Passes a change on to the TV, and lets the held buttons go when the mouse is no longer
+    /// captured. Returns whether anything changed.
+    fn follow_input(
+        &mut self,
+        change: impl FnOnce(&mut StreamInput<UsbMouse>, &mut TvInput) -> bool,
+    ) -> bool {
+        let captured = self.stream_input.mode.takes_usb_mouse();
+        let mut tv = TvInput {
+            sdl: self.sdl,
+            pointer: &mut self.overlay.pointer,
+            tx: &self.tx,
+            keyboards: &self.usb_keyboards,
+        };
+        let changed = change(&mut self.stream_input, &mut tv);
+        if captured && !self.stream_input.mode.takes_usb_mouse() {
+            let ups = input::release_mouse(&mut self.pads.held_mouse_buttons);
+            self.with_input(|q| {
+                for button in ups {
+                    let _ = q.send_mouse_button(button, false);
+                }
+            });
         }
-        // Leave relative mode before restoring the cursor surface so SDL redraws the normal cursor.
-        if !desired.relative_mouse && current.relative_mouse {
-            let _ = self.sdl.set_relative_mouse_mode(false);
+        changed
+    }
+
+    /// The TV sees nothing of this mouse any more, so its pointer stays away once it is hidden.
+    pub(super) fn usb_mouse_taken(&mut self) {
+        if self.stream_input.mode.takes_usb_mouse() {
+            self.overlay.pointer.hide(self.sdl, "usb mouse taken");
         }
-        if !desired.cursor_hidden && current.cursor_hidden {
-            self.sdl.show_cursor(true);
-        }
-        if desired.cursor_hidden && !current.cursor_hidden {
-            self.sdl.show_cursor(false);
-            self.sdl.hide_pointer();
-        }
-        if desired.relative_mouse
-            && !current.relative_mouse
-            && !self.sdl.set_relative_mouse_mode(true)
-        {
-            logf!(
-                "SDL_SetRelativeMouseMode(true) failed: {}",
-                self.sdl.error()
-            );
-        }
-        if desired.capture_meta != current.capture_meta {
-            self.sdl.hint(
-                "SDL_WEBOS_ACCESS_POLICY_KEYS_META",
-                if desired.capture_meta {
-                    "true"
-                } else {
-                    "false"
-                },
-            );
-        }
-        self.applied_input_mode = desired;
     }
 
     fn egui_key(&mut self, key: Key, pressed: bool, repeat: bool) {
@@ -218,8 +219,8 @@ impl<'a> App<'a> {
         self.pads_view = self.pads.view();
     }
 
-    /// Releases every held gamepad button/axis/touch, keyboard key, mouse button and rumble motor
-    /// on the PC (when opening the Control Center, ending a stream, or shutting down).
+    /// Releases every held gamepad button/axis/touch, keyboard key and mouse button on the PC
+    /// (when opening the Control Center, ending a stream, or shutting down).
     pub(super) fn release_stream_inputs(&mut self) {
         self.release_shortcut();
         let keys = std::mem::take(&mut self.held_keys);
@@ -234,7 +235,6 @@ impl<'a> App<'a> {
         } else {
             self.pads.held_mouse_buttons.clear();
         }
-        self.pads.stop_rumble(self.sdl);
     }
 
     /// A navigation press for the interface: through the launcher, which focuses a page's first
@@ -248,6 +248,7 @@ impl<'a> App<'a> {
                     Key::ArrowUp | Key::ArrowDown | Key::ArrowLeft | Key::ArrowRight | Key::Enter
                 )
                 && self.egui.memory(|m| m.focused().is_none())
+                && !nightjar_desktop_ui::ui::numpad::is_open(&self.egui)
                 && !egui::Popup::is_any_open(&self.egui);
             if lost {
                 self.overlay.focus_first = true;
@@ -278,13 +279,33 @@ impl<'a> App<'a> {
     }
 
     pub fn sdl_event(&mut self, e: &SdlEvent) {
+        // Still queued when the mouse went back to the TV: its buttons were let go already.
+        if e.taken_mouse().is_some() && !self.stream_input.mouse.as_ref().is_some_and(|m| m.sent(e))
+        {
+            return;
+        }
+        let changed = self.follow_input(|input, tv| input.event(e, tv));
         let background = background_after(self.background, e);
         if self.background != background {
             self.background = background;
+            self.launcher.plugin_background(background);
             super::network_background(background);
+            // Parking now also covers a hide and restore in the same event batch.
+            // Resuming polling requests one immediate pass over the saved PCs.
+            self.sync_host_polling();
+            self.hosts.pause_search(background);
+            if !background {
+                self.sync_model();
+            }
+        }
+        // A change of the mode has hidden it already.
+        if !changed && !self.background && self.overlay.pointer.rehide(self.stream_input.mode, e) {
+            self.overlay.pointer.hide(self.sdl, "focus is back");
         }
         match e.kind() {
             sdl::USEREVENT => {}
+            // It is meant for the TV's page, and would turn the camera behind it.
+            sdl::MOUSEMOTION | sdl::MOUSEWHEEL if self.stream_input.covered() => {}
             sdl::QUIT | sdl::APP_TERMINATING => self.quit = true,
             sdl::APP_WILL_ENTER_BACKGROUND | sdl::APP_DID_ENTER_BACKGROUND => {
                 self.went_to_background();
@@ -293,9 +314,6 @@ impl<'a> App<'a> {
                 self.dirty = true;
                 // It may have changed in the TV's settings.
                 crate::locale::ask(&self.tx);
-                for uuid in self.ids.keys() {
-                    self.hosts.refresh(uuid);
-                }
             }
             sdl::WINDOWEVENT => match e.window_event() {
                 sdl::WINDOWEVENT_HIDDEN | sdl::WINDOWEVENT_MINIMIZED => self.went_to_background(),
@@ -466,7 +484,21 @@ impl<'a> App<'a> {
                 } else {
                     // The Controller test page shows what the controller sends.
                     self.pads.observe_button(which, button, down);
-                    if down && !self.in_controller_test() {
+                    if !self.streaming()
+                        && input::nav_for_button(button, self.launcher.settings.swap_face_buttons)
+                            == Some(Nav::Ok)
+                        && nightjar_desktop_ui::ui::hold_settings_key(&self.egui, down)
+                    {
+                        self.egui_key(Key::Enter, down, false);
+                        return;
+                    }
+                    let tuning = self.overlay.open
+                        && self.overlay.page == MenuPage::Grid
+                        && self.overlay.center.view() == View::Tune;
+                    if down && tuning && button == sdl::pad::X {
+                        self.note_input(LauncherInput::Pad(self.pad_input_source(which)));
+                        self.overlay.center.request_undo();
+                    } else if down && !self.in_controller_test() {
                         let step = launcher_button(&mut self.launcher, button);
                         self.note_input(LauncherInput::Pad(self.pad_input_source(which)));
                         if let Some(forward) = step {
@@ -478,13 +510,25 @@ impl<'a> App<'a> {
                                 && self.connecting.is_none()
                                 && self.waking.host().is_none()
                             {
-                                let mut commands = Vec::new();
-                                self.launcher
-                                    .step_destination(&self.egui, forward, &mut commands);
-                                for command in commands {
-                                    self.command(command);
+                                if self.launcher.screen == Screen::HdrCalibration {
+                                    self.nav(if forward { Key::PageUp } else { Key::PageDown });
+                                } else {
+                                    let mut commands = Vec::new();
+                                    self.launcher.step_destination(
+                                        &self.egui,
+                                        forward,
+                                        &mut commands,
+                                    );
+                                    for command in commands {
+                                        self.command(command);
+                                    }
                                 }
                             }
+                        } else if !self.streaming()
+                            && self.launcher.screen == Screen::HdrCalibration
+                            && button == sdl::pad::X
+                        {
+                            self.nav(Key::R);
                         } else {
                             let swap = if self.streaming() {
                                 self.pads.swap_face_buttons()
@@ -654,6 +698,24 @@ impl<'a> App<'a> {
             return;
         };
         self.note_input(source);
+        if down
+            && !self.streaming()
+            && self.launcher.screen == Screen::HdrCalibration
+            && let Some((cal_key, shift)) = hdr_calibration_keyboard_key(&key)
+        {
+            self.input.push(egui::Event::Key {
+                key: cal_key,
+                physical_key: None,
+                pressed: true,
+                repeat: key.repeat,
+                modifiers: Modifiers {
+                    shift,
+                    ..Modifiers::NONE
+                },
+            });
+            self.dirty = true;
+            return;
+        }
         match nav {
             Some(Nav::Digit(d)) => {
                 if down {
@@ -670,7 +732,7 @@ impl<'a> App<'a> {
                     return;
                 };
                 if matches!(nav, Nav::Up | Nav::Down | Nav::Left | Nav::Right) {
-                    self.sdl.hide_pointer();
+                    let _ = self.sdl.hide_pointer();
                     self.keyboard.arrowed();
                 }
                 if nav == Nav::Ok {
@@ -680,6 +742,12 @@ impl<'a> App<'a> {
                         return;
                     }
                     if !down && self.keyboard.take_ok_release() {
+                        return;
+                    }
+                    if !self.streaming()
+                        && nightjar_desktop_ui::ui::hold_settings_key(&self.egui, down)
+                    {
+                        self.egui_key(Key::Enter, down, key.repeat);
                         return;
                     }
                     // Hold OK opens what the coloured keys do, which many remotes no longer have.
@@ -696,7 +764,9 @@ impl<'a> App<'a> {
                 }
                 if down {
                     if self.overlay.open && nav == Nav::Back {
-                        self.menu_back();
+                        if !key.repeat {
+                            self.menu_back();
+                        }
                         return;
                     }
                     if key.repeat {
@@ -797,12 +867,14 @@ impl<'a> App<'a> {
         self.stream_keyboard
     }
 
-    /// Whether an OK pressed now waits to see if it is held: a remote's, on something with options.
+    /// Whether an OK pressed now waits to see if it is held: a remote's, on something with options
+    /// or on the HDR calibration screen (where Hold OK resets the current step).
     fn ok_may_hold(&self) -> bool {
         self.input_source == InputSource::Remote
             && !self.streaming()
             && self.connecting.is_none()
-            && nightjar_desktop_ui::ui::focus_has_options(&self.egui)
+            && (self.launcher.screen == Screen::HdrCalibration
+                || nightjar_desktop_ui::ui::focus_has_options(&self.egui))
     }
 
     /// Opens the options of what has focus once OK was held long enough.
@@ -862,6 +934,22 @@ impl<'a> App<'a> {
     }
 }
 
+/// Extra USB-keyboard keys used on `Screen::HdrCalibration` (PageUp/PageDown, R, -, +, =, and
+/// Shift+ArrowLeft/ArrowRight) that `Nav` does not map directly.
+pub(super) fn hdr_calibration_keyboard_key(key: &sdl::Key) -> Option<(Key, bool)> {
+    let shift = key.modifiers & sdl::KMOD_SHIFT != 0;
+    match key.scancode {
+        75 => Some((Key::PageUp, shift)),
+        78 => Some((Key::PageDown, shift)),
+        21 => Some((Key::R, shift)),
+        45 => Some((Key::Minus, shift)),
+        46 => Some((if shift { Key::Plus } else { Key::Equals }, shift)),
+        80 if shift => Some((Key::ArrowLeft, true)),
+        79 if shift => Some((Key::ArrowRight, true)),
+        _ => None,
+    }
+}
+
 /// What a controller that went says. The `last` one in a stream leaves the player with the remote in
 /// a running game, most often for an empty battery.
 pub(super) fn controller_lost(last: bool) -> &'static str {
@@ -891,29 +979,268 @@ pub(crate) fn background_after(background: bool, e: &SdlEvent) -> bool {
     }
 }
 
+/// Whether Nightjar has the TV's focus once `e` arrived. A TV that never says it is back is taken
+/// at its keys and clicks, which go to the page in front. Movement doesn't count: the first of a
+/// mouse just given back can still arrive here while the TV's page opens.
+pub(crate) fn focused_after(focused: bool, e: &SdlEvent) -> bool {
+    match e.kind() {
+        sdl::KEYDOWN | sdl::APP_DID_ENTER_FOREGROUND => true,
+        sdl::MOUSEBUTTONDOWN if e.taken_mouse().is_none() => true,
+        sdl::WINDOWEVENT => match e.window_event() {
+            sdl::WINDOWEVENT_FOCUS_LOST => false,
+            sdl::WINDOWEVENT_SHOWN | sdl::WINDOWEVENT_RESTORED | sdl::WINDOWEVENT_FOCUS_GAINED => {
+                true
+            }
+            _ => focused,
+        },
+        _ => focused,
+    }
+}
+
+/// SDL-webOS redraws the cursor on pointer enter and recenters it on relative motion.
+/// Its Wayland visibility callback does not forward visibility changes to the app.
+/// Never hide on motion: hiding puts the Magic Remote to sleep, and it only wakes by motion
+/// (nightjar#491). A USB mouse is kept from the TV instead (`crate::usb_mouse`).
+#[derive(Default)]
+pub(super) struct PointerHide {
+    logged: u32,
+    last_logged: Option<Instant>,
+}
+
+impl PointerHide {
+    fn hide(&mut self, sdl: &sdl::Sdl, why: &str) {
+        let result = sdl.hide_pointer();
+        if self.logs(Instant::now()) {
+            logf!(
+                "LG pointer: hide ({why}), sent={result:?}, relative active={:?}",
+                sdl.relative_mouse_active(),
+            );
+        }
+    }
+
+    /// The first ten attempts, then one a minute.
+    pub(super) fn logs(&mut self, now: Instant) -> bool {
+        let due = self.logged < 10
+            || self
+                .last_logged
+                .is_none_or(|last| now.duration_since(last) >= Duration::from_secs(60));
+        if due {
+            self.logged = self.logged.saturating_add(1);
+            self.last_logged = Some(now);
+        }
+        due
+    }
+
+    pub(super) fn rehide(&self, mode: StreamInputMode, event: &SdlEvent) -> bool {
+        if !mode.rehide_on_enter() {
+            return false;
+        }
+        match event.kind() {
+            sdl::APP_DID_ENTER_FOREGROUND => true,
+            sdl::WINDOWEVENT => matches!(
+                event.window_event(),
+                sdl::WINDOWEVENT_ENTER
+                    | sdl::WINDOWEVENT_SHOWN
+                    | sdl::WINDOWEVENT_RESTORED
+                    | sdl::WINDOWEVENT_FOCUS_GAINED
+            ),
+            _ => false,
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum PointerAction {
+    Show(bool),
+    Relative(bool),
+    Hide,
+}
+
 /// SDL pointer, relative-mouse, and Meta-key state applied during streaming input.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct StreamInputMode {
     pub(super) cursor_hidden: bool,
+    pub(super) pointer_hidden: bool,
     pub(super) relative_mouse: bool,
     pub(super) capture_meta: bool,
 }
 
 impl StreamInputMode {
+    pub(super) fn apply_pointer(self, previous: Self, mut apply: impl FnMut(PointerAction)) {
+        // Leave relative mode before restoring the normal cursor surface.
+        if !self.relative_mouse && previous.relative_mouse {
+            apply(PointerAction::Relative(false));
+        }
+        if self.cursor_hidden != previous.cursor_hidden {
+            apply(PointerAction::Show(!self.cursor_hidden));
+        }
+        if self.relative_mouse && !previous.relative_mouse {
+            apply(PointerAction::Relative(true));
+        }
+        // SDL can warp to the centre and redraw when it changes modes. Hide last.
+        if self.needs_pointer_hide(previous) {
+            apply(PointerAction::Hide);
+        }
+    }
+
+    /// On webOS 24+ SDL redraws the normal cursor on mouse focus and mode changes.
+    /// Older TVs retain their transparent cursor across those redraws.
+    pub(super) fn rehide_on_enter(self) -> bool {
+        self.pointer_hidden && !self.cursor_hidden
+    }
+
+    /// Where asking the TV to hide its pointer does not last, a captured USB mouse is read
+    /// directly. The Desktop pointer needs the TV's pointer for its place.
+    pub(super) fn takes_usb_mouse(self) -> bool {
+        self.relative_mouse && self.rehide_on_enter()
+    }
+
+    pub(super) fn needs_pointer_hide(self, previous: Self) -> bool {
+        self.pointer_hidden
+            && (!previous.pointer_hidden
+                || (!self.cursor_hidden && self.relative_mouse != previous.relative_mouse))
+    }
+
     /// Computes the desired SDL input mode for whether input is actively reaching the stream.
     pub(super) fn for_state(
         active: bool,
         mouse_mode: MouseMode,
         capture_system_keys: bool,
+        avoid_sdl_cursor_hide: bool,
     ) -> Self {
         if !active {
             return Self::default();
         }
         Self {
-            cursor_hidden: true,
+            cursor_hidden: !avoid_sdl_cursor_hide,
+            pointer_hidden: true,
             relative_mouse: mouse_mode != MouseMode::Absolute,
             capture_meta: capture_system_keys,
         }
+    }
+}
+
+/// What [`StreamInput`] sets on the TV.
+pub(super) trait StreamInputTarget {
+    type Mouse;
+    fn pointer(&mut self, mode: StreamInputMode, action: PointerAction);
+    fn capture_meta(&mut self, on: bool);
+    fn take_mouse(&mut self) -> Option<Self::Mouse>;
+}
+
+/// How the stream's input is set now, and whether Nightjar has the TV's focus.
+pub(super) struct StreamInput<M> {
+    /// What the stream wants while nothing lies over it.
+    wanted: StreamInputMode,
+    pub(super) mode: StreamInputMode,
+    /// The USB mice, held while a stream captures them on webOS 24 and newer.
+    pub(super) mouse: Option<M>,
+    /// False while a page of the TV (Settings, the Home bar) lies over Nightjar.
+    focused: bool,
+}
+
+impl<M> Default for StreamInput<M> {
+    fn default() -> Self {
+        Self {
+            wanted: StreamInputMode::default(),
+            mode: StreamInputMode::default(),
+            mouse: None,
+            focused: true,
+        }
+    }
+}
+
+impl<M> StreamInput<M> {
+    /// A page of the TV lies over a stream that captures the mouse, and needs mouse and pointer for
+    /// itself. The Desktop pointer and older TVs stay as they are.
+    pub(super) fn covered(&self) -> bool {
+        !self.focused && self.wanted.takes_usb_mouse()
+    }
+
+    /// Both return whether the mode changed.
+    pub(super) fn want(
+        &mut self,
+        wanted: StreamInputMode,
+        tv: &mut impl StreamInputTarget<Mouse = M>,
+    ) -> bool {
+        self.wanted = wanted;
+        self.follow(tv)
+    }
+
+    pub(super) fn event(
+        &mut self,
+        e: &SdlEvent,
+        tv: &mut impl StreamInputTarget<Mouse = M>,
+    ) -> bool {
+        self.focused = focused_after(self.focused, e);
+        self.follow(tv)
+    }
+
+    fn follow(&mut self, tv: &mut impl StreamInputTarget<Mouse = M>) -> bool {
+        let desired = if self.covered() {
+            StreamInputMode::default()
+        } else {
+            self.wanted
+        };
+        let current = std::mem::replace(&mut self.mode, desired);
+        if desired == current {
+            return false;
+        }
+        desired.apply_pointer(current, |action| tv.pointer(desired, action));
+        if desired.capture_meta != current.capture_meta {
+            tv.capture_meta(desired.capture_meta);
+        }
+        if !desired.takes_usb_mouse() {
+            self.mouse = None;
+        } else if self.mouse.is_none() {
+            self.mouse = tv.take_mouse();
+        }
+        true
+    }
+}
+
+struct TvInput<'a> {
+    sdl: &'a sdl::Sdl,
+    pointer: &'a mut PointerHide,
+    tx: &'a std::sync::mpsc::Sender<super::Event>,
+    keyboards: &'a crate::usb_mouse::Keyboards,
+}
+
+impl StreamInputTarget for TvInput<'_> {
+    type Mouse = UsbMouse;
+
+    fn pointer(&mut self, mode: StreamInputMode, action: PointerAction) {
+        match action {
+            PointerAction::Show(show) => self.sdl.show_cursor(show),
+            PointerAction::Relative(relative) => {
+                if relative && !mode.cursor_hidden {
+                    self.sdl.hint("SDL_MOUSE_RELATIVE_CURSOR_VISIBLE", "1");
+                }
+                if !self.sdl.set_relative_mouse_mode(relative) && relative {
+                    logf!(
+                        "SDL_SetRelativeMouseMode(true) failed: {}",
+                        self.sdl.error()
+                    );
+                }
+            }
+            PointerAction::Hide => {
+                let why = if mode.relative_mouse {
+                    "captured mouse"
+                } else {
+                    "desktop pointer"
+                };
+                self.pointer.hide(self.sdl, why);
+            }
+        }
+    }
+
+    fn capture_meta(&mut self, on: bool) {
+        let on = if on { "true" } else { "false" };
+        self.sdl.hint("SDL_WEBOS_ACCESS_POLICY_KEYS_META", on);
+    }
+
+    fn take_mouse(&mut self) -> Option<UsbMouse> {
+        UsbMouse::take(self.tx.clone(), self.keyboards.clone())
     }
 }
 

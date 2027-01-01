@@ -1,5 +1,6 @@
 // Typed client for the Rubylight admin API (/api on the console port).
 // Sessions live in HttpOnly cookies; writes carry the session's CSRF token.
+import type { BeforeSignIn } from './before-sign-in';
 import { polled } from './format';
 import { hostWords, t } from './i18n';
 import type {
@@ -26,6 +27,7 @@ import type {
   SteamStatus,
   TokenScope,
   UsbAttachment,
+  UsbList,
   UsbipDiagnosis,
   UsbipRepairOutcome,
   WebSession,
@@ -361,10 +363,13 @@ export function coverSearchPath(search: CoverSearch): string {
 }
 
 export interface PrivateNetworks {
+  loopbackOnly?: boolean;
+  /** Devices can't come in at the built-in Tailscale's address, which works over IPv4 on this PC. */
+  ipv6Only?: boolean;
   enabled: boolean;
   tailscale: boolean;
   zerotier: boolean;
-  profiles: Array<{id: string; provider: string; network: string; state: string; detail: string; again?: boolean}>;
+  profiles: Array<{id: string; provider: string; network: string; state: string; detail: string; acceptRoutes?: boolean; again?: boolean}>;
   error?: string;
 }
 
@@ -428,6 +433,10 @@ export const api = {
     get<BrowseListing>(`/api/browse?path=${encodeURIComponent(path)}&type=${type}`, ACTION_TIMEOUT_MS),
   config: {
     get: () => get<Config>('/api/config'),
+    testMicrophone: () => post<{
+      endpoint: string | null; format: string | null; peak_db: number | null;
+      clipped: boolean; delay_ms: number | null; error: string | null;
+    }>('/api/config/test-microphone'),
     folderStatus: (paths: Record<string, string>) =>
       post<{ folders: Record<string, import('./shared-folders').FolderStatus> }>('/api/config/folder-status', paths),
     /** Merge keys; null or "" resets a key to its default. */
@@ -653,6 +662,8 @@ export const api = {
     /** Setup sets the driver up again; `status` says how it went. */
     repair: () => post<Ok>('/api/gamepad-driver/repair', {}),
   },
+  /** Turns off the Windows Firewall rules that shut this host out, which it names, and puts setup's back. */
+  allowThroughFirewall: () => post<Ok & { turned_off: string[] }>('/api/firewall/allow', {}),
   nvidiaComponent: {
     status: () => get<NvidiaComponent>('/api/nvidia-component'),
     /** Starts the download from this version's release; `status` shows its progress. */
@@ -662,7 +673,7 @@ export const api = {
   health: {
     limiter: () => get<LimiterStatus>('/api/frame-limiter/status'),
     networks: () => get<PrivateNetworks>('/api/private-networks'),
-    changeNetwork: (body: {provider: string; network: string; acceptRoutes: boolean} | {remove: string} | {login: string}) =>
+    changeNetwork: (body: {provider: string; network: string; acceptRoutes: boolean} | {remove: string} | {login: string} | {routes: string; acceptRoutes: boolean}) =>
       post<PrivateNetworks>('/api/private-networks', body),
     internetPlay: () => get<InternetPlayStatus>('/api/internet-play'),
     vulkanLayer: () => get<VulkanLayerStatus>('/api/health/vulkan-hdr-layer'),
@@ -713,6 +724,7 @@ export const api = {
     cancel: () => post<Ok>('/api/updates/cancel'),
   },
   power: {
+    mac: (action: 'sleep' | 'lock' | 'restart' | 'shutdown') => post<Ok>('/api/power/mac', { action }, ACTION_TIMEOUT_MS),
     /** `refresh` reads the adapters again instead of the host's last reading. */
     status: (refresh = false) => get<PowerStatus>(`/api/power${refresh ? '?refresh=1' : ''}`, ACTION_TIMEOUT_MS),
     /** Applies exactly `changes`, as `status` listed them; 409 when they changed since. */
@@ -720,7 +732,9 @@ export const api = {
       post<PowerFixResult>('/api/power/wake/fix', { changes, fast_startup_off: fastStartupOff }, ACTION_TIMEOUT_MS),
   },
   usb: {
-    list: () => get<{ status: true; devices: UsbAttachment[] }>('/api/usb'),
+    list: () => get<UsbList>('/api/usb'),
+    /** Turns USB devices on. A PC without the driver installs it meanwhile, and must be idle for that. */
+    setUp: () => post<UsbList>('/api/usb/setup', {}, ACTION_TIMEOUT_MS),
     // The host runs usbip.exe for a device the driver kept, so this can take a while.
     detach: (id: number) => post<Ok>('/api/usb/detach', { id }, ACTION_TIMEOUT_MS),
     doctor: () => get<{ status: true; diagnosis: UsbipDiagnosis }>('/api/usb/doctor', ACTION_TIMEOUT_MS),
@@ -738,6 +752,10 @@ export const api = {
     revoke: (hash: string) => json<Ok>('DELETE', `/api/token/${encodeURIComponent(hash)}`),
   },
   host: {
+    autostart: () => get<{ enabled: boolean | null }>("/api/autostart"),
+    setAutostart: (enabled: boolean) => post<{ enabled: boolean }>("/api/autostart", { enabled }),
+    beforeSignIn: () => get<BeforeSignIn>("/api/before-sign-in"),
+    setBeforeSignIn: (enabled: boolean) => post<BeforeSignIn>("/api/before-sign-in", { enabled }),
     restart: () => post<Ok>('/api/restart'),
     quit: () => post<Ok>('/api/quit'),
   },

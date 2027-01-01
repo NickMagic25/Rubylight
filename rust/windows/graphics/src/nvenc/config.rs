@@ -172,7 +172,7 @@ impl Session {
         let depth = if ten { 10 } else { 8 };
         let chroma = if self.stream.yuv444 { 3 } else { 1 };
         let metadata = self.stream.hdr && !self.stream.hlg() && self.api >= ApiVersion(13, 0);
-        let cabac = !tuning.cavlc && self.optional_cap(_NV_ENC_CAPS_NV_ENC_CAPS_SUPPORT_CABAC);
+        let cabac = self.optional_cap(_NV_ENC_CAPS_NV_ENC_CAPS_SUPPORT_CABAC);
         let slice_mode = self.subframe || tuning.slice_mode(self.stream.slices, self.api, split);
         let slices = if self.subframe {
             self.subframe_slices
@@ -184,7 +184,7 @@ impl Session {
                 "NVENC driver API cannot embed HDR mastering metadata; only control-channel metadata is available. Update the NVIDIA driver if HDR tone mapping is wrong"
             );
         }
-        if self.stream.codec == 0 && !tuning.cavlc && !cabac {
+        if self.stream.codec == 0 && !cabac {
             tracing::warn!(
                 "NVENC CABAC unavailable; using CAVLC with lower compression efficiency. Update the NVIDIA driver or select HEVC or AV1"
             );
@@ -291,15 +291,7 @@ impl Session {
                 codec.numFwdRefs = ref_l0;
                 codec.numBwdRefs = _NV_ENC_NUM_REF_FRAMES_NV_ENC_NUM_REF_FRAMES_AUTOSELECT;
                 if self.api.modern_depth() {
-                    let av1_8_to_10 = butterpollo_media_policy::nvenc::av1_hw_8_to_10_input(
-                        self.stream.codec,
-                        self.api,
-                        self.stream.sdr_10bit,
-                        self.stream.hdr,
-                        self.stream.yuv444,
-                        self.chroma_packing,
-                    );
-                    codec.inputBitDepth = if av1_8_to_10 { 8 } else { depth };
+                    codec.inputBitDepth = depth;
                     codec.outputBitDepth = depth;
                     codec.tfLevel = _NV_ENC_TEMPORAL_FILTER_LEVEL_NV_ENC_TEMPORAL_FILTER_LEVEL_0;
                 } else if ten {

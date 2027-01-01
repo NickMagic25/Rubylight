@@ -10,6 +10,14 @@ pub(super) fn network_grace_name(seconds: u32) -> String {
     }
 }
 
+pub(super) fn screen_timeout_name(minutes: u32) -> String {
+    if minutes == 0 {
+        tr("Always on").to_owned()
+    } else {
+        trf("Turn off after {} minutes without input", &[&minutes])
+    }
+}
+
 pub(super) fn mobile_bitrate_name(kbps: u32) -> String {
     if kbps == 0 {
         tr("Off").to_owned()
@@ -98,7 +106,7 @@ pub(super) fn start_screen_name(screen: StartScreen, game: Option<&str>) -> Stri
 }
 
 /// How long Guide is held to open the stream menu, as the settings show it: Off, or "1.5 s".
-pub(super) fn guide_hold_name(ms: u32) -> String {
+pub(in crate::ui) fn guide_hold_name(ms: u32) -> String {
     if ms == 0 {
         return tr("Off").to_owned();
     }
@@ -238,16 +246,21 @@ pub(in crate::ui) fn value_text_for(
         "graphics_card" => tr(s.graphics_card.label()).to_owned(),
         "display_output" => tr(s.display_output.label()).to_owned(),
         "amd_low_latency_decode" => tr(s.amd_low_latency_decode.label()).to_owned(),
+        "steam_controller_direct" => tr(s.steam_controller_direct.label()).to_owned(),
         "pyrowave_decoder" => tr(s.pyrowave_decoder.label()).to_owned(),
         "native_decoding" => tr(s.native_decoding.label()).to_owned(),
         "window_mode" => window_name(s.window_mode).to_owned(),
         "video_scaling" => tr(s.video_scaling.label()).to_owned(),
+        "screen_timeout_minutes" => screen_timeout_name(nightjar_policy::screen_rest::choice_min(
+            s.screen_timeout_minutes,
+        )),
         "host_display" => tr(display_choice_name(display_choice(s, true))).to_owned(),
         "virtual_display_scale" => format!("{}%", s.virtual_display_scale),
         "virtual_display_dpi" => display_scale_name(s.virtual_display_dpi),
         "frame_pacing" => tr(s.frame_pacing.label()).to_owned(),
         "mouse_mode" => mouse_name(super::tv::effective_tv_mouse_mode(tv, s.mouse_mode)).to_owned(),
         "mouse_speed" => format!("{}%", s.mouse_speed),
+        "scroll_speed" => format!("{}%", s.scroll_speed),
         "mouse_emulation_sensitivity" => format!("{}%", s.mouse_emulation_sensitivity),
         "emulated_controller" => emulated_controller_name(&s.emulated_controller).to_owned(),
         "deadzone" => format!("{}%", s.deadzone),
@@ -256,7 +269,8 @@ pub(in crate::ui) fn value_text_for(
         "gamepad_quit_combo" => style.quit_combo(s.gamepad_quit_combo),
         "gamepad_menu_combo" => menu_combo_name(s.gamepad_menu_combo, style),
         "gyro_button" => gyro_button_name(s.gyro_button).to_owned(),
-        "disable_rumble" | "rumble_feel" => vibration_name(vibration_choice(s)).to_owned(),
+        "siri_remote_use" => tr(crate::config::siri_remote_use_label(s.siri_remote_use)).to_owned(),
+        "rumble_feel" => tr(crate::config::rumble_feel_label(s.rumble_feel)).to_owned(),
         "client_command_start" if !s.client_command_start.is_empty() => {
             s.client_command_start.clone()
         }
@@ -269,12 +283,17 @@ pub(in crate::ui) fn value_text_for(
             .map(|(key, id)| format!("{}: {}", key.cap(), stream_menu_button_name(Some(id))))
             .collect::<Vec<_>>()
             .join(", "),
+        "gamepad_radial_wheel_button" => tr(crate::config::radial_wheel_button_label(
+            s.gamepad_radial_wheel_button,
+        ))
+        .to_owned(),
         "radial_wheel_slots" if s.radial_wheel_slots.is_empty() => tr("Default").to_owned(),
         "radial_wheel_slots" => tr("Custom").to_owned(),
         "analog_scrolling" => scrolling_name(s.analog_scrolling).to_owned(),
         "guide_hold_ms" => guide_hold_name(s.guide_hold_ms),
         "audio" => audio_name(super::tv::audio_channels(tv, s.audio)).to_owned(),
         "sound_buffer" => sound_buffer_name(s.sound_buffer),
+        "sound_period" => tr(s.sound_period.label()).to_owned(),
         "audio_output_device" if s.audio_output_device.is_empty() => {
             tr("System default").to_owned()
         }
@@ -290,6 +309,7 @@ pub(in crate::ui) fn value_text_for(
         "overlay_position" => tr(s.overlay_position.label()).to_owned(),
         "overlay_size" => overlay_size_name(s.overlay_size),
         "overlay_panel_opacity" => format!("{}%", s.overlay_panel_opacity),
+        "compact_overlay_metrics" => overlay_metrics_name(s.compact_overlay_metrics),
         "second_screen_width" | "second_screen_height" if s.second_screen_width == 0 => {
             tr("Second screen’s own size").to_owned()
         }
@@ -313,6 +333,10 @@ pub(in crate::ui) fn value_text_for(
                 format!("{}%", crate::config::nearest_zoom(s.ui_zoom))
             }
         }
+        "control_center_favorites" if s.control_center_favorites.is_empty() => {
+            tr("Default").to_owned()
+        }
+        "control_center_favorites" => tr("Custom").to_owned(),
         "control_center_scale" => {
             if s.control_center_scale == 0 {
                 tr("Auto (follows Interface scale)").to_owned()
@@ -337,6 +361,7 @@ pub(in crate::ui) fn value_text_for(
         "touch_mode" => tr(super::ios::touch_mode_name(s.touch_mode)).to_owned(),
         "three_finger_tap" => tr(super::ios::finger_tap_name(s.three_finger_tap)).to_owned(),
         "four_finger_tap" => tr(super::ios::finger_tap_name(s.four_finger_tap)).to_owned(),
+        "hdr_white_nits" => trf("{} nits", &[&s.hdr_white_nits]),
         "osc_opacity" => format!("{}%", s.osc_opacity),
         "osc_scale" => format!("{}%", s.osc_scale),
         "osc_stick_mode" => tr(super::ios::osc_stick_mode_name(s.osc_stick_mode)).to_owned(),
@@ -388,6 +413,7 @@ pub(in crate::ui) const MAIN_KEYS: [(&str, &[&str]); SECTION_COUNT] = [
         &[
             "video_scaling",
             "stream_orientation",
+            "screen_timeout_minutes",
             "checkbox_vrr",
             "frame_pacing",
         ],
@@ -398,6 +424,7 @@ pub(in crate::ui) const MAIN_KEYS: [(&str, &[&str]); SECTION_COUNT] = [
             "controllers",
             "controller_button_mapping",
             "controller_test",
+            "cover_controls",
             "list_rumble_feel",
         ],
     ),
@@ -407,6 +434,7 @@ pub(in crate::ui) const MAIN_KEYS: [(&str, &[&str]); SECTION_COUNT] = [
             "touch_mode",
             "checkbox_absolute_mouse_mode",
             "checkbox_show_onscreen_controls",
+            "checkbox_osc_below",
         ],
     ),
     (
@@ -428,6 +456,7 @@ pub(in crate::ui) const MAIN_KEYS: [(&str, &[&str]); SECTION_COUNT] = [
         "app",
         &[
             "theme",
+            "plugins",
             "list_languages",
             "list_open_on_start",
             "help",
@@ -478,6 +507,7 @@ pub(in crate::ui) const ANDROID_KEYS: &[(&str, &str)] = &[
     ("quality_min_fps", "adaptive_quality_min_fps"),
     // Display & image
     ("video_scaling", "video_scaling"),
+    ("screen_timeout_minutes", "screen_timeout_minutes"),
     ("vrr", "checkbox_vrr"),
     ("frame_pacing", "frame_pacing"),
     ("fractional_vsync", "checkbox_fractional_vsync"),
@@ -508,10 +538,13 @@ pub(in crate::ui) const ANDROID_KEYS: &[(&str, &str)] = &[
     ("trigger_deadzone", "seekbar_trigger_deadzone"),
     ("controller_motion", "checkbox_gamepad_motion_sensors"),
     ("gyro_button", "list_gyro_button"),
-    ("disable_rumble", "list_rumble_feel"),
     ("rumble_feel", "list_rumble_feel"),
     ("controller_mouse", "checkbox_mouse_emulation"),
     ("gamepad_radial_wheel", "gamepad_radial_wheel"),
+    (
+        "gamepad_radial_wheel_button",
+        "list_gamepad_radial_wheel_button",
+    ),
     ("radial_wheel_slots", "radial_wheel_places"),
     ("analog_scrolling", "analog_scrolling"),
     ("mouse_fixed_step", "checkbox_mouse_emulation_fixed_step"),
@@ -523,6 +556,7 @@ pub(in crate::ui) const ANDROID_KEYS: &[(&str, &str)] = &[
         "gamepad_touchpad_as_mouse",
         "checkbox_gamepad_touchpad_as_mouse",
     ),
+    ("control_center_favorites", "control_center_favorites"),
     ("control_center_scale", "list_control_center_scale"),
     ("controller_shortcuts_help", "controller_shortcuts_help"),
     ("controller_combos", "controller_shortcut_combos"),
@@ -546,7 +580,7 @@ pub(in crate::ui) const ANDROID_KEYS: &[(&str, &str)] = &[
         "checkbox_pc_keyboard_navigation_keys",
     ),
     ("controller_audio", "checkbox_usb_dualsense_haptics"),
-    ("usb_forwarding", "checkbox_usb_forwarding"),
+    ("usb_ask", "checkbox_usb_ask"),
     ("usb_auto_forwarding", "checkbox_usb_auto_forwarding"),
     // Audio
     ("audio", "list_audio_config"),
@@ -559,7 +593,7 @@ pub(in crate::ui) const ANDROID_KEYS: &[(&str, &str)] = &[
     ("mic_gain", "seekbar_mic_gain"),
     ("mute_audio", "checkbox_mute_audio"),
     ("mute_on_focus_loss", "checkbox_mute_on_focus_loss"),
-    ("audio_passthrough", "checkbox_audio_passthrough"),
+    ("audio_passthrough", "list_audio_passthrough_format"),
     // Streaming
     ("overlay", "checkbox_enable_perf_overlay"),
     ("overlay_position", "performance_overlay_position"),
@@ -576,6 +610,7 @@ pub(in crate::ui) const ANDROID_KEYS: &[(&str, &str)] = &[
     ("wake_on_lan", "checkbox_wake_on_lan"),
     ("hide_connection_warnings", "checkbox_disable_warnings"),
     ("stream_tips", "stream_tips"),
+    ("compact_overlay_metrics", "performance_overlay_customize"),
     (
         "compact_overlay_device_info",
         "checkbox_compact_overlay_device_info",
@@ -585,6 +620,7 @@ pub(in crate::ui) const ANDROID_KEYS: &[(&str, &str)] = &[
     ("input_only_any_host", "checkbox_input_only_any_host"),
     // App
     ("theme", "theme"),
+    ("plugins", "plugins"),
     ("language", "list_languages"),
     ("open_on_start", "list_open_on_start"),
     ("quick_resume", "checkbox_quick_resume"),
@@ -596,6 +632,7 @@ pub(in crate::ui) const ANDROID_KEYS: &[(&str, &str)] = &[
     ("report_problem", "report_problem"),
     ("check_updates_now", "check_updates_now"),
     ("check_updates", "checkbox_check_updates"),
+    ("beta_releases", "checkbox_beta_releases"),
     ("home_card_size", "checkbox_small_icon_mode"),
     ("home_artwork", "checkbox_home_artwork"),
     ("games_outside", "checkbox_games_outside"),
@@ -614,18 +651,21 @@ pub(in crate::ui) const ANDROID_KEYS: &[(&str, &str)] = &[
 ];
 
 /// Main rows Android has no match for: the desktop's window (and the Mac's Restart now under it
-/// after a change to or from Own Space), and the graphics card and renderer beside Android's own
-/// Advanced main rows.
-pub(in crate::ui) const DESKTOP_MAIN: [&str; 4] = [
+/// after a change to or from Own Space), the graphics card and renderer beside Android's own
+/// Advanced main rows, and the two of Nightjar Root, which is there for them.
+pub(in crate::ui) const DESKTOP_MAIN: [&str; 7] = [
+    "siri_remote_use",
     "window_mode",
     "restart_nightjar",
     "graphics_card",
     "renderer",
+    "webos_root_tune",
+    "webos_game_mode",
 ];
 
 /// The action rows: they open a page or run a test and store nothing, so no setting key names them.
 #[cfg_attr(not(test), allow(dead_code))]
-pub(in crate::ui) const ACTION_ROWS: [&str; 31] = [
+pub(in crate::ui) const ACTION_ROWS: [&str; 33] = [
     "mobile_bitrate",
     "hdr_calibration",
     "color_lut",
@@ -633,12 +673,14 @@ pub(in crate::ui) const ACTION_ROWS: [&str; 31] = [
     "frame_generation_pacing",
     "controller_buttons",
     "controller_test",
+    "steam_controller_access",
     "controller_shortcuts_help",
     "controller_combos",
     "keyboard_shortcuts",
     "stream_hotkeys",
     "connection_test",
     "private_networks",
+    "plugins",
     "pin_lock",
     "backup_and_sync",
     "backup_restore",
@@ -677,7 +719,7 @@ pub(in crate::ui) struct Answer {
 /// Whether a value for the setting `key` set on the page `screen` is ever read: the main settings
 /// have them all, a PC's, game's or profile's own only what can differ there. An action row, whose
 /// `key` is no setting, is up to the page.
-pub(super) fn page_offers(screen: Screen, key: &str) -> bool {
+pub(in crate::ui) fn page_offers(screen: Screen, key: &str) -> bool {
     use crate::config::{DESKTOP_OVERRIDE_KEYS, DESKTOP_SETTING_KEYS};
     let layered = matches!(
         screen,
@@ -700,6 +742,11 @@ pub(super) fn page_offers(screen: Screen, key: &str) -> bool {
     !layered || there || !DESKTOP_SETTING_KEYS.contains(&key)
 }
 
+/// Whether a TV, iPhone or iPad leaves out the row `id`.
+pub(super) fn hidden_here(tv: bool, apple_tv: bool, ios: bool, id: &str) -> bool {
+    tv && super::tv::hides_for(apple_tv, id) || ios && super::ios::hides(id)
+}
+
 /// Whether the setting `key` does nothing on this system, so its row is left out. A Mac always
 /// decodes with VideoToolbox when it can, whatever Native decoders says.
 fn no_effect_here(key: &str, mac: bool) -> bool {
@@ -718,6 +765,13 @@ pub(super) fn scope_keys<'a>(keys: &'a [&'static str]) -> &'a [&'static str] {
     }
 }
 
+/// An advisory applies to one row. A parent blocks its entire group until `always`.
+#[derive(Clone)]
+pub(super) struct Idle {
+    pub(super) reason: String,
+    pub(super) parent: Option<(&'static str, &'static str)>,
+}
+
 /// The settings page's rows as it draws them: the open section's while browsing, every row the
 /// search finds while searching, each section's and group's heading over its first row drawn.
 pub(in crate::ui) struct Rows<'a> {
@@ -730,6 +784,8 @@ pub(in crate::ui) struct Rows<'a> {
     pub(super) layer_id: Id,
     /// A PC without display modes shows only its physical/virtual choice.
     pub(super) display_modes: bool,
+    /// The profile whose values the main settings show (`profile_values`).
+    pub(super) profile: Option<&'a mut ProfileValues>,
     /// Where a row's inherited value comes from when not the main settings (`Launcher::inherited_from`).
     pub(super) sources: &'a [(Overrides, String)],
     /// The scope of a local change: "For this PC", "For this game" or "In this profile".
@@ -754,6 +810,13 @@ pub(in crate::ui) struct Rows<'a> {
     pub(super) actions: Vec<(Id, Id)>,
     /// On the page of the essential settings, the rows of this pass over the sections.
     pub(super) only: &'static [&'static str],
+    /// The Controller section draws its rows twice: those of the part chosen on the picture (true)
+    /// right below it, then all the others.
+    pub(super) part: Option<(&'static [&'static str], bool)>,
+    /// The next row's control is this line of stops, as wide as the row.
+    pub(super) line: Option<super::pacing_stops::Line>,
+    /// The row drawn last, for the arrow keys' way to it and from it (`walk`).
+    pub(super) above: Option<RowSpot>,
     /// Rows drawn, per section.
     pub(super) found: [usize; SECTION_COUNT],
     /// On a TV, whose rows for the desktop alone are left out (`super::tv`).
@@ -770,11 +833,9 @@ pub(in crate::ui) struct Rows<'a> {
     pub(super) shown: bool,
     /// Each section's fold is open.
     pub(super) more: [bool; SECTION_COUNT],
-    /// The section's main rows and folded rows its gates show so far, and whether its first
-    /// folded row came.
+    /// The section's main rows its gates show so far, and the rows behind its fold.
     pub(super) mains: usize,
     pub(super) folded: usize,
-    pub(super) past_fold: bool,
     /// The open section's fold row, waiting for its count at the section's end.
     pub(super) fold: Option<FoldRow>,
     /// The open section has rows behind its fold: the fold row comes at the section's end, the
@@ -799,12 +860,16 @@ pub(in crate::ui) struct Rows<'a> {
     pub(super) room: f32,
     /// Why the next row does nothing now (`applies`): it is left out while it holds its default,
     /// and search finds it with this reason. `held` says an action row holds a value of its own.
-    pub(super) idle: Option<String>,
+    pub(super) idle: Option<Idle>,
     pub(super) held: bool,
     /// When set for the next row, a click on Reset sets `reset_clicked` instead of resetting only
     /// the row's own keys (used by Recommended's `simple_*` rows and individual stream buttons).
     pub(super) defer_reset: bool,
     pub(super) reset_clicked: bool,
+    /// The main settings' value under the profile's, for a row of its own Reset (`defer_reset`).
+    pub(super) under: Option<Under>,
+    /// The row drawn last says that it is the profile's (`settle`).
+    pub(super) of_profile: bool,
     /// Per-row default label and changed flag for rows that share one underlying map/setting key.
     pub(super) custom_reset: Option<(&'static str, bool)>,
     /// The next row's preview card, shown on deliberate interaction; search indexes its words too.
@@ -820,6 +885,13 @@ pub(in crate::ui) struct Rows<'a> {
     pub(super) customized: Option<&'a mut Vec<&'static str>>,
 }
 
+/// The main settings' value under a profile's.
+pub(super) struct Under {
+    pub(super) value: String,
+    /// Reset takes the setting out of the profile, so it shows for an equal value too.
+    pub(super) release: bool,
+}
+
 /// The fold row of the open section, drawn before its first folded row; its words come once the
 /// section's folded rows are counted.
 pub(super) struct FoldRow {
@@ -828,6 +900,33 @@ pub(super) struct FoldRow {
     rect: Rect,
     response: Response,
     open: bool,
+}
+
+/// Where a drawn row's targets are, for the arrow keys.
+#[derive(Clone, Copy)]
+pub(super) struct RowSpot {
+    pub(super) control: Id,
+    /// The control's place; of a line, all its stops'.
+    pub(super) rect: Rect,
+    /// Where Down comes onto the row and where Up does: its control, or the ends of an upright line.
+    pub(super) ends: [Id; 2],
+    /// The row's "Show details".
+    pub(super) details: Option<Id>,
+    pub(super) line: bool,
+    /// The control is the link to the row that turns this one on.
+    pub(super) link: bool,
+}
+
+/// Where `focused` stands on the page `ui` draws, not in a list over it.
+pub(super) fn focus_rect(ui: &Ui, focused: Id) -> Option<Rect> {
+    // As in `row::focus_in_row`: `read_response` could take the focus.
+    ui.ctx().viewport(|v| {
+        let widgets = [&v.this_pass.widgets, &v.prev_pass.widgets];
+        let found = widgets.into_iter().find_map(|w| w.get(focused));
+        found
+            .filter(|r| r.layer_id == ui.layer_id())
+            .map(|r| r.rect)
+    })
 }
 
 impl Rows<'_> {
@@ -875,9 +974,79 @@ impl Rows<'_> {
         self.open == QUICK_SETTINGS && !self.listing()
     }
 
+    /// Up and Down between `row`, just drawn, and the one above it. egui looks for the nearest target
+    /// straight ahead, and from a line of stops, a "Show details" or a link on the left the next row's
+    /// control on the right is none: it would pass that row by. Within an upright line egui's way from
+    /// stop to stop is the right one.
+    pub(super) fn walk(&mut self, ui: &Ui, row: RowSpot) {
+        let above = self.above.replace(row);
+        let ctx = ui.ctx();
+        let pressed = |key| ctx.input(|i| i.modifiers.is_none() && i.key_pressed(key));
+        let (key, down) = if pressed(Key::ArrowDown) {
+            (Key::ArrowDown, true)
+        } else if pressed(Key::ArrowUp) {
+            (Key::ArrowUp, false)
+        } else {
+            return;
+        };
+        let Some(focused) = ctx.memory(|m| m.focused()) else {
+            return;
+        };
+        // On the stop of `line` that nothing of it lies beyond: any where they stand side by side.
+        let leaves = |line: RowSpot| {
+            line.line
+                && focus_rect(ui, focused).is_some_and(|at| {
+                    line.rect.contains(at.center())
+                        && if down {
+                            at.bottom() > line.rect.bottom() - 1.0
+                        } else {
+                            at.top() < line.rect.top() + 1.0
+                        }
+                })
+        };
+        let within = if down {
+            row.details.filter(|_| leaves(row))
+        } else {
+            (row.line && row.details == Some(focused)).then_some(row.ends[1])
+        };
+        let to = within.or_else(|| {
+            let above = above?;
+            let link = row.link || above.link;
+            if down {
+                let from_details = above.details == Some(focused);
+                let past = above.details.is_none() && leaves(above);
+                let onto = (row.line || link) && focused == above.control && !above.line;
+                (from_details || past || onto).then_some(row.ends[0])
+            } else {
+                let onto = (above.line || link) && focused == row.control && !row.line;
+                let past = above.details.is_none() && leaves(row);
+                (onto || past).then_some(above.ends[1])
+            }
+        });
+        if let Some(to) = to {
+            ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, key));
+            // egui's own move is cancelled.
+            ctx.memory_mut(|m| {
+                m.move_focus(egui::FocusDirection::None);
+                m.request_focus(to);
+            });
+            ctx.request_repaint();
+        }
+    }
+
     /// Whether this pass over the sections leaves the row `id` to another one.
     pub(super) fn elsewhere(&self, id: &str) -> bool {
         self.essentials() && !self.only.contains(&id)
+            || self
+                .part
+                .is_some_and(|(keys, chosen)| keys.contains(&id) != chosen)
+    }
+
+    /// Whether these are the rows of the part chosen on the controller's picture. All of them show, as
+    /// the part is their heading: none waits behind the fold, and the groups they come from say
+    /// nothing here.
+    pub(super) fn of_part(&self) -> bool {
+        self.part.is_some_and(|(_, chosen)| chosen)
     }
 
     /// Starts `title`'s rows.
@@ -885,7 +1054,7 @@ impl Rows<'_> {
         self.finish(ui);
         (self.section, self.group) = (title, "");
         self.heading = self.listing().then_some((true, title));
-        (self.mains, self.folded, self.past_fold) = (0, 0, false);
+        (self.mains, self.folded) = (0, 0);
         self.always();
     }
 
@@ -912,6 +1081,33 @@ impl Rows<'_> {
 
     pub(super) fn always(&mut self) {
         self.shown = true;
+        self.idle = None;
+    }
+
+    /// Like `when`, but search and saved values still show the children, with a link to the
+    /// first unmet parent. Device and scope exclusions still go through `accepts`.
+    pub(super) fn requires(
+        &mut self,
+        active: bool,
+        key: &'static str,
+        label: &'static str,
+        reason: impl FnOnce() -> String,
+    ) {
+        if !active && self.idle.is_none() {
+            self.idle = Some(Idle {
+                parent: Some((key, label)),
+                reason: reason(),
+            });
+        }
+    }
+
+    /// Only the one-row advisory is consumed. A parent can have several children.
+    pub(super) fn row_reason(&mut self) -> Option<Idle> {
+        if self.idle.as_ref()?.parent.is_some() {
+            self.idle.clone()
+        } else {
+            self.idle.take()
+        }
     }
 
     /// The next row is the action `id`.
@@ -933,6 +1129,37 @@ impl Rows<'_> {
 
     pub(super) fn take_reset(&mut self) -> bool {
         std::mem::take(&mut self.reset_clicked)
+    }
+
+    /// Saves what the row drawn last changed where that row says: in the profile or the main settings.
+    pub(super) fn settle(&mut self, s: &mut Settings) {
+        let of_profile = std::mem::take(&mut self.of_profile);
+        if let Some(profile) = self.profile.as_deref_mut() {
+            profile.settle(of_profile, s);
+        }
+    }
+
+    /// Whether the Quick settings row `id` is the profile's.
+    pub(super) fn quick_of_profile(&self, id: &str) -> bool {
+        self.profile.as_ref().is_some_and(|p| p.sets_quick(id))
+    }
+
+    /// Reset on the Quick settings row `id`: where it is the profile's, the main settings' values show
+    /// again. False where it is not.
+    pub(super) fn release(&mut self, id: &str, s: &mut Settings) -> bool {
+        let own = self.quick_of_profile(id);
+        if let Some(profile) = self.profile.as_deref_mut().filter(|_| own) {
+            profile.release(id, s);
+        }
+        own
+    }
+
+    /// The next row's Reset lets go of what the profile sets there, for the main settings' `value`.
+    pub(super) fn releases(&mut self, value: String) {
+        self.under = Some(Under {
+            value,
+            release: true,
+        });
     }
 
     /// Overrides the Reset button's default tooltip text and differs flag on the next row.
@@ -970,7 +1197,12 @@ impl Rows<'_> {
     /// The main settings alone decide, as on Android: for a PC, game or profile whose own choice
     /// makes the row act, search opens it.
     pub(super) fn applies(&mut self, applies: bool, reason: impl FnOnce() -> String) {
-        self.idle = (!applies).then(reason);
+        if self.idle.as_ref().is_none_or(|idle| idle.parent.is_none()) {
+            self.idle = (!applies).then(|| Idle {
+                parent: None,
+                reason: reason(),
+            });
+        }
     }
 
     /// The next row is never left out, since a running stream can make it act without its page
@@ -989,17 +1221,18 @@ impl Rows<'_> {
             && page_offers(self.screen, id)
             && !(nightjar_policy::client_commands::is_key(id) && !self.commands_offered)
             // A section the TV leaves out of its list has no rows for the search to find either.
-            && !(self.tv && (super::tv::hides(id) || super::tv::hides_section(self.section)))
-            && !(self.ios && super::ios::hides(id))
+            && !(self.tv && super::tv::hides_section(self.apple_tv, self.section))
+            && !hidden_here(self.tv, self.apple_tv, self.ios, id)
+            && !(id == "hdr_calibration"
+                && !(crate::platform_hooks::hooks().hdr_calibration_supported)())
             && (self.apple_tv || !super::tv::is_apple_tv_only(id))
+            && (super::tv::is_rooted_app() || !super::tv::is_rooted_only(id))
             && (self.ios
                 || !super::ios::is_ios_only(id)
+                || super::tv::shares_with_ios(self.apple_tv, id)
                 || super::finger_tap_rows::here(id, self.touch_screen))
-            && if self.essentials() {
-                !self.elsewhere(id)
-            } else {
-                self.listing() || self.section == self.open
-            }
+            && !self.elsewhere(id)
+            && (self.essentials() || self.listing() || self.section == self.open)
     }
 
     /// Whether the row `id` is drawn; draws the fold and the headings waiting for it. An `idle`
@@ -1024,22 +1257,22 @@ impl Rows<'_> {
         // without masquerading as structural main rows (otherwise a section with no main rows
         // could hide later default rows after a customized row with no fold button to open them).
         let structural_main = main_row(id) || (self.open == QUICK_SETTINGS && !self.listing());
-        let folded = !structural_main && !cfg!(target_os = "tvos") && !pinned;
+        let folded = !structural_main && !cfg!(target_os = "tvos") && !pinned && !self.of_part();
         // A section without structural main rows here (Advanced on most computers) lists its rows
-        // straight away.
+        // straight away, as does one whose first rows come before a main one (a touch screen's in
+        // Mouse & keyboard): those are not behind its fold.
         let behind = folded && self.mains > 0;
         if structural_main {
             self.mains += 1
-        } else if folded {
+        } else if behind {
             self.folded += 1
         }
         let browsing =
             !self.listing() && (self.section == self.open || self.open == QUICK_SETTINGS);
-        if behind && !self.past_fold && browsing {
+        if behind && browsing {
             // The rows it opens follow the main rows in the same card; the fold row ends it.
             self.fold_at = Some(at);
         }
-        self.past_fold |= folded;
         self.preview_matched = false;
         let visible = if self.searching() {
             let answer = self
@@ -1054,13 +1287,17 @@ impl Rows<'_> {
         if !visible {
             return false;
         }
-        let heading = self.heading.take();
+        let heading = self.heading.take().filter(|_| !self.of_part());
         if self.essentials() {
             // The groups of the sections these rows come from say nothing here.
             let of = |id: &str| essentials::group(id);
             let before = self.drawn.last().and_then(|(id, _)| of(id));
             if let Some(group) = of(id).filter(|group| before != Some(*group)) {
-                let above = if before.is_some() { space::XL } else { 0.0 };
+                let above = if before.is_some() {
+                    crate::theme::plugin_metrics::gap(space::XL)
+                } else {
+                    0.0
+                };
                 group_heading(ui, group, above);
             }
         } else if let Some((section, title)) = heading {
@@ -1071,13 +1308,13 @@ impl Rows<'_> {
                     group_heading(ui, self.group, 0.0);
                 }
             } else if title.is_empty() {
-                ui.add_space(space::XL);
+                ui.add_space(crate::theme::plugin_metrics::gap(space::XL));
             } else {
-                group_heading(ui, title, space::XL);
+                group_heading(ui, title, crate::theme::plugin_metrics::gap(space::XL));
             }
         }
         self.found[at] += 1;
-        self.drawn.push((id, folded));
+        self.drawn.push((id, behind));
         true
     }
 
@@ -1154,7 +1391,7 @@ impl Rows<'_> {
             &mut lift,
             ui.ctx(),
             spot,
-            f32::from(radius::CONTROL),
+            f32::from(crate::theme::plugin_metrics::control_u8(radius::CONTROL)),
             feel.lift,
         );
         painter.extend(lift);
@@ -1169,7 +1406,12 @@ impl Rows<'_> {
             ),
             *ON_SURFACE_VARIANT,
         );
-        focus_ring(ui, spot, &response, radius::CONTROL);
+        focus_ring(
+            ui,
+            spot,
+            &response,
+            crate::theme::plugin_metrics::control_u8(radius::CONTROL),
+        );
         if response.clicked() {
             self.toggled = Some(at);
         }
@@ -1198,9 +1440,12 @@ impl Rows<'_> {
         } else {
             trf("More {} settings ({})", &[&name, &self.folded])
         };
+        // Up to the chevron; long words go on in a second line.
+        let room =
+            fold.rect.width() - 18.0 - 28.0 - 10.0 - crate::theme::plugin_metrics::gap(space::S);
         let galley = fold
             .painter
-            .layout_no_wrap(words.clone(), semibold(text::BODY), *ON_SURFACE);
+            .layout(words.clone(), semibold(text::BODY), *ON_SURFACE, room);
         let at = Pos2::new(
             fold.rect.left() + 18.0,
             fold.rect.center().y - galley.size().y / 2.0,
@@ -1217,13 +1462,13 @@ impl Rows<'_> {
 
 /// A section's heading among search results.
 pub(super) fn search_heading(ui: &mut Ui, title: &str) {
-    ui.add_space(space::XL);
+    ui.add_space(crate::theme::plugin_metrics::gap(space::XL));
     ui.label(
         RichText::new(tr(title))
             .font(bold(text::SECTION))
             .color(ON_SURFACE),
     );
-    ui.add_space(space::XS);
+    ui.add_space(crate::theme::plugin_metrics::gap(space::XS));
 }
 
 /// A group's heading inside a section, `above` apart from what comes before it.
@@ -1234,7 +1479,7 @@ pub(super) fn group_heading(ui: &mut Ui, title: &str, above: f32) {
             .font(bold(text::SECTION))
             .color(ON_SURFACE),
     );
-    ui.add_space(space::XS);
+    ui.add_space(crate::theme::plugin_metrics::gap(space::XS));
 }
 
 pub(super) fn stream_menu_button_name(choice: Option<&str>) -> String {
@@ -1331,7 +1576,7 @@ pub(super) fn test_pc_choice(
 ) {
     let mut pick = pc.id;
     let response = Combo::from_id_salt(salt)
-        .width(TEST_PC_W - space::S)
+        .width(TEST_PC_W - crate::theme::plugin_metrics::gap(space::S))
         .selected_text(pc.display_name())
         .show_ui(ui, |ui| {
             for each in pcs {
@@ -1373,49 +1618,6 @@ pub(in crate::ui) fn gyro_button_name(
         GyroButton::HoldR3 => tr("Hold R3"),
         GyroButton::SwitchL3 => tr("L3 turns it on and off"),
         GyroButton::SwitchR3 => tr("R3 turns it on and off"),
-    }
-}
-
-/// Vibration's choices: Off, then the feels. One list over the two stored fields, as on Android.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(in crate::ui) enum Vibration {
-    Off,
-    Feel(nightjar_policy::rumble::RumbleFeel),
-}
-
-pub(in crate::ui) const VIBRATION_CHOICES: [Vibration; 4] = {
-    use nightjar_policy::rumble::RumbleFeel;
-    [
-        Vibration::Off,
-        Vibration::Feel(RumbleFeel::Subtle),
-        Vibration::Feel(RumbleFeel::Standard),
-        Vibration::Feel(RumbleFeel::Strong),
-    ]
-};
-
-pub(in crate::ui) fn vibration_choice(s: &Settings) -> Vibration {
-    if s.disable_rumble {
-        Vibration::Off
-    } else {
-        Vibration::Feel(s.rumble_feel)
-    }
-}
-
-/// Off keeps the stored feel, so turning vibration back on restores it; a feel turns vibration on.
-pub(in crate::ui) fn set_vibration_choice(s: &mut Settings, choice: Vibration) {
-    match choice {
-        Vibration::Off => s.disable_rumble = true,
-        Vibration::Feel(feel) => {
-            s.disable_rumble = false;
-            s.rumble_feel = feel;
-        }
-    }
-}
-
-pub(in crate::ui) fn vibration_name(choice: Vibration) -> &'static str {
-    match choice {
-        Vibration::Off => tr("Off"),
-        Vibration::Feel(feel) => tr(crate::config::rumble_feel_label(feel)),
     }
 }
 
@@ -1471,6 +1673,7 @@ mod tests {
                 commands_offered: true,
                 layer_id: Id::unique("test"),
                 display_modes: true,
+                profile: None,
                 sources: &[],
                 own: "",
                 tv: false,
@@ -1481,12 +1684,14 @@ mod tests {
                 group: "",
                 heading: None,
                 only: &[],
+                part: None,
+                line: None,
+                above: None,
                 actions: Vec::new(),
                 shown: true,
                 more: [false; SECTION_COUNT],
                 mains: 0,
                 folded: 0,
-                past_fold: false,
                 fold: None,
                 fold_at: None,
                 toggled: None,
@@ -1509,6 +1714,8 @@ mod tests {
                 defer_reset: false,
                 reset_clicked: false,
                 custom_reset: None,
+                under: None,
+                of_profile: false,
                 preview: None,
                 preview_override: None,
                 preview_matched: false,

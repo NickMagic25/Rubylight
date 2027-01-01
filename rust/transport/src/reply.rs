@@ -240,15 +240,14 @@ impl ReplySocket {
             .map(|(reached, _)| reached.local)
     }
     /// The senders at `ip` and the address each reached, for logs.
-    pub fn sources_from(&self, ip: IpAddr) -> Vec<(SocketAddr, IpAddr)> {
-        let ip = ip.to_canonical();
+    pub fn sources_where(&self, wanted: impl Fn(SocketAddr) -> bool) -> Vec<(SocketAddr, IpAddr)> {
         let mut sources: Vec<_> = self
             .sources
             .read()
             .unwrap()
             .pins
             .iter()
-            .filter(|(peer, _)| peer.ip().to_canonical() == ip)
+            .filter(|(peer, _)| wanted(**peer))
             .map(|(peer, (reached, _))| (*peer, reached.local))
             .collect();
         sources.sort();
@@ -392,7 +391,7 @@ impl AsSocket for ReplySocket {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 impl std::os::fd::AsRawFd for ReplySocket {
     fn as_raw_fd(&self) -> std::os::fd::RawFd {
         self.socket.as_raw_fd()

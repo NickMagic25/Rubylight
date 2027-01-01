@@ -28,6 +28,7 @@ decode_queue_frames_default = 15
 quality_min_short_edges = [360, 540, 720, 1080, 1440]
 quality_min_fps = [30, 45, 60, 90, 120]
 network_grace_choices_s = [0, 15, 20, 30, 60]
+screen_timeout_choices_min = [0, 5, 10, 20, 30]
 sharp_color_desktop_keys = ["prefer_yuv444"]
 sharp_color_android_keys = ["checkbox_yuv444"]
 removed_auto_bitrate_limit_android_keys = ["list_auto_bitrate_min_kbps", "list_auto_bitrate_max_kbps"]
@@ -111,6 +112,44 @@ key = "checkbox_disable_rumble"
 replacement = "list_rumble_feel"
 in_android_retired_set = true
 reason = "Folded into list_rumble_feel"
+
+[[retired]]
+platform = "desktop"
+key = "disable_rumble"
+replacement = "rumble_feel"
+reason = "Folded into rumble_feel (Off)"
+
+[[retired]]
+platform = "desktop"
+key = "siri_remote_pointer"
+replacement = "siri_remote_use"
+reason = "Folded into siri_remote_use (Mouse)"
+
+[[retired]]
+platform = "desktop"
+key = "mcp_spectator_virtual_display"
+replacement = ""
+reason = "Spectator virtual display is a host setting, not client-side"
+
+[[retired]]
+platform = "desktop"
+key = "cursor_shapes"
+replacement = ""
+reason = "Local cursor shapes follow host capability automatically"
+
+[[retired]]
+platform = "android"
+key = "conntest_auto"
+replacement = ""
+in_android_retired_set = true
+reason = "Automatic connection test after failure runs by default"
+
+[[retired]]
+platform = "android"
+key = "checkbox_audio_passthrough"
+replacement = "list_audio_passthrough_format"
+in_android_retired_set = true
+reason = "Folded into list_audio_passthrough_format"
 
 [[retired]]
 platform = "android"
@@ -608,6 +647,25 @@ key = "overlay_opacity"
 replacement = "overlay_panel_opacity"
 reason = "Was a share of the panel's own 80 %; folded into the panel's real opacity"
 
+[[retired]]
+platform = "android"
+key = "checkbox_usb_forwarding"
+replacement = "checkbox_usb_auto_forwarding"
+in_android_retired_set = true
+reason = "The PC's Set up replaced the switch here; a switch that was off keeps marked devices here"
+
+[[retired]]
+platform = "desktop"
+key = "usb_forwarding"
+replacement = "usb_auto_forwarding"
+reason = "The PC's Set up replaced the switch here; a switch that was off keeps marked devices here"
+
+[[retired]]
+platform = "desktop"
+key = "steamos_dock_vrr_recovery"
+replacement = ""
+reason = "Reset of one Steam Deck dock before a stream removed; plugging the dock in again does the same"
+
 [[renamed]]
 platform = "android"
 old = "performance_overlay_opacity"
@@ -663,6 +721,12 @@ name = "MOBILE_BITRATE_PREF_STRING"
 vis = "package"
 type = "String"
 value = "list_mobile_bitrate_kbps"
+
+[[android_const]]
+name = "SCREEN_TIMEOUT_PREF_STRING"
+vis = "package"
+type = "String"
+value = "screen_timeout_minutes"
 
 [[android_const]]
 name = "PREFS_VERSION_PREF_STRING"
@@ -857,6 +921,12 @@ type = "String"
 value = "seekbar_osc_stick_deadzone"
 
 [[android_const]]
+name = "OSC_BELOW_PREF_STRING"
+vis = "public"
+type = "String"
+value = "checkbox_osc_below"
+
+[[android_const]]
 name = "OSC_AUTO_HIDE_PREF_STRING"
 vis = "public"
 type = "String"
@@ -1031,12 +1101,6 @@ type = "String"
 value = "checkbox_sound_as_media"
 
 [[android_const]]
-name = "USB_FORWARDING_PREF_STRING"
-vis = "package"
-type = "String"
-value = "checkbox_usb_forwarding"
-
-[[android_const]]
 name = "USB_AUTO_FORWARDING_PREF_STRING"
 vis = "package"
 type = "String"
@@ -1101,6 +1165,12 @@ name = "HDR_MAX_BRIGHTNESS_PREF_STRING"
 vis = "package"
 type = "String"
 value = "checkbox_hdr_max_brightness"
+
+[[android_const]]
+name = "HDR_WINDOW_COLOR_MODE_PREF_STRING"
+vis = "package"
+type = "String"
+value = "checkbox_hdr_window_color_mode"
 
 [[android_const]]
 name = "THERMAL_PROTECTION_PREF_STRING"
@@ -1185,6 +1255,12 @@ name = "GAMEPAD_RADIAL_WHEEL_PREF_STRING"
 vis = "package"
 type = "String"
 value = "gamepad_radial_wheel"
+
+[[android_const]]
+name = "GAMEPAD_RADIAL_WHEEL_BUTTON_PREF_STRING"
+vis = "package"
+type = "String"
+value = "list_gamepad_radial_wheel_button"
 
 [[android_const]]
 name = "MOUSE_EMULATION_FIXED_STEP_STRING"
@@ -1527,12 +1603,6 @@ name = "ENABLE_AUDIO_FX_PREF_STRING"
 vis = "package"
 type = "String"
 value = "checkbox_enable_audiofx"
-
-[[android_const]]
-name = "AUDIO_PASSTHROUGH_PREF_STRING"
-vis = "package"
-type = "String"
-value = "checkbox_audio_passthrough"
 
 [[android_const]]
 name = "AUDIO_PASSTHROUGH_FORMAT_PREF_STRING"
@@ -2294,7 +2364,7 @@ category = "category_simple_main"
 tier = "main"
 kind = "action"
 scope = "global"
-advice = "This device's own resolution and refresh rate, which the simple layer always streams at. Lower the resolution under Video if the stream stutters; the row then shows Custom. Read-only."
+advice = "The resolution and frame rate the next stream asks for: this device's own until you change them under Video. Then it shows Custom with your values, and the profile's name where a profile sets them. A PC or game with its own values still uses those. Tap it to open Video."
 
 [[android_setting]]
 key = "simple_hdr"
@@ -2386,7 +2456,18 @@ xml_default = "auto"
 scope = "layer"
 desktop_key = "hdr_format"
 shown_only = "while HDR is on"
-advice = "Automatic by default. No Dolby Vision never asks for Dolby Vision (any profile) and keeps HDR10, HDR10+ and HLG as Automatic picks them; HDR10 only asks for plain HDR10 and tells a PC that offers `HdrDynamicControl` to leave out HDR10+ and HDR Vivid (`rlHdrDynamic=0`), while other PCs may still send HDR10+. No Dolby Vision is listed only where the app asks for Dolby Vision, or while it is selected."
+advice = "Automatic by default. No Dolby Vision never asks for Dolby Vision (any profile) and keeps HDR10, HDR10+ and HLG as Automatic picks them; HDR10 only asks for plain HDR10 and tells a PC that offers `HdrDynamicControl` to leave out HDR10+ and HDR Vivid (`rlHdrDynamic=0`), while other PCs may still send HDR10+. On newer Snapdragon devices, whose decoders lose HDR10+ in their fastest mode, Automatic and No Dolby Vision show HDR10 instead of HDR10+; HDR10+ (adds delay) shows HDR10+ there for up to 10 ms more decoding time, never asks for Dolby Vision or HLG, and is listed only on such a device with an HDR10+ screen, or while it is selected. No Dolby Vision is listed only where the app asks for Dolby Vision, or while it is selected."
+
+[[android_setting]]
+key = "checkbox_hdr_window_color_mode"
+search = ["hdr washed out", "hdr dim", "color mode", "hdr window"]
+category = "category_advanced_compatibility"
+tier = "more"
+kind = "bool"
+xml_default = "false"
+scope = "global"
+shown_only = "on Android 14 and newer on HDR10 displays while HDR is on"
+advice = "Off by default. On Android 14 and newer, switches the stream window to HDR color mode while an HDR stream is active; this may increase GPU composition work or affect overlay brightness. Leave off unless HDR looks washed out or dim on your display."
 
 [[android_setting]]
 key = "hdr_calibration"
@@ -2433,7 +2514,7 @@ kind = "action"
 scope = "layer"
 desktop_key = "prefer_yuv444"
 picker = { array = "@array/sharp_color_names", default_index = 0 }
-advice = "Off by default. On streams full color detail (4:4:4) so colored text and thin lines stay crisp: native 4:4:4 where this device decodes it and the PC encodes it, else packed full chroma where both offer it (HEVC or AV1), else neither, and the app says once per PC why not. With PyroWave it asks for PyroWave 4:4:4 where the PC and this device offer it. HDR keeps priority: packed full chroma runs with HDR only where both sides have a 10-bit packed mode. Stored as `checkbox_yuv444`; older `experimental_packed_444` values migrate automatically. The decision is nightjar-core's, the same as desktop Nightjar's."
+advice = "Off by default. On streams full color detail (4:4:4) so colored text and thin lines stay crisp: native 4:4:4 where this device decodes it and the PC encodes it, else packed full chroma where both offer it (HEVC or AV1), else neither, and the start of the stream says why not. With PyroWave it asks for PyroWave 4:4:4 where the PC and this device offer it. HDR keeps priority: packed full chroma runs with HDR only where both sides have a 10-bit packed mode. Stored as `checkbox_yuv444`; older `experimental_packed_444` values migrate automatically. The decision is nightjar-core's, the same as desktop Nightjar's."
 
 [[android_setting]]
 key = "checkbox_enable_sdr_10bit"
@@ -2454,7 +2535,7 @@ kind = "bool"
 xml_default = "false"
 scope = "layer"
 desktop_key = "frame_warp"
-advice = "Off by default. Makes camera turns feel quicker: turn on to see a mouse, right-stick or gyro camera turn on the next refresh of this screen, each picture shifted by the turn the PC has not drawn yet, and the game's HUD stays in place. Rubylight learns each game first, so it starts working after a little play; the overlay reads learning until it locks. It needs a compatible PC that offers Frame Warp (Rubylight 6.5 or newer). It draws through Vulkan (Android 10 and a GPU with Vulkan 1.1) or else OpenGL ES, which adds a render pass and may replace upscaling; PyroWave streams draw it in their own renderer, with their upscaling and HDR. Off for HDR without Vulkan and for Full chroma, with a message. A Dolby Vision screen streams HDR10 with it on, since its Dolby Vision decoder cannot feed a drawn picture. The shift is a translation: right for a turn, approximate near the edges at wide fields of view, and not used for movement."
+advice = "Off by default. Makes camera turns feel quicker: turn on to see a mouse, right-stick or gyro camera turn on the next refresh of this screen, each picture shifted by the turn the PC has not drawn yet, and the game's HUD stays in place. Rubylight learns each game first, so it starts working after a little play; the overlay reads learning until it locks. It needs a compatible PC that offers Frame Warp (Rubylight 6.5 or newer). It draws through Vulkan (Android 10 and a GPU with Vulkan 1.1) or else OpenGL ES, which adds a render pass and may replace upscaling; PyroWave streams draw it in their own renderer, with their upscaling and HDR. Without Vulkan, HDR10 needs Android 13 or later and a compatible 10-bit OpenGL ES output. Packed full chroma disables the effect with a message. A Dolby Vision screen streams HDR10 with it on, since its Dolby Vision decoder cannot feed a drawn picture. The shift is a translation: right for a turn, approximate near the edges at wide fields of view, and not used for movement."
 
 [[android_setting]]
 key = "checkbox_motion_cover"
@@ -2464,7 +2545,7 @@ kind = "bool"
 xml_default = "false"
 scope = "global"
 desktop_key = "motion_cover"
-advice = "Off by default. For weak Wi-Fi or mobile connections: when a frame is lost, the last whole frame keeps moving with the game's camera instead of freezing. The PC (Rubylight) sends how the camera moved, about 50 kbit/s more. A turn or a sidestep looks right for up to a quarter of a second; a walking figure usually keeps its pose, and edges may blur. Does nothing on a clean connection. With Frame generation on this device enabled too, moving objects can keep moving briefly while frames are missing. It needs the GPU path, as Frame Warp does, and works with Frame Warp or alone."
+advice = "Off by default. For weak Wi-Fi or mobile connections: when a frame is lost, the last whole frame keeps moving with the game's camera instead of freezing. The PC (Rubylight) sends how the camera moved, about 50 kbit/s more. A turn or a sidestep looks right for up to a quarter of a second; a walking figure usually keeps its pose, and edges may blur. Even on a clean connection, drawing through Vulkan or OpenGL ES can increase delay and power use. With MediaCodec it replaces upscaling. Vulkan uses HDR10 in place of Dolby Vision. Without Vulkan, HDR10 needs Android 13 or later and a compatible 10-bit OpenGL ES output. With Frame generation on this device enabled too, moving objects can keep moving briefly while frames are missing. It needs the GPU path, as Frame Warp does, and works with Frame Warp or alone."
 
 [[android_setting]]
 key = "list_frame_generation"
@@ -2561,6 +2642,17 @@ scope = "global"
 advice = "Automatic uses landscape on phones and any orientation on tablets, squarish screens, windows and external displays. Landscape, Reverse landscape and Portrait lock the screen; Landscape (either side) turns over with the phone even when rotation is locked, but never to portrait; Rotate with device follows it within the system rotation lock. A host streaming from its virtual display starts the stream in the screen's shape, and with Rotate with device asks for the turned size while the stream runs where the host takes in-stream reconfigure. Other hosts keep the stream's size and Video scaling fits it into the turned screen. Hidden on TVs. See [orientation](video-and-latency.md#orientation)."
 
 [[android_setting]]
+key = "screen_timeout_minutes"
+search = ["screen off", "screensaver", "sleep", "screen timeout", "burn in", "keep awake"]
+category = "category_display_main"
+tier = "main"
+kind = "list"
+xml_default = "0"
+scope = "global"
+desktop_key = "screen_timeout_minutes"
+advice = "Minutes without input after which a stream stops keeping the screen on; 0, the default, keeps it on for the whole stream. The device's own screen timeout, or the screensaver of a TV, then counts from that moment, so the screen goes off a little later than the chosen time. Keys, touches, a mouse, a remote and a controller's buttons, sticks and triggers keep it on again; a gyro and the small drift of a stick at rest do not. When the screen goes off, the stream is kept or ended as when you leave Nightjar. Read at stream start. See [Screen during a stream](video-and-latency.md#screen-during-a-stream)."
+
+[[android_setting]]
 key = "checkbox_vrr"
 search = ["gsync", "freesync", "screen tearing", "adaptive sync"]
 category = "category_display_main"
@@ -2581,7 +2673,7 @@ xml_default = "balanced"
 scope = "layer"
 desktop_key = "frame_pacing"
 shown_while = { parent = "checkbox_vrr", on = false }
-advice = "Balanced by default; a main row of Display & image. An older install keeps its Low latency and is asked once whether to switch. Low latency for response; Ultra low latency for the lowest delay there is: it shows every frame at once, never holds one back for the frame before it, for a turn of refreshes or for an uneven game, and adds no reserve. The price is motion that can be less even: two frames that come close together share a refresh, so the first is not seen, above all at the screen's own frame rate over Wi-Fi. Balanced for cadence, showing the newest frame at each refresh, which can add up to about one refresh of delay; in the Android app, where the network keeps delivering frames in bunches, as a phone's hotspot can, a second one waits for the next refresh instead of being thrown away, so more frames are shown there, up to one frame later (on devices whose video decoder has a low-latency mode, and with a Rubylight PC only in a stream slower than the screen, such as 60 fps on 120 Hz); Balanced with FPS limit to cap pacing; Smoothest video to retain frames at the cost of delay: it keeps a refresh in reserve while late frames need it and for ten seconds after the last one that did, which adds about 10 ms on average at 60 Hz and 4 ms at 120 Hz where frames are often late, for example on a busy Wi-Fi, and up to one refresh (17 ms at 60 Hz) where they keep arriving just before the latest moment the screen takes them. On Android 13 and later, when the stream matches a fixed refresh rate, Low latency can delay a frame by one refresh so the previous frame stays visible. At about 120 Hz and above this can happen the first time two frames compete for the same refresh. Slower screens require repeated conflicts. Ultra low latency never does this. On a screen of up to about 60 Hz, a game that runs steadily at an even fraction of the refresh rate, such as 30 fps on 60 Hz, keeps its own rhythm in every mode but the two low latency ones, so its pictures mostly stay on the screen for the same time. A picture waits one refresh at most for that, usually a few milliseconds on average, but up to three quarters of a refresh for minutes where pictures keep coming right at the last moment for one. It is not used with an upscaler, Render through Vulkan, PC frame timing or a Bluetooth sound delay. On such a screen, with an upscaler or a Bluetooth sound delay, or after 10 seconds without such a rhythm, Rubylight 8.1 evens slower games out by sending their latest picture again in between. In all other cases it sends each picture once. With a PC that takes phase-lock reports (Rubylight), frames are timed to the screen (the overlay's and problem report's “Timed to your screen”) except with Balanced on the vsync queue, an upscaler, Render through Vulkan, Frame Warp or an adaptive refresh screen. Hidden while Variable refresh rate is on."
+advice = "Balanced by default; a main row of Display & image. An older install keeps its Low latency and is asked once whether to switch. Low latency for response; Ultra low latency for the lowest delay there is: it shows every frame at once, never holds one back for the frame before it, for a turn of refreshes or for an uneven game, and adds no reserve. The price is motion that can be less even: two frames that come close together share a refresh, so the first is not seen, above all at the screen's own frame rate over Wi-Fi. Balanced aims for even motion and shows the newest frame at each refresh, which can add up to about one refresh of delay. On Android 13 and later, a fixed local screen with reliable timing can give each picture its turn in advance when the screen runs at two, three or four times the stream rate, such as 60 fps on 120 Hz. The screen has to refresh at the rate it reports for that: while one drops to 60 Hz inside its 120 Hz mode to save power, Balanced waits for each refresh instead. It also waits with HDR, picture-in-picture, an upscaler, Render through Vulkan, Frame Warp, frame generation and a Bluetooth sound delay, and in Balanced with a frame rate limit. If two pictures finish decoding together, the older one may be skipped. Where Balanced waits for each refresh and the network keeps delivering frames in bunches, as a phone's hotspot can, a second one waits for the next refresh instead of being thrown away, so more frames are shown there, up to one frame later (on devices whose video decoder has a low-latency mode, and with a Rubylight PC only in a stream slower than the screen); Balanced with FPS limit to cap pacing; Smoothest video to retain frames at the cost of delay: it keeps a refresh in reserve while late frames need it and for ten seconds after the last one that did, which adds about 10 ms on average at 60 Hz and 4 ms at 120 Hz where frames are often late, for example on a busy Wi-Fi, and up to one refresh (17 ms at 60 Hz) where they keep arriving just before the latest moment the screen takes them. On Android 13 and later, when the stream matches a fixed refresh rate, Low latency can delay a frame by one refresh so the previous frame stays visible. At about 120 Hz and above this can happen the first time two frames compete for the same refresh. Slower screens require repeated conflicts. Ultra low latency never does this. On a screen of up to about 60 Hz, a game that runs steadily at an even fraction of the refresh rate, such as 30 fps on 60 Hz, keeps its own rhythm in every mode but the two low latency ones, so its pictures mostly stay on the screen for the same time. A picture waits one refresh at most for that, usually a few milliseconds on average, but up to three quarters of a refresh for minutes where pictures keep coming right at the last moment for one. It is not used with an upscaler, Render through Vulkan, PC frame timing or a Bluetooth sound delay. On such a screen, with an upscaler or a Bluetooth sound delay, or after 10 seconds without such a rhythm, Rubylight 8.1 evens slower games out by sending their latest picture again in between. In all other cases it sends each picture once. With a PC that takes phase-lock reports (Rubylight), frames are timed to the screen (the overlay's and problem report's “Timed to your screen”) except with Balanced on the vsync queue, an upscaler, Render through Vulkan, Frame Warp or an adaptive refresh screen. Hidden while Variable refresh rate is on."
 
 [[android_setting]]
 key = "more_display"
@@ -2748,6 +2840,15 @@ scope = "global"
 advice = "Open Button remapping, press a digital button and choose its output or Nothing, and choose what the controller connects as (Automatic, Xbox without motion or touchpad, PlayStation or Nintendo). Mappings default to the original button and Connect as to Automatic; both are saved per controller model and apply next stream."
 
 [[android_setting]]
+key = "cover_controls"
+search = ["rear triggers", "foldable", "back buttons"]
+category = "category_controller_main"
+tier = "main"
+kind = "action"
+scope = "global"
+advice = "Use the cover as four buttons while playing on the inner screen of a supported foldable. Leave it off to save power."
+
+[[android_setting]]
 key = "controller_test"
 search = ["controller not working", "button test"]
 category = "category_controller_main"
@@ -2766,6 +2867,17 @@ kind = "bool"
 xml_default = "false"
 scope = "layer"
 advice = "Enable a touchscreen gamepad. The group is hidden on devices without a touchscreen."
+
+[[android_setting]]
+key = "checkbox_osc_below"
+desktop_key = "osc_below"
+category = "category_input_main"
+tier = "main"
+kind = "bool"
+xml_default = "false"
+scope = "layer"
+shown_while = { parent = "checkbox_show_onscreen_controls", on = true }
+advice = "The picture moves up and gets smaller if needed, so the controls sit below it and don’t cover the game."
 
 [[android_setting]]
 key = "checkbox_keyboard_follows_text_fields"
@@ -2836,7 +2948,7 @@ kind = "int"
 xml_default = "7"
 scope = "global"
 desktop_key = "deadzone"
-advice = "Raise to suppress stick drift; lower for small movements. Games can add their own deadzone on top."
+advice = "Raise to suppress stick drift; lower for small movements. Games can add their own deadzone on top. A Look (Stick) touch zone does not use this; it has its own **Skip the game's dead zone**, 0–40%."
 
 [[android_setting]]
 key = "seekbar_stick_outer_deadzone"
@@ -2970,7 +3082,18 @@ kind = "bool"
 xml_default = "false"
 scope = "global"
 desktop_key = "gamepad_radial_wheel"
-advice = "Hold Start for about 0.4 seconds to open the wheel. You can open Control Center, switch mouse mode, open the PC keyboard, change the performance overlay, take a screenshot, save a clip, mute the mic, or disconnect with a chance to cancel. A short press still goes to the game, with no added delay when the wheel is off."
+advice = "Hold Start (or Guide, if chosen below) for about 0.4 seconds to open the wheel. You can open Control Center, switch mouse mode, open the PC keyboard, change the performance overlay, take a screenshot, save a clip, mute the mic, or disconnect with a chance to cancel. A short press still goes to the game, with no added delay when the wheel is off."
+
+[[android_setting]]
+key = "list_gamepad_radial_wheel_button"
+category = "category_controller_shortcuts"
+tier = "more"
+kind = "list"
+xml_default = "start"
+scope = "global"
+desktop_key = "gamepad_radial_wheel_button"
+shown_while = { parent = "gamepad_radial_wheel", on = true }
+advice = "Choose which button opens the radial wheel when held. Start is the default; Guide frees Start long-press for games and replaces holding Guide for the Control Center (a short press and chords still pass Guide to the PC)."
 
 [[android_setting]]
 key = "radial_wheel_places"
@@ -3033,7 +3156,7 @@ tier = "more"
 kind = "bool"
 xml_default = "false"
 scope = "global"
-advice = "Off by default. Enable on handhelds, USB-C telescopic grips or on-screen controls to report this Android device's battery level and charging status as the controller's battery so Steam Big Picture and games can display it. Controllers that already report their own battery are unaffected."
+advice = "Off by default. Enable on handhelds, USB-C telescopic grips or on-screen controls to report this Android device's battery level and charging status as the controller's battery so Steam Big Picture and games can display it. SHIELD controllers and controllers that Nightjar reads over USB keep showing their own battery."
 
 [[android_setting]]
 key = "list_steam_haptics_target"
@@ -3084,6 +3207,16 @@ scope = "global"
 advice = "Opens your keyboard shortcuts. Give one a **Controller combo** there, Select with X, B, A or a D-pad direction, and the PC gets the shortcut without the Control Center opening. The same editor is under Keyboard. See [custom keyboard shortcuts](controls.md#custom-keyboard-shortcuts)."
 
 [[android_setting]]
+key = "control_center_favorites"
+category = "category_stream_menu"
+tier = "more"
+kind = "action"
+scope = "global"
+desktop_key = "control_center_favorites"
+search = ["pins", "compact", "favorites"]
+advice = "Choose up to seven actions and a compact layout. Unavailable actions stay saved for your next stream."
+
+[[android_setting]]
 key = "list_control_center_scale"
 category = "category_stream_menu"
 tier = "more"
@@ -3116,12 +3249,13 @@ advice = "Back by default. Control Center: a handheld's dedicated physical Back 
 
 [[android_setting]]
 key = "checkbox_floating_menu_button"
+search = ["floating button", "overlay button"]
 category = "category_stream_menu"
 tier = "more"
 kind = "bool"
 xml_default = "false"
 scope = "global"
-advice = "Off by default. Shows a round button over the stream that opens the Control Center with a tap; drag it to move it, and it keeps its place across sessions and rotations. **Show menu button** under the menu's More turns it on or off during a stream. Not shown on TVs. Android only: the desktop client opens the menu from the pointer and keys. See [the Control Center](controls.md#the-control-center)."
+advice = "Off by default. Puts a round button over the stream. Tap it to open the Control Center, which drops down from the button on a tablet; drag it to move it, and it keeps its place across sessions and rotations. **Show menu button** under the menu's More turns it on or off during a stream. Not shown on TVs. See [the Control Center](controls.md#the-control-center)."
 
 [[android_setting]]
 key = "list_stream_menu_button_y"
@@ -3414,7 +3548,7 @@ kind = "action"
 scope = "global"
 desktop_key = "capture_system_keys"
 picker = { array = "@array/system_keys_names", default_index = 1 }
-advice = "Always by default. Esc, Alt+Tab, the Windows key and similar go to the PC while input is captured, and an external keyboard's Back key (the Esc key of many Android keyboards) sends Esc on Android 10 and newer; a built-in keyboard's Back stays Back. Android hands Alt+Tab and the Windows key to apps only on Android 16 QPR2 and newer (keyboard capture) and on many Samsung devices; elsewhere, and for Home, power and volume, Android keeps them. In full screen: while the stream is in split screen, a freeform window or picture-in-picture, the system keys and a keyboard's Back as Esc stay with Android, and in full screen they go to the PC again; keys held at the change are released. Keyboard Back sends Windows key and Back button's Control Center take priority for keyboard Back. The Control Center's hotkey (Ctrl+Alt+Shift+Tab by default) and Android's Back gesture open the Control Center. Matches desktop's Send system keys. Stored as the switches `checkbox_capture_system_keys` and `checkbox_system_keys_fullscreen_only`. Applies from the next stream."
+advice = "Always by default. Esc, Alt+Tab, the Windows key and similar go to the PC while input is captured, and an external keyboard's Back key (the Esc key of many Android keyboards) sends Esc on Android 10 and newer; a built-in keyboard's Back stays Back. Android 16.1 and newer support native keyboard capture for Alt+Tab and the Windows key. Many Samsung devices also support these keys. In GitHub builds, you can enable Nightjar’s keyboard accessibility service (`KeyboardAccessibilityService`) in Android Settings to send these shortcuts and keyboard Home while the stream has focus. Play Store builds omit the service. Power and volume stay with Android. In full screen: while the stream is in split screen, a freeform window or picture-in-picture, the system keys and a keyboard's Back as Esc stay with Android, and in full screen they go to the PC again; keys held at the change are released. Keyboard Back sends Windows key and Back button's Control Center take priority for keyboard Back. The Control Center's hotkey (Ctrl+Alt+Shift+Tab by default) and Android's Back gesture open the Control Center. Matches desktop's Send system keys. Stored as the switches `checkbox_capture_system_keys` and `checkbox_system_keys_fullscreen_only`. Applies from the next stream."
 
 [[android_setting]]
 key = "checkbox_back_as_meta"
@@ -3656,7 +3790,7 @@ xml_default = "false"
 scope = "global"
 desktop_key = "controller_audio"
 shown_while = { parent = "checkbox_usb_dualsense", on = true }
-advice = "Enable alongside the USB DualSense driver for native waveform feedback. Hosts that support it (Rubylight) also forward controller speaker, headset and microphone audio. Microphone streaming needs its separate setting and Android permission; the controller mute button follows the stream mute. Reconnect after changing this option. USB only."
+advice = "Enable alongside the USB DualSense driver for native waveform feedback. Hosts that support it (Rubylight) also forward controller speaker, headset and microphone audio; Vibepollo forwards the speaker. Microphone streaming needs its separate setting and Android permission; the controller mute button follows the stream mute. Reconnect after changing this option. USB only."
 
 [[android_setting]]
 key = "checkbox_waveform_rumble_fallback"
@@ -3677,27 +3811,26 @@ scope = "global"
 advice = "Enable to read a wired Nintendo Switch Pro Controller directly: calibrated sticks, Home and Capture, motion, rumble, player lights and battery. Accept Android's USB permission during a stream; Bluetooth and Joy-Con keep Android's input path. See [Switch Pro over USB](controls.md#switch-pro-over-usb)."
 
 [[android_setting]]
-key = "checkbox_usb_forwarding"
+key = "checkbox_usb_ask"
 search = ["steering wheel", "racing wheel", "flight stick", "usb passthrough"]
 category = "category_usb_controllers"
-tier = "more"
+tier = "main"
 kind = "bool"
-xml_default = "false"
+xml_default = "true"
 scope = "global"
-desktop_key = "usb_forwarding"
-advice = "Off by default. Adds USB devices to the Control Center, which hands a device plugged into this one (a drawing tablet, a security key) to the PC until you detach or unplug it or the stream ends. Needs a PC that offers USB forwarding (Rubylight 3.0); hubs and controllers the drivers above take are not listed."
+desktop_key = "usb_ask"
+advice = "Asks once whether to use a wheel, pedals, a flight stick or a drawing tablet on the PC when you plug it in. The answer is kept for that model. Turn it off to choose only in the list of USB devices; see [USB devices](sharing.md#usb-devices)."
 
 [[android_setting]]
 key = "checkbox_usb_auto_forwarding"
-search = ["auto attach"]
+search = ["steering wheel", "racing wheel", "flight stick", "usb passthrough", "auto attach"]
 category = "category_usb_controllers"
 tier = "more"
 kind = "bool"
 xml_default = "true"
 scope = "layer"
 desktop_key = "usb_auto_forwarding"
-shown_while = { parent = "checkbox_usb_forwarding", on = true }
-advice = "Attach devices marked Automatic when the stream starts or you plug them in. Turn this off to keep them here and attach them by hand."
+advice = "Devices that come along by themselves go to the PC when the stream starts or you plug them in. Turn this off to keep them here and choose under USB devices in the Control Center; see [USB devices](sharing.md#usb-devices)."
 
 [[android_setting]]
 key = "list_audio_config"
@@ -3877,7 +4010,7 @@ kind = "list"
 xml_default = "pause"
 scope = "global"
 picker = { array = "@array/during_calls_names", default_index = 0 }
-advice = "Pause keeps a private call away from the PC: while a call is on, this device plays no game sound and sends no microphone, and the stream says so with a Keep playing button for that call. Choose Keep playing for voice chat in an app on this device, such as Discord; Android may still give the microphone to that app alone. A phone call always pauses. Applies to the next stream."
+advice = "Pause keeps a private call away from the PC: while a call is on, this device plays no game sound and sends no microphone, and the stream says so with a Keep playing button for that call. Choose Keep playing for voice chat in an app on this device, such as Discord; Android may still give the microphone to that app alone. A phone call always pauses. With Pause the game is also quieter for as long as the assistant or a navigation app speaks on this device; music and notification tones change nothing. Applies to the next stream."
 
 [[android_setting]]
 key = "checkbox_enable_audiofx"
@@ -3889,26 +4022,16 @@ scope = "global"
 advice = "Enable for Android equalizers or effects. Can add delay and changes the audio output path."
 
 [[android_setting]]
-key = "checkbox_audio_passthrough"
+key = "list_audio_passthrough_format"
 search = ["dolby", "dts", "atmos", "av receiver", "soundbar"]
 category = "category_audio_settings"
 tier = "more"
-kind = "bool"
-xml_default = "false"
+kind = "list"
+xml_default = "off"
 scope = "global"
 desktop_key = "audio_passthrough"
-advice = "Enable for a receiver, soundbar or TV that decodes Dolby Digital or Dolby Digital Plus, or takes multichannel PCM as is. Asks the PC for a format the audio output reports it plays, and keeps Opus otherwise. Dolby comes in 32 ms frames, so sound arrives later than Opus. Android 10 and later; hidden elsewhere."
-
-[[android_setting]]
-key = "list_audio_passthrough_format"
-category = "category_audio_settings"
-tier = "more"
-kind = "list"
-xml_default = "auto"
-scope = "global"
-shown_while = { parent = "checkbox_audio_passthrough", on = true }
 picker = { array = "@array/audio_passthrough_format_names", default_index = 0 }
-advice = "Automatic prefers PCM, then E-AC3, then AC3. Choose one Dolby format for stereo or 5.1 on the next stream. If the output or PC cannot use it, Nightjar keeps Opus."
+advice = "Off keeps Opus. Automatic prefers multichannel PCM, then E-AC3, then AC3, or choose one Dolby format for stereo or 5.1 on the next stream. If an optical or older ARC receiver plays only stereo, choose Dolby Digital for optical or ARC, listed only where the output takes it. Dolby comes in 32 ms frames, so sound arrives later than Opus. Android 10 and later; hidden elsewhere."
 
 [[android_setting]]
 key = "list_sound_buffer"
@@ -4133,15 +4256,6 @@ desktop_key = "wake_relay"
 advice = "Lets paired devices wake sleeping PCs on this local network through this TV without port forwarding. Runs in the background with a quiet notification and pauses while streaming; Android TV in the GitHub build only."
 
 [[android_setting]]
-key = "conntest_auto"
-category = "category_streaming_connection"
-tier = "more"
-kind = "bool"
-xml_default = "true"
-scope = "global"
-advice = "On by default, Nightjar runs its network port test automatically after a connection fails and shows the results. Turn it off to stop those automatic tests; the manual Test the network button still works."
-
-[[android_setting]]
 key = "checkbox_wake_on_lan"
 search = ["wake up pc", "turn on pc", "magic packet", "start computer", "sleeping pc"]
 category = "category_streaming_connection"
@@ -4160,7 +4274,7 @@ kind = "bool"
 xml_default = "true"
 scope = "global"
 desktop_key = "hide_connection_warnings"
-advice = "On by default. Hides automatic in-stream and post-stream warnings, hints, and stutter popups (manual Stream Doctor in the Control Center stays available). Turn off to restore automatic stream warnings and hints. The daily word that a network may charge for data shows either way."
+advice = "On by default. Hides automatic in-stream and post-stream warnings, hints, and stutter popups (manual Stream Doctor in the Control Center stays available). Turn off to restore automatic stream warnings and hints. Shown either way, once per stream: the PC lowered a bitrate you chose yourself, or 4:4:4 full color you turned on is not in this stream. The daily word that a network may charge for data shows either way."
 
 [[android_setting]]
 key = "checkbox_dual_screen"
@@ -4214,8 +4328,8 @@ kind = "bool"
 xml_default = "false"
 scope = "global"
 desktop_key = "compact_overlay_device_info"
-shown_only = "while the performance overlay is on, or with Dual screen mode"
-advice = "Off by default, under Streaming's More rows. Adds this device's battery percentage and local clock time to the compact performance overlay."
+shown_only = "with Compact mode, a customized Standard HUD or Dual screen mode"
+advice = "Shows this device’s battery percentage and local time. If you customize the HUD, choose Standard to show them. Debug always uses its own layout."
 
 [[android_setting]]
 key = "performance_overlay_customize"
@@ -4223,7 +4337,8 @@ category = "category_streaming"
 tier = "more"
 kind = "action"
 scope = "global"
-advice = "Choose Mini, Standard, Detailed or Classic HUD style, toggle individual metrics (FPS, decode time, bitrate, RTT/loss, host CPU/GPU), enable HDR contrast boost, or reset a custom dragged overlay position. Also available live from the Control Center's Overlay and diagnostics page."
+desktop_key = "compact_overlay_metrics"
+advice = "Choose Mini, Standard, Detailed or Classic HUD style, toggle individual metrics (FPS, decode time, bitrate, RTT/loss, host CPU/GPU), enable HDR contrast boost, or reset a custom dragged overlay position. Also available live from the Control Center's Overlay and diagnostics page. When Performance overlay and Dual screen mode are both off, the editor is hidden by default. Search leads to Performance overlay. Saved customizations keep the row visible but inactive."
 
 [[android_setting]]
 key = "theme"
@@ -4234,6 +4349,14 @@ kind = "action"
 scope = "global"
 desktop_key = "theme"
 advice = "Choose System to follow the system theme, Light for the day palette even when the system is dark, Dark for the dark grey theme on app screens, menus and dialogs even when the system uses a light theme (as most TVs do), or OLED black for pure black backgrounds. A TV keeps the night palette with System and with Light. Applies immediately and stays separate from stream profiles. Stored as `theme` (system, light, dark or oled_black); the two switches older versions used, `checkbox_always_dark` and `checkbox_oled_black`, move there on the first read. High contrast keeps the app black whatever is chosen here."
+
+[[android_setting]]
+key = "plugins"
+category = "category_app_main"
+tier = "main"
+kind = "action"
+scope = "global"
+advice = "On Android 11 or newer, try another look for Nightjar without changing the streamed picture. Choose Keep to save it or Go back to return to the previous look."
 
 [[android_setting]]
 key = "list_languages"
@@ -4293,7 +4416,7 @@ kind = "bool"
 xml_default = "false"
 scope = "global"
 desktop_key = "games_outside"
-advice = "Off by default. Lets the names of your PCs' games show outside Nightjar: in the search of Android TV, in a Continue playing channel on its home screen, and as the three games played last under Nightjar's icon, which many launchers also search. On an iPhone or iPad the games show in Spotlight. A search result opens the game's page; an entry on the home screen or under the icon starts the game and wakes its PC. Hidden games never show, Nightjar sends the names nowhere, and a PIN lock turns it off. The home screen of Google TV asks no app for search results and shows no channels of apps."
+advice = "Off by default, on for Apple TV. Lets the names of your PCs' games show outside Nightjar: in the search of Android TV, in a Continue playing channel on its home screen, and as the three games played last under Nightjar's icon, which many launchers also search. On an iPhone or iPad the games show in Spotlight, and on an Apple TV up to 12 played last show above Nightjar on the Home Screen. Android TV search results, Spotlight results on iPhone and iPad, and Top Shelf games on Apple TV open the game's page. On Android TV, entries on the home screen or under the app icon wake the PC and start the game. Hidden games never show, Nightjar sends the names nowhere, and a PIN lock turns it off. The home screen of Google TV asks no app for search results and shows no channels of apps."
 
 [[android_setting]]
 key = "backup_and_sync"
@@ -4345,6 +4468,17 @@ xml_default = "true"
 scope = "global"
 desktop_key = "check_updates"
 advice = "Leave on to look for a newer release on GitHub when the PC list opens, at most every 12 hours; you choose whether to install it. Hidden when the app was installed from Google Play, which updates it."
+
+[[android_setting]]
+key = "checkbox_beta_releases"
+search = ["prerelease", "preview", "nightly", "release candidate"]
+category = "category_ui_settings"
+tier = "more"
+kind = "bool"
+xml_default = "false"
+scope = "global"
+desktop_key = "beta_releases"
+advice = "Turn on to be offered new versions sooner, about every day. They can have bugs. You still choose whether to install each one. Turned off again, you keep the version you have until the next full release. Hidden when the app was installed from Google Play."
 
 [[android_setting]]
 key = "checkbox_small_icon_mode"
@@ -4449,7 +4583,7 @@ tier = "main"
 kind = "bool"
 xml_default = "false"
 scope = "global"
-advice = "Off by default. On Android 12 and later, reports the decoder thread's work time to Android's ADPF hint session so clocks boost if decoding falls behind. Leave off unless testing whether it smooths frame times on your phone."
+advice = "Reports decoding time on Android 12 and later. For Vulkan on Android 13 and later, changes the drawing target from 2 ms to the time between pictures. Vulkan timing reports pause when the device gets warm."
 
 [[android_setting]]
 key = "list_decoder_cpu_warmup"
@@ -4523,6 +4657,16 @@ kind = "list"
 xml_default = "standard"
 scope = "global"
 advice = "Applies only to Low latency direct output (VRR, Vulkan, PyroWave, and upscaling off). Standard uses Nightjar's default display timing. Follow PC frame timing schedules frames from the host clock onto the display's refresh grid (useful on fixed-refresh TVs where default timing judders). Fast V-Sync paces 1:1 streams in a cooperative loop with up to two frames of delay. Immediate releases frames right away without a vsync timestamp (requires no active Bluetooth A/V sync offset). Follow PC frame timing and Fast V-Sync hold frames, so Ultra low latency leaves them out and shows every frame at once; Immediate works with it."
+
+[[android_setting]]
+key = "custom_decoder_flags"
+search = ["mediaformat", "vendor keys", "decoder options", "codec flags"]
+category = "category_advanced_compatibility"
+tier = "more"
+kind = "string"
+xml_default = ""
+scope = "global"
+advice = "Empty by default. Sends extra Android MediaFormat keys to the hardware video decoder before configure(), overriding Nightjar's built-in low-latency and vendor flags. One entry per line (or comma/semicolon-separated): `key=value` for integer, long (`123L`), decimal (`120.0`), or text, and `-key` (or `key=`) to remove a key; lines starting with `#` or `//` are ignored. Wrong keys or values can add delay, break HDR, or prevent decoding (falling back without custom flags if rejected); leave empty unless testing specific decoder keys. Applies to the next stream and decoder benchmark; changing it invalidates previous benchmark results."
 
 [[android_setting]]
 key = "reset_vendor_key_hangs"
@@ -4631,7 +4775,7 @@ advice = "Open to create, rename, duplicate or delete named profiles (sets of st
 [[desktop_setting]]
 key = "settings_version"
 rust_type = "u32"
-default_expr = "6"
+default_expr = "8"
 scope = "migration"
 override_allowed = false
 
@@ -4721,6 +4865,14 @@ override_allowed = true
 android_key = "checkbox_enable_hdr"
 
 [[desktop_setting]]
+key = "hdr_screen_switch"
+search = ["use hdr", "windows hdr", "auto hdr"]
+rust_type = "bool"
+default_expr = "true"
+scope = "global"
+override_allowed = false
+
+[[desktop_setting]]
 key = "hdr_desktop_brightness"
 rust_type = "bool"
 default_expr = "false"
@@ -4802,11 +4954,12 @@ android_key = "checkbox_mute_on_focus_loss"
 
 [[desktop_setting]]
 key = "audio_passthrough"
+search = ["dolby", "dts", "atmos", "av receiver", "soundbar"]
 rust_type = "bool"
 default_expr = "false"
 scope = "layer"
 override_allowed = true
-android_key = "checkbox_audio_passthrough"
+android_key = "list_audio_passthrough_format"
 
 [[desktop_setting]]
 key = "sound_buffer"
@@ -4816,6 +4969,14 @@ default_expr = "nightjar_policy::audio_reserve::SoundBuffer::Automatic"
 scope = "global"
 override_allowed = false
 android_key = "list_sound_buffer"
+
+[[desktop_setting]]
+key = "sound_period"
+search = ["crackle", "stutter", "audio delay", "audio latency"]
+rust_type = "SoundPeriod"
+default_expr = "SoundPeriod::Automatic"
+scope = "global"
+override_allowed = false
 
 [[desktop_setting]]
 key = "window_mode"
@@ -4839,6 +5000,14 @@ default_expr = "VideoScaling::Fit"
 scope = "layer"
 override_allowed = true
 android_key = "video_scaling"
+
+[[desktop_setting]]
+key = "screen_timeout_minutes"
+rust_type = "u32"
+default_expr = "0"
+scope = "layer"
+override_allowed = true
+android_key = "screen_timeout_minutes"
 
 [[desktop_setting]]
 key = "align_video_top"
@@ -4897,6 +5066,14 @@ override_allowed = true
 android_key = "checkbox_phase_lock"
 
 [[desktop_setting]]
+key = "webos_game_mode"
+search = ["homebrew", "picture mode", "trumotion", "oled motion", "low latency", "input lag"]
+rust_type = "bool"
+default_expr = "true"
+scope = "global"
+override_allowed = false
+
+[[desktop_setting]]
 key = "overlay"
 rust_type = "bool"
 default_expr = "false"
@@ -4936,6 +5113,15 @@ override_allowed = true
 android_key = "performance_overlay_panel_opacity"
 
 [[desktop_setting]]
+key = "compact_overlay_metrics"
+search = ["customize performance hud", "decode time", "round trip", "packet loss", "cpu usage", "gpu usage"]
+rust_type = "u32"
+default_expr = "nightjar_policy::overlay::COMPACT_METRICS"
+scope = "layer"
+override_allowed = true
+android_key = "performance_overlay_customize"
+
+[[desktop_setting]]
 key = "compact_overlay_device_info"
 rust_type = "bool"
 default_expr = "false"
@@ -4966,6 +5152,14 @@ default_expr = "100"
 scope = "layer"
 override_allowed = true
 android_key = "seekbar_mouse_speed"
+
+[[desktop_setting]]
+key = "scroll_speed"
+search = ["scroll sensitivity", "scrolling speed", "trackpad scroll", "wheel speed"]
+rust_type = "u32"
+default_expr = "100"
+scope = "layer"
+override_allowed = true
 
 [[desktop_setting]]
 key = "mouse_nav_buttons"
@@ -5062,12 +5256,12 @@ scope = "layer"
 override_allowed = true
 
 [[desktop_setting]]
-key = "siri_remote_pointer"
-search = ["siri remote", "remote mouse", "apple tv remote", "trackpad"]
-rust_type = "bool"
-default_expr = "false"
-scope = "global"
-override_allowed = false
+key = "siri_remote_use"
+search = ["siri remote", "apple tv remote", "remote mouse", "trackpad", "arrow keys"]
+rust_type = "nightjar_policy::siri_remote::Use"
+default_expr = "nightjar_policy::siri_remote::Use::Default"
+scope = "layer"
+override_allowed = true
 
 [[desktop_setting]]
 key = "swap_face_buttons"
@@ -5164,6 +5358,22 @@ override_allowed = true
 android_key = "gamepad_radial_wheel"
 
 [[desktop_setting]]
+key = "gamepad_radial_wheel_button"
+rust_type = "nightjar_policy::radial_wheel::HoldButton"
+default_expr = "nightjar_policy::radial_wheel::HoldButton::Start"
+scope = "layer"
+override_allowed = true
+android_key = "list_gamepad_radial_wheel_button"
+
+[[desktop_setting]]
+key = "control_center_favorites"
+rust_type = "String"
+default_expr = "String::new()"
+scope = "global"
+override_allowed = false
+android_key = "control_center_favorites"
+
+[[desktop_setting]]
 key = "radial_wheel_slots"
 rust_type = "String"
 default_expr = "String::new()"
@@ -5228,14 +5438,8 @@ override_allowed = true
 android_key = "seekbar_trigger_deadzone"
 
 [[desktop_setting]]
-key = "disable_rumble"
-rust_type = "bool"
-default_expr = "false"
-scope = "layer"
-override_allowed = true
-
-[[desktop_setting]]
 key = "rumble_feel"
+search = ["rumble", "haptics", "force feedback"]
 rust_type = "nightjar_policy::rumble::RumbleFeel"
 default_expr = "nightjar_policy::rumble::RumbleFeel::Standard"
 scope = "layer"
@@ -5249,6 +5453,30 @@ rust_type = "bool"
 default_expr = "false"
 scope = "layer"
 override_allowed = true
+
+[[desktop_setting]]
+key = "local_steam_buttons"
+search = ["steam button", "quick access", "steam menu", "guide button"]
+rust_type = "bool"
+default_expr = "false"
+scope = "layer"
+override_allowed = true
+
+[[desktop_setting]]
+key = "steam_game_layout"
+search = ["steam input", "controller layout", "controller profile", "remote play", "back buttons"]
+rust_type = "bool"
+default_expr = "false"
+scope = "layer"
+override_allowed = true
+
+[[desktop_setting]]
+key = "steam_controller_direct"
+search = ["steam input", "back grips", "trackpads", "double input"]
+rust_type = "SteamControllerDirect"
+default_expr = "SteamControllerDirect::Automatic"
+scope = "global"
+override_allowed = false
 
 [[desktop_setting]]
 key = "decoder"
@@ -5304,7 +5532,8 @@ scope = "global"
 override_allowed = false
 
 [[desktop_setting]]
-key = "steamos_dock_vrr_recovery"
+key = "amd_stable_clocks"
+search = ["amd", "gpu clocks", "power profile", "decode time"]
 rust_type = "bool"
 default_expr = "false"
 scope = "global"
@@ -5357,14 +5586,6 @@ default_expr = "false"
 scope = "layer"
 override_allowed = true
 android_key = "checkbox_mic_auto_gain"
-
-[[desktop_setting]]
-key = "cursor_shapes"
-search = ["mouse lag", "invisible cursor", "two cursors"]
-rust_type = "bool"
-default_expr = "true"
-scope = "layer"
-override_allowed = true
 
 [[desktop_setting]]
 key = "network_grace_ms"
@@ -5438,6 +5659,14 @@ override_allowed = true
 android_key = "jumbo_frames"
 
 [[desktop_setting]]
+key = "webos_root_tune"
+search = ["rooted", "homebrew", "udp buffer", "packet loss", "out of memory"]
+rust_type = "bool"
+default_expr = "true"
+scope = "global"
+override_allowed = false
+
+[[desktop_setting]]
 key = "wifi_keepawake"
 rust_type = "bool"
 default_expr = "false"
@@ -5469,12 +5698,19 @@ override_allowed = true
 android_key = "checkbox_wake_on_lan"
 
 [[desktop_setting]]
-key = "usb_forwarding"
+key = "no_usb_devices"
 rust_type = "bool"
 default_expr = "false"
-scope = "layer"
-override_allowed = true
-android_key = "checkbox_usb_forwarding"
+scope = "runtime"
+override_allowed = false
+
+[[desktop_setting]]
+key = "usb_ask"
+rust_type = "bool"
+default_expr = "true"
+scope = "global"
+override_allowed = false
+android_key = "checkbox_usb_ask"
 
 [[desktop_setting]]
 key = "usb_auto_forwarding"
@@ -5753,7 +5989,7 @@ android_key = "checkbox_small_icon_mode"
 [[desktop_setting]]
 key = "games_outside"
 rust_type = "bool"
-default_expr = "false"
+default_expr = "cfg!(target_os = \"tvos\")"
 scope = "global"
 override_allowed = false
 android_key = "checkbox_games_outside"
@@ -5823,6 +6059,20 @@ override_allowed = false
 
 [[desktop_setting]]
 key = "control_center_opened"
+rust_type = "bool"
+default_expr = "false"
+scope = "ui_state"
+override_allowed = false
+
+[[desktop_setting]]
+key = "menu_hint_shown"
+rust_type = "bool"
+default_expr = "false"
+scope = "ui_state"
+override_allowed = false
+
+[[desktop_setting]]
+key = "input_monitoring_help_hidden"
 rust_type = "bool"
 default_expr = "false"
 scope = "ui_state"
@@ -5923,6 +6173,15 @@ override_allowed = false
 android_key = "checkbox_check_updates"
 
 [[desktop_setting]]
+key = "beta_releases"
+search = ["prerelease", "preview", "nightly", "release candidate"]
+rust_type = "bool"
+default_expr = "false"
+scope = "global"
+override_allowed = false
+android_key = "checkbox_beta_releases"
+
+[[desktop_setting]]
 key = "wake_relay"
 rust_type = "bool"
 default_expr = "false"
@@ -5955,6 +6214,7 @@ override_allowed = false
 
 [[desktop_setting]]
 key = "floating_stream_button"
+search = ["floating button", "overlay button"]
 rust_type = "bool"
 default_expr = "cfg!(target_os = \"ios\")"
 scope = "layer"
@@ -5999,6 +6259,14 @@ default_expr = "false"
 scope = "layer"
 override_allowed = true
 android_key = "checkbox_show_onscreen_controls"
+
+[[desktop_setting]]
+key = "osc_below"
+rust_type = "bool"
+default_expr = "false"
+scope = "layer"
+override_allowed = true
+android_key = "checkbox_osc_below"
 
 [[desktop_setting]]
 key = "osc_auto_hide"
@@ -6140,6 +6408,14 @@ override_allowed = true
 android_key = "checkbox_hdr_max_brightness"
 
 [[desktop_setting]]
+key = "hdr_white_nits"
+rust_type = "u32"
+default_expr = "nightjar_policy::hdr_white::DEFAULT_NITS"
+scope = "layer"
+override_allowed = true
+search = ["hdr too dark", "paper white"]
+
+[[desktop_setting]]
 key = "gamepad_motion_fallback"
 rust_type = "bool"
 default_expr = "false"
@@ -6196,12 +6472,5 @@ override_allowed = false
 key = "mcp_max_actions_per_sec"
 rust_type = "u32"
 default_expr = "10"
-scope = "global"
-override_allowed = false
-
-[[desktop_setting]]
-key = "mcp_spectator_virtual_display"
-rust_type = "bool"
-default_expr = "true"
 scope = "global"
 override_allowed = false

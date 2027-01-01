@@ -33,7 +33,9 @@ import static org.junit.Assert.*;
 import static org.robolectric.Shadows.shadowOf;
 
 @RunWith(RobolectricTestRunner.class)
-@Config(sdk = 33, application = Application.class)
+@Config(sdk = 33, application = Application.class,
+        shadows = com.limelight.PcViewLifecycleTest.NoNativeMoonBridge.class,
+        instrumentedPackages = "com.limelight.nvstream.jni")
 public class UsbForwardingTest {
     private Context context;
     private UsbManager usbManager;
@@ -51,12 +53,25 @@ public class UsbForwardingTest {
         Runnable listener;
         final List<Integer> detached = Collections.synchronizedList(new ArrayList<>());
         final List<String> attached = new ArrayList<>();
+        final List<String> resumed = new ArrayList<>();
         // How long a detach takes, as the engine waits for the device's transfers.
         volatile long detachMs;
 
-        @Override public int attach(int fd, String path, String name) {
+        /** The launch the last attach was for, and the ones that ended. */
+        long ahead;
+        final List<Long> endedAhead = new ArrayList<>();
+
+        @Override public int attach(int fd, String path, String name, long ahead) {
             attached.add(fd + " " + path + " " + name);
+            this.ahead = ahead;
             return result;
+        }
+        @Override public void endAhead(long ahead) {
+            endedAhead.add(ahead);
+        }
+        @Override public int resume(int requestId, int fd, String path) {
+            resumed.add(requestId + " " + fd + " " + path);
+            return requestId;
         }
         @Override public boolean detach(int requestId) {
             if (detachMs > 0) {
@@ -135,11 +150,29 @@ public class UsbForwardingTest {
     public void setUp() {
         context = org.robolectric.RuntimeEnvironment.getApplication();
         usbManager = (UsbManager) context.getSystemService(Context.USB_SERVICE);
-        forwarding = new UsbForwarding(context, usbManager, prefs, bridge, device -> {
+        forwarding = forwarding();
+    }
+
+    private UsbForwarding forwarding() {
+        return new UsbForwarding(context, usbManager, prefs, bridge, device -> {
             FakeConnection connection = new FakeConnection(40 + connections.size());
             connections.add(connection);
             return connection;
         }, worker, text -> messages.add(text.toString()));
+    }
+
+    @org.junit.After
+    public void tearDown() {
+        forwarding.stop();
+        UsbAnswers.streamStarts(false, "pc");
+        UsbAnswers.before(context, "pc");
+    }
+
+    /** The device's row in the stream's list, as the shared table makes it. */
+    private UsbTable.Row row(UsbDevice device) {
+        List<UsbTable.Row> rows = UsbTable.rows(Collections.singletonList(device), forwarding.answers(), forwarding::stand, true, "ready", true);
+        assertEquals(1, rows.size());
+        return rows.get(0);
     }
 
     private ShadowUsbManager shadowUsb() {
@@ -180,6 +213,35 @@ public class UsbForwardingTest {
         worker.runAll();
         bridge.changed("[" + entry(7, "attached", null) + "]");
         return tablet;
+    }
+
+    private static android.hardware.usb.UsbInterface face(int kind) {
+        android.hardware.usb.UsbInterface face = Shadow.newInstanceOf(android.hardware.usb.UsbInterface.class);
+        ReflectionHelpers.setField(face, "mClass", kind);
+        return face;
+    }
+
+    /** Android sees nothing of what these do, so the stream asks (nightjar#526). */
+    @Test
+    public void whatAPersonPlaysWithCountsAsInputWhileItIsForwardedAndADriveDoesNot() {
+        int[] taken = {0};
+        forwarding.setOnInputTaken(() -> taken[0]++);
+        UsbDevice drive = device("/dev/bus/usb/001/007", "Drive", 0, 0x0781, 0x5567, face(UsbConstants.USB_CLASS_MASS_STORAGE));
+        UsbDevice pad = device("/dev/bus/usb/001/008", "Pad", 0, 0x054c, 0x0ce6, face(UsbConstants.USB_CLASS_AUDIO),
+                face(UsbConstants.USB_CLASS_HID));
+        shadowUsb().addOrUpdateUsbDevice(drive, true);
+        shadowUsb().addOrUpdateUsbDevice(pad, true);
+        forwarding.choose(drive);
+        worker.runAll();
+        assertFalse(forwarding.takesInput());
+        assertEquals(0, taken[0]);
+        forwarding.choose(pad);
+        assertTrue("already while it is being attached", forwarding.takesInput());
+        assertEquals("picked or plugged in", 1, taken[0]);
+        worker.runAll();
+        assertTrue(forwarding.takesInput());
+        forwarding.stop();
+        assertFalse(forwarding.takesInput());
     }
 
     @Test
@@ -230,22 +292,17 @@ public class UsbForwardingTest {
         worker.runAll();
         assertEquals(java.util.Arrays.asList("release:/dev/bus/usb/001/003", "open:/dev/bus/usb/001/003"), order);
         assertFalse(UsbForwarding.isAutoForwarded(context, pad));
-        forwarding.setAuto(Collections.singletonList(pad), new boolean[] {true});
+        forwarding.bringAlong(row(pad), true);
         assertTrue(UsbForwarding.isAutoForwarded(context, pad));
-        // When USB forwarding is enabled, UsbDriverService must not claim an auto-forwarded
-        // device even before UsbForwarding.startAuto() runs at stream connect (nightjar#242).
+        // UsbDriverService must not claim an auto-forwarded device even before UsbForwarding.startAuto() runs at stream connect (nightjar#242).
         forwarding.stop();
         assertFalse(UsbForwarding.isForwardingDevice(pad));
-        prefs.usbForwarding = true;
         assertFalse(com.limelight.binding.input.driver.UsbDriverService.shouldClaimDevice(context, pad, prefs));
         prefs.usbAutoForwarding = false;
         assertTrue(com.limelight.binding.input.driver.UsbDriverService.shouldClaimDevice(context, pad, prefs));
         prefs.usbAutoForwarding = true;
-        prefs.usbForwarding = false;
-        assertTrue(com.limelight.binding.input.driver.UsbDriverService.shouldClaimDevice(context, pad, prefs));
-        context.getSharedPreferences(UsbForwarding.AUTO_PREFS, Context.MODE_PRIVATE).edit().clear().commit();
+        context.getSharedPreferences(UsbAnswers.PREFS, Context.MODE_PRIVATE).edit().clear().commit();
         assertFalse(UsbForwarding.isAutoForwarded(context, pad));
-        prefs.usbForwarding = true;
         assertTrue(com.limelight.binding.input.driver.UsbDriverService.shouldClaimDevice(context, pad, prefs));
     }
 
@@ -259,24 +316,32 @@ public class UsbForwardingTest {
         UsbDevice tablet = tablet();
         shadowUsb().addOrUpdateUsbDevice(tablet, true);
         forwarding.choose(tablet);
-        assertEquals(Collections.singletonList(text(R.string.usb_forwarding_asking, "Drawing Tablet")), messages);
+        assertEquals(UsbTable.Stand.ON_ITS_WAY, forwarding.stand(tablet));
         assertTrue("attaching waits for the attach thread", bridge.attached.isEmpty());
         worker.runAll();
         assertEquals(Collections.singletonList("40 /dev/bus/usb/001/004 Drawing Tablet"), bridge.attached);
         bridge.changed("[" + entry(7, "opening", null) + "]");
-        assertEquals(1, messages.size());
+        assertTrue("its row says that it is on its way", messages.isEmpty());
         bridge.changed("[" + entry(7, "attached", null) + "]");
-        assertEquals(text(R.string.usb_forwarding_attached, "Drawing Tablet"), messages.get(1));
+        assertEquals(Collections.singletonList(text(R.string.usb_forwarding_attached, "Drawing Tablet")), messages);
         assertTrue(forwarding.isForwarded(tablet));
-        assertEquals(text(R.string.usb_forwarding_detach, "Drawing Tablet"), forwarding.label(tablet).toString());
+        assertEquals(UsbTable.Stand.ON_PC, forwarding.stand(tablet));
+        assertEquals(UsbTable.Act.GIVE_BACK, row(tablet).act);
         // The same list again says nothing new.
         bridge.changed(bridge.list);
-        assertEquals(2, messages.size());
+        assertEquals(1, messages.size());
         bridge.changed("[" + entry(7, "ended", "\"state\":\"refused\",\"reason\":\"limit\"") + "]");
         assertEquals(text(R.string.usb_forwarding_refused, "Drawing Tablet", text(R.string.usb_forwarding_reason_limit)),
-                messages.get(2));
+                messages.get(1));
         assertEquals(1, connections.get(0).closes);
         assertFalse(forwarding.isForwarded(tablet));
+        // The row says why, as a sentence of its own, and offers to try again until it is unplugged.
+        assertEquals(UsbTable.Stand.FAILED, forwarding.stand(tablet));
+        assertEquals("The PC has as many USB devices attached as it allows", forwarding.why(tablet));
+        assertEquals(UsbTable.Act.USE, row(tablet).act);
+        forwarding.choose(tablet);
+        assertEquals(UsbTable.Stand.ON_ITS_WAY, forwarding.stand(tablet));
+        assertNull(forwarding.why(tablet));
     }
 
     @Test
@@ -294,8 +359,8 @@ public class UsbForwardingTest {
         shadowUsb().addOrUpdateUsbDevice(tablet, true);
         forwarding.choose(tablet);
         worker.runAll();
-        assertEquals(text(R.string.usb_forwarding_failed, "Drawing Tablet", text(R.string.usb_forwarding_code_unsupported)),
-                messages.get(1));
+        assertEquals(Collections.singletonList(text(R.string.usb_forwarding_failed, "Drawing Tablet",
+                text(R.string.usb_forwarding_code_unsupported))), messages);
         assertEquals(1, connections.get(0).closes);
         assertFalse(forwarding.isForwarded(tablet));
     }
@@ -308,7 +373,8 @@ public class UsbForwardingTest {
         for (int code : codes) texts.add(UsbForwarding.codeReason(code));
         assertEquals(codes.length, texts.size());
         assertFalse(texts.contains(R.string.usb_forwarding_reason_unknown));
-        String[] reasons = {"permission", "disabled", "limit", "driver", "tunnel_timeout", "device_error", "session_end"};
+        String[] reasons = {"permission", "disabled", "limit", "driver", "tunnel_timeout", "device_error", "session_end",
+                "locked", "network_adapter", "too_many", "restart"};
         texts.clear();
         for (String reason : reasons) texts.add(UsbForwarding.reasonString(reason));
         assertEquals(reasons.length, texts.size());
@@ -409,13 +475,52 @@ public class UsbForwardingTest {
         assertTrue(bridge.detached.isEmpty());
     }
 
+    /** What was attached before the launch belongs to it, and the stream goes on with it. */
+    @Test
+    public void whatALaunchAttachedStaysWithItsStream() {
+        UsbDevice tablet = tablet();
+        shadowUsb().addOrUpdateUsbDevice(tablet, true);
+        forwarding.answers().answer(UsbForwarding.autoKey(tablet), true, true);
+        forwarding.answers().answer("056a:0375", true, true);
+        assertEquals(Collections.singletonList(tablet), UsbForwarding.comingAlong(context, prefs));
+        forwarding.startAhead(5);
+        worker.runAll();
+        assertEquals(1, bridge.attached.size());
+        assertEquals(5, bridge.ahead);
+        // A second look, as after "Quit and start", is still the same launch.
+        forwarding.startAhead(5);
+        worker.runAll();
+        assertEquals(1, bridge.attached.size());
+
+        forwarding.startAuto();
+        worker.runAll();
+        assertEquals("it is there already", 1, bridge.attached.size());
+        UsbDevice other = device("/dev/bus/usb/001/005", "Drawing Tablet", 0, 0x056A, 0x0375);
+        shadowUsb().addOrUpdateUsbDevice(other, true);
+        plugIn(other);
+        worker.runAll();
+        assertEquals(2, bridge.attached.size());
+        assertEquals("the engine knows whether its stream is up", 5, bridge.ahead);
+        forwarding.stop();
+        worker.runAll();
+        assertEquals(Collections.singletonList(5L), bridge.endedAhead);
+    }
+
+    @Test
+    public void aStreamThatBroughtNothingAheadEndsNothing() {
+        assertTrue(UsbForwarding.comingAlong(context, prefs).isEmpty());
+        forwarding.startAuto();
+        forwarding.stop();
+        worker.runAll();
+        assertTrue(bridge.endedAhead.isEmpty());
+    }
+
     @Test
     public void pausedAutomaticListKeepsManualAccessAndTheSavedModel() {
         UsbDevice tablet = tablet();
         shadowUsb().addOrUpdateUsbDevice(tablet, true);
-        context.getSharedPreferences(UsbForwarding.AUTO_PREFS, Context.MODE_PRIVATE).edit()
-                .putStringSet(UsbForwarding.AUTO_KEY, Collections.singleton(UsbForwarding.autoKey(tablet))).commit();
-        prefs.usbForwarding = true;
+        context.getSharedPreferences(UsbAnswers.PREFS, Context.MODE_PRIVATE).edit()
+                .putStringSet(UsbAnswers.ALONG, Collections.singleton(UsbForwarding.autoKey(tablet))).commit();
         prefs.usbAutoForwarding = false;
         forwarding = new UsbForwarding(context, usbManager, prefs, bridge, device -> new FakeConnection(40),
                 worker, text -> messages.add(text.toString()));
@@ -441,6 +546,111 @@ public class UsbForwardingTest {
         shadowOf(Looper.getMainLooper()).idle();
         assertEquals(Collections.singletonList(text(R.string.usb_forwarding_permission_denied, "Drawing Tablet")), messages);
         assertTrue(connections.isEmpty());
+        assertEquals(UsbTable.Stand.FAILED, forwarding.stand(tablet));
+        assertEquals(text(R.string.usb_android_refused), forwarding.why(tablet));
+    }
+
+    private void answered(UsbDevice device, boolean yes) {
+        UsbGear.answered(context, UsbForwarding.ACTION_PERMISSION, device, yes);
+        worker.runAll();
+    }
+
+    @Test
+    public void theSwitchCountsOnceAndroidSaysYes() {
+        UsbDevice camera = UsbGear.device("/dev/bus/usb/001/011", "Webcam", 0x046d, 0x082d, new int[] {14, 1, 0});
+        shadowUsb().addOrUpdateUsbDevice(camera, false);
+        forwarding.bringAlong(row(camera), true);
+        assertTrue(forwarding.asksAbout(camera));
+        answered(camera, false);
+        assertFalse(UsbForwarding.isAutoForwarded(context, camera));
+        assertTrue("no later start asks", UsbForwarding.comingAlong(context, prefs).isEmpty());
+        forwarding.bringAlong(row(camera), true);
+        answered(camera, true);
+        assertTrue(UsbForwarding.isAutoForwarded(context, camera));
+        assertEquals(1, bridge.attached.size());
+        forwarding.bringAlong(row(camera), false);
+        assertFalse(UsbForwarding.isAutoForwarded(context, camera));
+    }
+
+    /** The model keeps its mark, but after one no neither a launch nor a stream asks by itself. */
+    @Test
+    public void aNoAboutAMarkedModelIsNotAskedAgainUntilSomebodyLendsIt() {
+        UsbDevice tablet = tablet();
+        shadowUsb().addOrUpdateUsbDevice(tablet, false);
+        forwarding.answers().answer(UsbForwarding.autoKey(tablet), true, true);
+        assertEquals(Collections.singletonList(tablet), UsbForwarding.comingAlong(context, prefs));
+        forwarding.startAhead(5);
+        assertTrue(forwarding.asksAbout(tablet));
+        answered(tablet, false);
+        forwarding.startAuto();
+        assertFalse(forwarding.asksAbout(tablet));
+        forwarding.stop();
+
+        assertTrue("the next launch waits for nobody", UsbForwarding.comingAlong(context, prefs).isEmpty());
+        forwarding = new UsbForwarding(context, usbManager, prefs, bridge, device -> new FakeConnection(40), new Worker(),
+                text -> messages.add(text.toString()));
+        forwarding.startAuto();
+        assertFalse(forwarding.asksAbout(tablet));
+        assertTrue(UsbForwarding.isAutoForwarded(context, tablet));
+        assertEquals("and the list says why", UsbTable.State.FAILED, row(tablet).state);
+        assertEquals(text(R.string.usb_android_refused), forwarding.why(tablet));
+
+        forwarding.use(row(tablet));
+        assertTrue(forwarding.asksAbout(tablet));
+        answered(tablet, true);
+        assertTrue(forwarding.isForwarded(tablet));
+        shadowUsb().addOrUpdateUsbDevice(tablet, false);
+        assertEquals("the yes counts from then on", Collections.singletonList(tablet), UsbForwarding.comingAlong(context, prefs));
+    }
+
+    @Test
+    public void whatGotNoAnswerBeforeTheLaunchIsAskedForOnceMoreInTheStream() {
+        UsbDevice tablet = tablet();
+        shadowUsb().addOrUpdateUsbDevice(tablet, true);
+        forwarding.answers().answer(UsbForwarding.autoKey(tablet), true, true);
+        bridge.result = MoonBridge.USB_NO_STREAM;
+        forwarding.startAhead(5);
+        worker.runAll();
+        assertEquals("the launch goes on", UsbTable.Stand.FAILED, forwarding.stand(tablet));
+        forwarding.startAhead(5);
+        worker.runAll();
+        bridge.attached.clear();
+        bridge.result = 7;
+        forwarding.startAuto();
+        worker.runAll();
+        assertEquals(1, bridge.attached.size());
+        assertTrue(forwarding.isForwarded(tablet));
+    }
+
+    /** The request before the launch may still wait for its answer when the stream is there already. */
+    @Test
+    public void aLateSilenceIsAskedForOnceMoreToo() {
+        UsbDevice tablet = tablet();
+        shadowUsb().addOrUpdateUsbDevice(tablet, true);
+        forwarding.answers().answer(UsbForwarding.autoKey(tablet), true, true);
+        bridge.result = MoonBridge.USB_NO_STREAM;
+        forwarding.startAhead(5);
+        forwarding.startAuto();
+        assertTrue(bridge.attached.isEmpty());
+        worker.runAll();
+        worker.runAll();
+        worker.runAll();
+        assertEquals("once, not for ever", 2, bridge.attached.size());
+        assertEquals(UsbTable.Stand.FAILED, forwarding.stand(tablet));
+    }
+
+    @Test
+    public void aRefusalByThePcBeforeTheLaunchIsNotAskedAgain() {
+        UsbDevice tablet = tablet();
+        shadowUsb().addOrUpdateUsbDevice(tablet, true);
+        forwarding.answers().answer(UsbForwarding.autoKey(tablet), true, true);
+        forwarding.startAhead(5);
+        worker.runAll();
+        bridge.changed("[" + entry(7, "ended", "\"state\":\"refused\",\"reason\":\"permission\"") + "]");
+        forwarding.startAuto();
+        worker.runAll();
+        assertEquals(1, bridge.attached.size());
+        assertEquals(UsbTable.Stand.FAILED, forwarding.stand(tablet));
     }
 
     private void plugIn(UsbDevice device) {
@@ -451,19 +661,34 @@ public class UsbForwardingTest {
     }
 
     @Test
-    public void tickedDevicesAreForwardedOnceThePcTakesThemAndWhenPluggedInAgain() {
+    public void anAnswerCountsForItsModelOnEveryPort() {
+        UsbDevice tablet = tablet();
+        ReflectionHelpers.setField(tablet, "mManufacturerName", "Wacom");
+        UsbDevice twin = device("/dev/bus/usb/001/005", "Drawing Tablet", 0, 0x056A, 0x0374);
+        UsbDevice other = device("/dev/bus/usb/001/006", "Drawing Tablet", 0, 0x056A, 0x0375);
+        for (UsbDevice device : java.util.Arrays.asList(tablet, twin, other)) shadowUsb().addOrUpdateUsbDevice(device, true);
+        assertEquals("with its maker in the list", "Wacom Drawing Tablet", row(tablet).name);
+        forwarding.use(row(tablet));
+        assertTrue(forwarding.comesAlong(twin));
+        assertFalse(forwarding.comesAlong(other));
+        assertTrue(forwarding.isForwarded(tablet));
+        assertFalse("the press was about one device", forwarding.isForwarded(twin));
+    }
+
+    @Test
+    public void whatWasLentComesAlongInTheNextStreamAndWhenPluggedInAgain() {
         UsbDevice tablet = tablet();
         UsbDevice other = device("/dev/bus/usb/001/005", "Security Key", 0, 0x1050, 0x0407);
         shadowUsb().addOrUpdateUsbDevice(tablet, true);
         shadowUsb().addOrUpdateUsbDevice(other, true);
         assertEquals("056a:0374", UsbForwarding.autoKey(tablet));
-        // Ticking one attaches it now and remembers it for the next streams.
-        forwarding.setAuto(java.util.Arrays.asList(tablet, other), new boolean[] {true, false});
+        // "Use on PC" attaches it now and remembers a tablet for the next streams.
+        forwarding.use(row(tablet));
         worker.runAll();
         assertEquals(Collections.singletonList("40 /dev/bus/usb/001/004 Drawing Tablet"), bridge.attached);
         forwarding.stop();
 
-        // The next stream: nothing before the PC is known to take USB devices, then the ticked one only.
+        // The next stream: nothing before the PC is known to take USB devices, then what comes along only.
         forwarding = new UsbForwarding(context, usbManager, prefs, bridge, device -> {
             FakeConnection connection = new FakeConnection(40 + connections.size());
             connections.add(connection);
@@ -471,8 +696,8 @@ public class UsbForwardingTest {
         }, new Worker(), text -> messages.add(text.toString()));
         bridge.attached.clear();
         bridge.detached.clear();
-        assertTrue(forwarding.isAuto(tablet));
-        assertFalse(forwarding.isAuto(other));
+        assertTrue(forwarding.comesAlong(tablet));
+        assertFalse(forwarding.comesAlong(other));
         plugIn(other);
         assertTrue(bridge.attached.isEmpty());
         forwarding.startAuto();
@@ -494,14 +719,61 @@ public class UsbForwardingTest {
         plugIn(other);
         assertFalse(forwarding.isForwarded(other));
 
-        // Unticking keeps it attached for now but not next time.
-        forwarding.setAuto(Collections.singletonList(moved), new boolean[] {false});
+        // "Bring it along by itself" switched off keeps it attached for now but not next time.
+        forwarding.bringAlong(row(moved), false);
         assertTrue(forwarding.isForwarded(moved));
-        assertFalse(forwarding.isAuto(moved));
+        assertFalse(forwarding.comesAlong(moved));
+    }
+
+    /** What was chosen before the stream for something that is not play gear: it comes along with that stream alone. */
+    @Test
+    public void whatWasChosenOnceComesAlongWithOneStream() {
+        UsbDevice key = device("/dev/bus/usb/001/005", "Security Key", 0, 0x1050, 0x0407);
+        shadowUsb().addOrUpdateUsbDevice(key, true);
+        UsbAnswers.before(context, "pc").answer(UsbForwarding.autoKey(key), false, true);
+        assertFalse("not kept", UsbForwarding.isAutoForwarded(context, key));
+        // A game on another PC comes first: the answer was not about that one.
+        UsbAnswers.streamStarts(false, "other");
+        assertFalse(UsbForwarding.reservedForAuto(context, key, prefs));
+        assertFalse(UsbAnswers.before(context, "other").once(UsbForwarding.autoKey(key)));
+        assertTrue(UsbAnswers.before(context, "PC").once(UsbForwarding.autoKey(key)));
+
+        UsbAnswers.streamStarts(false, "pc");
+        assertTrue(UsbForwarding.reservedForAuto(context, key, prefs));
+        forwarding = forwarding();
+        forwarding.startAuto();
+        assertTrue(forwarding.isForwarded(key));
+        forwarding.stop();
+
+        // A reconnect takes it along again; the next stream does not.
+        UsbAnswers.streamStarts(true, "pc");
+        assertTrue(new UsbAnswers(context).once(UsbForwarding.autoKey(key)));
+        UsbAnswers.streamStarts(false, "pc");
+        assertFalse(UsbForwarding.reservedForAuto(context, key, prefs));
+        // An answer in the launcher counts for the stream after it, and says nothing about the one before.
+        UsbDevice drive = device("/dev/bus/usb/001/006", "Ultra", 0, 0x0781, 0x5581);
+        new UsbAnswers(context).answer(UsbForwarding.autoKey(key), false, true);
+        UsbAnswers.before(context, "pc").answer(UsbForwarding.autoKey(drive), false, true);
+        UsbAnswers.streamStarts(false, "pc");
+        assertTrue(new UsbAnswers(context).once(UsbForwarding.autoKey(drive)));
+        assertFalse(new UsbAnswers(context).once(UsbForwarding.autoKey(key)));
     }
 
     @Test
-    public void nothingIsForwardedAutomaticallyWithoutTickedDevices() {
+    public void whatWasGivenBackStaysHereForAReconnect() {
+        UsbDevice key = device("/dev/bus/usb/001/005", "Security Key", 0, 0x1050, 0x0407);
+        shadowUsb().addOrUpdateUsbDevice(key, true);
+        new UsbAnswers(context).answer(UsbForwarding.autoKey(key), false, true);
+        forwarding.startAuto();
+        worker.runAll();
+        forwarding.giveBack(key);
+        worker.runAll();
+        assertEquals(Collections.singletonList(7), bridge.detached);
+        assertFalse(forwarding.comesAlong(key));
+    }
+
+    @Test
+    public void nothingIsForwardedByItselfWithoutAnAnswer() {
         UsbDevice tablet = tablet();
         shadowUsb().addOrUpdateUsbDevice(tablet, true);
         forwarding.startAuto();
@@ -516,23 +788,151 @@ public class UsbForwardingTest {
                 == android.content.pm.PackageManager.COMPONENT_ENABLED_STATE_ENABLED;
     }
 
+    @Test
+    public void controllerFiltersFollowDriverSettingsAcrossStreams() {
+        android.content.SharedPreferences settings = android.preference.PreferenceManager.getDefaultSharedPreferences(context);
+        android.content.pm.PackageManager pm = context.getPackageManager();
+        android.content.ComponentName xbox = new android.content.ComponentName(context, UsbAttachedActivity.class);
+        android.content.ComponentName switchPro = new android.content.ComponentName(context, UsbAttachedActivity.Switch.class);
+        android.content.ComponentName independent = new android.content.ComponentName(context, UsbAttachedActivity.Independent.class);
+        settings.edit().putBoolean("checkbox_usb_driver", false).putBoolean("checkbox_usb_switch_pro", true).commit();
+        UsbForwarding.syncPersistentPermission(context);
+        assertEquals(android.content.pm.PackageManager.COMPONENT_ENABLED_STATE_DISABLED, pm.getComponentEnabledSetting(xbox));
+        assertEquals(android.content.pm.PackageManager.COMPONENT_ENABLED_STATE_ENABLED, pm.getComponentEnabledSetting(switchPro));
+        assertEquals(android.content.pm.PackageManager.COMPONENT_ENABLED_STATE_DEFAULT, pm.getComponentEnabledSetting(independent));
+        settings.edit().putBoolean("checkbox_usb_driver", true).putBoolean("checkbox_usb_switch_pro", false).commit();
+        UsbForwarding.syncPersistentPermission(context);
+        new UsbForwarding(context, usbManager, prefs, bridge, null, worker, text -> { }).stop();
+        assertEquals(android.content.pm.PackageManager.COMPONENT_ENABLED_STATE_ENABLED, pm.getComponentEnabledSetting(xbox));
+        assertEquals(android.content.pm.PackageManager.COMPONENT_ENABLED_STATE_DISABLED, pm.getComponentEnabledSetting(switchPro));
+        assertFalse(filterEnabled());
+    }
+
     /**
      * nightjar#7: Android offered no "Always allow" and asked again after every restart, since no activity was declared
-     * for the device. The catch-all declaration follows forwarding: off by default, on once forwarding is.
+     * for the device. The catch-all declaration is off until a device was handed over by hand; turning Automatic USB
+     * forwarding off ends the questions again.
      */
     @Test
-    public void theAlwaysAllowFilterFollowsForwarding() {
-        assertFalse("off while forwarding is", filterEnabled());
-        prefs.usbForwarding = true;
+    public void theAlwaysAllowFilterStaysOnOnceADeviceWasHandedOver() {
+        assertFalse("off for somebody who never hands one over", filterEnabled());
+        UsbDevice tablet = tablet();
+        shadowUsb().addOrUpdateUsbDevice(tablet, false);
+        forwarding.choose(tablet);
         new UsbForwarding(context, usbManager, prefs, bridge, null, worker, text -> { });
-        assertTrue("on with the setting", filterEnabled());
-        prefs.usbForwarding = false;
-        new UsbForwarding(context, usbManager, prefs, bridge, null, worker, text -> { });
-        assertFalse(filterEnabled());
-        UsbForwarding.syncPersistentPermission(context, true);
-        assertTrue(filterEnabled());
+        assertTrue("on in the next stream too", filterEnabled());
         UsbForwarding.syncPersistentPermission(context);
-        assertFalse("the stored setting and an empty list turn it off", filterEnabled());
+        assertTrue("and between streams", filterEnabled());
+        android.preference.PreferenceManager.getDefaultSharedPreferences(context).edit()
+                .putBoolean("checkbox_usb_auto_forwarding", false).commit();
+        UsbForwarding.syncPersistentPermission(context);
+        assertFalse("Automatic off and nothing marked: no more questions", filterEnabled());
+    }
+
+    /** The switch before 8.3.1, as an update finds it: the PC's Set up decides now. */
+    @Test
+    public void theOldSwitchKeepsWhatItSaidAboutTheMarkedDevices() {
+        android.content.SharedPreferences settings =
+                android.preference.PreferenceManager.getDefaultSharedPreferences(context);
+        android.content.SharedPreferences marked =
+                context.getSharedPreferences(UsbAnswers.PREFS, Context.MODE_PRIVATE);
+
+        settings.edit().putBoolean(UsbForwarding.OLD_SWITCH, false).commit();
+        UsbForwarding.foldOldSwitch(context, settings);
+        assertFalse(settings.contains(UsbForwarding.OLD_SWITCH));
+        assertFalse("only the old default", settings.contains("checkbox_usb_auto_forwarding"));
+
+        settings.edit().putBoolean(UsbForwarding.OLD_SWITCH, true).commit();
+        UsbForwarding.foldOldSwitch(context, settings);
+        assertFalse(settings.contains("checkbox_usb_auto_forwarding"));
+        assertTrue("Android goes on remembering its answers", UsbForwarding.remembersAnswers(context, true));
+
+        marked.edit().putStringSet(UsbAnswers.ALONG, Collections.singleton("056a:0374")).commit();
+        settings.edit().putBoolean(UsbForwarding.OLD_SWITCH, false).commit();
+        assertFalse("what was marked and then turned off stays here",
+                PreferenceConfiguration.readPreferences(context).usbAutoForwarding);
+        assertFalse(settings.contains(UsbForwarding.OLD_SWITCH));
+    }
+
+    /** Asked a locked PC for {@code device}, which takes it once somebody signed in there. */
+    private void waitsForTheSignIn(UsbDevice device) {
+        shadowUsb().addOrUpdateUsbDevice(device, true);
+        forwarding.choose(device);
+        worker.runAll();
+        bridge.changed("[" + entry(7, "waiting", "\"reason\":\"locked\"") + "]");
+        assertEquals(text(R.string.usb_forwarding_waiting, UsbForwarding.name(device)), messages.get(messages.size() - 1));
+    }
+
+    @Test
+    public void aDeviceWorksHereWhileThePcIsLockedAndThePcTakesItAfterTheSignIn() {
+        prefs.usbDualSense = true;
+        UsbDevice pad = com.limelight.binding.input.driver.UsbPads.dualSense("/dev/bus/usb/001/003");
+        forwarding.answers().answer(UsbForwarding.autoKey(pad), true, true);
+        List<String> order = new ArrayList<>();
+        forwarding.setHeldInputReleaser(() -> order.add("keys up"));
+        forwarding.setDeviceReleaser(d -> order.add("released, " + connections.size() + " opened"));
+        waitsForTheSignIn(pad);
+        order.clear();
+        assertFalse("Android sees what is done with it (nightjar#526)", forwarding.takesInput());
+        int[] taken = {0};
+        forwarding.setOnInputTaken(() -> taken[0]++);
+        assertEquals("Android and our drivers may have it", 1, connections.get(0).closes);
+        assertEquals(UsbTable.Stand.WAITING, forwarding.stand(pad));
+        assertEquals(text(R.string.usb_waits_for_sign_in), forwarding.why(pad));
+        assertFalse(UsbForwarding.isForwardingDevice(pad));
+        assertTrue(com.limelight.binding.input.driver.UsbDriverService.shouldClaimDevice(context, pad, prefs));
+        assertTrue("choosing it again takes it back", forwarding.isForwarded(pad));
+
+        // Signed in: what is held on it goes up before anything takes it away here.
+        bridge.changed("[" + entry(7, "ready", null) + "]");
+        assertEquals(java.util.Arrays.asList("keys up", "released, 1 opened"), order);
+        assertTrue(UsbForwarding.isForwardingDevice(pad));
+        assertTrue(forwarding.takesInput());
+        assertEquals("somebody is there", 1, taken[0]);
+        assertFalse(com.limelight.binding.input.driver.UsbDriverService.shouldClaimDevice(context, pad, prefs));
+        worker.runAll();
+        assertEquals(Collections.singletonList("7 41 /dev/bus/usb/001/003"), bridge.resumed);
+        assertEquals("asked once", 1, bridge.attached.size());
+        bridge.changed("[" + entry(7, "attached", null) + "]");
+        assertEquals(text(R.string.usb_forwarding_attached, UsbForwarding.name(pad)), messages.get(messages.size() - 1));
+        assertEquals(0, connections.get(1).closes);
+        assertTrue(bridge.detached.isEmpty());
+    }
+
+    @Test
+    public void aDeviceThatDoesNotOpenAgainSaysSoAndThePcWaitsForNothing() {
+        boolean[] opens = {true};
+        forwarding = new UsbForwarding(context, usbManager, prefs, bridge,
+                device -> opens[0] ? new FakeConnection(40) : null, worker, text -> messages.add(text.toString()));
+        UsbDevice tablet = tablet();
+        waitsForTheSignIn(tablet);
+        opens[0] = false;
+        bridge.changed("[" + entry(7, "ready", null) + "]");
+        worker.runAll();
+        // What did not open is taken off the PC's list after that.
+        worker.runAll();
+        assertEquals(text(R.string.usb_forwarding_failed, "Drawing Tablet", text(R.string.usb_forwarding_code_device)),
+                messages.get(messages.size() - 1));
+        // The worker then tells the PC, too.
+        worker.runAll();
+        assertEquals(Collections.singletonList(7), bridge.detached);
+        assertFalse(forwarding.isForwarded(tablet));
+        assertTrue(bridge.resumed.isEmpty());
+    }
+
+    @Test
+    public void aDeviceUnpluggedWhileThePcIsLockedIsForgotten() {
+        UsbDevice tablet = tablet();
+        waitsForTheSignIn(tablet);
+        context.sendBroadcast(new Intent(UsbManager.ACTION_USB_DEVICE_DETACHED).setPackage(context.getPackageName())
+                .putExtra(UsbManager.EXTRA_DEVICE, tablet));
+        shadowOf(Looper.getMainLooper()).idle();
+        worker.runAll();
+        assertEquals(Collections.singletonList(7), bridge.detached);
+        assertFalse(forwarding.isForwarded(tablet));
+        bridge.changed("[" + entry(7, "ready", null) + "]");
+        worker.runAll();
+        assertTrue(bridge.resumed.isEmpty());
     }
 
     @Test
@@ -547,9 +947,9 @@ public class UsbForwardingTest {
     public void anAutomaticListTurnsTheFilterOn() {
         UsbDevice tablet = tablet();
         shadowUsb().addOrUpdateUsbDevice(tablet, true);
-        forwarding.setAuto(Collections.singletonList(tablet), new boolean[]{true});
+        forwarding.bringAlong(row(tablet), true);
         assertTrue(filterEnabled());
-        forwarding.setAuto(Collections.singletonList(tablet), new boolean[]{false});
+        forwarding.bringAlong(row(tablet), false);
         assertFalse(filterEnabled());
     }
 
@@ -590,7 +990,7 @@ public class UsbForwardingTest {
     /**
      * nightjar#369: On Android TV / Leanback, enabling the catch-all USB_DEVICE_ATTACHED
      * component makes Android pop up a USB permission dialog for built-in TV devices (e.g. USB
-     * webcams) on every cold boot, even when USB forwarding is turned on. Keep it disabled on TV.
+     * webcams) on every cold boot, even once a device was handed over. Keep it disabled on TV.
      */
     @Test
     public void leanbackNeverEnablesTheCatchAllUsbAttachedFilter() {
@@ -599,9 +999,8 @@ public class UsbForwardingTest {
         UsbForwarding.syncPersistentPermission(context, true);
         assertFalse("Leanback must keep UsbAttachedActivity.Forwarding disabled", filterEnabled());
 
-        prefs.usbForwarding = true;
         new UsbForwarding(context, usbManager, prefs, bridge, null, worker, text -> { });
-        assertFalse("enabling USB forwarding on TV must not re-enable the catch-all filter", filterEnabled());
+        assertFalse("a stream on TV must not re-enable the catch-all filter", filterEnabled());
 
         UsbDevice webcam = device("/dev/bus/usb/001/010", "Built-in Camera", 0, 0x046d, 0x0825);
         shadowUsb().addOrUpdateUsbDevice(webcam, false);
@@ -609,95 +1008,81 @@ public class UsbForwardingTest {
         assertFalse("choosing a device on TV must not re-enable the catch-all filter", filterEnabled());
     }
 
-    /**
-     * nightjar#369: Users can hide unwanted USB models from forwarding. Hiding a device removes it
-     * from candidates and auto-forwarding, detaches it if currently forwarded, ignores hotplug/manual
-     * attaches, and can be reversed through allCandidates().
-     */
+    /** nightjar#369: "Keep here" takes a device back, for good, and leaves it in the list for a press by hand. */
     @Test
-    public void ignoredDevicesAreHiddenDetachedAndExcludedFromAutoAndAttach() {
-        UsbDevice webcam = device("/dev/bus/usb/001/010", "Built-in Camera", 0, 0x046d, 0x0825);
-        UsbDevice tablet = tablet();
-        shadowUsb().addOrUpdateUsbDevice(webcam, true);
-        shadowUsb().addOrUpdateUsbDevice(tablet, true);
-
-        // Attach webcam and mark it automatic first.
-        forwarding.setAuto(Collections.singletonList(webcam), new boolean[] {true});
-        assertTrue(UsbForwarding.isAutoForwarded(context, webcam));
-        forwarding.choose(webcam);
+    public void keptDevicesComeBackAndStayUntilSomebodyLendsThem() {
+        UsbDevice stick = device("/dev/bus/usb/001/010", "T.16000M", 0, 0x044f, 0xb10a);
+        shadowUsb().addOrUpdateUsbDevice(stick, true);
+        forwarding.use(row(stick));
         worker.runAll();
         bridge.changed("[" + entry(7, "attached", null) + "]");
-        assertTrue(forwarding.isForwarded(webcam));
+        assertTrue(UsbForwarding.isAutoForwarded(context, stick));
 
-        // Hide the webcam: removed from candidates & auto, detached from PC, kept in allCandidates.
-        forwarding.setIgnored(Collections.singletonList(webcam), new boolean[] {true});
+        forwarding.keepHere(row(stick));
         worker.runAll();
-        assertTrue(forwarding.isIgnored(webcam));
-        assertFalse("hiding clears automatic forwarding", UsbForwarding.isAutoForwarded(context, webcam));
         assertEquals(Collections.singletonList(7), bridge.detached);
+        assertTrue(forwarding.answers().keep(UsbForwarding.autoKey(stick)));
+        assertFalse(UsbForwarding.isAutoForwarded(context, stick));
+        bridge.changed("[" + entry(7, "ended", "\"state\":\"detached\",\"reason\":\"none\"") + "]");
+        assertEquals(UsbTable.State.STAYS_HERE, row(stick).state);
+        plugIn(stick);
+        assertFalse("not by itself", forwarding.isForwarded(stick));
         assertEquals(1, forwarding.candidates().size());
-        assertEquals(tablet.getDeviceName(), forwarding.candidates().get(0).getDeviceName());
-        assertEquals(2, forwarding.allCandidates().size());
 
-        // Choosing or hotplugging an ignored device does nothing.
-        bridge.attached.clear();
-        forwarding.choose(webcam);
-        worker.runAll();
-        assertTrue("ignored device must not attach manually", bridge.attached.isEmpty());
+        forwarding.use(row(stick));
+        assertTrue(forwarding.isForwarded(stick));
+        assertFalse(forwarding.answers().keep(UsbForwarding.autoKey(stick)));
+        assertTrue(UsbForwarding.isAutoForwarded(context, stick));
+    }
 
-        // Unhiding restores the device to candidates without re-enabling auto.
-        forwarding.setIgnored(Collections.singletonList(webcam), new boolean[] {false});
-        assertFalse(forwarding.isIgnored(webcam));
-        assertFalse(UsbForwarding.isAutoForwarded(context, webcam));
-        assertEquals(2, forwarding.candidates().size());
+    /** A game whose settings keep the devices here: a press by hand counts for this stream and changes no answer. */
+    @Test
+    public void aGameWithoutAutomaticUsbLeavesTheAnswersAlone() {
+        prefs.usbAutoForwarding = false;
+        UsbDevice stick = device("/dev/bus/usb/001/010", "T.16000M", 0, 0x044f, 0xb10a);
+        shadowUsb().addOrUpdateUsbDevice(stick, true);
+        forwarding.use(row(stick));
+        assertTrue(forwarding.isForwarded(stick));
+        assertFalse(forwarding.answers().along(UsbForwarding.autoKey(stick)));
+        assertFalse(forwarding.answers().once(UsbForwarding.autoKey(stick)));
     }
 
     @Test
-    public void concurrentAutoAndIgnoredUpdatesKeepConsistentState() throws Exception {
-        List<UsbDevice> devices = new ArrayList<>();
-        for (int i = 0; i < 6; i++) {
-            UsbDevice d = device("/dev/bus/usb/001/1" + i, "Pad-" + i, 0, 0x054c, 0x0ce6 + i);
-            shadowUsb().addOrUpdateUsbDevice(d, true);
-            devices.add(d);
-        }
+    public void answersCanBeReadWhileTheyChange() throws Exception {
         java.util.concurrent.CountDownLatch start = new java.util.concurrent.CountDownLatch(1);
         java.util.concurrent.CountDownLatch done = new java.util.concurrent.CountDownLatch(2);
         List<Throwable> errors = Collections.synchronizedList(new ArrayList<>());
-        Thread writer = new Thread(() -> {
-            try {
-                start.await();
-                for (int r = 0; r < 100; r++) {
-                    boolean[] flags = new boolean[devices.size()];
-                    for (int i = 0; i < flags.length; i++) flags[i] = ((r + i) & 1) == 0;
-                    forwarding.setAuto(devices, flags);
-                    forwarding.setIgnored(Collections.singletonList(devices.get(r % devices.size())),
-                            new boolean[] {(r & 1) == 0});
-                }
-            } catch (Throwable t) {
-                errors.add(t);
-            } finally {
-                done.countDown();
+        UsbAnswers answers = forwarding.answers();
+        Runnable writes = () -> {
+            for (int r = 0; r < 100; r++) {
+                for (int i = 0; i < 6; i++) answers.bringAlong("054c:000" + i, true, ((r + i) & 1) == 0);
+                answers.answer("054c:000" + r % 6, true, (r & 1) == 0);
             }
-        });
-        Thread reader = new Thread(() -> {
-            try {
-                start.await();
-                for (int r = 0; r < 200; r++) {
-                    forwarding.candidates();
-                    forwarding.allCandidates();
-                    forwarding.isAuto(devices.get(r % devices.size()));
-                    forwarding.isIgnored(devices.get(r % devices.size()));
-                }
-            } catch (Throwable t) {
-                errors.add(t);
-            } finally {
-                done.countDown();
+        };
+        Runnable reads = () -> {
+            for (int r = 0; r < 200; r++) {
+                String key = "054c:000" + r % 6;
+                answers.along(key);
+                answers.keep(key);
+                answers.once(key);
+                forwarding.candidates();
             }
-        });
-        writer.start();
-        reader.start();
+        };
+        for (Runnable task : new Runnable[] {writes, reads}) {
+            new Thread(() -> {
+                try {
+                    start.await();
+                    task.run();
+                } catch (Throwable t) {
+                    errors.add(t);
+                } finally {
+                    done.countDown();
+                }
+            }).start();
+        }
         start.countDown();
         assertTrue(done.await(10, TimeUnit.SECONDS));
         assertTrue("Unexpected concurrent exception: " + errors, errors.isEmpty());
+        for (int i = 0; i < 6; i++) assertFalse("in two lists at once", answers.along("054c:000" + i) && answers.keep("054c:000" + i));
     }
 }

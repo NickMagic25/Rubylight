@@ -170,6 +170,8 @@ fn tap_ctrl() -> bool {
         let down = send(KEYBD_EVENT_FLAGS(0));
         std::thread::sleep(Duration::from_millis(40));
         let up = send(KEYEVENTF_KEYUP);
+        // Not somebody at the PC.
+        butterpollo_input_policy::local_use::sent();
         down && up
     })
     .join()

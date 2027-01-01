@@ -27,6 +27,8 @@ If nothing is running, Home offers a recently played game or one from the librar
 - **Library.** The games of every paired PC, with cover art. A game installed on several PCs appears once, marked with the number of PCs.
 - **PCs.** Select the PC name at the top of Home to switch PCs or open its options. An offline PC keeps its last known games and offers **Wake up**. On Android, **Wake up** on Home's large game also starts that game once the PC answers.
 
+To go straight to your game library on a Windows PC, open the menu for **Playnite (Fullscreen)** and select **Open when Nightjar starts**. You can choose a game or Steam Big Picture the same way. On startup, press **Back** during the three-second countdown to cancel. Nightjar can wake the PC, resumes the same game if it is already running and leaves another game alone.
+
 **Settings → App → Startup screen** defaults to **Home**. Choose **Show my PCs** to start with the PC list. **Continue my last game** and **A chosen game** start a game after a three-second countdown. These explicit choices take priority over the last Games or Work view. Switching views on its own never starts a stream. See the [settings reference](settings.md#app).
 
 ### View
@@ -43,9 +45,11 @@ Phones, tablets and TVs keep their usual look until you change it.
 
 **A PC's own list** has a **Layout** and a **Card size** too, on Android in its options, the last button beside the PC's name: **Grid** for covers or **List** for a line per game, and small, medium or large covers. One choice counts for every PC, whatever streaming software it runs, and is separate from Home's. Until you choose a layout, a PC with up to six games shows them as a list and one with more as a grid. Small covers are the same setting as **Settings → App → Compact game grid**.
 
-**After the first pairing.** On Android, **Set up for this device** shows the resolution, frame rate, starting bitrate and HDR choice for the paired PC while you use Auto. Nightjar chooses the codec when you start playing. Open **Settings → Quick settings** to adjust the picture or sound. Video codecs are under **Expert**. On desktop, iPhone, iPad and Apple TV, **Everything is ready** invites you to choose a game. It goes away after the first stream.
+**After the first pairing.** **Everything is ready** invites you to choose a game, on Home. Nightjar has already picked the resolution, frame rate, picture quality and HDR choice for the device and the PC. It shows while you use Auto and goes away after the first stream or when you close it. Open **Settings → Quick settings** to adjust the picture or sound. Video codecs are under **Expert**.
 
 **Collections.** When a PC names collections (Steam collections, Playnite categories; Rubylight 3.7 or newer), **Group by** offers **Collection**: a row per collection by name, a game in several in each, then **No collection**. All games has a chip for each. Nothing needs setting up on the PC, and with no collections the option does not appear.
+
+**Hiding a device.** On **PCs**, open a card’s options and choose **Manage PC** → **Hide device**. This works before or after pairing. The PC and its games disappear from browsing on this device only. Pairing, settings and favourites stay saved, and a running game remains accessible on Home. Select **Show hidden** on **PCs** to see hidden cards, even if you hid every PC. Choose **Manage PC** → **Unhide device** to bring one back. A discovered PC that is offline may need to reappear on the network first.
 
 **Hiding a game.** Open a game card's options (on Windows and Linux, right-click it or press **F2**) and choose **Hide game**. It leaves Home, All games and the PC's list on this device only; the PC and your other devices keep it. A running game stays accessible on Home. All games has a **Hidden** chip once a game is hidden, where the same menu has **Show game**.
 
@@ -53,7 +57,7 @@ Phones, tablets and TVs keep their usual look until you change it.
 
 Choose a cover for the game’s artwork, PC, play time and available clips. Choose **Play** or **Resume** to start. Open **Stream settings** to check the resolution, frame rate, bitrate and profile, or make a change for this game.
 
-**Starting a different game.** If the PC is already running a game, Nightjar names both games before it closes anything. If another device is playing, the question can name that device too. **Cancel** leaves the first game alone. **Quit game** closes it and starts the one you chose. Save your progress first. An automatic start never grants permission to close a game.
+**Starting a different game.** If the PC is already running a game, Nightjar names both games before it closes anything. If another device is playing, the question can name that device too. **Cancel** leaves the first game alone. **Quit game** closes it and starts the one you chose. Save your progress first. An automatic start never grants permission to close a game. Over the PC's desktop a game starts without a question, unless another device streams that desktop.
 
 **Pause and play** keeps the first game in memory and starts the next one. On the PC, choose **Settings → Games → App behavior → Pause games → Allow from devices**. Leave the first stream so the game is idle, with nobody playing or watching it. The PC must support pausing that game, allow this device to pause it and have enough free memory for both. When you quit the second game, open the first and choose **Resume game**. If the PC can no longer keep both, Nightjar stops the switch without closing the first game.
 
@@ -82,6 +86,11 @@ provides. If the PC supplies a Steam app ID, choose **Get game info from Steam**
 on the game page to load more details without a developer key. This sends that
 ID directly to Steam, which also sees your public IP address. Nightjar keeps the
 answer on this device. Opening the page never starts a Steam search.
+
+With an IGDB key, **Get game info from IGDB** asks IGDB again when Steam's info
+is shown, or when IGDB had nothing for the game. The source you asked last comes
+first, and the other one fills its gaps. If IGDB doesn't accept your client ID
+or secret, Nightjar says so.
 
 For optional background lookups, search Settings for **SteamGridDB** or
 **IGDB**. You can also find a service you already use under **Expert →
@@ -172,9 +181,9 @@ The device needs the **Can join co-op games** permission in the host's web UI. A
 
 ## Session and graphics
 
-Open the [Control Center](controls.md#the-control-center) during a stream. The first page shows the actions available now. **Quality** opens bitrate controls on compatible PCs. **More → PC → Session and graphics** shows what this PC offers.
+Open the [Control Center](controls.md#the-control-center) during a stream. The first page shows the actions available now. **Quality** on Android and **Picture** elsewhere open bitrate controls on compatible PCs. **More → PC → Session and graphics** shows what this PC offers.
 
-- **Session.** **Leave** stops this stream. **Leave and restore PC** also gives the PC its screen and sound back. Both keep the game open unless a rule closes it. **Quit game** asks to close the game and requires permission and confirmation.
+- **Session.** **Leave** stops this stream. **Leave and restore PC** also gives the PC its screen and sound back. Both keep the game open unless a rule closes it. **Quit game** asks to close the game and requires permission and confirmation. The PC's desktop has no **Quit game**.
 - **Connection.** The host, codec, resolution, frame rate and bitrate, and your link: Wi-Fi generation, band and speed, Ethernet or mobile data, with the round-trip time.
 - **Graphics settings.** On a supported Radeon PC, you can see driver features such as Anti-Lag and Radeon Chill.
 
@@ -208,7 +217,7 @@ With a PC that offers it (Rubylight with **Launch curtain** on), the game's cove
 
 ## Pause a game
 
-On the PC, turn on **Settings → Games → App behavior → Pause games → Allow from devices**. This is off by default. In Nightjar’s Control Center, choose **Pause** or **More → Power → Pause**. The game stops running temporarily and the stream stays open. Choose **Resume game** to continue. To keep the game paused while you go elsewhere, choose **Leave** after pausing.
+On the PC, turn on **Settings → Games → App behavior → Pause games → Allow from devices**. This is off by default. In Nightjar’s Control Center, choose **More → Power → Pause**, or **Pause** on Android’s first page. The game stops running temporarily and the stream stays open. Choose **Resume game** to continue. To keep the game paused while you go elsewhere, choose **Leave** after pausing.
 
 Only the device that started the game or one with **Host control** can pause it. Other players or viewers, a protected process, anti-cheat or a game still starting or stopping can prevent pausing. Nightjar shows the PC’s reason. Save progress before leaving a game paused.
 
@@ -271,7 +280,7 @@ On a host that offers them and allows them for this device, the PC's options can
 
 ### Speakers only
 
-Choose **Speakers only** in the PC menu to hear the PC without starting a game or sharing your microphone or controls. On Android you can turn the screen off. To stop, use **Stop** in the notification or **Stop playback** in the PC menu.
+Choose **Speakers only** in the PC menu to hear the PC without starting a game or sharing your microphone or controls. On Android you can turn the screen off. To stop, use **Stop** in the notification or **Stop playback** in the PC menu. On Android 13 and later, Nightjar asks once whether it may show that notification. If you say no, the sound plays all the same and **Stop playback** ends it.
 
 The PC must allow this device to view streams and launch apps. Turn on audio streaming and choose **System audio** as the source on the PC. Its own speakers stay on.
 
@@ -293,7 +302,7 @@ PCs and games have a menu that opens by the card, never covering the window or d
 
 The menu stays inside the window, flipping above or to the left where it would not fit. The item that selecting the card does is marked **Enter**. **Escape** (the controller's **B**) closes it and gives focus back to the card, and a click outside closes it too.
 
-A PC's menu: **Resume**, **Open library** or **Pair**, **Pair with one-time PIN**, **Wake up**, **Check again**, **Customize for this PC**, **Microphone only**, **Files**, **Pair another device** and, while a game runs, **Quit game**. **Manage PC** leads to **Rename**, **View details**, **Update the PC's streaming app**, **Unpair** and **Remove PC**; **Power** leads to **Sleep PC**, **Hibernate PC**, **Restart PC** and **Shut down PC**. Each appears under the same conditions as on Android. **Join co-op** and **Shared folders** are on the PC's details page. **Ctrl+N** on the PCs page adds a PC by address. Rename, Unpair and Remove behave as on Android; Unpair needs the PC online, and this device keeps its pairing until the PC confirms.
+A PC's menu: **Resume**, **Open library** or **Pair**, **Pair with one-time PIN**, **Wake up**, **Check again**, **Customize for this PC**, **Microphone only**, **Files**, **Pair another device** and, while a game runs, **Quit game** (**End session** for the PC's desktop). **Manage PC** leads to **Rename**, **View details**, **Update the PC's streaming app**, **Unpair** and **Remove PC**; **Power** leads to **Sleep PC**, **Hibernate PC**, **Restart PC** and **Shut down PC**. Each appears under the same conditions as on Android. **Join co-op** and **Shared folders** are on the PC's details page. **Ctrl+N** on the PCs page adds a PC by address. Rename, Unpair and Remove behave as on Android; Unpair needs the PC online, and this device keeps its pairing until the PC confirms.
 
 A game's menu on Home and All games: **Game details**, **Add to favourites** or **Remove from favourites** (**Delete** on a favourite), **Hide game** or **Show game**, **Game settings** and **Open library**. **Game settings** needs the PC's app list, so it appears once that list has loaded. A favourite whose PC is away with no saved library still has its menu. On a PC's library page: **Play** or **Resume**, and **Game settings**.
 

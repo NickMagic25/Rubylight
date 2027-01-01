@@ -1,0 +1,21 @@
+#!/bin/sh
+set -e
+if [ "$1" = configure ]; then
+	getent group rubylight >/dev/null || groupadd --system rubylight
+	udevadm control --reload 2>/dev/null || true
+	/usr/lib/rubylight-vdisplay/build
+	kernel=$(uname -r)
+	built=/var/lib/dkms/rubylight-vdisplay/@VERSION@
+	if [ -d "$built/$kernel" ]; then
+		if [ -d /sys/module/rubylight_vdisplay ]; then
+			echo "Restart to use the new virtual display driver."
+		else
+			echo "Load the virtual display driver with 'sudo modprobe rubylight_vdisplay', or restart."
+		fi
+	elif ls -d "$built"/[0-9]* >/dev/null 2>&1; then
+		# The headers package often brings a newer kernel along.
+		echo "The virtual display driver is built for a kernel that is not running yet. Restart to use it."
+	elif [ ! -d "/lib/modules/$kernel/build/include" ]; then
+		echo "No headers for the running kernel $kernel. The virtual display driver is built as soon as they are installed: sudo apt install linux-headers-$kernel"
+	fi
+fi

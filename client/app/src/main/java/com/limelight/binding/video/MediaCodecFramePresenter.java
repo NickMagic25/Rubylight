@@ -23,6 +23,7 @@ final class MediaCodecFramePresenter {
 
     // Low latency and Balanced: a buffer too many in the display's queue (nightjar#7).
     final DisplayQueueWatch displayQueue = new DisplayQueueWatch();
+    final SurfaceStamps surfaceStamps = new SurfaceStamps();
     // Reconnect zero-debt flush, Smoothest mismatched-refresh residency guard, and C2 queue guard.
     final PacingCadenceGuard cadenceGuard = new PacingCadenceGuard();
     // Why the catch-up loop wants to drop the output it holds; see wantsCatchUp.
@@ -92,7 +93,7 @@ final class MediaCodecFramePresenter {
     private boolean displayQueueConfigured;
     private boolean lastDqConfiguredEnabled;
     private long lastDqConfiguredRefreshNs;
-    private boolean lastDqConfiguredRelativeOnly;
+    private DisplayQueueWatch.Mode lastDqConfiguredMode;
 
     MediaCodecFramePresenter(MediaCodecDecoderRenderer renderer) {
         this.r = renderer;
@@ -290,7 +291,7 @@ final class MediaCodecFramePresenter {
             displayQueueConfigured = true;
             lastDqConfiguredEnabled = false;
             lastDqConfiguredRefreshNs = 0L;
-            lastDqConfiguredRelativeOnly = false;
+            lastDqConfiguredMode = DisplayQueueWatch.Mode.BALANCED;
         }
     }
 
@@ -361,6 +362,7 @@ final class MediaCodecFramePresenter {
         boolean sameOutput = checkedDecoder == r.videoDecoder && checkedUpscaler == r.upscaler;
         r.outputFormat = format;
         MediaCodecHdrControl.checkOutputHdr10Plus(r, format);
+        MediaCodecHdrControl.noteOutputHdrStaticInfo(r, format);
         // MediaTek's TV decoders announce each picture's HDR10+ data as a new format, up to 60 times a second.
         if (sameOutput && MediaCodecHdrControl.onlyHdr10PlusDiffers(last, format)) return;
         checkedDecoder = r.videoDecoder;
@@ -472,6 +474,7 @@ final class MediaCodecFramePresenter {
             if (r.stopping) return;
             r.wantVulkan = r.rebuildForVulkan = true;
             r.fullRangeVulkanPending = true;
+            r.vulkanHelper.report.chosenBy(VulkanStreamReport.FULL_RANGE);
             r.fullRangeVulkanActive = false;
             r.codecRecoveryAttempts = 0;
             LimeLog.warning("Decoder " + decoderName + " " + reason + "; switching this stream to the Vulkan renderer");
@@ -481,6 +484,7 @@ final class MediaCodecFramePresenter {
 
     /** The output at index just left the decoder: its timing, and the climb watch of erratum 23. */
     void noteDecoderOutput(int index, long ptsUs, long outputNs) {
+        surfaceStamps.onOutput(outputNs, r.numFramesIn, r.streamFrameRateMilliHz);
         r.recovery.noteOutput(ptsUs);
         r.reconfigure.noteOutput(ptsUs);
         r.vulkanHelper.recordFrameWarpPts(index, ptsUs);
@@ -573,8 +577,7 @@ final class MediaCodecFramePresenter {
         if (displayQueueDropDue(releaseNs)) {
             dropForDisplayQueue(index, releaseNs);
         } else {
-            countRenderRelease(index, releaseNs, r.vsyncPacer.refreshSlotHandoffNs(releaseNs, displayAtNs), displayAtNs);
-            releaseOutputFrame(index, displayAtNs);
+            releaseOutputFrame(index, releaseNs, r.vsyncPacer.refreshSlotHandoffNs(releaseNs, displayAtNs), displayAtNs);
             r.noteFrameRendered();
         }
         r.frameLatencyStats.onArtemisDecodeCounted(ptsUs);
@@ -851,8 +854,7 @@ final class MediaCodecFramePresenter {
                 countRenderRelease(lastIndex, releaseNs, handoffAtNs, 0L);
                 releaseOutputFrameImmediate(lastIndex, immediateZero);
             } else {
-                countRenderRelease(lastIndex, releaseNs, handoffAtNs, displayAtNs);
-                releaseOutputFrame(lastIndex, displayAtNs);
+                releaseOutputFrame(lastIndex, releaseNs, handoffAtNs, displayAtNs);
                 // A codec handoff may block past the latch. Report the time the frame was
                 // ready to submit, before that wait, just as on the Choreographer path.
                 if (!exceedsRefresh && !fastVsyncPaced) r.vsyncPacer.reportPhaseSlack(releaseNs, 0);
@@ -869,12 +871,13 @@ final class MediaCodecFramePresenter {
         long refreshNs = r.vsyncIntervalNs;
         boolean arr = r.vsyncPacer.adaptiveInUse();
         boolean settingOn = true;
-        boolean latencyOrBalanced = r.prefs.framePacing == PreferenceConfiguration.FRAME_PACING_MIN_LATENCY ||
-                r.prefs.framePacing == PreferenceConfiguration.FRAME_PACING_BALANCED;
+        boolean lowLatency = r.prefs.framePacing == PreferenceConfiguration.FRAME_PACING_MIN_LATENCY;
+        boolean latencyOrBalanced = lowLatency || r.prefs.framePacing == PreferenceConfiguration.FRAME_PACING_BALANCED;
         boolean smoothest = r.prefs.framePacing == PreferenceConfiguration.FRAME_PACING_MAX_SMOOTHNESS ||
                 r.prefs.framePacing == PreferenceConfiguration.FRAME_PACING_CAP_FPS;
         boolean modeEligible = latencyOrBalanced || smoothest;
-        boolean relativeOnly = smoothest;
+        DisplayQueueWatch.Mode mode = smoothest ? DisplayQueueWatch.Mode.RELATIVE_ONLY :
+                lowLatency ? DisplayQueueWatch.Mode.LOW_LATENCY : DisplayQueueWatch.Mode.BALANCED;
         boolean scheduled = r.hostFrameTimes || cachedSchedulesFrames();
         boolean renderCallbacks = r.session.frameRenderedListenerSet && r.upscaler == null && r.vulkanRenderer == null;
         boolean vrr = r.prefs.vrr || arr;
@@ -909,13 +912,13 @@ final class MediaCodecFramePresenter {
             boolean reconfigured = !displayQueueConfigured
                     || watched != lastDqConfiguredEnabled
                     || refreshNs != lastDqConfiguredRefreshNs
-                    || relativeOnly != lastDqConfiguredRelativeOnly;
+                    || mode != lastDqConfiguredMode;
             if (reconfigured) {
-                displayQueue.configure(watched, refreshNs, relativeOnly);
+                displayQueue.configure(watched, refreshNs, mode);
                 displayQueueConfigured = true;
                 lastDqConfiguredEnabled = watched;
                 lastDqConfiguredRefreshNs = refreshNs;
-                lastDqConfiguredRelativeOnly = relativeOnly;
+                lastDqConfiguredMode = mode;
                 reconfigEvent = displayQueue.takeEvent();
             }
             drop = watched && displayQueue.takeDrop(nowNs);
@@ -933,7 +936,8 @@ final class MediaCodecFramePresenter {
         r.frameLatencyStats.onOutputDropped(index, "display_queue", nowNs, reportsRenderTimes());
         r.videoDecoder.releaseOutputBuffer(index, false);
         // Smoothest planned this output already. Its refresh stays empty, so the queue moves up by one, and the
-        // reserve the next outputs count on stays.
+        // reserve the next outputs count on stays. Balanced drops before planning the output,
+        // so reset its old claims and let the next output take the earliest available turn.
         if (r.prefs.framePacing != PreferenceConfiguration.FRAME_PACING_MAX_SMOOTHNESS) resetSlotsAfterDrop();
     }
 
@@ -1056,28 +1060,61 @@ final class MediaCodecFramePresenter {
         }
     }
 
+    // Decide before publishing the handoff. A render callback can race releaseOutputBuffer.
+    static final long BYPASS = Long.MIN_VALUE;
+
+    private long audioShiftedNs(long presentationTimeNs) {
+        // A latched Bluetooth offset moves only SurfaceFlinger presentation, not pacing
+        // or latency accounting. Ultra low latency pictures never wait for the sound.
+        return r.prefs.ultraLowLatency ? presentationTimeNs : AvSyncOffset.shiftedPresentationNs(presentationTimeNs);
+    }
+
+    long prepareStamp(long nowNs, long presentationTimeNs) {
+        // The upscaler latches the audio offset only when it accepts the frame.
+        if (r.upscaler != null || presentationTimeNs == 0) return presentationTimeNs;
+        long shiftedNs = audioShiftedNs(presentationTimeNs);
+        if (shiftedNs > nowNs && !surfaceStamps.reserve(nowNs, shiftedNs,
+                !r.hostFrameTimes && shiftedNs == presentationTimeNs, r.vsyncIntervalNs)) {
+            r.vsyncPacer.forgetBypassedTurn();
+            return BYPASS;
+        }
+        return shiftedNs;
+    }
+
     void releaseOutputFrame(int index, long presentationTimeNs) {
+        long nowNs = r.nowNs();
+        releasePrepared(index, nowNs, prepareStamp(nowNs, presentationTimeNs));
+    }
+
+    void releaseOutputFrame(int index, long releaseNs, long handoffAtNs, long presentationTimeNs) {
+        long nowNs = r.nowNs();
+        long stampNs = prepareStamp(nowNs, presentationTimeNs);
+        if (stampNs == BYPASS) countRenderRelease(index, releaseNs, nowNs, nowNs);
+        else countRenderRelease(index, releaseNs, handoffAtNs, presentationTimeNs);
+        releasePrepared(index, nowNs, stampNs);
+    }
+
+    void releasePrepared(int index, long nowNs, long stampNs) {
         GlesUpscaler current = r.upscaler;
+        if (stampNs == BYPASS) stampNs = nowNs;
         if (current != null && r.upscalingPolicy.getReason() != UpscalingPolicy.Reason.NONE) {
             r.videoDecoder.releaseOutputBuffer(index, false);
-        } else if (current == null && presentationTimeNs == 0L) {
-            // Passing 0L to releaseOutputBuffer(int, long) stamps an epoch-0 timestamp, which
-            // suppresses OnFrameRenderedListener and pacing on Qualcomm C2 (Rubylight #176).
-            r.writtenTimes.handedOver(index, r.nowNs(), 0, r.latencyHandler);
+        } else if (current != null) {
+            stampNs = audioShiftedNs(stampNs);
+            r.videoDecoder.releaseOutputBuffer(index, current.needsPts() ?
+                    current.releaseFrame(stampNs, r.vulkanHelper.frameWarpPtsUs(index)) : current.releaseFrame(stampNs));
+        } else if (stampNs == 0L) {
+            // An epoch-0 timestamp suppresses OnFrameRenderedListener and pacing on Qualcomm C2 (#176).
+            r.writtenTimes.handedOver(index, nowNs, 0, r.latencyHandler);
             r.videoDecoder.releaseOutputBuffer(index, true);
         } else {
-            // Bluetooth A/V sync: the stream-latched constant shift of the shown frame's presentation
-            // timestamp (0 on wired routes and whenever no latency is measured, so unchanged then).
-            // Every pacing mode's planned time, and the latency/in-flight accounting of it, stays as
-            // computed; only SurfaceFlinger presentation moves, by the same amount for every frame.
-            // The epoch-0 branch above is reached before this, so that fallback is never shifted. Ultra low
-            // latency isn't either: its pictures don't wait for the sound.
-            long shiftedNs = r.prefs.ultraLowLatency ? presentationTimeNs :
-                    AvSyncOffset.shiftedPresentationNs(presentationTimeNs);
-            if (current == null) r.writtenTimes.handedOver(index, r.nowNs(), shiftedNs, r.latencyHandler);
-            r.videoDecoder.releaseOutputBuffer(index, current == null ? shiftedNs :
-                    current.needsPts() ? current.releaseFrame(shiftedNs, r.vulkanHelper.frameWarpPtsUs(index)) :
-                            current.releaseFrame(shiftedNs));
+            try {
+                r.writtenTimes.handedOver(index, nowNs, stampNs, r.latencyHandler);
+                r.videoDecoder.releaseOutputBuffer(index, stampNs);
+            } catch (RuntimeException e) {
+                if (stampNs > nowNs) surfaceStamps.failed(stampNs);
+                throw e;
+            }
         }
     }
 }

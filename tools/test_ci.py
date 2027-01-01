@@ -6,6 +6,7 @@ import yaml
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import ci  # noqa: E402
+import release_nightjar  # noqa: E402
 
 CACHE_KEYS = '.github/actions/setup-windows-rust/cache_keys.py'
 
@@ -287,7 +288,8 @@ chmod +x "$2"/configure"""
         self.assertEqual(lint_job['runs-on'], 'windows-2022')
         self.assertEqual(web_job['runs-on'], 'ubuntu-24.04')
         self.assertEqual(web_job['needs'], lint_job['needs'])
-        self.assertEqual(web_job['if'], lint_job['if'])
+        # A pull request runs lint only when asked.
+        self.assertEqual(web_job['if'].split(' && (github.')[0], lint_job['if'].split(' && (github.')[0])
 
         # Windows-only release tests remain in lint; web console checks moved to web-lint.
         lint_runs = '\n'.join(s.get('run', '') for s in lint_job['steps'])
@@ -306,12 +308,11 @@ chmod +x "$2"/configure"""
         wait_step = next(s for s in jobs['windows']['steps'] if s.get('name') == 'Wait for tests and clippy')
         self.assertIn('.name == "test" or .name == "lint"', wait_step['run'])
 
-        # rc and publish require checks, which requires all three to pass. certum takes files of a main build
+        # publish requires checks, which requires all three to pass. certum takes files of a main build
         # only that passed them (signed_files.py).
         self.assertLessEqual({'test', 'lint', 'web-lint'}, set(jobs['checks']['needs']))
-        for downstream in ('rc', 'publish'):
-            self.assertIn('checks', jobs[downstream]['needs'], downstream)
-            self.assertIn("needs.checks.result == 'success' && needs.windows.result == 'success'", jobs[downstream]['if'], downstream)
+        self.assertIn('checks', jobs['publish']['needs'])
+        self.assertIn("needs.checks.result == 'success' && needs.windows.result == 'success'", jobs['publish']['if'])
 
     def test_the_host_run_takes_over_only_tests_that_passed_on_this_commit(self):
         jobs = yaml.safe_load((ci.ROOT / '.github/workflows/rust-windows.yml').read_text(encoding='utf-8'))
@@ -328,7 +329,8 @@ chmod +x "$2"/configure"""
         # main's own package is always built here: a branch's is for validation only.
         self.assertNotIn('gate', jobs['windows']['needs'])
         checks = jobs['checks']
-        self.assertEqual(checks['if'], '${{ !cancelled() && !needs.tag.outputs.run && !inputs.notes }}')
+        self.assertEqual(checks['if'], '${{ !cancelled() && !needs.tag.outputs.run && !inputs.notes && !inputs.beta && '
+                                       "(github.event_name != 'pull_request' || github.event.label.name == 'full checks') }}")
         for job in ('test', 'lint', 'web-lint', 'linux'):
             self.assertNotIn('continue-on-error', jobs[job])
 
@@ -339,7 +341,9 @@ chmod +x "$2"/configure"""
         self.assertNotIn('continue-on-error', check)
         self.assertIn('python3 tools/dev.py wincheck', [step.get('run') for step in check['steps']])
         # It starts with lint, which covers the same on Windows and which checks asks for instead.
-        self.assertEqual((check['needs'], check['if']), (jobs['lint']['needs'], jobs['lint']['if']))
+        # A pull request runs lint only when asked.
+        self.assertEqual(check['needs'], jobs['lint']['needs'])
+        self.assertEqual(check['if'].split(' && (github.')[0], jobs['lint']['if'].split(' && (github.')[0])
         self.assertIn('lint', jobs['checks']['needs'])
         for name, job in jobs.items():
             self.assertNotIn('wincheck', job.get('needs', []), name)
@@ -380,7 +384,8 @@ chmod +x "$2"/configure"""
         self.assertEqual(changes['permissions'], {'contents': 'read'})
         # Only a release commit on a full release branch opts out of classifying a WIP push.
         self.assertEqual(' '.join(changes['if'].split()),
-                         "${{ !inputs.notes && (github.event_name == 'pull_request' || "
+                         "${{ !inputs.notes && (github.event.action != 'labeled' || github.event.label.name == 'full checks') && "
+                         "(github.event_name == 'pull_request' || "
                          "(github.event_name == 'push' && startsWith(github.ref, 'refs/heads/wip/') && "
                          "!(startsWith(github.ref, 'refs/heads/wip/release-') && "
                          "startsWith(github.event.head_commit.message, 'release(')))) }}")
@@ -394,7 +399,9 @@ chmod +x "$2"/configure"""
         windows = jobs['windows']
         self.assertEqual(windows['needs'], ['tag', 'changes'])
         self.assertEqual(jobs['linux-package']['needs'], windows['needs'])
-        self.assertEqual(jobs['linux-package']['if'], windows['if'])
+        # A pull request builds the Windows package only when asked.
+        self.assertEqual(jobs['linux-package']['if'].split(' && (github.event.action')[0],
+                         windows['if'].split(" && (github.event_name != 'pull_request'")[0])
         for clause in (
             '!cancelled()',
             "needs.tag.result != 'failure'",
@@ -405,7 +412,6 @@ chmod +x "$2"/configure"""
             self.assertIn(clause, windows['if'])
 
         # Downstream release/signing jobs remain properly gated.
-        self.assertIn("github.ref == 'refs/heads/main'", jobs['rc']['if'])
         self.assertIn("vars.CERTUM_SIGNING == 'true'", jobs['certum']['if'])
         self.assertIn("needs.certum.result == 'success'", jobs['publish']['if'])
 
@@ -557,6 +563,14 @@ chmod +x "$2"/configure"""
             )
             self.assertEqual(res.returncode, 0, res.stderr)
             self.assertEqual(res.stdout.strip(), 'true')
+            # The bundle check reads the icon with macos_icns.py. The unit tests run in another job.
+            for name, runs in (('verify_macos_bundle.py', 'true'), ('macos_icns.py', 'true'),
+                               ('test_package_macos_universal.py', 'false')):
+                res = subprocess.run(
+                    [bash, '-c', f'changed="$(cat)"; if {m.group(1)}; then echo true; else echo false; fi'],
+                    input=f'client/protocol/desktop/tests/{name}', capture_output=True, text=True, timeout=15,
+                )
+                self.assertEqual(res.stdout.strip(), runs, name)
 
     def test_rust_windows_shader_cache_key_tracks_d3dcompiler_metadata(self):
         rw = yaml.safe_load((ci.ROOT / '.github/workflows/rust-windows.yml').read_text(encoding='utf-8'))
@@ -648,7 +662,7 @@ chmod +x "$2"/configure"""
             entries = re.findall(r'\("(\w+)", "[vpc]s_5_0"\)', production)
             rtx = ('vertex', 'prepare', 'resolve')
             blobs = [f'rtx_video_{e}' if e in rtx else e for e in entries]
-            self.assertEqual(len(blobs), 23)
+            self.assertEqual(len(blobs), 25)
             # Each kind of stream and capture in fixed.rs, at the capture's own size and scaled.
             kinds = (ci.ROOT / 'rust/windows/abi/src/shaders/fixed.rs').read_text(encoding='utf-8')
             kinds = re.findall(r'^ +"(\w+)": \d', kinds, re.M)
@@ -1180,6 +1194,155 @@ class NightjarProfiles(unittest.TestCase):
         self.assertGreaterEqual(len(found), 6, found)
 
 
+def _expression(text, values):
+    """What GitHub makes of an `if` or `${{ }}` expression, as far as the workflows here use them."""
+    text = text.strip()
+    if text.startswith('${{') and text.endswith('}}') and text.count('${{') == 1:
+        text = text[3:-2]
+
+    def python(token):
+        string, operator, name = token.groups()
+        if string:
+            return repr(string[1:-1].replace("''", "'"))
+        if operator:
+            return {'&&': ' and ', '||': ' or ', '!': ' not '}[operator]
+        if name in ('true', 'false'):
+            return name.title()
+        if re.match(r'\s*\(', token.string[token.end():]):
+            return {'format': '_format', 'contains': '_contains', 'startsWith': '_starts'}.get(name, name)
+        return f'_value({name!r})'
+
+    source = re.sub(r"('(?:[^']|'')*')|(&&|\|\||!(?!=))|([A-Za-z_][\w.-]*)", python, ' '.join(text.split()))
+    return eval(source, {'__builtins__': {}, '_value': lambda name: values.get(name, ''),  # noqa: S307
+                         '_format': lambda pattern, *a: pattern.format(*a),
+                         '_contains': lambda where, what: str(what) in str(where),
+                         '_starts': lambda where, what: str(where).startswith(what),
+                         'cancelled': lambda: False, 'always': lambda: True})
+
+
+def _filled(text, values):
+    return re.sub(r'\$\{\{.*?\}\}', lambda m: str(_expression(m[0], values)), str(text), flags=re.S)
+
+
+class PullRequestRunners(unittest.TestCase):
+    """What a pull request starts, so that releases and betas find runners free."""
+
+    PUSH = {'github.event_name': 'push', 'github.ref': 'refs/heads/main', 'github.run_id': '77'}
+    NEW_COMMIT = {'github.event_name': 'pull_request', 'github.event.action': 'synchronize',
+                  'github.ref': 'refs/pull/5/merge', 'github.run_id': '77'}
+    ASKED = dict(NEW_COMMIT, **{'github.event.action': 'labeled', 'github.event.label.name': 'full checks'})
+    OTHER_LABEL = dict(ASKED, **{'github.event.label.name': 'bug'})
+
+    @staticmethod
+    def _workflows(root=ci.ROOT):
+        for path in sorted((root / '.github/workflows').glob('*.yml')):
+            workflow = yaml.safe_load(path.read_text(encoding='utf-8'))
+            events = workflow.get('on', workflow.get(True))
+            if 'pull_request' in events:
+                yield path.stem, events['pull_request'], workflow
+
+    def _started(self, workflow, event):
+        """The jobs this event starts, if every job passes and changed paths ask for all."""
+        jobs, results, values = workflow['jobs'], {}, dict(event)
+        while len(results) < len(jobs):
+            ready = [name for name, job in jobs.items() if name not in results and
+                     set(_needs(job)) <= set(results)]
+            self.assertTrue(ready)
+            for name in ready:
+                job = jobs[name]
+                condition = str(job.get('if', 'true'))
+                passed = all(results[need] == 'success' for need in _needs(job))
+                runs = (passed or re.search(r'cancelled\(\)|always\(\)', condition)) and _expression(condition, values)
+                results[name] = values[f'needs.{name}.result'] = 'success' if runs else 'skipped'
+                for output in job.get('outputs', {}) if runs else ():
+                    values[f'needs.{name}.outputs.{output}'] = 'true' if output in ('package', 'kosmickrisp') else ''
+        return {name for name, result in results.items() if result == 'success'}
+
+    def test_a_push_to_a_pull_request_starts_linux_only(self):
+        started = {}
+        for name, trigger, workflow in self._workflows():
+            jobs = self._started(workflow, self.NEW_COMMIT)
+            started[name] = jobs
+            for job in jobs:
+                self.assertRegex(_filled(workflow['jobs'][job]['runs-on'], self.NEW_COMMIT), '^ubuntu-', f'{name} {job}')
+        self.assertEqual(started['rust-windows'], {'changes', 'wincheck', 'linux', 'web-lint', 'linux-package'})
+        self.assertEqual(started['developer-tools'], {'gate', 'checks', 'linux', 'decky'})
+        self.assertEqual(started['nightjar-android'], {'gate', 'docs', 'desktop', 'desktop-lint', 'lint', 'unit-tests', 'native'})
+        for name in ('nightjar-macos', 'nightjar-ios', 'nightjar-windows', 'nightjar-windows-arm64', 'macos-host'):
+            self.assertEqual(started[name], set(), name)
+
+    def test_the_shared_client_crates_are_tested_once_with_and_without_the_app(self):
+        # protocol/build-android.sh tests them in `build`, which a pull request gets only with the label.
+        for root, name in ((ci.ROOT, 'nightjar-android'), (ci.ROOT / 'client', 'android')):
+            [workflow] = [workflow for stem, _, workflow in self._workflows(root) if stem == name]
+            for event in (self.PUSH, self.NEW_COMMIT, self.ASKED):
+                tested = [job for job in self._started(workflow, event) for step in workflow['jobs'][job]['steps']
+                          if 'protocol/build-android.sh' in step.get('run', '') and _expression(str(step.get('if', 'true')), event)]
+                self.assertEqual(len(tested), 1, f'{name} {event}: {tested}')
+
+    def test_the_label_starts_all_checks_once(self):
+        asked = {}
+        for name, trigger, workflow in self._workflows():
+            types = trigger.get('types', ['opened', 'reopened', 'synchronize'])
+            # A new commit always reaches the workflow, whose run then takes the place of the last one.
+            self.assertIn('synchronize', types, name)
+            if 'labeled' not in types:
+                continue
+            asked[name] = self._started(workflow, self.ASKED)
+            self.assertEqual(self._started(workflow, self.OTHER_LABEL), set(), name)
+            groups = [_filled(workflow['concurrency']['group'], event)
+                      for event in (self.NEW_COMMIT, self.ASKED, self.OTHER_LABEL)]
+            self.assertEqual(groups[0], groups[1], name)
+            self.assertNotEqual(groups[0], groups[2], name)
+            self.assertIs(workflow['concurrency']['cancel-in-progress'], True, name)
+            if name != 'macos-host':  # Runs on main only when a release or a beta starts it.
+                self.assertLessEqual(self._started(workflow, self.PUSH), asked[name] | {'gate', 'trim-cache'}, name)
+        self.assertIn('build', asked['nightjar-android'])
+        self.assertEqual(set(asked), {'rust-windows', 'developer-tools', 'nightjar-android', 'nightjar-macos', 'nightjar-ios',
+                                      'nightjar-windows', 'nightjar-windows-arm64', 'macos-host'})
+        self.assertLessEqual({'test', 'lint', 'checks', 'windows', 'installed', 'nvidia'}, asked['rust-windows'])
+        self.assertIn('kosmickrisp', asked['nightjar-macos'])
+        self.assertEqual(asked['macos-host'], {'package'})
+
+    def test_main_still_runs_every_check(self):
+        started = {name: self._started(workflow, self.PUSH) for name, _, workflow in self._workflows()}
+        self.assertLessEqual({'gate', 'wincheck', 'linux', 'web-lint', 'linux-package', 'test', 'lint', 'checks',
+                              'windows', 'installed', 'nvidia'}, started['rust-windows'])
+        self.assertEqual(started['developer-tools'], {'gate', 'checks', 'login', 'linux', 'decky'})
+        self.assertEqual(started['nightjar-ios'], {'gate', 'ios-device', 'ios-simulator', 'tvos'})
+        self.assertLessEqual({'desktop', 'universal', 'kosmickrisp'}, started['nightjar-macos'])
+
+    def test_long_jobs_of_pull_requests_share_a_few_runners(self):
+        lanes = set()
+        for name, _, workflow in self._workflows():
+            for job_name, job in workflow['jobs'].items():
+                mac = re.search('macos|xcode|matrix.runner', str(job['runs-on'])) if 'runs-on' in job else None
+                if 'concurrency' not in job:
+                    self.assertFalse(mac, f'{name} {job_name} may take every Mac')
+                    continue
+                values = {'matrix.shard': 3, 'matrix.runner': 'macos-26'}
+                lane = _filled(job['concurrency']['group'], dict(self.NEW_COMMIT, **values))
+                lanes.add(lane)
+                self.assertRegex(lane, '^pull-request-', f'{name} {job_name}')
+                # The next one waits for its turn, and nothing but a pull request ever waits here.
+                self.assertEqual(job['concurrency']['queue'], 'max', f'{name} {job_name}')
+                self.assertRegex(_filled(job['concurrency']['group'], dict(self.PUSH, **values)), '^77-', f'{name} {job_name}')
+        self.assertEqual(lanes, {'pull-request-host', 'pull-request-desktop', 'pull-request-app', 'pull-request-tests-2',
+                                 'pull-request-ios', 'pull-request-macos'})
+
+    def test_a_pull_request_of_nightjars_mirror_takes_no_mac_and_builds_no_app(self):
+        for name, _, workflow in self._workflows(ci.ROOT / 'client'):
+            self.assertNotIn('build', self._started(workflow, self.NEW_COMMIT), name)
+            for job_name, job in workflow['jobs'].items():
+                self.assertRegex(job['runs-on'], '^ubuntu-', f'{name} {job_name}')
+            self.assertIn("github.event_name == 'pull_request' && github.ref", workflow['concurrency']['group'], name)
+
+
+def _needs(job):
+    needs = job.get('needs', [])
+    return [needs] if isinstance(needs, str) else needs
+
+
 class ForkWorkflows(unittest.TestCase):
     def _workflow(self, name, *, client=False):
         root = ci.ROOT / 'client' if client else ci.ROOT
@@ -1190,7 +1353,7 @@ class ForkWorkflows(unittest.TestCase):
         for client, names in ((False, ('rust-windows', 'developer-tools', 'nightjar-android',
                                        'nightjar-windows', 'nightjar-windows-arm64',
                                        'nightjar-webos', 'nightjar-macos', 'nightjar-ios')),
-                              (True, ('android', 'macos', 'ios'))):
+                              (True, ('android',))):
             source = ('' if client else 'client/') + 'protocol/core/src/lib.rs'
             for name in names:
                 with self.subTest(workflow=name):
@@ -1211,7 +1374,6 @@ class ForkWorkflows(unittest.TestCase):
                          "startsWith(github.ref, 'refs/tags/') || (inputs.publish && github.ref == 'refs/heads/main')")
         for name in ('certum', 'publish'):
             self.assertIn("needs.tag.result == 'success'", jobs[name]['if'], name)
-        self.assertIn("github.event_name == 'push' && github.ref == 'refs/heads/main'", jobs['rc']['if'])
         signing, _ = self._workflow('signing-check')
         self.assertEqual(set(signing), {'workflow_dispatch'})
 
@@ -1246,9 +1408,9 @@ class ForkWorkflows(unittest.TestCase):
         self.assertEqual(set(events), {'workflow_run'})
         self.assertEqual(events['workflow_run']['branches'], ['main'])
         self.assertEqual(jobs['report']['if'], "github.event.workflow_run.event == 'push'")
-        for name, event in (('rc', 'rc'), ('release-apple', 'apple')):
+        for name, event, by_hand in (('release-build', 'release', set()), ('release-apple', 'apple', {'workflow_dispatch'})):
             events, _ = self._workflow(name, client=True)
-            self.assertEqual(set(events), {'repository_dispatch', 'workflow_dispatch'}, name)
+            self.assertEqual(set(events), {'repository_dispatch'} | by_hand, name)
             self.assertEqual(events['repository_dispatch']['types'], [event], name)
 
 
@@ -1268,8 +1430,8 @@ class NightjarPlayWorkflow(unittest.TestCase):
         self.assertNotIn("github.event_name == 'workflow_call'", upload_if)
         self.assertIn("github.workflow == 'Google Play'", upload_if)
         self.assertIn("!github.event.release.prerelease", upload_if)
-        self.assertIn("!contains(inputs.tag, '-')", upload_if)
-        self.assertIn("'-rc.'", upload_if)
+        # No beta or other prerelease, whoever asks: the last condition holds for a release, a call and a run by hand.
+        self.assertTrue(upload_if.rstrip(' }').endswith("&& !contains(github.event.release.tag_name || inputs.tag, '-')"), upload_if)
 
         # Production only takes a beta release, by hand.
         self.assertTrue({'promote', 'withdraw_production'} <= set(play_on['workflow_dispatch']['inputs']))
@@ -1435,7 +1597,7 @@ class MirrorAndReleaseWorkflows(unittest.TestCase):
         check()
         # No release goes out without the package for LG TVs.
         for version in ('7.9.3', '7.9.3-rc.1'):
-            for required in ('_arm.ipk', 'windows-arm64.zip', 'x86_64.AppImage', 'linux-aarch64.deb', '.aab'):
+            for required in ('_arm.ipk', '_arm-rooted.ipk', 'windows-arm64.zip', 'x86_64.AppImage', 'linux-aarch64.deb', '.aab'):
                 with self.assertRaises(SystemExit):
                     check(required, version)
             check('nightjar-decky.zip', version)
@@ -1554,7 +1716,8 @@ class MirrorAndReleaseWorkflows(unittest.TestCase):
                            ('Build the Flatpak OSTree repository and .flatpakref', 'Flatpak')):
             self.assertEqual(steps[name]['if'], f"${{{{ !contains(env.SKIPPED_FEEDS, '{feed}') }}}}")
         files = {'webos': 'com.butterpollo.nightjar_9.9.9_arm.ipk', 'x86': 'nightjar-desktop-9.9.9-x86_64.flatpak',
-                 'arm': 'nightjar-desktop-9.9.9-aarch64.flatpak'}
+                 'arm': 'nightjar-desktop-9.9.9-aarch64.flatpak',
+                 'rooted': 'com.butterpollo.nightjar.root_9.9.9_arm-rooted.ipk'}
         second = 'com.butterpollo.nightjar_9.9.9_arm-webos44.ipk'
 
         def bash(script, cwd, **env):
@@ -1596,13 +1759,16 @@ cp "{assets}/$name" "$dir/"
 
         run, env, work = refresh()
         self.assertEqual((run.returncode, env), (0, dict(SKIPPED_FEEDS='', VERSION='9.9.9')), run.stderr)
-        self.assertEqual(run.stdout.count('Verified '), 3)
+        self.assertEqual(run.stdout.count('Verified '), 4)
+        self.assertEqual({p.name for p in (work / 'webos').iterdir()}, {files['webos'], files['rooted']})
+        # A release from before one of these existed refreshes the feeds with what it has.
+        for key in ('arm', 'rooted'):
+            run, env, work = refresh(key)
+            self.assertEqual((run.returncode, env['SKIPPED_FEEDS']), (0, ''), run.stderr)
+            self.assertNotIn('::error::', run.stdout)
         self.assertEqual([p.name for p in (work / 'webos').iterdir()], [files['webos']])
-        run, env, work = refresh('arm')
-        self.assertEqual((run.returncode, env['SKIPPED_FEEDS']), (0, ''), run.stderr)
-        self.assertNotIn('::error::', run.stdout)
         # Until 8.1 there was a second package, for webOS 4: the main one must not get into its feed.
-        run, env, work = refresh(also=[second])
+        run, env, work = refresh('rooted', also=[second])
         self.assertEqual((run.returncode, env['SKIPPED_FEEDS']), (0, ''), run.stderr)
         self.assertIn('their feeds stay as that release wrote them', run.stdout)
         self.assertEqual(list((work / 'webos').iterdir()), [])
@@ -1612,7 +1778,7 @@ cp "{assets}/$name" "$dir/"
             run, env, work = refresh(key)
             self.assertEqual((run.returncode, env['SKIPPED_FEEDS']), (0, feed), run.stderr)
             self.assertIn(f'::error::v9.9.9 has no {files[key]}', run.stdout)
-            self.assertEqual(run.stdout.count('Verified '), 2)
+            self.assertEqual(run.stdout.count('Verified '), 3)
         self.assertEqual(refresh('webos', 'x86')[1]['SKIPPED_FEEDS'], 'Flatpak webOS')
         # A wrong file is never treated as a missing one.
         for key in files:
@@ -1647,7 +1813,7 @@ mkdir -p pages-out/flatpak; echo new > pages-out/flatpak/repo
             self.assertEqual(shown.stdout.split(), ['old', 'new', 'new', 'site'], shown.stderr)
 
     @unittest.skipUnless(os.name == 'posix', 'runs the workflow scripts with bash')
-    def test_both_tv_addresses_offer_the_one_package(self):
+    def test_both_tv_addresses_offer_nightjar_and_nightjar_root(self):
         release = yaml.safe_load((ci.ROOT / 'client/.github/workflows/release.yml').read_text(encoding='utf-8'))
         steps = {s.get('name'): s for job in ('release', 'pages-repos') for s in release['jobs'][job]['steps']}
         scripts = ci.ROOT / 'client/scripts'
@@ -1657,43 +1823,79 @@ mkdir -p pages-out/flatpak; echo new > pages-out/flatpak/repo
             env = dict(os.environ, VERSION='9.9.9', GITHUB_REPOSITORY='owner/repo', PAGES_BASE_URL='https://pages.example',
                        REFRESH='false')
             name = 'com.butterpollo.nightjar_9.9.9_arm.ipk'
+            rooted = 'com.butterpollo.nightjar.root_9.9.9_arm-rooted.ipk'
 
-            def package(glibc):
+            def package(glibc, name=name):
                 (root / 'nightjar').write_bytes(b'\x7fELF\0GLIBC_2.4\0GLIBC_' + glibc + b'\0')
+                folder = ci.ROOT / 'client/protocol/webos/package'
                 subprocess.run([sys.executable, scripts / 'package-webos.py', '--binary', root / 'nightjar', '--version', '9.9.9',
-                                '--package-dir', ci.ROOT / 'client/protocol/webos/package', '--out', root / 'webos'],
-                               check=True, capture_output=True, timeout=30)
+                                '--package-dir', folder, *(['--variant', folder / 'root'] if name == rooted else []),
+                                '--out', root / 'webos'], check=True, capture_output=True, timeout=30)
                 return hashlib.sha256((root / 'webos' / name).read_bytes()).hexdigest()
 
             def generate(step='Generate the LG webOS Homebrew Channel repository'):
                 return subprocess.run(['bash', '-e', '-o', 'pipefail', '-c', steps[step]['run']], cwd=root, env=env,
                                       capture_output=True, text=True, timeout=30)
 
-            digest = package(b'2.24')
-            run = generate()
-            self.assertEqual(run.returncode, 0, run.stderr)
-            # TVs with webOS 4 have the second address, and it has to go on bringing updates.
-            for feed in ('webos', 'webos44'):
-                [entry] = json.loads((root / 'pages-out' / feed / 'repo.json').read_text(encoding='utf-8'))['packages']
-                manifest = json.loads((root / 'pages-out' / feed / 'manifest.json').read_text(encoding='utf-8'))
-                self.assertEqual(entry['manifest'], manifest)
-                self.assertEqual(entry['manifestUrl'], f'https://pages.example/{feed}/manifest.json')
-                self.assertEqual(entry['iconUri'], f'https://pages.example/{feed}/icon.png')
-                self.assertTrue((root / 'pages-out' / feed / 'icon.png').is_file())
-                self.assertEqual((entry['id'], entry['title']), ('com.butterpollo.nightjar', 'Nightjar'))
-                self.assertEqual(manifest['ipkUrl'], f'https://github.com/owner/repo/releases/download/v9.9.9/{name}')
-                self.assertEqual(manifest['ipkHash']['sha256'], digest)
-            # webosbrew's app catalog reads this one from the release itself.
-            if shutil.which('jq'):
-                run = generate('Generate the webOS release manifest')
-                self.assertEqual(run.returncode, 0, run.stderr)
-                catalog = json.loads((root / 'webos-meta/manifest.json').read_text(encoding='utf-8'))
-                self.assertEqual((catalog['ipkUrl'], catalog['ipkHash']), (manifest['ipkUrl'], manifest['ipkHash']))
-            # A package that doesn't start on webOS 4 gets to neither, and a missing one stops the release.
-            package(b'2.28')
+            # Without Nightjar Root no release goes out; a feed refresh for an older one offers what it has.
+            digests = {name: package(b'2.24')}
             run = generate()
             self.assertNotEqual(run.returncode, 0)
-            self.assertIn('needs glibc 2.28', run.stderr)
+            self.assertIn(f'webos/{rooted} is missing', run.stdout)
+            env['REFRESH'] = 'true'
+            run = generate()
+            self.assertEqual(run.returncode, 0, run.stderr)
+            [entry] = json.loads((root / 'pages-out/webos/repo.json').read_text(encoding='utf-8'))['packages']
+            self.assertEqual(entry['id'], 'com.butterpollo.nightjar')
+            env['REFRESH'] = 'false'
+
+            digests[rooted] = package(b'2.24', rooted)
+            run = generate()
+            self.assertEqual(run.returncode, 0, run.stderr)
+            manifests = {}
+            # TVs with webOS 4 have the second address, and it has to go on bringing updates.
+            for feed in ('webos', 'webos44'):
+                offered = json.loads((root / 'pages-out' / feed / 'repo.json').read_text(encoding='utf-8'))['packages']
+                # Homebrew Channel finds an installed app's update by its id, so each keeps to its own file.
+                for entry, app, title, file, ending in zip(
+                        offered, ('com.butterpollo.nightjar', 'com.butterpollo.nightjar.root'), ('Nightjar', 'Nightjar Root'),
+                        (name, rooted), ('', '-root'), strict=True):
+                    manifest = json.loads((root / f'pages-out/{feed}/manifest{ending}.json').read_text(encoding='utf-8'))
+                    self.assertEqual(entry['manifest'], manifest)
+                    self.assertEqual(entry['manifestUrl'], f'https://pages.example/{feed}/manifest{ending}.json')
+                    self.assertEqual(entry['iconUri'], f'https://pages.example/{feed}/icon{ending}.png')
+                    self.assertTrue((root / f'pages-out/{feed}/icon{ending}.png').is_file())
+                    self.assertEqual((entry['id'], entry['title'], manifest['id']), (app, title, app))
+                    self.assertEqual(manifest['ipkUrl'], f'https://github.com/owner/repo/releases/download/v9.9.9/{file}')
+                    self.assertEqual(manifest['ipkHash']['sha256'], digests[file])
+                    manifests[app] = manifest
+            # webosbrew's app catalog reads these from the release itself.
+            if shutil.which('jq'):
+                run = generate('Generate the webOS release manifests')
+                self.assertEqual(run.returncode, 0, run.stderr)
+                for app, manifest in manifests.items():
+                    catalog = json.loads((root / f'webos-meta/{app}.manifest.json').read_text(encoding='utf-8'))
+                    self.assertEqual((catalog['id'], catalog['ipkUrl'], catalog['ipkHash']),
+                                     (app, manifest['ipkUrl'], manifest['ipkHash']))
+            # Every file the feeds point at is there before they go out.
+            (root / 'scripts').unlink()
+            (root / 'scripts').mkdir()
+            for lost in ('repo.json', 'manifest.json', 'icon.png', 'manifest-root.json', 'icon-root.png'):
+                (root / 'scripts/gen_webos_repo.py').write_text(
+                    'import pathlib, subprocess, sys\n'
+                    f'subprocess.run([sys.executable, {str(scripts / "gen_webos_repo.py")!r}, *sys.argv[1:]], check=True)\n'
+                    f'pathlib.Path(sys.argv[sys.argv.index("--out-dir") + 1], {lost!r}).unlink()\n', encoding='utf-8')
+                shutil.rmtree(root / 'pages-out')
+                self.assertNotEqual(generate().returncode, 0, lost)
+            shutil.rmtree(root / 'scripts')
+            (root / 'scripts').symlink_to(scripts)
+            # A package that doesn't start on webOS 4 gets to neither, and a missing one stops the release.
+            for file in (rooted, name):
+                package(b'2.28', file)
+                run = generate()
+                self.assertNotEqual(run.returncode, 0)
+                self.assertIn('needs glibc 2.28', run.stderr)
+                package(b'2.24', file)
             (root / 'webos' / name).unlink()
             self.assertNotEqual(generate().returncode, 0)
 
@@ -2000,6 +2202,12 @@ else ostree --repo="$repo" summary -u "${sign[@]}"; fi
         self.assertIn('target/$SIM_TRIPLE/debug/Nightjar.app', verify_text)
         self.assertIn('io.github.ramazankara.nightjar.ios', verify_text)
         self.assertIn('$RUNNER_TEMP/ios-artifacts/ios-simulator-launch.png', verify_text)
+        # iOS has to load the widget from its extension, or the run fails before the screenshot.
+        self.assertIn('widget=io.github.ramazankara.nightjar.ios.widget\n', verify_text)
+        self.assertIn('CONTAINS \\"$widget] Found:\\" AND eventMessage CONTAINS \\"NightjarQuickPlay\\"', verify_text)
+        refusal = verify_text.split('if [ "$found" -ne 1 ]; then\n', 1)[1].split('\nfi\n', 1)[0]
+        self.assertTrue(refusal.endswith('\n  exit 1'), refusal)
+        self.assertLess(verify_text.index('if [ "$found" -ne 1 ]'), verify_text.index('ios-simulator-launch.png'))
 
         for wf_path, workdir in (('.github/workflows/nightjar-ios.yml', 'client/protocol'),
                                  ('client/.github/workflows/ios.yml', 'protocol')):
@@ -2161,10 +2369,46 @@ else ostree --repo="$repo" summary -u "${sign[@]}"; fi
         release = yaml.safe_load((ci.ROOT / 'client/.github/workflows/release.yml').read_text(encoding='utf-8'))
         start = release['jobs']['apple']
         self.assertEqual(start['needs'], ['preflight', 'release'])
-        self.assertIn("!contains(needs.preflight.outputs.version, '-')", start['if'])
+        self.assertIn("(!contains(needs.preflight.outputs.version, '-') || contains(needs.preflight.outputs.version, '-beta.'))", start['if'])
         self.assertIn('gh workflow run release-apple.yml', start['steps'][0]['run'])
+        self.assertIn('-f wait_for_tests=true', start['steps'][0]['run'])
         publish = next(s['run'] for s in release['jobs']['release']['steps'] if s.get('id') == 'publish')
+        # A beta's page says as well that they follow; only a full release carries AltStore's source over.
+        says, full = publish.index('apple_release.py body'), publish.index('# AltStore reads')
+        self.assertNotIn('if [[ $VERSION != *-* ]]', publish[publish.index('--out release-notes.md'):says])
+        self.assertLess(says, full)
         self.assertLess(publish.index('gh release download --pattern nightjar-source.json'), publish.index('gh release create'))
+
+    @unittest.skipUnless(os.name == 'posix' and shutil.which('bash') and shutil.which('jq'), 'runs the step with a stand-in for gh')
+    def test_betas_get_apple_packages_beside_a_release(self):
+        apple = yaml.safe_load((ci.ROOT / 'client/.github/workflows/release-apple.yml').read_text(encoding='utf-8'))
+        script = (ci.ROOT / 'client/scripts/apple_release.py').read_text(encoding='utf-8')
+        # The script finds a beta's earlier runs by this name.
+        self.assertIn("format('Apple packages for {0}', inputs.tag)", apple['run-name'])
+        self.assertIn('f"Apple packages for {tag}"', script)
+        # One beta at a time, the newest waits, and nothing is cancelled while it builds or publishes.
+        self.assertIn("contains(inputs.tag, '-beta.') && 'beta' || inputs.tag", apple['concurrency']['group'])
+        self.assertIs(apple['concurrency']['cancel-in-progress'], False)
+        self.assertEqual(apple['jobs']['plan']['permissions'], {'contents': 'write', 'actions': 'read'})
+        # Each Mac test that ends starts the newest beta's run, and no release waits for that.
+        job = apple['jobs']['beta']
+        self.assertEqual(job['if'], "github.event_name == 'repository_dispatch'")
+        self.assertEqual(job['permissions'], {'contents': 'read', 'actions': 'write'})
+        for name, other in apple['jobs'].items():
+            self.assertNotIn('beta', other.get('needs', []), name)
+
+        def started(*tags):
+            with tempfile.TemporaryDirectory() as tmp:
+                gh = pathlib.Path(tmp) / 'gh'
+                gh.write_text('#!/bin/bash\nif [ "$1" = release ]; then echo "$RELEASES" | jq -r "${@: -1}"; else echo "$@"; fi\n', encoding='utf-8')
+                gh.chmod(0o755)
+                env = dict(os.environ, PATH=f"{tmp}{os.pathsep}{os.environ['PATH']}", RELEASES=json.dumps([dict(tagName=tag) for tag in tags]))
+                return subprocess.run(['bash', '-e', '-o', 'pipefail', '-c', job['steps'][0]['run']], env=env,
+                                      capture_output=True, text=True, timeout=30, check=True).stdout.strip()
+
+        self.assertEqual(started('v8.3.2-beta.2', 'v8.3.2-beta.1', 'v8.3.1-rc.70', 'v8.3.0'),
+                         'workflow run release-apple.yml --ref main -f tag=v8.3.2-beta.2 -f wait_for_tests=true')
+        self.assertEqual(started('v8.3.0', 'v8.2.1'), '')
 
     def test_main_takes_over_what_a_branch_already_tested(self):
         for name in ('android', 'ios', 'macos', 'webos', 'windows'):
@@ -2185,11 +2429,13 @@ else ostree --repo="$repo" summary -u "${sign[@]}"; fi
                                          r'cache|:app:downloadDependencies\s*$', f'{name}/{job_name}')
         # The release's commit is built once, by the dry run that its tag publishes.
         mirror = (ci.ROOT / '.github/workflows/nightjar-mirror.yml').read_text(encoding='utf-8')
-        self.assertIn('client_payload[release]=$release', mirror)
+        self.assertIn('=~ ^release\\([0-9]+\\.[0-9]+\\.[0-9]+\\): ]] || exit 0', mirror)
+        self.assertIn('-f event_type=release -f "client_payload[sha]=$NIGHTJAR"', mirror)
         release = yaml.safe_load((ci.ROOT / 'client/.github/workflows/release.yml').read_text(encoding='utf-8'))
-        rc = yaml.safe_load((ci.ROOT / 'client/.github/workflows/rc.yml').read_text(encoding='utf-8'))
-        newest = next(s['run'] for s in rc['jobs']['rc']['steps'] if s.get('id') == 'newest')
-        self.assertIn('--commit "$sha"', newest)
+        build = yaml.safe_load((ci.ROOT / 'client/.github/workflows/release-build.yml').read_text(encoding='utf-8'))
+        [step] = build['jobs']['start']['steps']
+        newest = step['run']
+        self.assertIn('--commit "$SHA"', newest)
         self.assertIn('.displayTitle == "Release dry run"', newest)
         self.assertIn("inputs.dry_run && 'Release dry run'", release['run-name'])
         self.assertNotIn('merge-base origin/main', (ci.ROOT / '.github/workflows/nightjar-macos.yml').read_text(encoding='utf-8'))
@@ -2201,7 +2447,9 @@ else ostree --repo="$repo" summary -u "${sign[@]}"; fi
             gate = jobs.pop('gate')
             self.assertEqual(gate['steps'][-1]['uses'], './.github/actions/already-green', name)
             for job, spec in jobs.items():
-                self.assertEqual((spec['needs'], spec['if']), ('gate', "needs.gate.outputs.green != 'true'"), f'{name} {job}')
+                asked = " && (github.event_name != 'pull_request' || github.event.label.name == 'full checks')"
+                self.assertEqual((spec['needs'], spec['if'].removesuffix(asked)),
+                                 ('gate', "needs.gate.outputs.green != 'true'"), f'{name} {job}')
 
     @unittest.skipUnless(os.name == 'posix' and shutil.which('jq'), 'runs the action with bash and jq')
     def test_already_green_trusts_only_this_repositorys_own_runs(self):
@@ -2234,7 +2482,7 @@ else ostree --repo="$repo" summary -u "${sign[@]}"; fi
         self.assertEqual(green(dict(ours, head_sha='abd')), 'green=false')
         self.assertEqual(green(dict(ours, conclusion='failure')), 'green=false')
         # Each named job must have passed in one and the same run: a green run can have skipped it.
-        full, partial = dict(test='success', lint='success', rc='skipped'), dict(test='success', lint='skipped')
+        full, partial = dict(test='success', lint='success', certum='skipped'), dict(test='success', lint='skipped')
         self.assertEqual(green(ours, jobs='test lint', passed={1: full}), yes)
         self.assertEqual(green(ours, jobs='test lint', passed={1: partial}), 'green=false')
         self.assertEqual(green(ours, jobs='test lint', passed={1: {'test': 'success', 'web-lint': 'success'}}), 'green=false')
@@ -2379,16 +2627,33 @@ else ostree --repo="$repo" summary -u "${sign[@]}"; fi
         # One fixed name: Decky users type releases/latest/download/nightjar-decky.zip.
         self.assertIn('cp decky-plugin/nightjar-decky.zip out/', next(s['run'] for s in steps if s.get('id') == 'publish'))
 
-    def test_a_release_has_one_required_package_for_lg_tvs(self):
+    def test_a_release_has_both_packages_for_lg_tvs(self):
         jobs = yaml.safe_load((ci.ROOT / 'client/.github/workflows/release.yml').read_text(encoding='utf-8'))['jobs']
         self.assertEqual([name for name in jobs if 'webos' in name], ['webos'])
         self.assertNotIn('continue-on-error', jobs['webos'])
+        # The first package alone took up to 14 minutes, and the second one's link another 6.
+        self.assertGreaterEqual(jobs['webos']['timeout-minutes'], 45)
         self.assertIn("needs.webos.result == 'success'", jobs['release']['if'])
         preflight = '\n'.join(s.get('run', '') for s in jobs['preflight']['steps'])
-        self.assertIn('"webos-release"', preflight.split('required_files = {', 1)[1].split('optional_files =', 1)[0])
+        required = preflight.split('required_files = {', 1)[1].split('optional_files =', 1)[0]
+        self.assertIn('"webos-release"', required)
+        # Each list of the release's files names both, by the names release_nightjar.py expects.
+        runs = [s.get('run', '') for s in jobs['release']['steps']]
+        expected = {name for name in release_nightjar.published_files('{version}') if name.endswith('.ipk')}
+        self.assertEqual(len(expected), 2)
+        for where in (required, *(next(run for run in runs if mark in run) for mark in ('(\n        "LG webOS",', 'artifact_specs = ['))):
+            for name in expected:
+                self.assertIn(f'{name}"', where)
+        checked = next(run for run in runs if 'check_webos_package.py' in run)
+        for name in expected:
+            self.assertIn(f'"webos/{name.replace("{version}", "${VERSION}")}"', checked)
+        [upload] = [s for s in jobs['webos']['steps'] if 'upload-artifact@' in s.get('uses', '')]
+        self.assertEqual({path.rsplit('/', 1)[-1] for path in upload['with']['path'].split()},
+                         {name.replace('{version}', '*') for name in expected})
         publish = next(s['run'] for s in jobs['release']['steps'] if s.get('id') == 'publish')
-        # The app catalog's entry points at this name in the latest release.
-        self.assertIn('cp webos-meta/manifest.json out/com.butterpollo.nightjar.manifest.json', publish)
+        # The app catalog's entries point at these names in the latest release.
+        self.assertIn('cp webos-meta/com.butterpollo.nightjar.manifest.json webos-meta/com.butterpollo.nightjar.root.manifest.json out/',
+                      publish)
         self.assertIn('nightjar.flatpakref com.butterpollo.nightjar*', publish)
 
     def test_the_windows_app_is_built_on_every_push_as_the_release_builds_it(self):
@@ -2493,10 +2758,11 @@ else ostree --repo="$repo" summary -u "${sign[@]}"; fi
         action = yaml.safe_load((ci.ROOT / 'client/.github/actions/webos-package/action.yml').read_text(encoding='utf-8'))
         build = next(s for s in action['runs']['steps'] if s.get('id') == 'build')
         for folder in ('client', '.'):
-            for script, passes in (('cd "$(dirname "$0")"; mkdir -p target/webos; '
-                                    'touch target/webos/com.butterpollo.nightjar_8.0.2_arm.ipk', True),
-                                   ('echo "error: no such crate"; exit 101', False)):
-                with self.subTest(folder=folder, passes=passes), tempfile.TemporaryDirectory() as td:
+            packed = 'cd "$(dirname "$0")"; mkdir -p target/webos; touch target/webos/com.butterpollo.nightjar_8.0.2_arm.ipk'
+            for script, code, said in ((f'{packed} target/webos/com.butterpollo.nightjar.root_8.0.2_arm-rooted.ipk', 0, ''),
+                                       (packed, 2, 'nightjar.root_*_arm-rooted.ipk'),
+                                       ('echo "error: no such crate"; exit 101', 101, 'no such crate')):
+                with self.subTest(folder=folder, code=code), tempfile.TemporaryDirectory() as td:
                     root = pathlib.Path(td) / folder
                     for part in ('.github/actions/webos-package', 'protocol', 'scripts', 'zig'):
                         (root / part).mkdir(parents=True)
@@ -2508,28 +2774,44 @@ else ostree --repo="$repo" summary -u "${sign[@]}"; fi
                         ['bash', '--noprofile', '--norc', '-e', '-o', 'pipefail', '-c', build['run']], cwd=td,
                         capture_output=True, text=True,
                         env=dict(os.environ, GITHUB_ACTION_PATH=str(root / '.github/actions/webos-package'), RUNNER_TEMP=td,
-                                 GITHUB_OUTPUT=f'{td}/output', VERSION='8.0.2', ZIG=str(root / 'zig')))
-                    package = 'protocol/target/webos/com.butterpollo.nightjar_8.0.2_arm.ipk'
+                                 VERSION='8.0.2', ZIG=str(root / 'zig')))
                     log = (pathlib.Path(td) / 'webos-package.log').read_text()
-                    if passes:
-                        self.assertEqual(ran.returncode, 0, ran.stderr)
-                        self.assertEqual((pathlib.Path(td) / 'output').read_text(), f'package={package}\n')
-                        self.assertIn(f'checked {package} --max-glibc 2.24 --version 8.0.2', log)
-                    else:
-                        self.assertEqual(ran.returncode, 101)
-                        self.assertIn('no such crate', log)
-                        self.assertFalse((pathlib.Path(td) / 'output').exists())
+                    self.assertEqual(ran.returncode, code, ran.stderr)
+                    self.assertIn(said, log)
+                    checked = [line for line in log.splitlines() if line.startswith('checked')]
+                    self.assertEqual(checked, [] if code else [
+                        f'checked protocol/target/webos/{name} --max-glibc 2.24 --version 8.0.2'
+                        for name in ('com.butterpollo.nightjar_8.0.2_arm.ipk',
+                                     'com.butterpollo.nightjar.root_8.0.2_arm-rooted.ipk')])
 
-    def test_rc_workflow_deletes_draft_and_tag_on_dispatch_failure_and_keeps_scripts_synced(self):
-        rc_wf = yaml.safe_load((ci.ROOT / 'client/.github/workflows/rc.yml').read_text(encoding='utf-8'))
-        last_step = rc_wf['jobs']['rc']['steps'][-1]['run']
-        self.assertIn('gh release create', last_step)
-        self.assertIn('gh workflow run release.yml', last_step)
-        self.assertLess(last_step.index('gh workflow run release.yml'), last_step.rindex('refs/tags/$TAG'))
-        self.assertEqual(
-            (ci.ROOT / '.github/scripts/rc.mjs').read_bytes(),
-            (ci.ROOT / 'client/.github/scripts/rc.mjs').read_bytes(),
-        )
+    @unittest.skipUnless(sys.platform == 'linux' and shutil.which('jq'), 'runs the step with bash and jq')
+    def test_a_releases_build_starts_once_and_only_for_mains_newest_commit(self):
+        workflow = yaml.safe_load((ci.ROOT / 'client/.github/workflows/release-build.yml').read_text(encoding='utf-8'))
+        script = workflow['jobs']['start']['steps'][0]['run']
+        sha = 'a' * 40
+
+        def started(*runs, main=sha, event=sha):
+            stub = """gh() {
+              case "$1 $2" in
+                "api repos/o/r/commits/main") echo "$MAIN" ;;
+                "run list") echo "$RUNS" | jq -r "${@: -1}" ;;
+                *) echo "$@" >> started ;;
+              esac
+            }
+            """
+            with tempfile.TemporaryDirectory() as td:
+                ran = subprocess.run(['bash', '-e', '-o', 'pipefail', '-c', stub + script], cwd=td, capture_output=True, text=True, timeout=20,
+                                     env=dict(os.environ, GITHUB_REPOSITORY='o/r', SHA=event, MAIN=main, RUNS=json.dumps(runs)))
+                log = pathlib.Path(td) / 'started'
+                return ran.returncode, log.read_text().strip() if log.exists() else ''
+        dry = lambda status, conclusion=None, title='Release dry run': dict(displayTitle=title, status=status, conclusion=conclusion)
+        build = (0, 'workflow run release.yml -R o/r --ref main -f dry_run=true')
+        self.assertEqual(started(), build)
+        self.assertEqual(started(dry('completed', 'failure'), dry('completed', 'success', 'Refresh the feeds')), build)
+        self.assertEqual(started(dry('in_progress')), (0, ''))
+        self.assertEqual(started(dry('completed', 'success')), (0, ''))
+        self.assertEqual(started(main='b' * 40), (0, ''))
+        self.assertEqual(started(event='main'), (1, ''))
 
 
 def _git(cwd, *args):
@@ -2586,49 +2868,6 @@ class NightjarAutomationScripts(unittest.TestCase):
             self.assertNotIn('labels/needs%20info', fixed)
             self.assertEqual((ci.ROOT / '.github/scripts/issue-version-check.mjs').read_bytes(),
                              (ci.ROOT / 'client/.github/scripts/issue-version-check.mjs').read_bytes())
-
-    def test_rc_prune_removes_superseded_failed_draft_and_keeps_full_release(self):
-        requests = []
-
-        class Handler(http.server.BaseHTTPRequestHandler):
-            def do_GET(self):
-                requests.append(('GET', self.path))
-                if self.path.startswith('/repos/o/r/releases'):
-                    data = [
-                        {'id': 1, 'tag_name': 'v6.4.1', 'draft': False, 'prerelease': False, 'created_at': '2026-11-01T00:00:00Z'},
-                        {'id': 2, 'tag_name': 'v6.4.2-rc.10', 'draft': False, 'prerelease': True, 'created_at': '2026-11-10T00:00:00Z'},
-                        # Failed draft created after rc.10 whose version key sorts below rc.10.
-                        {'id': 3, 'tag_name': 'v6.4.2-rc.9', 'draft': True, 'prerelease': True, 'created_at': '2026-11-11T00:00:00Z'},
-                    ]
-                    raw = json.dumps(data).encode()
-                    self.send_response(200)
-                    self.send_header('Content-Type', 'application/json')
-                    self.send_header('Content-Length', str(len(raw)))
-                    self.end_headers()
-                    self.wfile.write(raw)
-                    return
-                self.send_response(404)
-                self.end_headers()
-
-            def do_DELETE(self):
-                requests.append(('DELETE', self.path))
-                self.send_response(204)
-                self.end_headers()
-
-            def log_message(self, *_args):
-                pass
-
-        srv = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
-        self.addCleanup(srv.server_close)
-        self.addCleanup(srv.shutdown)
-        threading.Thread(target=srv.serve_forever, kwargs={'poll_interval': 0.01}, daemon=True).start()
-        env = dict(os.environ, GITHUB_API_URL=f'http://127.0.0.1:{srv.server_address[1]}',
-                   GITHUB_REPOSITORY='o/r', GITHUB_TOKEN='tok')
-        res = subprocess.run(['node', str(ci.ROOT / 'client/.github/scripts/rc.mjs'), 'prune'],
-                             capture_output=True, text=True, env=env, timeout=20)
-        self.assertEqual(res.returncode, 0, res.stderr)
-        deletes = [p for m, p in requests if m == 'DELETE']
-        self.assertEqual(deletes, ['/repos/o/r/releases/3', '/repos/o/r/git/refs/tags/v6.4.2-rc.9'])
 
     def test_device_results_writes_data_branch_never_main_and_comments_on_failure(self):
         comments = []
@@ -2765,7 +3004,8 @@ class NightjarAutomationScripts(unittest.TestCase):
     def test_the_signing_note_names_only_files_the_release_has(self):
         release = yaml.safe_load((ci.ROOT / 'client/.github/workflows/release.yml').read_text(encoding='utf-8'))
         script = next(s['run'] for s in release['jobs']['release']['steps'] if s.get('id') == 'publish')
-        script = script.split('if [[ $VERSION != *-* ]]; then\n  # Says that', 1)[0]
+        script, rest = script.split('# Says that the Mac, iPhone and Apple TV apps follow', 1)
+        self.assertIn('apple_release.py body', rest)
         optional = {
             'Decky plugin ZIP': 'decky-plugin/nightjar-decky.zip',
         }
@@ -2774,7 +3014,8 @@ class NightjarAutomationScripts(unittest.TestCase):
             with tempfile.TemporaryDirectory() as td:
                 root = pathlib.Path(td)
                 files = ['desktop/nightjar-desktop-9.9.9-linux-x86_64.deb', 'android/nightjar.apk', 'webos/a_arm.ipk',
-                         'webos-meta/manifest.json', 'flatpak-meta/nightjar.flatpakref', 'app/build.gradle']
+                         'webos-meta/com.butterpollo.nightjar.manifest.json',
+                         'webos-meta/com.butterpollo.nightjar.root.manifest.json', 'flatpak-meta/nightjar.flatpakref', 'app/build.gradle']
                 for file in files + [path for name, path in optional.items() if name not in missing]:
                     (root / file).parent.mkdir(parents=True, exist_ok=True)
                     (root / file).write_text('x', encoding='utf-8')
@@ -2810,11 +3051,30 @@ class NightjarAutomationScripts(unittest.TestCase):
     def test_the_decky_plugin_is_built_before_release_day(self):
         def commands(path):
             steps = yaml.safe_load((ci.ROOT / path).read_text(encoding='utf-8'))['jobs']['decky']['steps']
-            runs = '\n'.join(s.get('run', '') for s in steps)
+            runs = '\n'.join(s.get('run', '') for s in steps if s.get('working-directory') != 'rust/decky')
             node = next(s['with']['node-version'] for s in steps if s.get('uses', '').startswith('actions/setup-node@'))
             return node, [c for c in runs.splitlines() if c.startswith('npm ')]
 
         self.assertEqual(commands('.github/workflows/developer-tools.yml'), commands('client/.github/workflows/release.yml'))
+
+    def test_host_decky_zip_reaches_linux_checksums_and_keeps_its_name_in_rcs(self):
+        def jobs(workflow):
+            return yaml.safe_load((ci.ROOT / '.github/workflows' / workflow).read_text(encoding='utf-8'))['jobs']
+
+        checks = jobs('developer-tools.yml')['decky']['steps']
+        release = jobs('rust-windows.yml')
+        linux = release['linux-package']['steps']
+        build = next(s for s in linux if s.get('working-directory') == 'rust/decky')
+        check = next(s for s in checks if s.get('working-directory') == 'rust/decky')
+        for step in (build, check):
+            self.assertIn('npm ci --ignore-scripts --no-audit --no-fund\nnpm test\npython3 package_plugin.py', step['run'])
+        self.assertIn('npm run test:preview', check['run'])
+        self.assertIn('cp out/rubylight-decky.zip ../../dist/', build['run'])
+        upload = next(s for s in linux if s.get('with', {}).get('name') == 'rubylight-linux-x86_64')
+        self.assertLess(linux.index(build), linux.index(upload))
+        self.assertEqual(upload['with']['path'], 'dist/')
+        publish = next(s['run'] for s in release['publish']['steps'] if s.get('name') == 'Publish the release')
+        self.assertLess(publish.index('test -s linux/rubylight-decky.zip'), publish.index('sha256sum * > SHA256SUMS-linux'))
 
     def test_release_extracts_full_release_notes_with_play_fallback(self):
         release = yaml.safe_load((ci.ROOT / 'client/.github/workflows/release.yml').read_text(encoding='utf-8'))

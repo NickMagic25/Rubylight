@@ -10,9 +10,12 @@
 
 use std::sync::Arc;
 
-use rubylight_vdisplay_proto::{edid, modes::flatten};
+use rubylight_vdisplay_proto::{
+    edid,
+    modes::{described_modes, flatten},
+};
 use wdk_sys::iddcx;
-use wdk_sys::{NTSTATUS, WDFDEVICE, WDFOBJECT, WDFREQUEST, call_unsafe_wdf_function_binding};
+use wdk_sys::{NTSTATUS, WDFDEVICE, WDFOBJECT, WDFREQUEST};
 
 use crate::{
     STATUS_BUFFER_TOO_SMALL, STATUS_INVALID_PARAMETER, STATUS_NOT_FOUND, STATUS_NOT_IMPLEMENTED,
@@ -138,10 +141,11 @@ unsafe fn fill_monitor_modes<M>(
     let Ok(id) = edid::get_serial(edid) else {
         return STATUS_INVALID_PARAMETER;
     };
-    let Some(modes) = crate::registry::find(|m| m.id == id).map(|m| m.modes()) else {
+    let Some(modes) =
+        crate::registry::find(|m| m.id == id).map(|m| described_modes(m.listed_modes()))
+    else {
         return STATUS_NOT_FOUND;
     };
-    let modes = rubylight_vdisplay_proto::modes::with_game_sizes(modes);
     let count = flatten(&modes).count() as u32;
     out_args.MonitorModeBufferOutputCount = count;
     if in_count < count {
@@ -240,11 +244,11 @@ unsafe fn fill_target_modes<M>(
     out_args: &mut iddcx::IDARG_OUT_QUERYTARGETMODES,
     make: impl Fn(u32, u32, u32) -> M,
 ) -> NTSTATUS {
-    let Some(modes) = crate::registry::find(|m| m.object() == Some(monitor)).map(|m| m.modes())
+    let Some(modes) =
+        crate::registry::find(|m| m.object() == Some(monitor)).map(|m| m.listed_modes())
     else {
         return STATUS_NOT_FOUND;
     };
-    let modes = rubylight_vdisplay_proto::modes::with_game_sizes(modes);
     let count = flatten(&modes).count() as u32;
     out_args.TargetModeBufferOutputCount = count;
     if in_count < count {
@@ -407,7 +411,9 @@ pub unsafe extern "C" fn assign_swap_chain(
 ) -> NTSTATUS {
     // SAFETY: the framework passes valid input args for the call.
     let in_args = unsafe { &*p_in };
-    let swap_chain = in_args.hSwapChain;
+    // SAFETY: IddCx supplies a live handle. All paths return success, so we
+    // own its deletion even when no worker can be started.
+    let assignment = unsafe { crate::wdf::SwapChain::assigned(in_args.hSwapChain) };
     let render_adapter = in_args.RenderAdapterLuid;
     let luid = windows::Win32::Foundation::LUID {
         LowPart: render_adapter.LowPart,
@@ -415,10 +421,6 @@ pub unsafe extern "C" fn assign_swap_chain(
     };
     let Some(_assign) = crate::adapter::enter_assign() else {
         dbglog!("[rlvd] assign_swap_chain: device not powered; deleting swap chain immediately");
-        // SAFETY: `swap_chain` is the framework's live swap chain handle.
-        unsafe {
-            call_unsafe_wdf_function_binding!(WdfObjectDelete, swap_chain as WDFOBJECT);
-        }
         return STATUS_SUCCESS;
     };
     let entry = crate::registry::find(|m| m.object() == Some(monitor));
@@ -432,13 +434,17 @@ pub unsafe extern "C" fn assign_swap_chain(
     );
     let Some(entry) = entry.filter(|m| !m.is_gone()) else {
         dbglog!("[rlvd] assign_swap_chain: departed monitor; deleting swap chain immediately");
-        // SAFETY: `swap_chain` is the framework's live swap chain handle.
-        unsafe {
-            call_unsafe_wdf_function_binding!(WdfObjectDelete, swap_chain as WDFOBJECT);
-        }
         return STATUS_SUCCESS;
     };
-    drop(entry.take_swap());
+    let Some((previous, _handoff)) = entry.take_swap() else {
+        return STATUS_SUCCESS;
+    };
+    // Drop even an unused assignment before releasing the monitor guard.
+    let swap_chain = assignment;
+    drop(previous);
+    if entry.is_gone() {
+        return STATUS_SUCCESS;
+    }
     let asked = entry.wants_copy_priority();
     if let Some(device) = crate::direct_3d_device::swap_chain_device(luid, use_d3d12, asked) {
         let d3d12 = matches!(
@@ -462,10 +468,6 @@ pub unsafe extern "C" fn assign_swap_chain(
         }
     } else {
         dbglog!("[rlvd] assign_swap_chain: no D3D device; deleting the swap chain for a retry");
-        // SAFETY: `swap_chain` is the framework's live swap chain handle.
-        unsafe {
-            call_unsafe_wdf_function_binding!(WdfObjectDelete, swap_chain as WDFOBJECT);
-        }
     }
     STATUS_SUCCESS
 }
@@ -476,10 +478,8 @@ pub unsafe extern "C" fn unassign_swap_chain(monitor: iddcx::IDDCX_MONITOR) -> N
     if let Some(m) = &entry {
         m.on_swap_chain_unassigned();
     }
-    let had = entry.and_then(|m| m.take_swap());
-    let live = had.is_some();
     let started = std::time::Instant::now();
-    drop(had);
+    let live = entry.is_some_and(|m| m.stop_swap());
     dbglog!(
         "[rlvd] unassign_swap_chain: worker {live}, join took {} us",
         started.elapsed().as_micros()

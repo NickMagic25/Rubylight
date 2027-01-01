@@ -5,7 +5,7 @@
 //   node rust/tests/webrtc_input_e2e.cjs [--out <dir>] [--binary <exe>] [--package <dir>] [--no-stage]
 //
 // Needs PLAYWRIGHT_MODULE (playwright-core) like webrtc_e2e.cjs, ssh access to the laptop
-// (BUTTERPOLLO_LAPTOP, default ramaz@192.168.4.12) and its console user logged in. Writes result.json
+// (BUTTERPOLLO_LAPTOP, default you@192.168.6.12) and its console user logged in. Writes result.json
 // and the laptop's echo and host logs to --out. Exit 0 on pass, 1 on a failed check, 2 on an error or
 // if anything of the run is left on the laptop. A run starts by cleaning up after an earlier one that
 // was killed (its host, its echo window, held keys and buttons, tasks, firewall rules) and stops if

@@ -63,6 +63,14 @@ test('only finished releases, newest version first, at most six, without files f
   assert.deepEqual(read(JSON.stringify(sample.nightjar)), wanted.nightjar)
 })
 
+test('both lists reach past twenty daily betas', () => {
+  for (const [product, list] of Object.entries(lists)) {
+    const asked = Number(new URL(list, 'https://api.github.com').searchParams.get('per_page'))
+    const betas = Array.from({ length: 20 }, (_, day) => ({ tag_name: `v8.0.4-beta.${20 - day}`, prerelease: true, draft: false, assets: [] }))
+    assert.deepEqual(read(JSON.stringify([...betas, ...sample[product as Product]].slice(0, asked))), wanted[product as Product], product)
+  }
+})
+
 test('an answer without a finished release is refused', () => {
   for (const [name, answer] of Object.entries(broken)) assert.throws(() => read(answer), Error, name)
 })

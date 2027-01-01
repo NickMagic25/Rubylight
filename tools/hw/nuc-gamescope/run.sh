@@ -8,7 +8,7 @@
 # timing.csv, and window.json before and after (gamescope must leave the saved place alone).
 set -u
 name=$1 mode=$2 hdr=$3 kind=$4
-W=${W:-$HOME/deck} HOST=${HOST:-192.168.4.69:48463} CFG=${CFG:-$HOME/nj440/cfg}
+W=${W:-$HOME/deck} HOST=${HOST:-192.168.6.69:48463} CFG=${CFG:-$HOME/nj440/cfg}
 r=$W/runs/$name bin=${BIN:-$W/target-arch/release/nightjar}
 app=io.github.ramazankara.nightjar
 rm -rf $r && mkdir -p $r

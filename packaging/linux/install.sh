@@ -5,7 +5,8 @@
 #
 # It downloads the package for this distribution from GitHub, checks it and hands it to the
 # package manager, which asks for your password. On SteamOS, whose system is read-only, it goes to
-# your home folder and needs no password.
+# your home folder and needs no password. Where the optional rubylight-gamescope is installed, its
+# package of the same release comes along.
 set -eu
 
 repository=https://github.com/RamazanKara/Rubylight
@@ -15,6 +16,75 @@ stop() {
 	exit 1
 }
 has() { command -v "$1" >/dev/null 2>&1; }
+
+# The installed version of rubylight-gamescope, or nothing.
+gamescope_version() {
+	case $format in
+	deb) said=$(dpkg-query --show --showformat='${db:Status-Status} ${Version}' rubylight-gamescope 2>/dev/null) ;;
+	rpm) said=$(rpm -q --qf 'installed %{VERSION}' rubylight-gamescope 2>/dev/null) ;;
+	*) said=$(pacman -Q rubylight-gamescope 2>/dev/null) ;;
+	esac || return 0
+	case $said in 'installed '* | 'rubylight-gamescope '*) said=${said#* } && echo "${said%%-*}" ;; esac
+}
+
+# The names of the packages built for this system, as a pattern. The host's updates choose by the same
+# rule (gamescope_asset in rust/host/stream/src/updater/package.rs).
+gamescope_systems() (
+	. /etc/os-release
+	case "$format ${ID:-}" in
+	pkg.tar.zst*) echo 'arch[0-9.]*' ;;
+	*' opensuse-tumbleweed') echo 'opensuse-tumbleweed[0-9.]*' ;;
+	*)
+		# What builds on Ubuntu or Fedora mostly keeps their version numbers. Linux Mint doesn't.
+		[ "${UBUNTU_CODENAME:-}" != noble ] || printf 'ubuntu24.04\|'
+		for id in ${ID_LIKE:-}; do printf '%s\|' "$id${VERSION_ID:-}"; done
+		echo "${ID:-}${VERSION_ID:-}"
+		;;
+	esac
+)
+
+# Downloads the package of rubylight-gamescope for this system and names it in $gamescope. Says in
+# $kept why there is none.
+get_gamescope() {
+	kept="Rubylight Gamescope stays at $old: its package for ${tag#v} could not be downloaded yet. To get it, run this again later."
+	curl -fsSL -O "$repository/releases/download/$tag/SHA256SUMS-gamescope" 2>/dev/null || return 0
+	name=$(sed 's/^[^ ]* [ *]//' SHA256SUMS-gamescope |
+		grep -x "rubylight-gamescope-${tag#v}-\($(gamescope_systems)\)-x86_64\.$format" | head -n1)
+	if [ -z "$name" ]; then
+		kept="Rubylight Gamescope stays at $old: release ${tag#v} has no package of it for this distribution. See $repository/blob/main/docs/linux.md#gamescope"
+		return 0
+	fi
+	curl -fsSL -O "$repository/releases/download/$tag/$name" || return 0
+	grep "[ *]$name\$" SHA256SUMS-gamescope | sha256sum -c --quiet - || return 0
+	gamescope=$name kept=
+}
+
+# Runs the package manager's command $@ once with all packages. When they don't go in together,
+# Rubylight goes in alone.
+packages() {
+	if [ -n "$gamescope" ]; then
+		! "$@" "$folder/$package" "$folder/$gamescope" || return 0
+		gamescope_refused
+	fi
+	"$@" "$folder/$package"
+}
+gamescope_refused() {
+	kept="Rubylight Gamescope stays at $old: its new package could not be installed on this system."
+}
+# The same for image-based systems, where a package replaces the one before it by name.
+image_packages() {
+	before=
+	! rpm -q rubylight >/dev/null 2>&1 || before=rubylight
+	if [ -n "$gamescope" ]; then
+		! $root rpm-ostree uninstall $before rubylight-gamescope --install "$folder/$package" --install "$folder/$gamescope" || return 0
+		gamescope_refused
+	fi
+	if [ -n "$before" ]; then
+		$root rpm-ostree uninstall rubylight --install "$folder/$package"
+	else
+		$root rpm-ostree install --idempotent "$folder/$package"
+	fi
+}
 
 # A function, so that a download that breaks off half-way runs nothing.
 main() {
@@ -52,6 +122,13 @@ main() {
 	curl -fL --progress-bar -O "$repository/releases/download/$tag/$package" || stop 'The download broke off. Try again.'
 	grep " $package\$" SHA256SUMS-linux | sha256sum -c --quiet - || stop 'The download is damaged. Try again.'
 
+	gamescope= kept= old=
+	[ $manager = home ] || old=$(gamescope_version)
+	if [ -n "$old" ] && [ "$old" != "${tag#v}" ] &&
+		[ "$(printf '%s\n' "$old" "${tag#v}" | sort -V | head -n1)" = "$old" ]; then
+		get_gamescope
+	fi
+
 	new=true start=rubylight-start
 	[ ! -e /usr/lib/rubylight/package ] || new=false
 	if [ $manager = home ]; then
@@ -74,24 +151,22 @@ main() {
 		;;
 	apt)
 		$root apt-get update -q || true
-		$root apt-get install -y "$folder/$package"
+		packages $root apt-get install -y
 		;;
 	pacman)
-		$root pacman -U --noconfirm "$folder/$package" ||
+		packages $root pacman -U --noconfirm ||
 			stop "pacman did not install it. If it couldn't find some files, update the system with sudo pacman -Syu and run this again."
 		;;
-	dnf) $root dnf install -y "$folder/$package" ;;
-	zypper) $root zypper --non-interactive install --allow-unsigned-rpm "$folder/$package" ;;
+	dnf) packages $root dnf install -y ;;
+	zypper) packages $root zypper --non-interactive install --allow-unsigned-rpm ;;
 	rpm-ostree)
-		if rpm -q rubylight >/dev/null 2>&1; then
-			$root rpm-ostree uninstall rubylight --install "$folder/$package"
-		else
-			$root rpm-ostree install --idempotent "$folder/$package"
-		fi
-		printf '\nRubylight %s is installed. Restart the PC, then open it from the applications menu.\n' "${tag#v}"
+		image_packages
+		[ -z "$kept" ] || printf '\n%s\n' "$kept"
+		printf '\nRubylight %s is installed. Restart the PC and open Rubylight from the applications menu. If Steam starts in Game Mode, switch to Desktop Mode first.\n' "${tag#v}"
 		exit 0
 		;;
 	esac
+	[ -z "$kept" ] || printf '\n%s\n' "$kept"
 
 	# Also over a profile from before, for which the first launch leaves the start with the desktop alone.
 	if $new && [ "$(id -u)" != 0 ]; then
@@ -102,8 +177,11 @@ main() {
 		systemctl --user restart rubylight.service
 		printf '\nRubylight %s is installed and running.\n' "${tag#v}"
 	elif [ "$(id -u)" != 0 ] && [ -n "${WAYLAND_DISPLAY:-}${DISPLAY:-}" ]; then
-		printf '\nRubylight %s is installed. Its console opens in your browser: https://localhost:47990\n' "${tag#v}"
+		printf '\nRubylight %s is installed. Opening the console in your browser.\n' "${tag#v}"
 		$start
+		if $new; then
+			printf 'The browser warns once, because the page comes from your own PC: choose Advanced, then continue.\nSet a password there. The page then shows how to connect your TV, phone or handheld.\n'
+		fi
 	else
 		printf '\nRubylight %s is installed. Open it from the applications menu.\n' "${tag#v}"
 	fi

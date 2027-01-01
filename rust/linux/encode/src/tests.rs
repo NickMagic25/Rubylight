@@ -132,6 +132,36 @@ fn h264_comes_in_slices_and_decodes() {
     drop(encoder);
     stream(&whole, 10, "h264-whole");
 }
+
+#[test]
+fn x264_reused_slices_match_whole_frame_nals_across_keyframes() {
+    // Fixed QP keeps thread timing out of rate control. x264 can choose a
+    // different Annex B prefix length when it emits each slice separately.
+    let frames = |whole_frames| {
+        let s = Settings {
+            whole_frames,
+            options: Some("qp=18".into()),
+            ..settings(Codec::H264, 640, 360)
+        };
+        let mut encoder = Encoder::open(&s).unwrap();
+        (0..12)
+            .map(|i| {
+                draw(&mut encoder, &s, i);
+                let packets = encode(&mut encoder, i, i == 6);
+                assert_eq!(packets.len(), if whole_frames { 1 } else { 4 });
+                let bytes: Vec<_> = packets.into_iter().flat_map(|p| p.0).collect();
+                (0..bytes.len())
+                    .filter(|&j| !bytes[j..].starts_with(&[0, 0, 0, 1]))
+                    .map(|j| bytes[j])
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>()
+    };
+    for (i, (sliced, whole)) in frames(false).into_iter().zip(frames(true)).enumerate() {
+        assert!(sliced == whole, "NAL bytes or order changed at frame {i}");
+    }
+}
+
 #[test]
 fn h264_in_10_bits_and_444() {
     for (ten_bit, yuv444, format) in [
@@ -339,6 +369,289 @@ fn the_bitrate_changes_while_encoding() {
         assert!(sizes[1] * 2 < sizes[0], "{codec:?} {sizes:?}");
     }
 }
+#[test]
+fn a_new_bitrate_keeps_only_a_vaapi_encoder_open_that_takes_one() {
+    unsafe extern "C" {
+        fn rl_test_vaapi_bitrate(patched: i32, live: i32) -> i32;
+    }
+    // SAFETY: the fixture owns its context and opens no device.
+    let change = |patched, live| unsafe { rl_test_vaapi_bitrate(patched, live) };
+    let (in_place, opened_again) = (1, 2);
+    assert_eq!(change(1, 1), in_place);
+    assert_eq!(
+        change(1, 0),
+        opened_again,
+        "a rate control without a bitrate"
+    );
+    assert_eq!(change(0, 0), opened_again, "a distribution's FFmpeg");
+}
+
+/// A VA-API encoder at 1080p60, and what came out of it.
+struct OnGpu {
+    encoder: Encoder,
+    codec: Codec,
+    options: Option<&'static str>,
+    name: String,
+    stream: Vec<u8>,
+    sizes: Vec<usize>,
+    keyframes: Vec<usize>,
+    /// The keyframes there should be.
+    wanted: Vec<usize>,
+}
+impl OnGpu {
+    fn open(codec: Codec, options: Option<&'static str>, kbps: u32) -> Self {
+        let s = Settings {
+            backend: Backend::Vaapi,
+            device: Some(node()),
+            bitrate_kbps: kbps,
+            vbv_kbits: kbps / 60,
+            slices: 1,
+            references: 1,
+            options: options.map(str::to_owned),
+            ..settings(codec, 1920, 1080)
+        };
+        Self {
+            encoder: Encoder::open(&s).unwrap(),
+            codec,
+            options,
+            name: format!("{codec:?}-{}-{kbps}", options.unwrap_or("rc_mode=auto")),
+            stream: Vec::new(),
+            sizes: Vec::new(),
+            keyframes: Vec::new(),
+            wanted: Vec::new(),
+        }
+    }
+    /// Pictures that no other one predicts, from flat to noisy in tiles of 64 pixels: at every
+    /// quantizer some of it is left, so that the rate control finds one for each bitrate.
+    fn picture(number: usize) -> &'static [u8] {
+        static PICTURES: std::sync::LazyLock<Vec<u8>> = std::sync::LazyLock::new(|| {
+            let mut noise = 7_u32;
+            (0..4 * 1920 * 1080)
+                .map(|i| {
+                    let (x, y) = (i % 1920, i / 1920 % 1080);
+                    let strength = ((x / 64 * 7 + y / 64 * 13) % 16) as u32;
+                    noise = noise.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    64 + (((noise >> 24) * strength * strength) >> 11) as u8
+                })
+                .collect()
+        });
+        &PICTURES[number % 4 * 1920 * 1080..][..1920 * 1080]
+    }
+    /// Encodes `pictures`, the first as a keyframe if `key`. Returns its number.
+    fn encode(&mut self, pictures: usize, key: bool) -> usize {
+        let start = self.sizes.len();
+        for number in start..start + pictures {
+            let mut planes = self.encoder.planes().unwrap();
+            let stride = planes[0].stride;
+            let rows = planes[0].data.chunks_mut(stride);
+            for (row, drawn) in rows.zip(Self::picture(number).chunks(1920)) {
+                row[..1920].copy_from_slice(drawn);
+            }
+            planes[1].data.fill(128);
+            drop(planes);
+            let packets = encode(&mut self.encoder, number, key && number == start);
+            if packets[0].2 {
+                self.keyframes.push(number);
+            }
+            // As the host does: some drivers leave out the temporal delimiter.
+            if self.codec == Codec::Av1 && packets[0].0[0] >> 3 & 15 != 2 {
+                self.stream.extend([0x12, 0]);
+            }
+            self.sizes.push(packets.iter().map(|p| p.0.len()).sum());
+            self.stream.extend(packets.into_iter().flat_map(|p| p.0));
+        }
+        start
+    }
+    /// The bitrate from the 11th picture after `start`, in kbit/s.
+    fn settled(&self, start: usize) -> f64 {
+        let sizes = &self.sizes[start + 11..];
+        sizes.iter().sum::<usize>() as f64 * 8. * 60. / 1000. / sizes.len() as f64
+    }
+    /// Encodes 120 pictures at `kbps`: without a keyframe where FFmpeg has our change, and with
+    /// one for each step where it hasn't.
+    fn at(&mut self, kbps: u32) {
+        if !self.sizes.is_empty() {
+            assert_eq!(self.encoder.live_bitrate(), PATCHED, "{}", self.name);
+            self.encoder.set_bitrate(kbps, kbps / 60).unwrap();
+        }
+        let start = self.encode(120, false);
+        if start == 0 || !PATCHED {
+            self.wanted.push(start);
+        }
+        let name = &self.name;
+        assert_eq!(self.keyframes, self.wanted, "{name} at {kbps}");
+        let (first, mean) = (self.sizes[start], self.settled(start));
+        let largest = self.sizes[start + 1..].iter().max().unwrap();
+        println!("{name} {kbps}: {first} B, then up to {largest} B and {mean:.0} kbit/s");
+        // Mesa's variable rate is less exact, also right after opening. Of HEVC at a low
+        // bitrate it makes a third more.
+        let allowed = match (self.options, self.codec, kbps) {
+            (Some("rc_mode=VBR"), Codec::Hevc, ..10_000) => 0.4,
+            (Some("rc_mode=VBR"), ..) => 0.1,
+            _ => 0.03,
+        };
+        let off = mean / f64::from(kbps) - 1.;
+        assert!(off.abs() < allowed, "{name} at {kbps}: {mean:.0}");
+    }
+    /// Every picture decodes without an error, on the CPU and the GPU to the same one.
+    fn decodes(&self) {
+        let name = &self.name;
+        let extension = ["h264", "hevc", "obu"][self.codec as usize];
+        let path = format!("rl-gpu-{}-{name}.{extension}", std::process::id());
+        let path = std::env::temp_dir().join(path);
+        std::fs::write(&path, &self.stream).unwrap();
+        let checksums = |input: &[&str], output: &[&str]| {
+            let run = Command::new("ffmpeg")
+                .args(["-nostdin", "-v", "error", "-err_detect", "explode"])
+                .args(input)
+                .arg("-i")
+                .arg(&path)
+                .args(output)
+                .args(["-f", "framecrc", "-"])
+                .output()
+                .expect("these tests need the ffmpeg program");
+            let lines = String::from_utf8(run.stdout).unwrap();
+            let lines = lines.lines().filter(|l| !l.starts_with('#'));
+            let sums = lines.map(|l| l.rsplit(',').next().unwrap().trim().to_owned());
+            (
+                String::from_utf8_lossy(&run.stderr).into_owned(),
+                sums.collect::<Vec<_>>(),
+            )
+        };
+        // Fails if the GPU does not take the stream, rather than decoding on the CPU.
+        let node = node();
+        let on_gpu = ["-hwaccel", "vaapi", "-hwaccel_device", &node];
+        let on_gpu = [&on_gpu[..], &["-hwaccel_output_format", "vaapi"]].concat();
+        let (cpu, gpu) = std::thread::scope(|scope| {
+            let cpu = scope.spawn(|| checksums(&[], &["-pix_fmt", "yuv420p"]));
+            let gpu = checksums(&on_gpu, &["-vf", "hwdownload,format=nv12,format=yuv420p"]);
+            (cpu.join().unwrap(), gpu)
+        });
+        std::fs::remove_file(&path).unwrap();
+        for (decoder, (errors, pictures)) in [("CPU", &cpu), ("GPU", &gpu)] {
+            let result = (errors.as_str(), pictures.len());
+            assert_eq!(result, ("", self.sizes.len()), "{name} on the {decoder}");
+        }
+        assert!(cpu.1 == gpu.1, "{name}: the GPU decodes other pictures");
+    }
+}
+fn node() -> String {
+    std::env::var("RUBYLIGHT_TEST_VAAPI").expect("RUBYLIGHT_TEST_VAAPI names a render node")
+}
+/// Whether FFmpeg is the one of rust/tools/build_codecs_linux.sh.
+const PATCHED: bool = option_env!("RUBYLIGHT_CODECS").is_some();
+
+/// The rate controls to try.
+fn modes(codec: Codec) -> &'static [Option<&'static str>] {
+    let name = node();
+    let card = std::path::Path::new(&name).file_name().unwrap();
+    let vendor = std::path::Path::new("/sys/class/drm").join(card);
+    let vendor = std::fs::read_to_string(vendor.join("device/vendor")).unwrap();
+    match vendor.trim() {
+        // The host's own choice. A constant rate's padding can reset the GPU in AV1.
+        "0x1002" if codec == Codec::Av1 => &[Some("rc_mode=VBR")],
+        "0x1002" => &[Some("rc_mode=VBR"), Some("rc_mode=CBR")],
+        _ => &[None],
+    }
+}
+/// Goes from the full bitrate to a quarter and back.
+fn changes_the_bitrate_on_the_gpu(codec: Codec) {
+    for options in modes(codec) {
+        let mut run = OnGpu::open(codec, *options, 20_000);
+        for kbps in [
+            20_000, 10_000, 5_000, 15_000, 20_000, 17_000, 12_000, 12_600,
+        ] {
+            run.at(kbps);
+        }
+        // Only another buffer, and then a keyframe, which must not bring back the first bitrate.
+        run.encoder.set_bitrate(12_600, 420).unwrap();
+        let start = run.encode(60, false);
+        if !PATCHED {
+            run.wanted.push(start);
+        }
+        assert_eq!(run.keyframes, run.wanted, "{}: the buffer", run.name);
+        let start = run.encode(120, true);
+        run.wanted.push(start);
+        assert_eq!(run.keyframes, run.wanted, "{}: a keyframe", run.name);
+        let mean = run.settled(start);
+        println!("{} after a keyframe: {mean:.0} kbit/s", run.name);
+        assert!((mean / 12_600. - 1.).abs() < 0.1, "{}: {mean:.0}", run.name);
+        run.decodes();
+    }
+}
+/// Goes far above the bitrate it opened with. The header still names that one's level, and in
+/// H.264 its HRD: at 80 Mbit/s all three codecs are above it, which decoders have to take.
+fn climbs_above_the_first_bitrate_on_the_gpu(codec: Codec) {
+    for options in modes(codec) {
+        let mut run = OnGpu::open(codec, *options, 10_000);
+        for kbps in [10_000, 20_000, 80_000, 10_000] {
+            run.at(kbps);
+        }
+        run.decodes();
+    }
+}
+/// `RUBYLIGHT_TEST_VAAPI=/dev/dri/renderD128 cargo test --release -p rubylight-linux-encode vaapi_ -- --ignored --nocapture`
+#[test]
+#[ignore = "set RUBYLIGHT_TEST_VAAPI to a render node"]
+fn vaapi_conversion_made_ready_ahead_is_there_for_the_first_picture() {
+    let node = std::env::var("RUBYLIGHT_TEST_VAAPI").expect("a render node");
+    prepare_vulkan(Some(&node)).unwrap();
+    for hdr in [false, true] {
+        let took = [(); 2].map(|()| {
+            let started = Instant::now();
+            prepare_conversion(&node, hdr).unwrap();
+            let took = started.elapsed();
+            // Mesa writes its cache just after, and long before a stream has its first picture.
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            took
+        });
+        println!("hdr {hdr}: translated in {:?}, then {:?}", took[0], took[1]);
+        assert!(took[1] < std::time::Duration::from_millis(50), "{took:?}");
+    }
+}
+#[test]
+#[ignore = "set RUBYLIGHT_TEST_VAAPI to a render node"]
+fn vaapi_changes_the_bitrate_of_h264() {
+    changes_the_bitrate_on_the_gpu(Codec::H264);
+}
+#[test]
+#[ignore = "set RUBYLIGHT_TEST_VAAPI to a render node"]
+fn vaapi_changes_the_bitrate_of_hevc() {
+    changes_the_bitrate_on_the_gpu(Codec::Hevc);
+}
+#[test]
+#[ignore = "set RUBYLIGHT_TEST_VAAPI to a render node that encodes AV1"]
+fn vaapi_changes_the_bitrate_of_av1() {
+    changes_the_bitrate_on_the_gpu(Codec::Av1);
+}
+#[test]
+#[ignore = "set RUBYLIGHT_TEST_VAAPI to a render node"]
+fn vaapi_climbs_above_the_first_bitrate_of_h264() {
+    climbs_above_the_first_bitrate_on_the_gpu(Codec::H264);
+}
+#[test]
+#[ignore = "set RUBYLIGHT_TEST_VAAPI to a render node"]
+fn vaapi_climbs_above_the_first_bitrate_of_hevc() {
+    climbs_above_the_first_bitrate_on_the_gpu(Codec::Hevc);
+}
+#[test]
+#[ignore = "set RUBYLIGHT_TEST_VAAPI to a render node that encodes AV1"]
+fn vaapi_climbs_above_the_first_bitrate_of_av1() {
+    climbs_above_the_first_bitrate_on_the_gpu(Codec::Av1);
+}
+/// Our FFmpeg too starts over where its rate control has no bitrate to change.
+#[test]
+#[ignore = "set RUBYLIGHT_TEST_VAAPI to a render node"]
+fn vaapi_starts_over_without_a_live_bitrate() {
+    let mut run = OnGpu::open(Codec::H264, Some("rc_mode=CQP"), 20_000);
+    run.encode(3, false);
+    assert!(!run.encoder.live_bitrate());
+    run.encoder.set_bitrate(5_000, 83).unwrap();
+    run.encode(3, false);
+    assert_eq!(run.keyframes, [0, 3]);
+    run.decodes();
+}
+
 #[test]
 fn refused_settings_say_why() {
     let error = |s: &Settings| match Encoder::open(s) {
@@ -551,20 +864,15 @@ fn target(width: usize, height: usize, buffer: bool) -> ffi::Settings {
 }
 /// The planes of a picture that was converted `times` times. None without a Vulkan device.
 fn converted(raw: &ffi::Settings, rgb: &[[u8; 3]], width: usize, times: i32) -> Option<Vec<u8>> {
-    converted_with(raw, rgb, width, ffi::Layer::default(), times)
+    converted_with(raw, rgb, width, ffi::View::default(), times)
 }
 fn converted_with(
     raw: &ffi::Settings,
     rgb: &[[u8; 3]],
     width: usize,
-    cursor: ffi::Layer,
+    view: ffi::View,
     times: i32,
 ) -> Option<Vec<u8>> {
-    let view = ffi::View {
-        cursor,
-        // SAFETY: numbers and null pointers only.
-        ..unsafe { std::mem::zeroed() }
-    };
     let picture: Vec<u8> = rgb.iter().flat_map(|&[r, g, b]| [b, g, r, 0]).collect();
     let mut out = vec![0; (raw.width * raw.height) as usize * 3 * 2];
     let mut error = [0; ROOM];
@@ -589,6 +897,8 @@ fn converted_with(
     }
     (ret == 0).then_some(out)
 }
+
+mod colour;
 
 /// The shaders that convert into a buffer and into images, on
 /// whatever Vulkan device there is, also one on the CPU.
@@ -782,7 +1092,11 @@ fn a_smaller_picture_shows_all_of_the_desktop() {
                 size: size.map(|v| v as u32),
             };
             let raw = target(TO.0, TO.1, buffer);
-            let out = converted_with(&raw, &desktop, from.0, cursor, 1).unwrap();
+            let view = ffi::View {
+                cursor,
+                ..Default::default()
+            };
+            let out = converted_with(&raw, &desktop, from.0, view, 1).unwrap();
             assert_codes(&out, &wanted, exact + 0.5);
         }
     }
@@ -867,14 +1181,21 @@ fn nvenc_sets_spatial_aq_and_low_delay_keyframe_scale() {
             spatial_aq: i32,
             out_saq: *mut i32,
             out_ldkfs: *mut i32,
+            pipeline: i32,
         ) -> i32;
     }
     for codec in [c"h264_nvenc", c"hevc_nvenc", c"av1_nvenc"] {
-        for spatial_aq in [0, 1] {
+        for (spatial_aq, pipeline) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
             let (mut out_saq, mut out_ldkfs) = (-1, -1);
             // SAFETY: Static C string and valid stack locals for the fake-codec call.
             let ret = unsafe {
-                rl_test_nvenc_options(codec.as_ptr(), spatial_aq, &mut out_saq, &mut out_ldkfs)
+                rl_test_nvenc_options(
+                    codec.as_ptr(),
+                    spatial_aq,
+                    &mut out_saq,
+                    &mut out_ldkfs,
+                    pipeline,
+                )
             };
             assert_eq!(ret, 0, "{codec:?} spatial_aq={spatial_aq}");
             assert_eq!(
@@ -884,4 +1205,249 @@ fn nvenc_sets_spatial_aq_and_low_delay_keyframe_scale() {
             );
         }
     }
+}
+
+#[test]
+fn nvenc_depth_preserves_all_limited_range_sdr_greys() {
+    unsafe extern "C" {
+        fn rl_test_nvenc_depth(name: *const std::ffi::c_char, ten_bit: i32, bad_preset: i32)
+        -> i32;
+    }
+    let depth = |name: &std::ffi::CStr, ten, bad| {
+        // SAFETY: The codec name lives through the synchronous fake open.
+        unsafe { rl_test_nvenc_depth(name.as_ptr(), ten, bad) }
+    };
+    assert_eq!(depth(c"hevc_nvenc", 1, 0), 10);
+    assert_eq!(depth(c"av1_nvenc", 1, 1), -2, "invalid preset");
+    let ramp: Vec<_> = (0..256 * 16).map(|x| [x as u8; 3]).collect();
+    for ten_bit in [0, 1] {
+        let bits = depth(c"av1_nvenc", ten_bit, 0);
+        assert_eq!(bits, if ten_bit == 0 { 8 } else { 10 });
+        let raw = ffi::Settings {
+            ten_bit,
+            ..target(256, 16, true)
+        };
+        let Some(out) = converted(&raw, &ramp, 256, 1) else {
+            continue;
+        };
+        let mut codes: Vec<_> = out
+            .chunks_exact(if bits == 10 { 2 } else { 1 })
+            .take(256)
+            .collect();
+        codes.dedup();
+        assert_eq!(codes.len(), if ten_bit == 0 { 220 } else { 256 });
+    }
+}
+
+#[test]
+fn nvenc_retires_surfaces_only_after_the_last_reference() {
+    unsafe extern "C" {
+        fn rl_test_surface_retirement() -> i32;
+    }
+    // SAFETY: the fixture owns its pool and all AVBufferRefs.
+    assert_eq!(unsafe { rl_test_surface_retirement() }, 0);
+}
+
+#[test]
+fn nvenc_bounds_overlap_checks_pts_and_drains_once() {
+    unsafe extern "C" {
+        fn rl_test_nvenc_pipeline() -> i32;
+    }
+    // SAFETY: the fixture owns the fake codec and every input and output.
+    assert_eq!(unsafe { rl_test_nvenc_pipeline() }, 0, "C assertion line");
+}
+
+#[test]
+fn nvenc_close_drains_once_even_after_failed_flush() {
+    unsafe extern "C" {
+        fn rl_test_nvenc_teardown() -> i32;
+    }
+    // SAFETY: the fixture owns and closes each codec context.
+    assert_eq!(unsafe { rl_test_nvenc_teardown() }, 0, "C assertion line");
+}
+
+#[test]
+fn surface_open_failure_and_zero_frame_vaapi_close_release_the_device() {
+    unsafe extern "C" {
+        fn rl_test_surface_open() -> i32;
+    }
+    // SAFETY: fixture owns its fake devices and releases all references.
+    assert_eq!(unsafe { rl_test_surface_open() }, 0);
+}
+
+#[test]
+fn failed_encode_waits_for_every_busy_vulkan_input() {
+    unsafe extern "C" {
+        fn rl_test_conversion_wait() -> i32;
+    }
+    // SAFETY: fixture owns its fake fences and Vulkan dispatch table.
+    assert_eq!(unsafe { rl_test_conversion_wait() }, 0);
+}
+
+#[test]
+fn repeats_require_an_open_codec_and_preserve_keyframe_requests() {
+    let settings = settings(Codec::Hevc, 320, 192);
+    let mut encoder = Encoder::open(&settings).unwrap();
+    assert!(encoder.repeat(0, false, &mut |_| {}).is_none());
+    draw(&mut encoder, &settings, 0);
+    encode(&mut encoder, 0, true);
+    assert!(encoder.repeat(1, true, &mut |_| {}).unwrap().unwrap());
+    if let Inner::Av(e) = encoder.inner {
+        // SAFETY: this test has exclusive access to a live encoder.
+        unsafe { ffi::rl_av_close_codec(e.as_ptr()) };
+    }
+    assert!(encoder.repeat(2, false, &mut |_| {}).is_none());
+}
+
+#[test]
+fn a_busy_surface_is_never_repeated() {
+    unsafe extern "C" {
+        fn rl_test_repeat() -> i32;
+    }
+    // SAFETY: local fixture holding extra references to a dummy allocation.
+    assert_eq!(unsafe { rl_test_repeat() }, 1);
+}
+
+#[test]
+fn intel_can_cache_imports_without_requiring_dedicated_memory() {
+    unsafe extern "C" {
+        fn rl_import_mapping(vendor: u32) -> u32;
+    }
+    // SAFETY: pure mapping of the Vulkan vendor number.
+    unsafe {
+        assert_eq!(rl_import_mapping(0x8086), 2); // cache, with FFmpeg on ENOSYS
+        assert_eq!(rl_import_mapping(0x1002), 1); // dedicated memory required
+        assert_eq!(rl_import_mapping(0x10de), 1);
+        assert_eq!(rl_import_mapping(0), 0); // keep FFmpeg's own import
+    }
+}
+
+#[test]
+fn vaapi_import_check_rejects_bad_formats_and_modifiers_before_encoding() {
+    unsafe extern "C" {
+        fn rl_test_check_import() -> i32;
+    }
+    // SAFETY: the fixture owns its descriptors and opens no device.
+    assert_eq!(unsafe { rl_test_check_import() }, 1);
+}
+
+#[test]
+fn vaapi_query_requires_an_encode_profile_entrypoint_and_coded_size() {
+    unsafe extern "C" {
+        fn rl_test_vaapi_supports() -> i32;
+    }
+    // SAFETY: only the fake attribute query is reached.
+    assert_eq!(unsafe { rl_test_vaapi_supports() }, 1);
+}
+
+#[test]
+fn vaapi_fatal_error_stops_only_its_render_node() {
+    unsafe extern "C" {
+        fn rl_test_two_cards() -> i32;
+    }
+    // SAFETY: the fixture uses synthetic node numbers and no driver.
+    assert_eq!(unsafe { rl_test_two_cards() }, 1);
+    assert!(Card::new(Some("/dev/dri/renderD249")).stopped());
+    assert!(!Card::new(Some("/dev/dri/renderD250")).stopped());
+    assert!(!Card::default().stopped());
+}
+
+#[test]
+fn frame_warp_stops_an_open_worker_only_on_its_own_node() {
+    // Implicit layout is refused before a device can be opened.
+    let image = DmaBuf {
+        width: 4,
+        height: 4,
+        planes: vec![DmaBufPlane {
+            fd: -1,
+            offset: 0,
+            stride: 16,
+        }],
+        fourcc: 0,
+        modifier: (1 << 56) - 1,
+    };
+    let run = |worker: &mut Warp| {
+        let mut constants = [0; 16];
+        constants[..4].fill(4);
+        worker
+            .run(&image, constants, 4, &mut [0; 16], &mut [])
+            .unwrap_err()
+            .to_string()
+    };
+    let node = "/dev/dri/renderD247";
+    let mut a = Warp::open(node).unwrap();
+    let mut b = Warp::open("/dev/dri/renderD248").unwrap();
+    assert!(run(&mut a).contains("buffer layout"));
+    Card::new(Some(node)).stop();
+    assert!(run(&mut a).contains("GPU work stopped"));
+    assert!(run(&mut b).contains("buffer layout"));
+}
+
+#[test]
+fn sleep_retires_old_devices_but_a_fresh_failure_still_stops_the_card() {
+    // The generation is process-wide. Keep cargo test's parallel workers independent.
+    if std::env::var_os("RUBYLIGHT_FAKE_SLEEP_TEST").is_none() {
+        let run = std::process::Command::new(std::env::current_exe().unwrap())
+            .env("RUBYLIGHT_FAKE_SLEEP_TEST", "1")
+            .arg("sleep_retires_old_devices_but_a_fresh_failure")
+            .output()
+            .unwrap();
+        assert!(
+            run.status.success() && String::from_utf8_lossy(&run.stdout).contains("1 passed"),
+            "{run:?}"
+        );
+        return;
+    }
+    unsafe extern "C" {
+        fn rl_test_vulkan_lifetime() -> i32;
+    }
+    let old = Card::new(Some("renderD241"));
+    let broken = Card::new(Some("renderD242"));
+    broken.stop();
+    // SAFETY: this test uses synthetic card numbers and one-byte AVBuffers.
+    assert_eq!(unsafe { rl_test_vulkan_lifetime() }, 1);
+    let fresh = Card::new(Some("renderD241"));
+    assert!(old.stale() && old.stopped());
+    assert!(!fresh.stopped());
+    assert!(Card::new(Some("renderD242")).stopped());
+    fresh.stop();
+    assert!(Card::new(Some("renderD241")).stopped());
+    assert!(!Card::new(Some("renderD243")).stopped());
+}
+
+#[test]
+fn the_chosen_gpu_priority_reaches_the_worker_and_the_next_device() {
+    unsafe extern "C" {
+        fn rl_priority_enabled() -> i32;
+        fn rl_priority_worker() -> i32;
+        fn rl_test_priority_change() -> i32;
+    }
+    for (choice, own, worker) in [
+        (GpuPriority::Automatic, 0, 1),
+        (GpuPriority::Normal, 0, 0),
+        (GpuPriority::High, 1, 1),
+        (GpuPriority::Automatic, 0, 1),
+    ] {
+        set_gpu_priority(choice);
+        // SAFETY: both read one number and the environment.
+        let answered = unsafe { (rl_priority_enabled(), rl_priority_worker()) };
+        assert_eq!(answered, (own, worker), "{choice:?}");
+    }
+    // SAFETY: synthetic AVBufferRefs, no driver calls or shared device slots.
+    assert_eq!(unsafe { rl_test_priority_change() }, 1);
+}
+
+#[test]
+fn one_device_open_covers_overlapping_launch_and_stream() {
+    unsafe extern "C" {
+        fn rl_test_warm_sharing(count: u32) -> i32;
+    }
+    let started = Instant::now();
+    const COUNT: u32 = 100_000;
+    // SAFETY: synthetic AVBufferRefs, no driver calls or shared device slots.
+    assert_eq!(unsafe { rl_test_warm_sharing(COUNT) }, 1);
+    eprintln!(
+        "one fake device, {COUNT} warm acquisitions and releases, {:?} each",
+        started.elapsed() / COUNT
+    );
 }

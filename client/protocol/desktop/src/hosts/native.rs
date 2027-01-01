@@ -67,6 +67,35 @@ fn read_native_details<T: Send, U, S>(
 }
 
 impl Hosts {
+    /// Reads the monitors a stream of PC `id` may start on, once a game's page or menu asks
+    /// ([`Command::ReadLaunchMonitors`](crate::ui::Command)). Nothing reads them on a timer.
+    pub fn read_launch_monitors(&mut self, id: u64) {
+        let Some(identity) = self.identity.clone() else {
+            return;
+        };
+        let Some(host) = self.get_mut(id).filter(|h| {
+            h.reach == Reach::Online
+                && h.paired()
+                && !h.native.launch_monitors.loading
+                && h.info
+                    .as_ref()
+                    .is_some_and(|i| i.capabilities.has(Feature::LaunchMonitor))
+        }) else {
+            return;
+        };
+        host.native.launch_monitors.asked(Instant::now());
+        let epoch = host.native_epoch;
+        let record = host.connect_record();
+        let started = self.run_on(id, Lane::Asked, move || {
+            let result = client_for(&identity, &record, &record.address)
+                .and_then(|client| client.launch_monitors().map_err(|e| describe(&e)));
+            Some(Event::LaunchMonitors { id, epoch, result })
+        });
+        if !started && let Some(host) = self.get_mut(id) {
+            host.native.launch_monitors.loading = false;
+        }
+    }
+
     /// Reads the native API of a paired, online PC that has it: the session every time, the
     /// permissions and library when they are due (or `force`). Does nothing while a read runs.
     pub fn refresh_native(&mut self, id: u64, force: bool) {
@@ -116,7 +145,9 @@ impl Hosts {
         host.native_seq += 1;
         let (epoch, seq) = (host.native_epoch, host.native_seq);
         let record = host.connect_record();
+        let library_job = full.then(|| host.library_jobs.clone());
         if !self.run_on(id, Lane::Asked, move || {
+            let _job = library_job;
             let result = client_for(&identity, &record, &record.address).and_then(|client| {
                 let (capabilities, library) = if full {
                     let caps = client
@@ -888,7 +919,9 @@ impl Hosts {
         };
         let control = app.control;
         let record = host.connect_record();
+        let job = host.library_jobs.clone();
         self.spawn("host-action", move || {
+            let _job = job;
             let result = client_for(&identity, &record, &record.address).and_then(|client| {
                 let info = client.server_info_https().map_err(|e| describe(&e))?;
                 record.check_server_id(&info.unique_id)?;

@@ -14,6 +14,7 @@ use rubylight_native_api::doctor::{
 };
 use rubylight_native_api::error::ErrorCode;
 
+use crate::session::LeftBitrate;
 use crate::session::Warning;
 use butterpollo_media_policy::hdr_picture::Screen;
 
@@ -32,8 +33,6 @@ const PROBLEMS: &[(&str, HostProblem)] = &[
     ("audio_game_only", HostProblem::AppSoundMissing),
     ("audio_route", HostProblem::SoundUnavailable),
     ("audio_ping", HostProblem::SoundNotConnected),
-    ("input_gamepad", HostProblem::ControllerDriver),
-    ("input_gamepad_driver", HostProblem::ControllerDriver),
     ("input_initialization", HostProblem::InputNotReady),
     ("input_injection", HostProblem::InputBlocked),
     ("input_permission_controller", HostProblem::InputNotAllowed),
@@ -42,7 +41,10 @@ const PROBLEMS: &[(&str, HostProblem)] = &[
     ("input_permission_pen", HostProblem::InputNotAllowed),
     ("input_permission_touch", HostProblem::InputNotAllowed),
     ("display_primary", HostProblem::GamesOnMonitor),
+    ("input_pad_unseen", HostProblem::ControllerUnseen),
+    ("input_xbox_unseen", HostProblem::XboxControllerUnseen),
     ("input_xinput_full", HostProblem::XboxControllersFull),
+    ("input_xbox_stand_in", HostProblem::XboxStandIn),
     ("hdr_picture_unlabelled", HostProblem::HdrPictureUnlabelled),
     ("hdr_needs_real_display", HostProblem::HdrNeedsRealDisplay),
 ];
@@ -55,6 +57,18 @@ pub fn problems(warnings: &[Warning]) -> Vec<HostProblem> {
         .filter(|(code, _)| warnings.iter().any(|warning| warning.code == *code))
         .map(|&(_, problem)| problem)
         .collect();
+    // A previous lost handle can still be reported while a new open fails.
+    if let Some((_, problem)) = [
+        ("input_gamepad_admin", HostProblem::ControllerAdmin),
+        ("input_gamepad_repair", HostProblem::ControllerRepair),
+        ("input_gamepad_driver", HostProblem::ControllerRepair),
+        ("input_gamepad", HostProblem::ControllerDriver),
+    ]
+    .into_iter()
+    .find(|(code, _)| warnings.iter().any(|w| w.code == *code))
+    {
+        problems.push(problem);
+    }
     problems.sort_unstable();
     problems.dedup();
     problems
@@ -113,6 +127,10 @@ pub enum Refusal {
     Replaced,
     /// A remedy this host does not apply.
     UnknownRemedy,
+    /// The installed gamepad driver is older and doesn't have the pad.
+    NoSuchPad,
+    /// All of XInput's places are taken.
+    XinputFull,
     /// The caller may watch but not change streams (no Launch permission).
     NoPermission,
     /// The PC's bitrate limit is now below the bitrate an undo returns to.
@@ -140,6 +158,8 @@ impl Refusal {
             Refusal::NoTrial => "no_trial",
             Refusal::Replaced => "trial_replaced",
             Refusal::UnknownRemedy => "unknown_remedy",
+            Refusal::NoSuchPad => "gamepad_driver_outdated",
+            Refusal::XinputFull => "xbox_controllers_full",
             Refusal::NoPermission => "permission_required",
             Refusal::Capped => "capped",
             Refusal::Moved => "bitrate_changed",
@@ -162,6 +182,12 @@ impl Refusal {
                 "The bitrate changed since the trial, so undo was cancelled to keep that change."
             }
             Refusal::UnknownRemedy => "This PC does not offer that remedy.",
+            Refusal::NoSuchPad => {
+                "The gamepad driver on the PC doesn't have this controller type. Run Rubylight setup again there."
+            }
+            Refusal::XinputFull => {
+                "Windows shows games four Xbox controllers at most, and four are connected. Disconnect one of them first."
+            }
             Refusal::NoPermission => {
                 "This device may watch streams on this PC but not change them."
             }
@@ -195,6 +221,8 @@ impl Refusal {
             | Refusal::Moved
             | Refusal::AlreadyActive
             | Refusal::NoDisplay
+            | Refusal::NoSuchPad
+            | Refusal::XinputFull
             | Refusal::Changed => ErrorCode::NotWritable,
         }
     }
@@ -209,8 +237,8 @@ pub fn stepdown_kbps(live_kbps: u32) -> u32 {
 struct BitrateTrial {
     id: String,
     previous_kbps: u32,
-    /// The launch's FEC share inside `previous_kbps` (`Session::client_bitrate`).
-    previous_share: u32,
+    /// What the stream was set to, also where the PC's limit held it lower.
+    left: LeftBitrate,
     applied_kbps: u32,
 }
 
@@ -239,6 +267,17 @@ pub struct Trials {
     /// The ID of the trial that has the picture read as HDR10.
     hdr10: Option<String>,
     display: Option<DisplayTrial>,
+    /// The ID of the trial that gave the stream's Xbox controllers the XInput pad.
+    xinput_pad: Option<String>,
+}
+
+/// What the host knows about [`RemedyId::XinputPad`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct XinputPad {
+    /// The stream's Xbox controllers have the XInput pad.
+    pub in_force: bool,
+    /// Why the PC has no such pad to give now.
+    pub refusal: Option<Refusal>,
 }
 
 /// What the host knows about the two HDR remedies.
@@ -349,6 +388,49 @@ impl Trials {
         self.display = None;
     }
 
+    /// Whether the caller's Xbox controllers can get the XInput pad now.
+    pub fn check_apply_xinput_pad(&self, owner: bool, pad: XinputPad) -> Result<(), Refusal> {
+        if !owner {
+            Err(Refusal::NotOwner)
+        } else if let Some(refusal) = pad.refusal {
+            Err(refusal)
+        } else if pad.in_force {
+            Err(Refusal::AlreadyActive)
+        } else {
+            Ok(())
+        }
+    }
+
+    pub fn applied_xinput_pad(&mut self) -> String {
+        let id = self.next_id();
+        self.xinput_pad = Some(id.clone());
+        id
+    }
+
+    /// Ends the XInput pad's trial.
+    pub fn undo_xinput_pad(&mut self, owner: bool, trial_id: Option<&str>) -> Result<(), Refusal> {
+        if !owner {
+            return Err(Refusal::NotOwner);
+        }
+        self.xinput_pad
+            .take_if(|id| trial_id.is_none_or(|asked| asked == id.as_str()))
+            .map(drop)
+            .ok_or(Refusal::NoTrial)
+    }
+
+    /// The trial while the controllers still have the pad: a stream whose control connection was
+    /// lost starts them with its settings again.
+    fn active_xinput_pad(&self, in_force: bool) -> Option<ActiveTrial> {
+        let id = self.xinput_pad.as_deref().filter(|_| in_force)?;
+        Some(ActiveTrial {
+            trial_id: id.into(),
+            remedy: RemedyId::XinputPad,
+            applied_value: 1,
+            previous_value: 0,
+            can_undo: true,
+        })
+    }
+
     fn active_hdr(&self, hdr: &HdrFacts) -> Vec<ActiveTrial> {
         let trial = |id: &str, remedy, can_undo| ActiveTrial {
             trial_id: id.into(),
@@ -371,13 +453,14 @@ impl Trials {
         picture.into_iter().chain(display).collect()
     }
 
-    /// The HDR remedies on offer, each only beside the problem it answers.
-    fn eligible_hdr(
+    /// The HDR remedies and the controller's on offer, each only beside the problem it answers.
+    fn eligible_beside(
         &self,
         may_change: bool,
         owner: bool,
         problems: &[HostProblem],
         hdr: &HdrFacts,
+        xinput_pad: XinputPad,
     ) -> Vec<EligibleRemedy> {
         let offer = |id, display, answer: Result<(), Refusal>| {
             let answer = if may_change {
@@ -399,6 +482,10 @@ impl Trials {
         if problems.contains(&HostProblem::HdrPictureUnlabelled) {
             let answer = self.check_apply_hdr10(owner, hdr.reads_hdr10);
             remedies.push(offer(RemedyId::Hdr10Picture, None, answer));
+        }
+        if problems.contains(&HostProblem::XboxControllerUnseen) {
+            let answer = self.check_apply_xinput_pad(owner, xinput_pad);
+            remedies.push(offer(RemedyId::XinputPad, None, answer));
         }
         // Without a real HDR display there is nothing to click; the problem's text says what to
         // connect.
@@ -554,21 +641,16 @@ impl Trials {
         vec![bitrate, keepawake]
     }
 
-    /// Records the step-down the host applied, from `previous_kbps` with the
-    /// launch's FEC share `previous_share` inside it; a trial something else
-    /// replaced is forgotten. Returns its ID.
-    pub fn applied(
-        &mut self,
-        previous_kbps: u32,
-        previous_share: u32,
-        applied_kbps: u32,
-    ) -> String {
+    /// Records the step-down the host applied, from `previous_kbps`, which
+    /// `left` ran at; a trial something else replaced is forgotten. Returns
+    /// its ID.
+    pub fn applied(&mut self, previous_kbps: u32, left: LeftBitrate, applied_kbps: u32) -> String {
         self.issued += 1;
         let id = format!("t-{}", self.issued);
         self.bitrate = Some(BitrateTrial {
             id: id.clone(),
             previous_kbps,
-            previous_share,
+            left,
             applied_kbps,
         });
         id
@@ -586,7 +668,7 @@ impl Trials {
         id
     }
 
-    /// The bitrate an undo returns to, with the launch's FEC share inside it.
+    /// The bitrate an undo returns to, and what the stream is set to for it.
     /// A trial something else replaced is dropped and refused, so the change
     /// that replaced it stays; one the PC's limit (`ceiling_kbps`) now holds
     /// below its old bitrate is refused and kept.
@@ -597,7 +679,7 @@ impl Trials {
         trial_id: Option<&str>,
         live_kbps: u32,
         ceiling_kbps: u32,
-    ) -> Result<(u32, u32), Refusal> {
+    ) -> Result<(u32, LeftBitrate), Refusal> {
         if remedy != RemedyId::BitrateStepdown {
             return Err(Refusal::UnknownRemedy);
         }
@@ -616,7 +698,7 @@ impl Trials {
         if trial.previous_kbps > ceiling_kbps {
             return Err(Refusal::Capped);
         }
-        Ok((trial.previous_kbps, trial.previous_share))
+        Ok((trial.previous_kbps, trial.left))
     }
 
     /// The keep-awake interval an undo returns to (0 when it was off before the trial).
@@ -667,6 +749,7 @@ pub struct Facts {
     /// [`problems`] of the stream's warnings.
     pub problems: Vec<HostProblem>,
     pub hdr: HdrFacts,
+    pub xinput_pad: XinputPad,
 }
 
 /// `GET /stream/doctor`'s answer.
@@ -676,6 +759,8 @@ pub fn snapshot(facts: Facts, trials: &Trials) -> DoctorSnapshot {
         .as_ref()
         .map_or(0, |encoder| encoder.live_bitrate_kbps);
     let streaming = facts.session_active && facts.encoder.is_some();
+    // A guest's grant leaves out Launch too, but whose game it is says more than the missing switch.
+    let may_change = facts.may_change || !facts.owner;
     DoctorSnapshot {
         schema_version: SCHEMA_VERSION,
         session_active: facts.session_active,
@@ -686,23 +771,25 @@ pub fn snapshot(facts: Facts, trials: &Trials) -> DoctorSnapshot {
         active_trials: if streaming {
             let mut active = trials.active(live, facts.live_keepawake_ms);
             active.extend(trials.active_hdr(&facts.hdr));
+            active.extend(trials.active_xinput_pad(facts.xinput_pad.in_force));
             active
         } else {
             Vec::new()
         },
         eligible_remedies: if streaming {
             let mut remedies = trials.eligible(
-                facts.may_change,
+                may_change,
                 facts.owner,
                 live,
                 facts.ceiling_kbps,
                 facts.live_keepawake_ms,
             );
-            remedies.extend(trials.eligible_hdr(
-                facts.may_change,
+            remedies.extend(trials.eligible_beside(
+                may_change,
                 facts.owner,
                 &facts.problems,
                 &facts.hdr,
+                facts.xinput_pad,
             ));
             remedies
         } else {

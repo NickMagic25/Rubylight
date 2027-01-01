@@ -23,12 +23,13 @@ private key used for pairing, a locally generated client identifier, app and
 per-PC settings, controller mappings, and cached app lists and artwork.
 
 If you list a home Wi-Fi for named profiles, Nightjar stores that Wi-Fi name
-on this device to tell your home Wi-Fi from other Wi-Fi when a stream starts.
+on this device to tell your home Wi-Fi from other Wi-Fi.
 Android shows the name of the Wi-Fi you are on only to apps with location
 access, so Nightjar asks for location access when you add the Wi-Fi you are
-on, after explaining why. Nightjar reads no location with it, reads the Wi-Fi
-name only on the Profiles screen and when a stream starts while a home Wi-Fi is
-listed, and never sends, logs or includes Wi-Fi names in reports. Without the
+on, after explaining why. Nightjar reads no location with it. It reads the
+Wi-Fi name on the Profiles screen and, if you use automatic profiles and have
+listed a home Wi-Fi, when choosing the profile for a connection check or a
+stream. It never sends, logs or includes Wi-Fi names in reports. Without the
 access, every Wi-Fi counts as other Wi-Fi. Turn it off in Android's app
 settings at any time, and remove listed names under **Settings → Profiles**.
 
@@ -76,6 +77,21 @@ that PC only. It is not recorded or stored on your device, and it stops when you
 mute it in the Control Center or the stream ends. Pairing exchanges identity
 information with that PC. Host discovery also uses your local network.
 
+**Checking the starting rate.** While you choose a game, a paired PC can
+send about a quarter second of test packets at the rate Auto would request.
+They contain no game pictures, audio or input. This check runs only in the
+foreground on an unmetered local network, never on mobile data. At 40 Mbps
+the test packets use about 1.15 MB. If you interrupt a check, Nightjar can
+try again up to twice, at least five seconds apart. After a minute, browsing again on the
+same page can trigger one more check. Starting a game cancels the page check.
+A compatible PC can also offer a check when you start a new stream. On
+uncapped mobile data this can use up to 32 Mbps for that quarter second.
+The device uses a local connection identifier to
+match a result to the same PC and network. It does not send that identifier
+to the PC or save the result in your settings. The PC receives the result.
+Both Nightjar and the PC log the rate they tested. The PC also logs the
+measured rate if the connection could not carry the full amount.
+
 **Guests.** On a PC that offers guests, the device playing reads every few
 seconds during a stream which devices joined its game or want to; their device
 names come from the PC and stay in memory for the stream. A device that joins
@@ -95,7 +111,9 @@ See [sharing](sharing.md).
 
 **Check for updates automatically** (not in the Google Play build) asks
 GitHub's public API for Nightjar's latest release when the app opens, at most
-twice a day, and when a Rubylight PC does not report its own updates, the same
+twice a day (with **Beta releases** on, for its newest releases, and for the
+latest one too if none of those has a file for this device; once more after you
+turn that on), and when a Rubylight PC does not report its own updates, the same
 setting asks that API for the latest Rubylight release to tell you that your
 PC's host has an update. GitHub receives your public IP address. Nothing is
 installed without your choice. The Google Play build never asks GitHub; it shows
@@ -148,20 +166,19 @@ answer, so the servers are asked for it too, at home as well, and again about
 every two minutes while Nightjar is open and looking for it.
 
 The servers are `stun.moonlight-stream.org` and `stun.cloudflare.com`, which
-tell this device its public address, and the Mainline DHT, where it meets the
-PC: a public peer-to-peer directory that BitTorrent apps also use (joined
-through `router.bittorrent.com`, `dht.transmissionbt.com`,
-`router.utorrent.com` and `dht.libtorrent.org`). Nightjar only reads and
-leaves encrypted notes there; nothing is downloaded or shared through it.
-Directory nodes, run by anyone, see your public IP address and store notes
-encrypted with keys only this device and the PC hold; they cannot read them.
-A node that sees a note published can link that device's notes within the
-same hour, but not across hours: the signing key changes every hour and
-only this device and the PC can derive the next one. Notes published by
-older versions keep their one static signing key until they expire, so
-those stay linkable across hours until then. On a punched path the encrypted
-stream travels directly between this device and the PC. Turn the setting off
-to stop these lookups.
+tell this device its public address, and OpenDHT, where it meets the PC: a
+public peer-to-peer directory also used by Jami and other OpenDHT apps (joined
+through `bootstrap.jami.net:4222`). Nightjar runs in client/read-only mode
+(it does not store data for others or route queries) and only reads and leaves
+opaque encrypted notes there. Third-party OpenDHT nodes, run by volunteers and
+others, see your public IP address and port, queries for hashes that change
+every hour, and encrypted notes sealed with keys only this device and the PC
+hold; they cannot read their contents. Notes refresh while online and expire
+shortly after going offline. A node that sees a note published can link
+refreshes within the same hour, but not across hours: the target hash changes
+every hour and only this device and the PC can derive the next one. On a
+punched path the encrypted stream travels directly between this device and the
+PC. Turn the setting off to stop these lookups.
 
 ### Private networks
 
@@ -177,7 +194,9 @@ Turning off **Play over the internet** suspends memberships and keeps their
 identities on this device. Remove the profile to delete its local identity
 once the provider shuts down. Revoke the device separately with the provider.
 On Apple TV, deleting the app may leave its saved sign-in in the Apple TV's
-Keychain, so remove private networks in Nightjar first.
+Keychain, so remove private networks in Nightjar first. The same goes for the
+list of your PCs, the pairing key and the PIN: first remove the PCs and the PIN
+in Nightjar, and the Apple TV on each PC.
 
 ### Other connections
 
@@ -205,7 +224,9 @@ app's cache folder (`game-info`) for up to 30 days; on computers its pictures
 take at most 512 MB. Those services see your
 public IP address and the game names; their own terms and privacy policies
 apply. Clear the service's fields to stop its background lookups. Choosing
-**Get game info from Steam** remains available independently.
+**Get game info from Steam** remains available independently. **Get game info
+from IGDB** on a game's page sends the same as the background lookup, for that
+one game, and is there only with an IGDB client ID and secret.
 
 **Choose picture** in a game's options asks SteamGridDB for the covers of that
 game when you open it, with your key: it sends the game's name or Steam app id,
@@ -252,6 +273,10 @@ are client certificates, private keys, the client identifier, preferences,
 the saved copies of what PCs have set for this device (`hub_sync`) and
 WebView data (`app_webview`).
 Crash records and temporary report files are kept outside Android backup.
+
+On an iPhone or iPad, a backup of the device to iCloud or a computer holds the
+app's files, including saved PCs, the client certificate, its private key and
+settings. Identities for private networks are left out.
 
 Remove a saved PC in Nightjar to remove its saved-host entry, per-PC and
 per-game settings, hidden-app choices, cached app list and artwork. Revoke
@@ -305,7 +330,9 @@ on for this access; it usually passes those to its provider too. Apart from your
 - `api.github.com` on Windows, a Mac, an iPhone, an iPad, an Apple TV and in the AppImage,
   when Nightjar starts and at most every twelve hours, to check
   for a newer Nightjar release when **Check for updates automatically** is on,
-  and once each time you choose **Check now** under **Check for updates now**.
+  once when you turn on **Beta releases** beside it, which asks for the newest
+  releases, and for the latest one only if none of those fits this device, and once each time you choose **Check now**
+  under **Check for updates now**.
   Nothing is downloaded until you choose **Update now**, which fetches the release from
   `github.com` and GitHub's asset storage (`release-assets.githubusercontent.com`,
   `objects.githubusercontent.com`).

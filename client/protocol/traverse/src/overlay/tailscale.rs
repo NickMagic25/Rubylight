@@ -1,16 +1,29 @@
 //! In-process tsnet carrier. The C ABI is defined in ../../tsnet/main.go.
 
-use super::{Config, PacketSocket, Status};
+use super::{Config, Destination, PacketSocket, Status};
+use crate::record::Ports;
 use libloading::Library;
 use std::ffi::{CString, c_char};
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, atomic::Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+type Register = extern "C" fn(u32, u32, u16) -> u16;
+type BoundPairing = unsafe extern "C" fn(usize, u32, u16, u16, Register) -> i32;
+type Mark = extern "C" fn(u32, u32, u16);
+type Expects = extern "C" fn(u32) -> u8;
+type Stream =
+    unsafe extern "C" fn(usize, u32, u16, u16, u16, u16, u16, Register, Mark, Expects) -> i32;
 
 struct Api {
     start: unsafe extern "C" fn(*const c_char, *const c_char, *const c_char) -> usize,
+    resolve: unsafe extern "C" fn(usize, *const c_char) -> u32,
+    dial: unsafe extern "C" fn(usize, u32, u16, u16, u32) -> u16,
+    pairing: unsafe extern "C" fn(usize, u32, u16, u16) -> i32,
+    bound_pairing: Option<BoundPairing>,
+    stream: Option<Stream>,
     login: unsafe extern "C" fn(usize) -> i32,
     poll: unsafe extern "C" fn(usize, u16, u8, *mut u32, *mut u16, *mut u8, i32, *mut u8) -> i32,
     send: unsafe extern "C" fn(usize, *const u8, i32, u32, u16) -> i32,
@@ -58,6 +71,11 @@ fn load(path: &Path) -> io::Result<Api> {
     unsafe {
         Ok(Api {
             start: *lib.get(b"rlts_start_v2").map_err(io::Error::other)?,
+            resolve: *lib.get(b"rlts_resolve").map_err(io::Error::other)?,
+            dial: *lib.get(b"rlts_dial").map_err(io::Error::other)?,
+            pairing: *lib.get(b"rlts_pairing").map_err(io::Error::other)?,
+            bound_pairing: lib.get(b"rlts_pairing_bound").ok().map(|f| *f),
+            stream: lib.get(b"rlts_stream").ok().map(|f| *f),
             login: *lib.get(b"rlts_login").map_err(io::Error::other)?,
             poll: *lib.get(b"rlts_poll").map_err(io::Error::other)?,
             send: *lib.get(b"rlts_send").map_err(io::Error::other)?,
@@ -119,7 +137,7 @@ pub(super) fn open(config: &Config, report: &dyn Fn(Status)) -> io::Result<Arc<d
             (socket.api.poll)(
                 handle,
                 config.port,
-                config.accept_routes.into(),
+                config.accept_routes.load(Ordering::Acquire).into(),
                 &mut ip,
                 &mut port,
                 buf.as_mut_ptr(),
@@ -147,6 +165,52 @@ pub(super) fn open(config: &Config, report: &dyn Fn(Status)) -> io::Result<Arc<d
             }
             1 => {
                 socket.local = (Ipv4Addr::from(ip), port).into();
+                if config.port == super::PORT
+                    && let Some((bind, ports)) = services()
+                {
+                    // SAFETY: the live node owns both listeners until close.
+                    // The registration callback has static lifetime. Older
+                    // providers must never dial from a trusted LAN address.
+                    let result = if bind.is_loopback() {
+                        unsafe {
+                            (socket.api.pairing)(handle, bind.into(), ports.http, ports.https)
+                        }
+                    } else {
+                        let start = socket.api.bound_pairing.ok_or(io::ErrorKind::Unsupported)?;
+                        unsafe {
+                            start(
+                                handle,
+                                bind.into(),
+                                ports.http,
+                                ports.https,
+                                crate::host::pairing_source,
+                            )
+                        }
+                    };
+                    if result != 0 {
+                        return Err(io::ErrorKind::AddrInUse.into());
+                    }
+                    if let Some(stream) = socket.api.stream {
+                        // SAFETY: as for the pairing listeners above.
+                        let result = unsafe {
+                            stream(
+                                handle,
+                                bind.into(),
+                                ports.rtsp,
+                                ports.video,
+                                ports.control,
+                                ports.audio,
+                                ports.mic,
+                                crate::host::pairing_source,
+                                crate::host::media_source,
+                                expects,
+                            )
+                        };
+                        if result != 0 {
+                            return Err(io::ErrorKind::AddrInUse.into());
+                        }
+                    }
+                }
                 return Ok(Arc::new(socket));
             }
             n if n > 1 && n as usize <= buf.len() => {
@@ -181,7 +245,152 @@ pub(super) fn open(config: &Config, report: &dyn Fn(Status)) -> io::Result<Arc<d
     Err(io::ErrorKind::Interrupted.into())
 }
 
+/// Whether the device at an address (127.78.x.y) has a launch or a stream.
+type Expected = Arc<dyn Fn(IpAddr) -> bool + Send + Sync>;
+struct Services {
+    bind: Ipv4Addr,
+    ports: Ports,
+    expected: Expected,
+}
+static SERVICES: Mutex<Option<Services>> = Mutex::new(None);
+
+fn services() -> Option<(Ipv4Addr, Ports)> {
+    let services = SERVICES.lock().unwrap();
+    services.as_ref().map(|s| (s.bind, s.ports))
+}
+
+/// The host's ports, which a device with the ordinary Tailscale app opens at this PC's tailnet
+/// address, and which of these devices it expects media from. Only the host sets these, before
+/// enabling membership workers.
+pub fn host_ports(
+    bind: IpAddr,
+    ports: Ports,
+    expected: impl Fn(IpAddr) -> bool + Send + Sync + 'static,
+) {
+    let service = if bind.is_unspecified() {
+        Some(Ipv4Addr::LOCALHOST)
+    } else if let IpAddr::V4(ip) = bind {
+        Some(ip)
+    } else {
+        None
+    };
+    *SERVICES.lock().unwrap() = service.map(|bind| Services {
+        bind,
+        ports,
+        expected: Arc::new(expected),
+    });
+}
+
+// Called by tsnet/streaming.go for a device's first datagram to a media port.
+extern "C" fn expects(alias: u32) -> u8 {
+    let services = SERVICES.lock().unwrap();
+    let Some(expected) = services.as_ref().map(|s| s.expected.clone()) else {
+        return 0;
+    };
+    drop(services);
+    expected(Ipv4Addr::from(alias).into()).into()
+}
+
+// Never ask the OS resolver to expand a short name before the joined
+// tailnets have been checked. IP literals outside Tailscale stay native.
+fn lookup(name: &str) -> Option<(Arc<super::Profile>, Ipv4Addr)> {
+    let reg = super::REGISTRY.get()?;
+    if reg.host || !reg.enabled.load(Ordering::Acquire) {
+        return None;
+    }
+    if let Ok(ip) = name.parse::<IpAddr>() {
+        match ip {
+            IpAddr::V4(ip) if ip.octets()[0] == 100 && (64..128).contains(&ip.octets()[1]) => (),
+            IpAddr::V6(ip) if ip.segments()[..3] == [0xfd7a, 0x115c, 0xa1e0] => (),
+            _ => return None,
+        }
+    }
+    let mut found = None;
+    for p in super::profiles() {
+        if p.provider != "tailscale" || p.config.stop.load(Ordering::Acquire) {
+            continue;
+        }
+        let socket = p.socket.read().unwrap().clone();
+        let ip = socket.and_then(|s| s.resolve_peer(name));
+        if let Some(ip) = ip {
+            if found.is_some() {
+                return None;
+            }
+            found = Some((p, ip));
+        }
+    }
+    found
+}
+
+pub fn tailscale_peer(name: &str) -> Option<Destination> {
+    let (p, ip) = lookup(name)?;
+    Some(Destination::peer(p.id.clone(), ip))
+}
+
+pub fn tailscale_connect(
+    name: &str,
+    expected: Option<&Destination>,
+    port: u16,
+    timeout: Duration,
+) -> io::Result<(Destination, TcpStream)> {
+    let (p, ip) = lookup(name).ok_or(io::ErrorKind::NotConnected)?;
+    let peer = Destination::peer(p.id.clone(), ip);
+    if expected.is_some_and(|expected| *expected != peer) {
+        return Err(io::ErrorKind::NotConnected.into());
+    }
+    let socket = p
+        .socket
+        .read()
+        .unwrap()
+        .clone()
+        .ok_or(io::ErrorKind::NotConnected)?;
+    Ok((peer, socket.dial_peer(ip, port, timeout)?))
+}
+
+/// How long [`connected`] waits at most.
+const ARRIVES: Duration = Duration::from_millis(250);
+
+/// Takes a connection whose other end is connected already. macOS hands it to the listener up to a few
+/// milliseconds after it told the other end.
+fn connected<T>(mut accept: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    let until = Instant::now() + ARRIVES;
+    loop {
+        match accept() {
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock && Instant::now() < until => {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            result => return result,
+        }
+    }
+}
+
 impl PacketSocket for Socket {
+    fn resolve_peer(&self, name: &str) -> Option<Ipv4Addr> {
+        let name = CString::new(name).ok()?;
+        // SAFETY: resolve copies the input and never retains the pointer.
+        let ip = unsafe { (self.api.resolve)(self.handle, name.as_ptr()) };
+        (ip != 0).then(|| ip.into())
+    }
+
+    fn dial_peer(&self, peer: Ipv4Addr, port: u16, timeout: Duration) -> io::Result<TcpStream> {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let local = listener.local_addr()?.port();
+        let ms = timeout.as_millis().min(u32::MAX.into()) as u32;
+        // SAFETY: the handle stays live during the bounded dial. The shim
+        // returns the source port only after connecting to this listener.
+        let source = unsafe { (self.api.dial)(self.handle, peer.into(), port, local, ms) };
+        if source == 0 {
+            return Err(io::ErrorKind::ConnectionRefused.into());
+        }
+        listener.set_nonblocking(true)?;
+        let (stream, from) = connected(|| listener.accept())?;
+        if from != SocketAddr::from((Ipv4Addr::LOCALHOST, source)) {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        stream.set_nonblocking(false)?;
+        Ok(stream)
+    }
+
     fn local_addr(&self) -> io::Result<SocketAddr> {
         Ok(self.local)
     }
@@ -238,5 +447,35 @@ impl PacketSocket for Socket {
             3 => "derp",
             _ => "unknown",
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A dial whose connection comes a moment late connects, and one that never comes ends soon.
+    #[test]
+    fn a_connection_that_comes_a_moment_late_is_taken() {
+        let late = || -> io::Result<TcpStream> { Err(io::ErrorKind::WouldBlock.into()) };
+        let mut asked = 0;
+        let taken = connected(|| {
+            asked += 1;
+            if asked < 4 {
+                late().map(|_| 0)
+            } else {
+                Ok(asked)
+            }
+        });
+        assert_eq!(taken.unwrap(), 4);
+        let started = Instant::now();
+        assert_eq!(
+            connected(late).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert!(started.elapsed() >= ARRIVES);
+        // Anything else is an answer.
+        let refused = connected(|| -> io::Result<()> { Err(io::ErrorKind::Other.into()) });
+        assert_eq!(refused.unwrap_err().kind(), io::ErrorKind::Other);
     }
 }

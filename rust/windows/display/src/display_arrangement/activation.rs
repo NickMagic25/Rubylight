@@ -153,9 +153,6 @@ fn release_activation(
         }
         pause();
     }
-    if restored.is_err() {
-        restored = crate::display::over_if_refused(restored).and_then(|()| record(None));
-    }
     if let Err(error) = restored {
         tracing::warn!(%error, "display activation restoration remains pending");
     }
@@ -388,5 +385,33 @@ mod tests {
         assert_eq!(full_writes, 1);
         assert_eq!(pauses, 1);
         assert!(journal.is_none());
+    }
+
+    /// The PC is locked, or the monitor still wakes: the host at rest tries it again.
+    #[test]
+    fn an_activation_a_display_refused_part_of_stays_in_the_journal() {
+        let before = test_snapshot(vec![test_node("desk", true, true, 0, 0)]);
+        let applied = vec![
+            test_node("desk", true, true, 0, 0),
+            test_node("tv", true, false, 1920, 0),
+        ];
+        let mut state = State {
+            before: Some(before.clone()),
+            applied: applied.clone(),
+            ..Default::default()
+        };
+        let mut journal = Some((before, applied));
+        release_activation(
+            &mut state,
+            |_, _| bail!("display layout restored except desk mode: Access is denied"),
+            |entry| {
+                journal = entry;
+                Ok(())
+            },
+            || {},
+        );
+        let (_, applied) = journal.expect("nothing is left to try again");
+        // What is on now is no person's change.
+        assert!(applied.is_empty());
     }
 }

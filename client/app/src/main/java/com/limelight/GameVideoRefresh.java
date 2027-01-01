@@ -20,6 +20,7 @@ import com.limelight.nvstream.jni.MoonBridge;
 import com.limelight.preferences.PreferenceConfiguration;
 import com.limelight.ui.CompositorHeartbeat;
 import com.limelight.ui.StreamGlass;
+import android.hardware.display.DisplayManager;
 import android.os.Build;
 import android.os.Looper;
 import android.os.SystemClock;
@@ -30,6 +31,9 @@ import android.view.ViewGroup;
 import android.view.ViewParent;
 import android.view.Window;
 import android.view.WindowManager;
+
+import androidx.annotation.ChecksSdkIntAtLeast;
+import androidx.annotation.RequiresApi;
 
 /** Display refresh-rate selection, surface and content-rate votes, refresh-switch/ARR/HDR/Vulkan status polling, and Vulkan HDR recomposition. */
 final class GameVideoRefresh {
@@ -48,10 +52,13 @@ final class GameVideoRefresh {
     // stage 3 pauses after an ineffective heartbeat and re-arms after REFRESH_RECOVERY_COOLDOWN_MS.
     // Once two such rounds failed, the stream takes a lower rate that fits it (RefusedRefreshRate), if there is one.
     private static final long REFRESH_RECOVERY_COOLDOWN_MS = 18_000L;
+    // Once stage 1 brought the rate back and it held this long, a later drop is a new one and starts at stage 1 again.
+    private static final long REFRESH_RECOVERY_FORGET_MS = 30_000L;
     private int refreshRecoveryStage;
     private float refreshRecoveryVoteHz;
     private long refreshRecoveryAtMs;
     private boolean refreshRecoveredAfterReapply;
+    private long refreshHeldSinceMs = -1L;
     private final RefusedRefreshRate refusedRate = new RefusedRefreshRate();
     CompositorHeartbeat refreshHeartbeat;
     // Android's own refresh rate limit, once it has held a screen below the vote: there it drops a wish above it whole,
@@ -74,10 +81,118 @@ final class GameVideoRefresh {
     private int cachedHdrDisplayId = Display.INVALID_DISPLAY;
     private int[] cachedDisplayHdrTypes;
     private boolean hasCachedDisplayHdrTypes;
+    // The mode this stream pins for HDR (pinHdrMode); null where it runs in the mode it would get anyway.
+    private Display.Mode hdrPin;
 
     GameVideoRefresh(Game game, GameVideoOutput output) {
         this.game = game;
         this.output = output;
+    }
+
+    private static DisplayModeChoice.Mode choiceOf(Display.Mode mode) {
+        return new DisplayModeChoice.Mode(mode.getPhysicalWidth(), mode.getPhysicalHeight(), mode.getRefreshRate());
+    }
+
+    private static DisplayModeChoice.Mode[] choicesOf(Display.Mode[] modes) {
+        DisplayModeChoice.Mode[] choices = new DisplayModeChoice.Mode[modes.length];
+        for (int i = 0; i < modes.length; i++) choices[i] = choiceOf(modes[i]);
+        return choices;
+    }
+
+    /**
+     * Whether HDR depends on the mode the stream picks: Android 14 and later list HDR for each mode, and only a TV or a
+     * screen on a cable has modes that differ in it. Not where the TV's own settings keep HDR off.
+     */
+    @ChecksSdkIntAtLeast(api = Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
+    private boolean hdrDependsOnMode(Display display) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE || game.prefConfig.vrr
+                || !(output.isTelevision() || game.externalPresentation != null)) {
+            return false;
+        }
+        boolean hdr = false, sdr = false;
+        for (Display.Mode mode : display.getSupportedModes()) {
+            if (showsHdr10(mode)) hdr = true;
+            else sdr = true;
+        }
+        return hdr && sdr && (!showsHdr10(display.getMode()) || HdrPolicy.hasHdr10(HdrPolicy.displayHdrTypes(display)));
+    }
+
+    /**
+     * The mode the stream runs in when HDR has no say. One of the same size is only voted for, not pinned, and Android
+     * follows the vote where the switch is seamless or its "Match content frame rate" setting allows every switch.
+     */
+    @RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
+    private Display.Mode expectedMode(Display display) {
+        Display.Mode current = display.getMode();
+        Display.Mode chosen = chooseMode(display);
+        if (chosen.getPhysicalWidth() != current.getPhysicalWidth()
+                || chosen.getPhysicalHeight() != current.getPhysicalHeight()
+                || game.getSystemService(DisplayManager.class).getMatchContentFrameRateUserPreference()
+                        == DisplayManager.MATCH_CONTENT_FRAMERATE_ALWAYS) {
+            return chosen;
+        }
+        for (float hz : current.getAlternativeRefreshRates()) {
+            if (Math.abs(hz - chosen.getRefreshRate()) < 0.01f) return chosen;
+        }
+        return current;
+    }
+
+    /**
+     * The kinds of HDR of the mode the stream runs in, which need not be the mode the screen is in now; null where no
+     * mode differs in them and the screen itself is to be asked.
+     */
+    int[] modeHdrTypes(Display display) {
+        if (!hdrDependsOnMode(display)) return null;
+        return HdrPolicy.effectiveHdrTypes((hdrPin != null ? hdrPin : expectedMode(display)).getSupportedHdrTypes());
+    }
+
+    int[] streamHdrTypes(Display display) {
+        int[] types = modeHdrTypes(display);
+        return types != null ? types : HdrPolicy.displayHdrTypes(display);
+    }
+
+    /**
+     * Picks another mode of the same size for HDR where the one the stream would run in shows none, perhaps at a lower
+     * refresh rate. Only for a player who turned HDR on: Auto never switches a mode for it. False where none fits.
+     * From Moonlight V+ (qiin2333, GPL-3.0), commit ff50acee (#502).
+     */
+    boolean pinHdrMode(Display display) {
+        hdrPin = game.prefConfig.hdrChosen && hdrDependsOnMode(display) ? otherHdrMode(display, expectedMode(display)) : null;
+        return hdrPin != null;
+    }
+
+    /** The stream stopped: the screen goes back to its own mode, though a window on it may stay. */
+    void releaseHdrMode() {
+        if (hdrPin == null || game.exiting) return;  // A staged exit gives the mode back itself, once the picture is gone.
+        hdrPin = null;
+        DisplayFrameRatePolicy.applyWindowDisplayMode(output.getVideoWindow(), 0, 0f, false);
+    }
+
+    @RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
+    private Display.Mode otherHdrMode(Display display, Display.Mode expected) {
+        Display.Mode[] supported = display.getSupportedModes();
+        boolean[] hdr = new boolean[supported.length];
+        for (int i = 0; i < supported.length; i++) hdr[i] = showsHdr10(supported[i]);
+        int chosen = DisplayModeChoice.chooseHdr(choiceOf(expected), choicesOf(supported), hdr,
+                game.prefConfig.width, game.prefConfig.height, game.prefConfig.fps,
+                PreferenceConfiguration.isNativeResolution(game.prefConfig.width, game.prefConfig.height),
+                output.mayReduceRefreshRate());
+        return chosen < 0 ? null : supported[chosen];
+    }
+
+    /** The mode for the stream's size and rate, without a look at HDR. */
+    private Display.Mode chooseMode(Display display) {
+        Display.Mode[] supported = display.getSupportedModes();
+        int chosen = DisplayModeChoice.choose(choiceOf(display.getMode()), choicesOf(supported),
+                game.prefConfig.width, game.prefConfig.height, game.prefConfig.fps, game.prefConfig.vrr,
+                PreferenceConfiguration.isNativeResolution(game.prefConfig.width, game.prefConfig.height),
+                output.mayReduceRefreshRate());
+        return chosen >= 0 ? supported[chosen] : display.getMode();
+    }
+
+    @RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
+    private static boolean showsHdr10(Display.Mode mode) {
+        return HdrPolicy.hasHdr10(HdrPolicy.effectiveHdrTypes(mode.getSupportedHdrTypes()));
     }
 
     float prepareDisplayForRendering() {
@@ -104,29 +219,33 @@ final class GameVideoRefresh {
             displayRefreshRate = game.vrrRefreshRate;
         } else {
             Display.Mode currentMode = display.getMode();
-            Display.Mode bestMode = currentMode;
-            boolean isNativeResolutionStream = PreferenceConfiguration.isNativeResolution(game.prefConfig.width, game.prefConfig.height);
-            LimeLog.info("Current display mode: " + bestMode.getPhysicalWidth() + "x" +
-                    bestMode.getPhysicalHeight() + "x" + bestMode.getRefreshRate());
-            Display.Mode[] supported = display.getSupportedModes();
-            DisplayModeChoice.Mode[] candidates = new DisplayModeChoice.Mode[supported.length];
-            for (int i = 0; i < supported.length; i++) {
-                LimeLog.info("Examining display mode: " + supported[i].getPhysicalWidth() + "x" +
-                        supported[i].getPhysicalHeight() + "x" + supported[i].getRefreshRate());
-                candidates[i] = new DisplayModeChoice.Mode(
-                        supported[i].getPhysicalWidth(), supported[i].getPhysicalHeight(), supported[i].getRefreshRate());
+            LimeLog.info("Current display mode: " + currentMode.getPhysicalWidth() + "x" +
+                    currentMode.getPhysicalHeight() + "x" + currentMode.getRefreshRate());
+            for (Display.Mode mode : display.getSupportedModes()) {
+                LimeLog.info("Examining display mode: " + mode.getPhysicalWidth() + "x" +
+                        mode.getPhysicalHeight() + "x" + mode.getRefreshRate());
             }
-            int chosen = DisplayModeChoice.choose(
-                    new DisplayModeChoice.Mode(bestMode.getPhysicalWidth(),
-                            bestMode.getPhysicalHeight(), bestMode.getRefreshRate()),
-                    candidates, game.prefConfig.width, game.prefConfig.height, game.prefConfig.fps,
-                    game.prefConfig.vrr, isNativeResolutionStream, output.mayReduceRefreshRate());
-            if (chosen >= 0) bestMode = supported[chosen];
+            if (!game.streamHdr) hdrPin = null;  // The decoder has none.
+            Display.Mode bestMode = hdrPin != null ? hdrPin : chooseMode(display);
+            // Only Android 14 and later tell the kinds of HDR of each mode, so only there is one pinned.
+            if (hdrPin != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                int pinned = Math.round(hdrPin.getRefreshRate()), expected = Math.round(expectedMode(display).getRefreshRate());
+                if (pinned < expected) {
+                    game.messages.notice(game.getIntent().getStringExtra(Game.EXTRA_PC_UUID),
+                            HostNotices.Notice.HDR_LOWERS_REFRESH, game.getString(R.string.stream_hdr_lowers_refresh,
+                                    String.valueOf(pinned), String.valueOf(expected)));
+                }
+            }
             LimeLog.info("Best display mode: " + bestMode.getPhysicalWidth() + "x" +
                     bestMode.getPhysicalHeight() + "x" + bestMode.getRefreshRate());
-            DisplayFrameRatePolicy.configureWindowDisplayMode(
-                    output.getVideoWindow(), currentMode, bestMode, false,
-                    television, game.externalPresentation != null);
+            if (hdrPin != null) {
+                // Pinned, since a vote names only a rate and could end in a mode without HDR.
+                DisplayFrameRatePolicy.applyWindowDisplayMode(output.getVideoWindow(), hdrPin.getModeId(), 0f, false);
+            } else {
+                DisplayFrameRatePolicy.configureWindowDisplayMode(
+                        output.getVideoWindow(), currentMode, bestMode,
+                        television, game.externalPresentation != null);
+            }
             displayRefreshRate = bestMode.getRefreshRate();
         }
         // VRR asks for the screen's top rate, or the rate chosen in Settings when that is higher,
@@ -225,6 +344,8 @@ final class GameVideoRefresh {
 
     // The vote for the stream before the content rate is known, or when it is not followed.
     private float baseSurfaceFrameRate() {
+        // A vote for the stream's own rate would pull the screen off the mode with HDR.
+        if (hdrPin != null) return hdrPin.getRefreshRate();
         return withinRateLimit(wantedSurfaceFrameRate());
     }
 
@@ -297,7 +418,7 @@ final class GameVideoRefresh {
 
     void syncWindowDisplayMode(float targetHz, boolean seamlessOnly) {
         DisplayFrameRatePolicy.syncWindowDisplayMode(output.getVideoWindow(), output.getVideoDisplay(),
-                targetHz, rateLimit(), output.mayReduceRefreshRate(), seamlessOnly, game.useArr, false,
+                targetHz, rateLimit(), output.mayReduceRefreshRate(), seamlessOnly, game.useArr,
                 output.isTelevision(), game.externalPresentation != null,
                 Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && game.isInPictureInPictureMode());
     }
@@ -306,6 +427,7 @@ final class GameVideoRefresh {
         if (refreshSwitchMonitor == null) {
             refreshSwitchMonitor = new RefreshSwitchMonitor(game);
         }
+        refreshSwitchMonitor.watchUserLimit();
         if (game.videoSurface != null && game.videoSurface.isValid()) {
             // Re-apply the surface frame-rate vote after Vulkan/PyroWave swapchain creation binds the ANativeWindow (nightjar#168).
             voteSurfaceFrameRate(game.videoSurface);
@@ -323,6 +445,7 @@ final class GameVideoRefresh {
                 output.setAutoCompositorKeepalive(true);
             }
         } else {
+            if (output.keepsLayerOverVideo()) game.decoderRenderer.keepCompositorLayerFromStart();
             output.updateCompositorHeartbeat();
         }
         game.bitrateHandler.removeCallbacks(output.pollRefreshSwitch);
@@ -336,7 +459,11 @@ final class GameVideoRefresh {
         output.clearAutoCompositorKeepalive();
         stopRefreshHeartbeat();
         resetRefreshRecovery();
-        if (refreshSwitchMonitor != null) refreshSwitchMonitor.poll(0, null, null, false, 0f);
+        if (refreshSwitchMonitor != null) {
+            refreshSwitchMonitor.stopWatchingUserLimit();
+            refreshSwitchMonitor.poll(0, null, null, false, 0f);
+            refreshSwitchMonitor = null;
+        }
         output.arrHalfRate.reset();
         invalidateHdrCapabilitiesCache(Display.INVALID_DISPLAY);
         game.messages.status("refresh", null);
@@ -390,7 +517,8 @@ final class GameVideoRefresh {
         if (display == null) return;
         // Newer Android doesn't hold external screens to the user's limit.
         boolean external = game.externalPresentation != null || display.getDisplayId() != Display.DEFAULT_DISPLAY;
-        userLimitProof.note(nowMs, external, RefreshSwitchMonitor.userLimitHz(game), display.getMode().getRefreshRate());
+        float limit = refreshSwitchMonitor == null ? RefreshSwitchMonitor.userLimitHz(game) : refreshSwitchMonitor.userLimitHz();
+        userLimitProof.note(nowMs, external, limit, display.getMode().getRefreshRate());
     }
 
     /** Votes again when the limit is new, or was changed while the stream runs. */
@@ -428,7 +556,7 @@ final class GameVideoRefresh {
             return false;
         }
         return DisplayFrameRatePolicy.syncsWindowDisplayModeWithVote(
-                game.useArr, false, output.isTelevision(), game.externalPresentation != null);
+                game.useArr, output.isTelevision(), game.externalPresentation != null);
     }
 
     private void recoverPinnedRefresh(long nowMs, Display display, Float voteHz, RefreshSwitchDiagnosis.Result settled) {
@@ -450,13 +578,18 @@ final class GameVideoRefresh {
             refreshRecoveredAfterReapply = false;
             LimeLog.info("Refresh drop recovery: cooldown elapsed, re-arming recovery for " + voteHz + " Hz");
         }
-        if (settled == null) {
-            if (refreshRecoveryStage == 1 && display != null &&
-                    RefreshSwitchDiagnosis.holds(voteHz, display.getMode().getRefreshRate())) {
-                refreshRecoveredAfterReapply = true;
+        if (refreshRecoveryStage != 1 || display == null ||
+                !RefreshSwitchDiagnosis.holds(voteHz, display.getMode().getRefreshRate())) {
+            refreshHeldSinceMs = -1L;
+        } else if (settled == null) {
+            refreshRecoveredAfterReapply = true;
+            if (refreshHeldSinceMs < 0L) refreshHeldSinceMs = nowMs;
+            if (nowMs - refreshHeldSinceMs >= REFRESH_RECOVERY_FORGET_MS) {
+                resetRefreshRecovery();
+                LimeLog.info("Refresh drop recovery: the display held " + voteHz + " Hz, the next drop starts over");
             }
-            return;
         }
+        if (settled == null) return;
         if (!canRecoverPinnedRefresh(settled)) return;
         if (refreshRecoveryStage == 0) {
             reapplyPinnedDisplayMode(voteHz);
@@ -549,6 +682,7 @@ final class GameVideoRefresh {
         refreshRecoveryVoteHz = 0f;
         refreshRecoveryAtMs = 0L;
         refreshRecoveredAfterReapply = false;
+        refreshHeldSinceMs = -1L;
     }
 
     // Under ARR the refresh switch check above cannot tell what the screen runs at, so watch what it
@@ -585,6 +719,12 @@ final class GameVideoRefresh {
         }
     }
 
+    /**
+     * The output {@link TvCompositorHistory} remembers, null when nothing can be learned or used now. The firmware is
+     * in it because an update can bring another display software, the mode because the TV composes each in its own way
+     * (size and rate; its id is only a number that can change). The app's version is not: every remembered start is
+     * checked with fresh callbacks, and an app update must not ask for the evidence again.
+     */
     private String tvCompositorTarget() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q || game.tombstonePrefs == null
                 || game.decoderRenderer == null || game.renderView == null || !game.surfaceCreated
@@ -600,8 +740,7 @@ final class GameVideoRefresh {
         if (decoder == null || display == null || !display.isValid()
                 || display.getDisplayId() != Display.DEFAULT_DISPLAY) return null;
         Display.Mode mode = display.getMode();
-        return BuildConfig.VERSION_CODE + "|" + Build.FINGERPRINT + "|" + mode.getModeId() + "|"
-                + mode.getPhysicalWidth() + "x" + mode.getPhysicalHeight() + "@" + mode.getRefreshRate()
+        return Build.FINGERPRINT + "|" + mode.getPhysicalWidth() + "x" + mode.getPhysicalHeight() + "@" + mode.getRefreshRate()
                 + "|" + decoder;
     }
 
@@ -616,9 +755,7 @@ final class GameVideoRefresh {
             return;
         }
         android.view.SurfaceView surfaceView = game.renderView == null ? null : game.renderView.getSurfaceView();
-        boolean hasVideoView = surfaceView != null
-                || (game.renderView != null && game.renderView.getTextureView() != null);
-        if (!game.foreground || game.isInPictureInPictureMode() || (hasVideoView && !game.surfaceCreated)) {
+        if (!game.foreground || game.isInPictureInPictureMode() || (surfaceView != null && !game.surfaceCreated)) {
             game.decoderRenderer.resetCompositorWatchWindow();
             if (!game.decoderRenderer.isCompositorKeepaliveLockedOn()) {
                 output.clearAutoCompositorKeepalive();
@@ -627,8 +764,11 @@ final class GameVideoRefresh {
         }
         boolean overlayVisible = (game.overlays != null && game.overlays.isPerformanceOverlayVisible())
                 || refreshHeartbeat != null;
-        if (!"auto".equals(output.compositorDebugMode()) || output.keepsLayerOverVideo()) {
-            game.decoderRenderer.pollCompositorKeepaliveAction(overlayVisible, true);
+        boolean steady = output.keepsLayerOverVideo();
+        if (steady || !"auto".equals(output.compositorDebugMode())) {
+            // Beside a layer that stays, the watch only says what it sees.
+            game.decoderRenderer.pollCompositorKeepaliveAction(overlayVisible, !steady);
+            logCompositorWatchEvents();
             output.updateCompositorHeartbeat();
             return;
         }
@@ -640,10 +780,7 @@ final class GameVideoRefresh {
             callbackProbeTarget = null;
         }
         int action = game.decoderRenderer.pollCompositorKeepaliveAction(overlayVisible, false);
-        String event;
-        while ((event = game.decoderRenderer.takeCompositorWatchEvent()) != null) {
-            LimeLog.info(event);
-        }
+        logCompositorWatchEvents();
         if (action == com.limelight.binding.video.CompositorWatch.ACTION_PULSE) {
             output.pulseCompositorKeepalive(500L);
         } else if (action == com.limelight.binding.video.CompositorWatch.ACTION_KEEP_ON) {
@@ -652,7 +789,10 @@ final class GameVideoRefresh {
             }
             output.setAutoCompositorKeepalive(true);
         } else if (action == com.limelight.binding.video.CompositorWatch.ACTION_STOP) {
-            if (rememberedProbe) TvCompositorHistory.forget(game.tombstonePrefs, callbackProbeTarget);
+            // A display change or a decoder restart also ends the probe, and says nothing against the record.
+            if (rememberedProbe && game.decoderRenderer.rememberedCompositorProbeFailed()) {
+                TvCompositorHistory.forget(game.tombstonePrefs, callbackProbeTarget);
+            }
             if (overlayVisible || rememberedProbe) {
                 output.clearAutoCompositorKeepalive();
             } else {
@@ -670,21 +810,32 @@ final class GameVideoRefresh {
         }
     }
 
+    private void logCompositorWatchEvents() {
+        String event;
+        while ((event = game.decoderRenderer.takeCompositorWatchEvent()) != null) {
+            LimeLog.info(event);
+        }
+    }
+
     /** The stream window is in front again (onResume). */
     void armHdrRecomposition() {
         hdrRecomposition.arm();
     }
 
-    private void checkHdrRecomposition() {
+    void checkHdrRecomposition() {
         if (game.decoderRenderer == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return;
         boolean inFront = game.foreground && game.hasWindowFocus() && game.streamMenu == null &&
                 game.externalPresentation == null && !game.isInPictureInPictureMode();
         if (!hdrRecomposition.take(game.decoderRenderer.isVulkanHdrOutput(), inFront)) return;
         if (StreamGlass.recompose(game, HdrRecomposition.DURATION_MS)) {
+            hdrRecompositionUnavailableLogged = false;
             LimeLog.info("Vulkan HDR output: one GPU composition asked of the system");
-        } else if (!hdrRecompositionUnavailableLogged) {
-            hdrRecompositionUnavailableLogged = true;
-            LimeLog.info("Vulkan HDR output: no GPU composition asked, the system's window blur is off");
+        } else {
+            hdrRecomposition.arm();
+            if (!hdrRecompositionUnavailableLogged) {
+                hdrRecompositionUnavailableLogged = true;
+                LimeLog.info("Vulkan HDR output: no GPU composition asked, the system's window blur is off");
+            }
         }
     }
 
@@ -777,20 +928,23 @@ final class GameVideoRefresh {
             if (tenBit && report != null) sdr10LastHostHdr = report;
         }
         if (game.messages.status("hdr", text)) game.overlays.updatePerformanceOverlay();
+        output.updateHdrMaxBrightness();
+        output.updateHdrWindowColorMode();
+        output.sampleHdrDiagnostics();
     }
 
     private boolean followsContentRate() {
         return DisplayFrameRatePolicy.followsContentRate(Build.VERSION.SDK_INT,
                 game.prefConfig.contentRateFrameRate,
                 MoonBridge.hostSupportsControlMessage(MoonBridge.CONTROL_MESSAGE_CLOCK_SYNC),
-                game.useArr, game.prefConfig.vrr, false);
+                game.useArr, game.prefConfig.vrr);
     }
 
     // Moves the surface's frame rate vote to the rate the game presents at once that held steady,
     // seamless modes only, so a vote never blanks the screen during the stream.
     void voteContentRate() {
         if (!game.surfaceCreated || game.videoSurface == null || !game.videoSurface.isValid() || game.decoderRenderer == null ||
-                !followsContentRate()) {
+                hdrPin != null || !followsContentRate()) {
             return;
         }
         long now = SystemClock.uptimeMillis();

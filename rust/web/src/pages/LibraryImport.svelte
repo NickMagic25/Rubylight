@@ -7,10 +7,11 @@
   import EmptyState from '../components/EmptyState.svelte';
   import Icon from '../components/Icon.svelte';
   import SearchField from '../components/SearchField.svelte';
+  import { gameTitleMatcher } from '../components/library/selection.svelte';
   import AppCover from '../components/library/AppCover.svelte';
   import { api, type DiscoveredGame, type LibraryDiscovery, type LibraryImportResult } from '../lib/api';
   import { returnFocus } from '../lib/design/focus';
-  import { linuxHost } from '../lib/platform';
+  import { windowsHost } from '../lib/platform';
   import { link } from '../lib/router.svelte';
 
   let catalog = $state<LibraryDiscovery | null>(null);
@@ -27,11 +28,12 @@
   const canAdd = (game: DiscoveredGame) => !game.already_added && !game.unavailable_reason;
   const alreadyAdded = $derived((catalog?.games ?? []).filter((game) => game.already_added).length);
   const hasFilters = $derived(Boolean(search.trim()) || source !== 'all');
+  const matchesTitle = $derived(gameTitleMatcher(search));
   const matching = $derived(
     (catalog?.games ?? []).filter(
       (game) =>
         (source === 'all' || game.source === source) &&
-        game.name.toLocaleLowerCase().includes(search.trim().toLocaleLowerCase()),
+        matchesTitle(game.name),
     ),
   );
   const visible = $derived(showAdded ? matching : matching.filter((game) => !game.already_added));
@@ -151,7 +153,7 @@
     {#snippet actions()}
       <Button icon="refresh" onclick={scan} disabled={scanning || importing} busy={scanning}>Scan again</Button>
       <Button href="/library/new">Choose a program</Button>
-      {#if !linuxHost}<Button href="/library/new?pair=games">Two games on one TV</Button>{/if}
+      {#if windowsHost}<Button href="/library/new?pair=games">Two games on one TV</Button>{/if}
     {/snippet}
   </PageHeader>
 

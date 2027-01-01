@@ -66,11 +66,14 @@ function store(name: string, content: string) {
   writeFileSync(join(folder, name), content)
 }
 
-/** One of the image's own files with one value changed. */
-function altered(file: string, from: string, to: string) {
-  const text = docker('run', '--rm', image, 'cat', `/etc/site/${file}`)
-  assert.ok(text.includes(from), `${file} has no “${from}” any more`)
-  store(file, text.replace(from, to))
+/** One of the image's own files with these values changed. */
+function altered(file: string, changes: Record<string, string>) {
+  let text = docker('run', '--rm', image, 'cat', `/etc/site/${file}`)
+  for (const [from, to] of Object.entries(changes)) {
+    assert.ok(text.includes(from), `${file} has no “${from}” any more`)
+    text = text.replace(from, to)
+  }
+  store(file, text)
   return ['-v', `${join(folder, file)}:/etc/site/${file}:ro`]
 }
 
@@ -112,8 +115,12 @@ before(async () => {
     .sort()
   for (const [name, answer] of Object.entries(answers)) for (const [product, list] of Object.entries(lists)) store(`${name}${list.split('?')[0]}`, answer(product as Product))
   store('github.conf', github)
-  // Half an hour takes 1.8 seconds in these containers.
-  const fast = [...altered('nginx.conf', 'interval=30s', 'interval=1s'), ...altered('refresh.js', 'const minute = 60_000', 'const minute = 60')]
+  // Half an hour takes 1.8 seconds in these containers. The hour GitHub asks "busy" to wait is a real one, so the longest wait
+  // stays six real hours: at that speed it would be over in the middle of a slow run.
+  const fast = [
+    ...altered('nginx.conf', { 'interval=30s': 'interval=1s' }),
+    ...altered('refresh.js', { 'const minute = 60_000': 'const minute = 60', '6 * hour)': '6 * 3_600_000)' }),
+  ]
   chmodSync(folder, 0o755)
   docker('network', 'create', all)
   docker('run', '-d', '--name', `${all}-github`, '--network', all, '--user', '0', '-v', `${folder}:/github:ro`, image, 'nginx', '-e', 'stderr', '-c', '/github/github.conf')
@@ -275,9 +282,14 @@ test('new releases from GitHub replace the copy from the build; no broken answer
   assert.equal(inside('alone', 'wget', '-qO-', 'http://127.0.0.1:8080/data/releases.json'), old)
   for (const container of bad) assert.match(logs(container), /releases: asking GitHub about rubylight failed \([^)]+\), next try in \d+ minutes/, container)
 
-  const fresh = await ask('/data/releases.json', { 'accept-encoding': 'gzip, br' })
-  assert.equal(gunzipSync(fresh.body).toString().trim(), await now('good'))
-  assert.equal((await ask('/data/releases.json', { 'accept-encoding': 'gzip, br', 'if-none-match': String(fresh.headers.etag) })).status, 304)
+  // Each round writes the time of the check into the file, so the three requests have to meet the same copy.
+  await until('the packed copy, the same as the plain one and unchanged when asked again', async () => {
+    const packed = { 'accept-encoding': 'gzip, br' }
+    const fresh = await ask('/data/releases.json', packed)
+    const plain = await now('good')
+    const again = await ask('/data/releases.json', { ...packed, 'if-none-match': String(fresh.headers.etag) })
+    return again.status === 304 && gunzipSync(fresh.body).toString().trim() === plain
+  })
 })
 
 test('it runs without rights and with little memory', () => {

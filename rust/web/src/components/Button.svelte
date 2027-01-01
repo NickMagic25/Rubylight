@@ -9,6 +9,7 @@
     type = 'button',
     icon,
     href,
+    target,
     disabled = false,
     busy = false,
     pressed,
@@ -23,6 +24,8 @@
     type?: 'button' | 'submit';
     icon?: IconName;
     href?: string;
+    /** `_blank` for another site, so the console stays open. */
+    target?: '_blank';
     disabled?: boolean;
     busy?: boolean;
     pressed?: boolean;
@@ -37,7 +40,7 @@
 </script>
 
 {#if href}
-  <a class="button {variant} {size}" {href} {title} use:link download={href.startsWith('/api/') ? '' : undefined}>
+  <a class="button {variant} {size}" {href} {target} rel={target && 'noreferrer'} {title} use:link download={href.startsWith('/api/') ? '' : undefined}>
     {#if icon}<Icon name={icon} size={size === 'sm' ? 15 : 17} />{/if}
     {@render children?.()}
   </a>

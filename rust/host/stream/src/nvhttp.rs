@@ -45,8 +45,6 @@ use std::{
 pub use test_support::clipboard;
 
 mod clipboard_route;
-mod game_limits;
-pub use game_limits::game_list_filter;
 pub(crate) mod launch;
 pub(crate) mod launch_steps;
 #[cfg(any(test, feature = "test-support"))]
@@ -73,12 +71,12 @@ pub(crate) use launch_steps::still_closing;
 use launch_steps::*;
 pub use launch_steps::{
     CARD_HUNG, NOTHING_TO_RESUME, RESUME_GAME_CHANGED, STILL_CLOSING, WEBRTC_HELD_BY_OTHER,
-    check_background_mode,
+    build_launch, check_background_mode,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use launch_steps::{
-    build_launch, build_launch_session, launch_response, resolve_launch_app, started,
-    validate_background_launch, validate_launch_client, validate_launch_request,
+    build_launch_session, launch_response, resolve_launch_app, started, validate_background_launch,
+    validate_launch_client, validate_launch_request,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use pairing::pairing_id;
@@ -103,8 +101,14 @@ pub type Args = HashMap<String, String>;
 /// cover a driver still starting with Windows. A probe stuck longer keeps
 /// each request for no more than that, where 2.2.1 waited ten seconds.
 const STARTUP_CODEC_WAIT: Duration = Duration::from_secs(5);
+/// `1` in `/serverinfo` when `currentgame`, and in a launch reply when the stream, is the PC's
+/// desktop: there is no game to quit. `/applist` marks such an app with `IsDesktop`. A client that
+/// finds neither takes the app for a game, as with an older host.
+const GAME_IS_DESKTOP: &str = "GameIsDesktop";
 #[cfg(test)]
 mod bandwidth_probe_tests;
+#[cfg(test)]
+mod remote_monitor_tests;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
 #[derive(Debug)]
@@ -189,14 +193,16 @@ pub fn remote_owner(h: &Shared, client: &str) -> butterpollo_session::remote::Ow
     }
 }
 fn remote_game(h: &Shared) -> Option<butterpollo_session::remote::Game> {
-    let (id, name, owner, generation) = h.current_app.lock().unwrap().as_ref().map(|app| {
-        (
-            app.id,
-            app.name.clone(),
-            app.owner.clone(),
-            app.generation.clone(),
-        )
-    })?;
+    let (id, name, owner, generation, desktop) =
+        h.current_app.lock().unwrap().as_ref().map(|app| {
+            (
+                app.id,
+                app.name.clone(),
+                app.owner.clone(),
+                app.generation.clone(),
+                app.is_only_desktop(),
+            )
+        })?;
     // As the devices' app lists have it.
     let id = h.app_id_now(id);
     let uuid = h
@@ -215,6 +221,7 @@ fn remote_game(h: &Shared) -> Option<butterpollo_session::remote::Game> {
             title: name,
             uuid,
             art_version: id.to_string(),
+            desktop,
             ..Default::default()
         },
         owner,
@@ -556,6 +563,7 @@ async fn applist(
                 .unwrap_or("")
                 .into(),
             art_version: app.id().to_string(),
+            desktop: crate::process::opens_desktop(app),
         })
         .chain(coop.iter().map(|coop| remote::Entry {
             id: coop.id(),
@@ -563,6 +571,7 @@ async fn applist(
             index: 0,
             uuid: String::new(),
             art_version: coop.id().to_string(),
+            desktop: false,
         }))
         .enumerate()
         .map(|(index, entry)| remote::Entry { index, ..entry })
@@ -580,30 +589,34 @@ async fn applist(
             remote_owner(&h, &client.uuid),
             game.as_ref(),
             config.boolean("enable_input_only_mode", false),
+            config.enable_remote_monitor(),
             configured,
         )
         .entries
     };
     let device = crate::stream::device_config(&h, &client).ok();
-    let effective = device.as_ref().unwrap_or(&config);
-    let mut keep = game_limits::selector(&apps, game.as_ref().map(|g| g.app.id), effective);
     let entries: Vec<_> = listed
         .into_iter()
         .filter(|entry| {
-            let control = remote::identify(entry.id, &entry.uuid);
-            let permission = match control {
+            let permission = match remote::identify(entry.id, &entry.uuid) {
                 Some(Control::Resume | Control::RunningGame) => VIEW,
                 Some(_) => 1 << 26,
                 None => 1 << 24,
             };
-            client.perm & permission != 0 && (control.is_some() || keep(entry))
+            client.perm & permission != 0
         })
         .collect();
-    let codecs = crate::extensions::offered_codecs(&h, effective);
+    let codecs = crate::extensions::offered_codecs(&h, device.as_ref().unwrap_or(&config));
     let hdr = u8::from(supports_hdr(codecs));
     let mut s = "<?xml version=\"1.0\"?><root status_code=\"200\">".to_owned();
     for entry in &entries {
-        s.push_str(&format!("<App><AppTitle>{}</AppTitle><UUID>{}</UUID><IDX>{}</IDX><ID>{}</ID><ArtVersion>{}</ArtVersion><IsHdrSupported>{hdr}</IsHdrSupported></App>", escape(&entry.title), escape(&entry.uuid), entry.index, entry.id, escape(&entry.art_version)));
+        // Additive: a client that does not know the tag offers to quit the desktop as a game.
+        let desktop = if entry.desktop {
+            "<IsDesktop>1</IsDesktop>"
+        } else {
+            ""
+        };
+        s.push_str(&format!("<App><AppTitle>{}</AppTitle><UUID>{}</UUID><IDX>{}</IDX><ID>{}</ID><ArtVersion>{}</ArtVersion><IsHdrSupported>{hdr}</IsHdrSupported>{desktop}</App>", escape(&entry.title), escape(&entry.uuid), entry.index, entry.id, escape(&entry.art_version)));
     }
     s.push_str("</root>");
     list.answered();

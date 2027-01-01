@@ -32,6 +32,8 @@ public class MoonBridge implements MoonBridgeConstants {
     public static final short LI_CCAP_RGB_LED         = 0x80;
     public static final short LI_CCAP_DUAL_TOUCHPAD   = 0x100;
     public static final short LI_CCAP_HAPTICS_PCM     = (short)0x8000;
+    /** Plays a host's controller speaker PCM (0x5602). Only on an LI_CTYPE_PS arrival: a Steam Controller's 0x4000 is another flag. */
+    public static final short LI_CCAP_PS_SPEAKER_PCM  = 0x4000;
 
     private static volatile AudioRenderer audioRenderer;
     private static volatile VideoDecoderRenderer videoRenderer;
@@ -59,6 +61,7 @@ public class MoonBridge implements MoonBridgeConstants {
     static volatile boolean motionCoverRequested;
     static volatile boolean wifiKeepAwakeRequested;
     static volatile int screenRateX100;
+    static volatile boolean controllerSpeakerRequested;
     static volatile String gyroButtonRequested = "always";
 
     static {
@@ -195,6 +198,13 @@ public class MoonBridge implements MoonBridgeConstants {
     public static void bridgeArCleanup() {
         AudioRenderer renderer = audioRenderer;
         if (renderer != null) renderer.cleanup();
+    }
+
+    // A loss already played by AAudio can leave the decoder alone.
+    public static int arSkipLostSample(int frames, int pendingMs) {
+        AudioRenderer renderer = audioRenderer;
+        return renderer instanceof AndroidAudioRenderer
+                && ((AndroidAudioRenderer) renderer).skipLostSample(frames, pendingMs) ? 1 : 0;
     }
 
     // Direct native-memory stereo AAudio fast path (zero short[] copy, zero getPendingAudioDuration JNI).
@@ -390,11 +400,11 @@ public class MoonBridge implements MoonBridgeConstants {
     }
 
     public static void bridgeClRateChange(int serial, int bitrateKbps, int fpsMillihz, int bitrateStatus,
-                                          int bitrateReason, int fpsStatus, int fpsReason) {
+                                          int bitrateReason, int fpsStatus, int fpsReason, int ownKbps) {
         NvConnectionListener listener = connectionListener;
         if (listener != null) {
             listener.rateChange(new RateChangeResult(serial, bitrateKbps, fpsMillihz, bitrateStatus,
-                    bitrateReason, fpsStatus, fpsReason));
+                    bitrateReason, fpsStatus, fpsReason, ownKbps));
         }
     }
 
@@ -455,6 +465,11 @@ public class MoonBridge implements MoonBridgeConstants {
     public static void bridgeClClipboardSyncRefused(int reason) {
         NvConnectionListener listener = connectionListener;
         if (listener != null) listener.clipboardSyncRefused(reason);
+    }
+
+    public static void bridgeClGuestsChanged() {
+        NvConnectionListener listener = connectionListener;
+        if (listener != null) listener.guestsChanged();
     }
 
     // The launch curtain changed: CurtainBridge.state() says how.
@@ -573,7 +588,8 @@ public class MoonBridge implements MoonBridgeConstants {
                 remoteMonitor, unbatchedInput, networkPriority, roamingRequested, roamingMeteredRequested,
                 audioPassthroughRequested, hdrFormatRequested, videoFecRequested, pyrowaveEarlyRequested,
                 codecDirectRequested, receiveDecodePriorityRequested, frameWarpRequested,
-                receiveCoalescingRequested, decodeQueueBound, wifiKeepAwakeRequested, screenRateX100);
+                receiveCoalescingRequested, decodeQueueBound, wifiKeepAwakeRequested, screenRateX100,
+                controllerSpeakerRequested);
     }
 
     /** Call before startConnection(); 0 keeps the native 10 second control timeout. */
@@ -691,14 +707,36 @@ public class MoonBridge implements MoonBridgeConstants {
 
     /**
      * Asks the host to attach the device open on fd (a UsbDeviceConnection's, which the caller
-     * may close afterwards) at its usbfs path: a request id, or USB_*.
+     * may close afterwards) at its usbfs path: a request id, or USB_*. {@code ahead} names the launch
+     * it comes along with ({@link #usbStartAhead}), whose stream it belongs to; 0 without one.
      */
-    public static int usbAttach(int fd, String path, String name, HostEndpoint host) {
+    public static int usbAttach(int fd, String path, String name, HostEndpoint host, long ahead) {
         if (host == null) return USB_HOST_FAILED;
         if (!RustBridge.initStream()) return USB_NO_STREAM;
         return NightjarJni.usbAttach(fd, path, name, host.address, host.httpPort, host.httpsPort,
                 host.serverCertificatePem, host.uniqueId, host.clientCertificateDer,
-                host.clientPrivateKeyPkcs8);
+                host.clientPrivateKeyPkcs8, ahead);
+    }
+
+    /**
+     * Devices come along with the launch {@code ahead}, new for each, which the PC is about to be asked for and which has to
+     * name it as well. One that is late goes to its stream.
+     */
+    public static void usbStartAhead(long ahead) {
+        if (NightjarJni.isAvailable()) NightjarJni.usbStartAhead(ahead);
+    }
+
+    /** That launch ended without a stream: what was attached for it goes back. Nothing once its stream took over. */
+    public static void usbEndAhead(long ahead) {
+        if (NightjarJni.isAvailable()) NightjarJni.usbEndAhead(ahead);
+    }
+
+    /**
+     * Goes on with an attachment in its phase "ready": the PC takes the device now, which was given back while it was
+     * locked and is open on fd again. The request id, whatever became of it (usbList says), or USB_*.
+     */
+    public static int usbResume(int requestId, int fd, String path) {
+        return NightjarJni.isAvailable() ? NightjarJni.usbResume(requestId, fd, path) : USB_NO_STREAM;
     }
 
     /** Detaches an attachment of this stream; false when it is not attached. */
@@ -809,6 +847,14 @@ public class MoonBridge implements MoonBridgeConstants {
     }
 
     /**
+     * Call before startConnection(): the next stream can play a USB DualSense's speaker. The engine
+     * asks only a host that sends it as 0x5602 for it; a Rubylight host has its own controller audio.
+     */
+    public static void requestControllerSpeaker(boolean requested) {
+        controllerSpeakerRequested = requested;
+    }
+
+    /**
      * Call before startConnection(): the rate x 100 the screen shows the next stream at, 0 when it
      * shows none. The PC generates no more frames than that with Lossless Scaling.
      */
@@ -857,8 +903,8 @@ public class MoonBridge implements MoonBridgeConstants {
         if (NightjarJni.isAvailable()) NightjarJni.frameWarpNoteFrame(ptsUs, frame);
     }
 
-    public static int frameWarpForPts(long ptsUs, float[] out) {
-        return NightjarJni.isAvailable() ? NightjarJni.frameWarpForPts(ptsUs, out) : FRAME_WARP_INACTIVE;
+    public static long frameWarpForPts(long ptsUs, float[] out) {
+        return NightjarJni.isAvailable() ? NightjarJni.frameWarpForPts(ptsUs, out) : Integer.toUnsignedLong(FRAME_WARP_INACTIVE);
     }
 
     public static int frameWarpPeekForPts(long ptsUs, float[] out) {

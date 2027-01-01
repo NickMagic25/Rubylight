@@ -1,0 +1,6 @@
+#!/bin/sh
+case $1 in
+remove) udevadm control --reload 2>/dev/null ;;
+purge) ! getent group rubylight >/dev/null || groupdel rubylight ;;
+esac
+exit 0

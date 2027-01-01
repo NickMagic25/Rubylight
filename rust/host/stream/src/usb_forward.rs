@@ -1,19 +1,22 @@
 //! USB forwarding: a device plugged into the client, attached to this host through
 //! usbip-win2's virtual host controller.
 //!
-//! The client asks on the control stream (0x553A). The host checks the setting, the device's
-//! `allow_usb`, the driver and the device limit, and answers with a token that opens the native
-//! API's USB tunnel once, within 30 s, from the certificate that asked. Over the tunnel the
-//! client serves the device as a USB/IP server. The host relays it to the driver on a loopback
-//! port, checking the framing on the way, so a client can't hand the kernel driver malformed
-//! USB/IP. An attachment ends when the client or the console detaches it, when either end of
-//! the relay closes, and with its stream.
+//! The client asks on the control stream (0x553A). The host checks the setting, whether this
+//! device may ([`Rules`]), the driver, the device limit and how often it asked, and answers with
+//! a token that opens the native API's USB tunnel once, within 30 s, from the certificate that
+//! asked. While the PC is locked the answer waits until somebody signs in. Over the tunnel the
+//! client serves the device as a USB/IP server. The host first reads the device's own
+//! descriptors and refuses a network adapter its owner did not allow. Then it relays the device
+//! to the driver on a loopback port, checking the framing on the way, so a client can't hand the
+//! kernel driver malformed USB/IP. An attachment ends when the client or the console detaches
+//! it, when either end of the relay closes, and with its stream. A device that comes along
+//! with a stream may be asked for before it ([`ahead`]).
 
 use anyhow::{Context, Result};
-use butterpollo_session::state::Client;
+use butterpollo_session::{state::Client, usbip_doctor::Driver};
 use rubylight_native_api::usb::TOKEN_TTL_SECS;
 use rubylight_protocol::{
-    usb::{TOKEN_BYTES, UsbMessage, UsbReason, UsbState},
+    usb::{TOKEN_BYTES, USB_WAITING_VERSION, UsbMessage, UsbReason, UsbState},
     usbip as wire,
 };
 use std::{
@@ -26,22 +29,79 @@ use std::{
 };
 use tokio::sync::Notify;
 
+mod ahead;
+mod description;
 mod relay;
+mod screen;
+pub use relay::Attached;
 
-/// How long a driver install check holds: it reads the registry and the disk, and the control
-/// thread asks on every attach request.
+/// How long a look at the driver holds: it reads the registry, the services and the devices, and
+/// the control thread asks on every attach request.
 const READY_FOR: Duration = Duration::from_secs(10);
+/// How long the control loop waits to hear whether the PC is locked; it usually takes under a
+/// millisecond. After that the request waits as on a locked PC and the next pass looks again.
+/// Tests ask a made-up PC and need its answer, however busy the real one is.
+const LOCK_WAIT: Duration = if cfg!(any(test, feature = "test-support")) {
+    Duration::from_secs(10)
+} else {
+    Duration::from_millis(50)
+};
+/// How many devices one client may ask for within [`ATTEMPTS_WITHIN`]: a hub full at the start of
+/// a stream and some plugging about, not a program trying one description after the other.
+const ATTEMPTS: usize = 20;
+const ATTEMPTS_WITHIN: Duration = Duration::from_secs(60);
 
-/// The USB/IP driver; tests swap in a fake.
+/// What this host lets the sender of a message do, read when the message arrives.
+#[derive(Clone, Copy, Debug)]
+pub struct Rules {
+    /// `usb_forwarding`.
+    pub enabled: bool,
+    /// Whether this client may use USB devices here, a guest's grant included.
+    pub permitted: bool,
+    /// `usb_max_devices`.
+    pub limit: u8,
+    /// `usb_network_adapters`.
+    pub network_adapters: bool,
+}
+impl Rules {
+    /// The PC's settings now, for a client that may (`permitted`).
+    pub fn now(h: &crate::state::Shared, permitted: bool) -> Self {
+        let config = h.config.read().unwrap_or_else(PoisonError::into_inner);
+        Self {
+            enabled: config.usb_forwarding(),
+            permitted,
+            limit: config.usb_max_devices(),
+            network_adapters: config.usb_network_adapters(),
+        }
+    }
+}
+
+/// This PC's USB/IP driver and its lock screen; tests swap in a fake.
 pub trait Vhci: Send + Sync {
-    /// Whether the driver is installed.
-    fn ready(&self) -> bool;
+    /// Whether the PC is locked, or shows its sign-in screen. May block.
+    fn locked(&self) -> bool;
+    /// Whether Rubylight ships a driver it can install here.
+    fn installable(&self) -> bool;
+    /// Installs or repairs the driver Rubylight ships; an error unless it works then, if only once
+    /// the PC restarted.
+    fn install(&self, h: &crate::state::Shared) -> Result<()>;
+    /// What the doctor finds the driver good for.
+    fn driver(&self) -> Driver;
+    /// Whether a restart of the PC is the first thing to try when the driver fails.
+    fn restart_may_help(&self) -> bool {
+        false
+    }
     /// Whether the connection from `peer` to the relay listening at `relay` is the driver's:
     /// any process on the PC can reach a loopback port.
     fn is_driver(&self, peer: SocketAddr, relay: SocketAddr) -> Result<bool>;
     /// Attaches `busid` from the USB/IP server on 127.0.0.1:`tcp_port` and returns the hub
     /// port. Blocks until the driver imported the device or failed.
     fn attach(&self, tcp_port: u16, busid: &str) -> Result<u32>;
+    /// Whether programs can use the attached device of this model. The driver has it a moment
+    /// before the PC has read and started it. True as well when the PC does not say.
+    fn started(&self, _vid: u16, _pid: u16) -> bool {
+        true
+    }
     /// Unplugs hub `port` and stops the driver attaching the device again.
     fn detach(&self, port: u32, tcp_port: u16, busid: &str) -> Result<()>;
     /// Stops the driver attaching the device again when its hub port is unknown.
@@ -51,8 +111,25 @@ pub trait Vhci: Send + Sync {
 /// usbip-win2, looked up on every use: installing it needs no host restart.
 struct Usbip;
 impl Vhci for Usbip {
-    fn ready(&self) -> bool {
-        butterpollo_win_io::input::UsbipDriver::find().is_some()
+    fn installable(&self) -> bool {
+        cfg!(windows)
+    }
+    fn install(&self, h: &crate::state::Shared) -> Result<()> {
+        crate::usb_doctor::install(h)
+    }
+    fn locked(&self) -> bool {
+        butterpollo_win_io::process::session_locked().unwrap_or_else(|error| {
+            // Windows always knows about a signed-in user. A Linux host without a login manager
+            // and a screen saver has no lock screen to wait for.
+            tracing::debug!(error = %format!("{error:#}"), "no lock state for USB devices");
+            cfg!(not(target_os = "linux"))
+        })
+    }
+    fn driver(&self) -> Driver {
+        crate::usb_doctor::driver()
+    }
+    fn restart_may_help(&self) -> bool {
+        crate::usb_doctor::restart_may_help()
     }
     fn is_driver(&self, peer: SocketAddr, relay: SocketAddr) -> Result<bool> {
         butterpollo_win_io::input::UsbipDriver::connected(peer, relay)
@@ -60,12 +137,16 @@ impl Vhci for Usbip {
     fn attach(&self, tcp_port: u16, busid: &str) -> Result<u32> {
         usbip()?.attach(tcp_port, busid)
     }
+    #[cfg(windows)]
+    fn started(&self, vid: u16, pid: u16) -> bool {
+        butterpollo_win_io::input::UsbipDriver::started(vid, pid)
+    }
     fn detach(&self, port: u32, tcp_port: u16, busid: &str) -> Result<()> {
         // A seat change can revoke permission to attach. Closing an owned
         // socket must still work without reopening a privileged control node.
         #[cfg(target_os = "linux")]
         return butterpollo_win_io::input::UsbipDriver::close_owned(tcp_port, busid, Some(port));
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         usbip()?.detach(port, tcp_port, busid)
     }
     fn stop(&self, tcp_port: u16, busid: &str) -> Result<()> {
@@ -73,7 +154,7 @@ impl Vhci for Usbip {
         // socket must still work without reopening a privileged control node.
         #[cfg(target_os = "linux")]
         return butterpollo_win_io::input::UsbipDriver::close_owned(tcp_port, busid, None);
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         usbip()?.stop(tcp_port, busid)
     }
 }
@@ -93,9 +174,10 @@ fn usbip() -> Result<butterpollo_win_io::input::UsbipDriver> {
 /// The devices clients forward to this host.
 pub struct UsbForwarding {
     vhci: Mutex<Arc<dyn Vhci>>,
-    /// The last driver install check: when it ran and what it found.
-    checked: Mutex<Option<(Instant, bool)>>,
+    /// The last look at the driver: when it was and what it found.
+    checked: Mutex<Option<(Instant, Driver)>>,
     registry: Mutex<Registry>,
+    screen: Arc<screen::Screen>,
     /// Whether a message may wait for some session's client, read without the
     /// lock: the control loop takes the lock only when this says so. Set under
     /// the registry lock wherever a message is queued, and cleared under it by
@@ -111,6 +193,7 @@ impl Default for UsbForwarding {
             vhci: Mutex::new(Arc::new(Usbip)),
             checked: Mutex::default(),
             registry: Mutex::default(),
+            screen: Arc::default(),
             queued: AtomicBool::new(false),
             drained: Notify::new(),
         }
@@ -118,8 +201,8 @@ impl Default for UsbForwarding {
 }
 
 impl UsbForwarding {
-    /// Drop the cached USB/IP driver readiness check so a freshly repaired or installed
-    /// `usbip-win2` driver is seen immediately without restarting the host.
+    /// Forgets the last look at the driver, so that a freshly repaired or installed one counts at
+    /// once.
     pub fn invalidate_driver_cache(&self) {
         *self.checked.lock().unwrap_or_else(PoisonError::into_inner) = None;
     }
@@ -131,8 +214,27 @@ struct Registry {
     attachments: Vec<Attachment>,
     /// Messages for each session's client, which its control loop sends.
     outbox: std::collections::HashMap<String, Vec<UsbMessage>>,
+    /// The message version of each session's client that asked for a device.
+    versions: std::collections::HashMap<String, u8>,
+    /// When each client, by its certificate, asked for a device lately.
+    attempts: std::collections::HashMap<String, Vec<Instant>>,
+    /// The devices brought before their stream, by the id of the client.
+    ahead: ahead::Table,
 }
 impl Registry {
+    /// Notes an attempt of `cert`; false when it had [`ATTEMPTS`] of them lately.
+    fn attempt(&mut self, cert: &str, now: Instant) -> bool {
+        self.attempts.retain(|_, at| {
+            at.retain(|at| now.saturating_duration_since(*at) < ATTEMPTS_WITHIN);
+            !at.is_empty()
+        });
+        let at = self.attempts.entry(cert.to_owned()).or_default();
+        let allowed = at.len() < ATTEMPTS;
+        if allowed {
+            at.push(now);
+        }
+        allowed
+    }
     fn queue(&mut self, session: &str, messages: impl IntoIterator<Item = UsbMessage>) {
         let mut messages = messages.into_iter().peekable();
         if messages.peek().is_some() {
@@ -157,7 +259,7 @@ impl Registry {
             return false;
         };
         match self.attachments[index].stage {
-            Stage::Pending { .. } => {
+            Stage::Held | Stage::Pending { .. } => {
                 let attachment = self.attachments.remove(index);
                 tracing::info!(device = %attachment.device.name, client = %attachment.client, "USB attachment withdrawn before its tunnel opened");
                 self.queue(&attachment.session, notice);
@@ -185,6 +287,10 @@ struct Attachment {
     client: String,
     request_id: u32,
     device: Requested,
+    /// `usb_network_adapters` when it asked.
+    network_adapters: bool,
+    /// Whether it is one, once its description was read.
+    is_network: bool,
     token: [u8; TOKEN_BYTES],
     stage: Stage,
     since: SystemTime,
@@ -199,7 +305,7 @@ struct Attachment {
     error: Option<String>,
 }
 
-/// The device as the client described it.
+/// The device as the client described it; `class` as the device itself says once that was read.
 #[derive(Clone, Debug)]
 struct Requested {
     vid: u16,
@@ -212,6 +318,8 @@ struct Requested {
 
 #[derive(Clone, Copy)]
 enum Stage {
+    /// Asked for while the PC was locked: its token goes out once somebody signs in.
+    Held,
     Pending {
         expires: Instant,
     },
@@ -227,6 +335,18 @@ enum Stage {
     },
 }
 
+impl Stage {
+    fn pending(now: Instant) -> Self {
+        Self::Pending {
+            expires: now + Duration::from_secs(TOKEN_TTL_SECS),
+        }
+    }
+    /// Whether nothing of the device is open yet: it ends by being forgotten.
+    fn is_waiting(self) -> bool {
+        matches!(self, Self::Held | Self::Pending { .. })
+    }
+}
+
 /// An attachment as the console lists it.
 #[derive(Clone, Debug, serde::Serialize, PartialEq, Eq)]
 pub struct Listed {
@@ -238,7 +358,7 @@ pub struct Listed {
     pub class: u8,
     pub speed: u8,
     pub busid: String,
-    /// `waiting` for the tunnel, `opening`, `attached`, `detaching`, or `detach_failed` when the
+    /// `locked` until somebody signs in, `waiting` for the tunnel, `opening`, `attached`, `detaching`, or `detach_failed` when the
     /// driver kept it (detaching it again retries).
     pub state: &'static str,
     /// The driver's hub port once attached.
@@ -263,6 +383,7 @@ pub struct Opened {
     id: u64,
     request_id: u32,
     device: Requested,
+    network_adapters: bool,
     client: String,
     stop: Arc<Notify>,
     stopped: Arc<AtomicBool>,
@@ -338,29 +459,60 @@ impl UsbForwarding {
         *self.checked.lock().unwrap() = None;
     }
 
-    /// Whether the USB/IP driver is installed, checked at most every [`READY_FOR`].
+    pub(crate) fn installable(&self) -> bool {
+        self.vhci().installable()
+    }
+
+    /// Whether a restart of the PC is the first thing to try if a device does not appear.
+    pub fn restart_may_help(&self) -> bool {
+        self.vhci().restart_may_help()
+    }
+
+    /// Installs the driver, which works then, if only once the PC restarted.
+    pub(crate) fn install(&self, h: &crate::state::Shared) -> Result<()> {
+        let installed = self.vhci().install(h);
+        self.invalidate_driver_cache();
+        installed
+    }
+
+    /// Whether the USB/IP driver takes devices.
     pub fn ready(&self) -> bool {
+        self.driver() == Driver::Works
+    }
+
+    /// What the USB/IP driver is good for, looked at every [`READY_FOR`] at most.
+    pub(crate) fn driver(&self) -> Driver {
         let mut checked = self.checked.lock().unwrap_or_else(PoisonError::into_inner);
         let now = Instant::now();
         match *checked {
-            Some((at, ready)) if now.duration_since(at) < READY_FOR => ready,
+            Some((at, driver)) if now.duration_since(at) < READY_FOR => driver,
             _ => {
-                let ready = self.vhci().ready();
-                *checked = Some((now, ready));
-                ready
+                let driver = self.vhci().driver();
+                *checked = Some((now, driver));
+                driver
             }
         }
     }
 
-    /// A 0x553A message from the client of `session`; `enabled` and `limit` are the host's
-    /// `usb_forwarding` and `usb_max_devices`.
+    /// A 0x553A message of `version` from the client of `session`.
     pub fn on_message(
         &self,
         session: &str,
         client: &Client,
-        enabled: bool,
-        limit: u8,
+        version: u8,
+        rules: Rules,
         message: UsbMessage,
+    ) {
+        self.message(session, client, (version, rules, message), LOCK_WAIT);
+    }
+
+    /// [`Self::on_message`] for a caller that can wait `lock_wait` to hear whether the PC is locked.
+    fn message(
+        &self,
+        session: &str,
+        client: &Client,
+        (version, rules, message): (u8, Rules, UsbMessage),
+        lock_wait: Duration,
     ) {
         match message {
             UsbMessage::AttachRequest {
@@ -372,9 +524,9 @@ impl UsbForwarding {
                 busid,
                 name,
             } => {
-                let refusal = if !enabled {
+                let refusal = if !rules.enabled {
                     Some(UsbReason::Disabled)
-                } else if !client.allows_usb() {
+                } else if !rules.permitted {
                     Some(UsbReason::Permission)
                 } else if !wire::valid_busid(&busid) {
                     Some(UsbReason::DeviceError)
@@ -383,7 +535,9 @@ impl UsbForwarding {
                 } else {
                     None
                 };
+                let locked = refusal.is_none() && self.screen.locked(self.vhci(), lock_wait);
                 let mut registry = self.registry();
+                registry.versions.insert(session.to_owned(), version);
                 if registry
                     .attachments
                     .iter()
@@ -392,16 +546,25 @@ impl UsbForwarding {
                     tracing::warn!(client = %client.name, request_id, "USB attach request repeats a request id; ignored");
                     return;
                 }
-                let refusal = refusal.or_else(|| {
-                    (registry.attachments.len() >= usize::from(limit)).then_some(UsbReason::Limit)
-                });
+                let refusal = refusal
+                    // An app from before the waiting would hold on to the device meanwhile, and a
+                    // keyboard it holds is dead for the stream: it hears at once that it is not taken.
+                    .or((locked && version < USB_WAITING_VERSION).then_some(UsbReason::Locked))
+                    .or_else(|| {
+                        let allowed = registry.attempt(&client.cert, Instant::now());
+                        (!allowed).then_some(UsbReason::TooMany)
+                    })
+                    .or_else(|| {
+                        let full = registry.attachments.len() >= usize::from(rules.limit);
+                        full.then_some(UsbReason::Limit)
+                    });
                 if let Some(reason) = refusal {
                     tracing::warn!(client = %client.name, device = %name, vid = format_args!("{vid:04x}"), pid = format_args!("{pid:04x}"), ?reason, "USB attach refused");
                     registry.queue(session, [status(request_id, UsbState::Refused, reason)]);
                     self.mark_queued();
                     return;
                 }
-                tracing::info!(client = %client.name, device = %name, vid = format_args!("{vid:04x}"), pid = format_args!("{pid:04x}"), %busid, "USB attach requested");
+                tracing::info!(client = %client.name, device = %name, vid = format_args!("{vid:04x}"), pid = format_args!("{pid:04x}"), %busid, locked, "USB attach requested");
                 let token: [u8; TOKEN_BYTES] = rand::random();
                 registry.next += 1;
                 let id = registry.next;
@@ -419,9 +582,13 @@ impl UsbForwarding {
                         busid,
                         name,
                     },
+                    network_adapters: rules.network_adapters,
+                    is_network: false,
                     token,
-                    stage: Stage::Pending {
-                        expires: Instant::now() + Duration::from_secs(TOKEN_TTL_SECS),
+                    stage: if locked {
+                        Stage::Held
+                    } else {
+                        Stage::pending(Instant::now())
                     },
                     since: SystemTime::now(),
                     stop: Arc::default(),
@@ -429,7 +596,14 @@ impl UsbForwarding {
                     ending: None,
                     error: None,
                 });
-                registry.queue(session, [UsbMessage::TunnelReady { request_id, token }]);
+                registry.queue(
+                    session,
+                    [if locked {
+                        status(request_id, UsbState::Waiting, UsbReason::Locked)
+                    } else {
+                        UsbMessage::TunnelReady { request_id, token }
+                    }],
+                );
                 self.mark_queued();
             }
             UsbMessage::Detach { request_id } => {
@@ -456,8 +630,30 @@ impl UsbForwarding {
         }
     }
 
+    /// Hands `session` the tokens it waits for once the PC is unlocked.
+    fn release_held(&self, session: &str, now: Instant) {
+        let held = |a: &&mut Attachment| a.session == session && matches!(a.stage, Stage::Held);
+        if !self.registry().attachments.iter_mut().any(|a| held(&a))
+            || self.screen.locked(self.vhci(), Duration::ZERO)
+        {
+            return;
+        }
+        let mut registry = self.registry();
+        let mut ready = Vec::new();
+        for attachment in registry.attachments.iter_mut().filter(held) {
+            attachment.stage = Stage::pending(now);
+            tracing::info!(client = %attachment.client, device = %attachment.device.name, "the PC is unlocked: its USB tunnel may open");
+            ready.push(UsbMessage::TunnelReady {
+                request_id: attachment.request_id,
+                token: attachment.token,
+            });
+        }
+        registry.queue(session, ready);
+    }
+
     /// What to send the client of `session` now. Reports tokens that ran out first.
     pub fn take(&self, session: &str, now: Instant) -> Vec<UsbMessage> {
+        self.release_held(session, now);
         let mut registry = self.registry();
         if registry.attachments.is_empty() && registry.outbox.is_empty() {
             self.queued.store(false, Ordering::Release);
@@ -479,19 +675,19 @@ impl UsbForwarding {
         });
         registry.queue(session, expired);
         let messages = registry.outbox.remove(session).unwrap_or_default();
+        let version = registry.versions.get(session).copied().unwrap_or(1);
         // Nothing waits for anyone once every outbox is empty and no tunnel is
         // still to open; a token that is still pending would have to be
         // reported when it runs out.
-        if registry.outbox.is_empty()
-            && !registry
-                .attachments
-                .iter()
-                .any(|a| matches!(a.stage, Stage::Pending { .. }))
+        if registry.outbox.is_empty() && !registry.attachments.iter().any(|a| a.stage.is_waiting())
         {
             self.queued.store(false, Ordering::Release);
         }
         self.unlock_and_notify(registry);
         messages
+            .into_iter()
+            .filter_map(|message| message.for_version(version))
+            .collect()
     }
 
     /// `session` ended or disconnected: detaches everything it attached and returns what to
@@ -499,6 +695,8 @@ impl UsbForwarding {
     pub fn end_session(&self, session: &str) -> Vec<UsbMessage> {
         let mut registry = self.registry();
         let mut messages = registry.outbox.remove(session).unwrap_or_default();
+        let version = registry.versions.remove(session).unwrap_or(1);
+        registry.ahead.stream_ended(session);
         registry.attachments.retain_mut(|a| {
             // A device the driver kept already told its client; the console retries it.
             if a.session != session || matches!(a.stage, Stage::Stuck { .. }) {
@@ -514,7 +712,7 @@ impl UsbForwarding {
                     status(a.request_id, UsbState::Detached, UsbReason::SessionEnd),
                 ]),
             }
-            if matches!(a.stage, Stage::Pending { .. }) {
+            if a.stage.is_waiting() {
                 return false;
             }
             a.stopped.store(true, Ordering::Release);
@@ -523,17 +721,32 @@ impl UsbForwarding {
         });
         self.unlock_and_notify(registry);
         messages
+            .into_iter()
+            .filter_map(|message| message.for_version(version))
+            .collect()
     }
 
     /// USB forwarding was turned off: ends every attachment now, as a console detach does,
     /// rather than when its stream ends. A device the driver kept stays for the console's
     /// retry. Returns how many it ended.
     pub fn disable(&self) -> usize {
+        self.end_all(UsbReason::Disabled, |_| true)
+    }
+
+    /// Network adapters are no longer allowed: ends every attachment that is one or, still being
+    /// opened, might turn out to be.
+    pub fn disable_network_adapters(&self) -> usize {
+        self.end_all(UsbReason::NetworkAdapter, |a| {
+            a.network_adapters && (a.is_network || !matches!(a.stage, Stage::Attached { .. }))
+        })
+    }
+
+    fn end_all(&self, reason: UsbReason, which: impl Fn(&Attachment) -> bool) -> usize {
         let mut registry = self.registry();
         let ending: Vec<_> = registry
             .attachments
             .iter()
-            .filter(|a| !matches!(a.stage, Stage::Stuck { .. }))
+            .filter(|a| !matches!(a.stage, Stage::Stuck { .. }) && which(a))
             .map(|a| (a.id, a.request_id))
             .collect();
         for &(id, request_id) in &ending {
@@ -541,14 +754,15 @@ impl UsbForwarding {
                 id,
                 vec![
                     UsbMessage::Detach { request_id },
-                    status(request_id, UsbState::Detached, UsbReason::Disabled),
+                    status(request_id, UsbState::Detached, reason),
                 ],
             );
         }
         if !ending.is_empty() {
             tracing::info!(
                 devices = ending.len(),
-                "USB forwarding turned off; detaching every device"
+                ?reason,
+                "USB devices no longer allowed; detaching them"
             );
             self.mark_queued();
         }
@@ -573,6 +787,7 @@ impl UsbForwarding {
                 state: match (a.stage, a.ending.is_some()) {
                     (Stage::Stuck { .. }, _) => "detach_failed",
                     (_, true) => "detaching",
+                    (Stage::Held, _) => "locked",
                     (Stage::Pending { .. }, _) => "waiting",
                     (Stage::Opening, _) => "opening",
                     (Stage::Attached { .. }, _) => "attached",
@@ -654,7 +869,7 @@ impl UsbForwarding {
             .ok_or(Refused::Unknown)?;
         match attachment.stage {
             Stage::Pending { expires } if expires > now && attachment.ending.is_none() => {}
-            Stage::Pending { .. } => return Err(Refused::Unknown),
+            Stage::Held | Stage::Pending { .. } => return Err(Refused::Unknown),
             Stage::Opening | Stage::Attached { .. } | Stage::Stuck { .. } => {
                 return Err(Refused::Used);
             }
@@ -664,6 +879,7 @@ impl UsbForwarding {
             id: attachment.id,
             request_id: attachment.request_id,
             device: attachment.device.clone(),
+            network_adapters: attachment.network_adapters,
             client: attachment.client.clone(),
             stop: attachment.stop.clone(),
             stopped: attachment.stopped.clone(),
@@ -681,6 +897,16 @@ impl UsbForwarding {
                 UsbReason::DeviceError,
             )],
         );
+    }
+
+    /// The device's own description was read.
+    fn described(&self, opened: &Opened, description: &description::Description) {
+        let mut registry = self.registry();
+        if let Some(index) = registry.index(opened.id) {
+            let attachment = &mut registry.attachments[index];
+            attachment.device.class = description.class;
+            attachment.is_network = description.is_network;
+        }
     }
 
     fn attached(&self, opened: &Opened, port: u32) {
@@ -763,8 +989,9 @@ pub(crate) mod tests;
 #[cfg(test)]
 mod drain_tests {
     use super::*;
+    use anyhow::bail;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use test_support::{FakeVhci, Script, client};
+    use test_support::{FakeVhci, Script, client, rules};
 
     fn test_request(request_id: u32) -> UsbMessage {
         UsbMessage::AttachRequest {
@@ -784,7 +1011,7 @@ mod drain_tests {
         forwarding.set_vhci(test_support::installed());
         assert!(forwarding.wait_drained(Duration::from_millis(1)).await);
 
-        forwarding.on_message("s1", &client(true), true, 4, test_request(1));
+        forwarding.on_message("s1", &client(true), 2, rules(4), test_request(1));
         assert!(
             !forwarding.wait_drained(Duration::from_millis(20)).await,
             "pending attachment must block wait_drained until disabled"
@@ -806,8 +1033,17 @@ mod drain_tests {
             detached: AtomicBool,
         }
         impl Vhci for DelayedDetachVhci {
-            fn ready(&self) -> bool {
-                self.inner.ready()
+            fn locked(&self) -> bool {
+                self.inner.locked()
+            }
+            fn installable(&self) -> bool {
+                false
+            }
+            fn install(&self, _: &crate::state::Shared) -> Result<()> {
+                bail!("not part of this test")
+            }
+            fn driver(&self) -> Driver {
+                self.inner.driver()
             }
             fn is_driver(&self, peer: SocketAddr, relay: SocketAddr) -> Result<bool> {
                 self.inner.is_driver(peer, relay)
@@ -833,7 +1069,7 @@ mod drain_tests {
         let forwarding = Arc::new(UsbForwarding::default());
         forwarding.set_vhci(vhci.clone());
 
-        forwarding.on_message("s1", &client(true), true, 4, test_request(7));
+        forwarding.on_message("s1", &client(true), 2, rules(4), test_request(7));
         let token = match forwarding.take("s1", Instant::now()).as_slice() {
             [UsbMessage::TunnelReady { token, .. }] => *token,
             other => panic!("unexpected messages: {other:?}"),
@@ -844,33 +1080,10 @@ mod drain_tests {
         let (tunnel, mut client_end) = tokio::io::duplex(1 << 16);
         let served = tokio::spawn({
             let forwarding = forwarding.clone();
-            async move { forwarding.serve(opened, tunnel).await }
+            async move { forwarding.serve(opened, tunnel, |_| ()).await }
         });
 
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let mut req = [0; wire::IMPORT_REQUEST_BYTES];
-        client_end.read_exact(&mut req).await.unwrap();
-        let device = wire::Device {
-            path: "/android/usb/1".into(),
-            busid: "1-1".into(),
-            busnum: 1,
-            devnum: 1,
-            speed: 3,
-            vendor: 0x0781,
-            product: 0x5581,
-            bcd_device: 0x0100,
-            class: 0,
-            subclass: 0,
-            protocol: 0,
-            configuration: 1,
-            configurations: 1,
-            interfaces: 1,
-        };
-        client_end.write_all(&wire::import_reply(0)).await.unwrap();
-        client_end
-            .write_all(&device.encode().unwrap())
-            .await
-            .unwrap();
+        tests::serve_flash_drive(&mut client_end).await;
         let _driver = connections.recv_timeout(Duration::from_secs(5)).unwrap();
 
         assert_eq!(forwarding.disable(), 1);
@@ -893,7 +1106,7 @@ mod drain_tests {
         );
         let forwarding = Arc::new(UsbForwarding::default());
         forwarding.set_vhci(vhci);
-        forwarding.on_message("s1", &client(true), true, 4, test_request(9));
+        forwarding.on_message("s1", &client(true), 2, rules(4), test_request(9));
         let token = match forwarding.take("s1", Instant::now()).as_slice() {
             [UsbMessage::TunnelReady { token, .. }] => *token,
             other => panic!("unexpected messages: {other:?}"),

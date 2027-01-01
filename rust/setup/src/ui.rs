@@ -142,18 +142,18 @@ pub fn message_box(title: &str, text: &str) {
 
 pub struct Choice {
     pub accepted: bool,
-    /// The second button was chosen instead.
-    pub other: bool,
+    /// Which of the other buttons was chosen instead.
+    pub other: Option<usize>,
     pub checked: bool,
 }
-/// A question with a confirming button, an optional second button, Cancel
-/// and an optional checkbox.
+/// A question with a confirming button, others beside it, Cancel and an
+/// optional checkbox.
 pub fn ask(
     title: &str,
     heading: &str,
     text: &str,
     confirm: &str,
-    other: Option<&str>,
+    others: &[&str],
     checkbox: Option<(&str, bool)>,
 ) -> Choice {
     let Some(dialog) = task_dialog() else {
@@ -165,7 +165,7 @@ pub fn ask(
         let answer = unsafe { MessageBoxW(None, &body, &caption, MB_YESNO | MB_ICONQUESTION) };
         return Choice {
             accepted: answer == IDYES,
-            other: false,
+            other: None,
             checked: checkbox.is_some_and(|(_, checked)| checked),
         };
     };
@@ -173,18 +173,20 @@ pub fn ask(
     let heading = HSTRING::from(heading);
     let text = HSTRING::from(text);
     let confirm = HSTRING::from(confirm);
-    let other = other.map(HSTRING::from);
+    let others: Vec<HSTRING> = others.iter().copied().map(HSTRING::from).collect();
     let label = checkbox.map(|(label, _)| HSTRING::from(label));
     let mut buttons = vec![TASKDIALOG_BUTTON {
         nButtonID: IDOK.0,
         pszButtonText: PCWSTR(confirm.as_ptr()),
     }];
-    if let Some(other) = &other {
-        buttons.push(TASKDIALOG_BUTTON {
-            nButtonID: OTHER_BUTTON,
-            pszButtonText: PCWSTR(other.as_ptr()),
-        });
-    }
+    buttons.extend(
+        (OTHER_BUTTON..)
+            .zip(&others)
+            .map(|(id, other)| TASKDIALOG_BUTTON {
+                nButtonID: id,
+                pszButtonText: PCWSTR(other.as_ptr()),
+            }),
+    );
     let mut flags = TDF_ALLOW_DIALOG_CANCELLATION | TDF_POSITION_RELATIVE_TO_WINDOW;
     if checkbox.is_some_and(|(_, checked)| checked) {
         flags |= TDF_VERIFICATION_FLAG_CHECKED;
@@ -216,10 +218,11 @@ pub fn ask(
     let result = unsafe { dialog(&config, &mut button, std::ptr::null_mut(), &mut checked) };
     Choice {
         accepted: result.is_ok() && button == IDOK.0,
-        other: result.is_ok() && button == OTHER_BUTTON,
+        other: (result.is_ok() && button >= OTHER_BUTTON).then(|| (button - OTHER_BUTTON) as usize),
         checked: checked.as_bool(),
     }
 }
+/// The first of the other buttons; the next ones count on.
 const OTHER_BUTTON: i32 = 101;
 
 /// This executable, whose icon resource is the main icon of the dialogs that show the mark.

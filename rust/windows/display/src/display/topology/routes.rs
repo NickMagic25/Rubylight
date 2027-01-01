@@ -394,9 +394,8 @@ pub(super) fn switch_on(
         SET_DISPLAY_CONFIG_FLAGS,
     ) -> i32,
 ) -> Result<bool> {
-    let flags = SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES;
     // A layout Windows does not save is better than a display that stays off.
-    let mut apply = |paths: &[_], modes: Option<&[_]>| {
+    let mut apply = |paths: &[_], modes: Option<&[_]>, flags: SET_DISPLAY_CONFIG_FLAGS| {
         if recall == Recall::Save {
             let saved = set(paths, modes, flags | SDC_SAVE_TO_DATABASE);
             if saved == 0 {
@@ -411,7 +410,10 @@ pub(super) fn switch_on(
     };
     let (compacted_paths, compacted_modes) = super::super::hotplug::referenced_modes(paths, modes)?;
     let supplied_modes = (!compacted_modes.is_empty()).then_some(compacted_modes.as_slice());
-    let kept = apply(&compacted_paths, supplied_modes);
+    // As it is first: retimed here, a monitor would be saved with the slower rate, and Windows
+    // would give it that one whenever this display comes back.
+    let kept =
+        super::exactly_or_adjusted(&mut |flags| apply(&compacted_paths, supplied_modes, flags));
     if kept == 0 {
         Topology::layout_written();
         return Ok(true);
@@ -424,7 +426,8 @@ pub(super) fn switch_on(
         path.sourceInfo.Anonymous.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
         path.targetInfo.Anonymous.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
     }
-    check(apply(&loose, None)).with_context(|| {
+    let flags = SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES;
+    check(apply(&loose, None, flags)).with_context(|| {
         format!(
             "Windows refused the display layout with the virtual display (supplied modes: {})",
             std::io::Error::from_raw_os_error(kept)
@@ -533,14 +536,17 @@ impl Topology {
         super::super::end_trace::committed("clone groups, Windows' modes", false);
         Ok(())
     }
-    /// Keep a desktop already on its saved sources. A retained virtual display
-    /// must still be switched off, even when every physical display is right.
+    /// Keep a desktop already on its saved sources, each display at its saved
+    /// place in `places`. A retained virtual display must still be switched off,
+    /// even when every physical display is right. One commit does both: a stream
+    /// that was the main display leaves none at the origin, and Windows refuses
+    /// that or places and times the others itself.
     pub(in super::super) fn keep_desktop(
         &self,
         monitors: &[Monitor],
         ids: &[String],
         sources: &std::collections::BTreeMap<String, u32>,
-        primary: Option<&str>,
+        places: &std::collections::BTreeMap<String, butterpollo_media_policy::topology::Position>,
         submit: impl FnOnce(
             &[DISPLAYCONFIG_PATH_INFO],
             &[DISPLAYCONFIG_MODE_INFO],
@@ -548,33 +554,32 @@ impl Topology {
         ) -> i32,
     ) -> bool {
         if self.paths.len() != monitors.len()
-            || primary.is_none()
+            || !places.values().any(|at| (at.x, at.y) == (0, 0))
             || !Self::clone_groups_of(monitors).is_empty()
             || !ids.iter().all(|id| {
                 monitors.iter().any(|m| {
                     m.device_id == *id
                         && m.is_known_physical()
                         && sources.get(id) == Some(&m.source)
-                        && m.primary == (primary == Some(id.as_str()))
+                        && places.contains_key(id)
                 })
             })
         {
             return false;
         }
         let mut extra = monitors.iter().filter(|m| !ids.contains(&m.device_id));
-        let Some(leaving) = extra.next() else {
-            return true;
-        };
-        if !leaving.is_rubylight() || extra.next().is_some() {
+        let leaving = extra.next();
+        if leaving.is_some_and(|m| !m.is_rubylight()) || extra.next().is_some() {
             return false;
         }
+        let shows = |p: &DISPLAYCONFIG_PATH_INFO, m: &Monitor| {
+            p.targetInfo.adapterId == m.adapter && p.targetInfo.id == m.target
+        };
         let paths: Vec<_> = self
             .paths
             .iter()
             .copied()
-            .filter(|p| {
-                p.targetInfo.adapterId != leaving.adapter || p.targetInfo.id != leaving.target
-            })
+            .filter(|p| !leaving.is_some_and(|m| shows(p, m)))
             .collect();
         if paths.len() != ids.len()
             // SAFETY: QDC_ONLY_ACTIVE_PATHS uses the non-virtual mode index fields.
@@ -585,15 +590,45 @@ impl Topology {
         {
             return false;
         }
-        let Ok((paths, modes)) = super::super::hotplug::referenced_modes(&paths, &self.modes)
+        let Ok((paths, mut modes)) = super::super::hotplug::referenced_modes(&paths, &self.modes)
         else {
             return false;
         };
+        let mut moved = false;
+        for path in &paths {
+            let Some(at) = monitors
+                .iter()
+                .find(|m| shows(path, m))
+                .and_then(|m| places.get(&m.device_id))
+            else {
+                return false;
+            };
+            // SAFETY: QDC_ONLY_ACTIVE_PATHS uses the non-virtual mode index fields.
+            let index = unsafe { path.sourceInfo.Anonymous.modeInfoIdx };
+            let Some(mode) = modes
+                .get_mut(index as usize)
+                .filter(|m| m.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE)
+            else {
+                return false;
+            };
+            // SAFETY: The mode type was checked as SOURCE before its sourceMode is used.
+            let position = unsafe { &mut mode.Anonymous.sourceMode.position };
+            if (position.x, position.y) != (at.x, at.y) {
+                *position = POINTL { x: at.x, y: at.y };
+                moved = true;
+            }
+        }
+        if leaving.is_none() && !moved {
+            return true;
+        }
         if submit(&paths, &modes, SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG) != 0 {
             return false;
         }
         Self::layout_written();
-        super::super::end_trace::committed("switch off virtual display", false);
+        super::super::end_trace::committed(
+            "switch off virtual display, monitors at their places",
+            false,
+        );
         true
     }
 

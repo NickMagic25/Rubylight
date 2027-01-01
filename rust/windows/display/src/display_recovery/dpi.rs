@@ -4,8 +4,9 @@
 //! can give a physical display another scale while a virtual one comes or
 //! goes; [`super::dpi_settle`] checks that the restored scale stays.
 
-use super::{Journal, PATH, dpi_settle, lock, read_journal};
+use super::{Entry, Journal, PATH, dpi_settle, lock, passes, read_journal, restore as replaying};
 use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     sync::{
@@ -43,6 +44,76 @@ static GENERATION: AtomicU64 = AtomicU64::new(0);
 /// taking over from `wake-watch`; cleared on `acquire` or when the launch hold
 /// ends without acquiring a virtual display (`DpiBaseline::restore_if_owed`).
 static DEFERRED: AtomicBool = AtomicBool::new(false);
+
+/// How the tries to put one display's scale back went, so that they end.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub(super) struct Tries {
+    /// Those that did not keep.
+    failed: u32,
+    /// The scale the last of them left.
+    left: Option<u32>,
+    /// Unix-epoch millis when the display was first found off.
+    away_since_unix_ms: Option<u64>,
+}
+
+impl Tries {
+    /// Whether somebody chose the scale the display has `now`. Windows itself still moves
+    /// scales in the seconds after the first try.
+    pub(super) fn chosen(&self, now: u32) -> bool {
+        self.failed >= passes::SETTLED_PASSES && self.left.is_some_and(|left| left != now)
+    }
+
+    /// One more try did not keep and `left` the display `id` at another scale. False when that
+    /// was the last one: Windows keeps refusing it.
+    pub(super) fn again(&mut self, id: &str, left: Option<u32>) -> bool {
+        self.failed = self.failed.saturating_add(1);
+        self.left = left;
+        self.away_since_unix_ms = None;
+        let again = self.failed < passes::REFUSED_PASSES;
+        if !again {
+            tracing::warn!(display = %id, left, "Windows keeps another scale on a display than it had before the stream; this is not tried again");
+        }
+        again
+    }
+
+    /// Whether a display that is off is still waited for, as long as for its other settings.
+    fn waits(&mut self, now_unix_ms: u64) -> bool {
+        let since = *self.away_since_unix_ms.get_or_insert(now_unix_ms);
+        !replaying::expired_absent(false, Some(since), now_unix_ms)
+    }
+}
+
+/// Keep of an entry's baseline what is still owed after a try: the scales that did not keep,
+/// which this returns, and those of displays that are off, each as long as its [`Tries`] say.
+/// While a layout is still to go back (`arranging`) that one switches displays on, however
+/// long it takes.
+pub(super) fn keep_owed(
+    entry: &mut Entry,
+    outcome: &dpi_settle::Settled,
+    arranging: bool,
+    now_unix_ms: u64,
+) -> Vec<String> {
+    let mut drifted = Vec::new();
+    let Some(baseline) = &mut entry.dpi_baseline else {
+        return drifted;
+    };
+    baseline.retain(|id, _| {
+        let tries = entry.scale_tries.entry(id.clone()).or_default();
+        if outcome.absent.contains(id) {
+            return arranging || tries.waits(now_unix_ms);
+        }
+        let owed = outcome.drifted.contains(id) && tries.again(id, outcome.left.get(id).copied());
+        if owed {
+            drifted.push(id.clone());
+        }
+        owed
+    });
+    entry.scale_tries.retain(|id, _| baseline.contains_key(id));
+    if baseline.is_empty() {
+        entry.dpi_baseline = None;
+    }
+    drifted
+}
 
 /// Held by every virtual display for its lifetime. The first one records each
 /// physical display's scale before the virtual display is added; when the last
@@ -311,8 +382,16 @@ pub(super) fn abandoned(journal: &mut Journal, recorded: &[String], alone: bool)
         .is_some_and(|baseline| !baseline.is_empty())
 }
 
-fn in_use() -> bool {
+pub(super) fn in_use() -> bool {
     *crate::lock_unpoisoned(&USERS) > 0
+}
+
+/// Whether the scales are still being put back on a thread of their own, up to 6.5 s after
+/// the last virtual display went.
+pub fn restore_settling() -> bool {
+    crate::lock_unpoisoned(&RESTORE_THREAD)
+        .as_ref()
+        .is_some_and(|thread| !thread.is_finished())
 }
 
 /// Record the scales unless display recovery is not set up, as in a probe;
@@ -328,8 +407,8 @@ fn record() -> Result<Vec<String>> {
 }
 
 /// Add the scales read now to the baseline. A display already in it keeps its
-/// recorded scale: that one is from before an earlier virtual display, which
-/// has not been put back yet. A display whose scale a stream leases is that
+/// recorded scale, unless somebody chose another one since: it is from before an earlier
+/// virtual display, which has not been put back yet. A display whose scale a stream leases is that
 /// stream's to restore and stays out. Returns the displays it put in.
 pub(super) fn merge(journal: &mut Journal, scales: BTreeMap<String, u32>) -> Vec<String> {
     let leased: Vec<String> = journal
@@ -343,6 +422,10 @@ pub(super) fn merge(journal: &mut Journal, scales: BTreeMap<String, u32>) -> Vec
     let baseline = entry.dpi_baseline.get_or_insert_with(BTreeMap::new);
     let mut added = Vec::new();
     for (id, percent) in scales {
+        let tries = entry.scale_tries.remove(&id);
+        if tries.is_some_and(|tries| tries.chosen(percent)) {
+            baseline.remove(&id);
+        }
         if !leased.contains(&id) && !baseline.contains_key(&id) {
             baseline.insert(id.clone(), percent);
             added.push(id);
@@ -428,25 +511,25 @@ fn restore(expected_generation: u64) -> Result<()> {
         if aborted() {
             return;
         }
-        // A display a stream leased meanwhile left the baseline: not a drift.
-        drifted = outcome
-            .drifted
-            .iter()
-            .filter(|id| in_baseline(journal, id))
-            .cloned()
-            .collect();
-        if let Some(entry) = journal.entries.get_mut(ID) {
-            entry.stale = false;
-            // Settled scales clear the baseline; a drifted scale keeps its
-            // entry so the next restore retries it, like other entries.
-            super::restore::retain_drifted_baseline(&mut entry.dpi_baseline, &drifted);
-        }
+        drifted = note_restored(journal, &outcome);
     })?;
     if drifted.is_empty() {
         Ok(())
     } else {
         anyhow::bail!("the Windows scale did not stay on {}", drifted.join(", "))
     }
+}
+
+/// Keep what is still owed after a restore: the scales of the displays that drifted, which this
+/// returns, and of those that were away. A monitor that is switched on again can take longer
+/// than this restore, and [`super::recover_pending`] sets its scale once it is there.
+fn note_restored(journal: &mut Journal, outcome: &dpi_settle::Settled) -> Vec<String> {
+    // A display a stream leased meanwhile left the baseline: not a drift.
+    let Some(entry) = journal.entries.get_mut(ID) else {
+        return Vec::new();
+    };
+    entry.stale = false;
+    keep_owed(entry, outcome, false, replaying::now_unix_ms())
 }
 
 fn in_baseline(journal: &Journal, id: &str) -> bool {
@@ -492,7 +575,7 @@ pub(super) fn wait_for_virtual_displays(bound: Duration, abort: impl Fn() -> boo
     if !abort() {
         tracing::info!(
             waited_ms = started.elapsed().as_millis() as u64,
-            "a virtual display is still listed; checking the scales anyway"
+            "a virtual display is still listed; restoring anyway"
         );
     }
 }
@@ -771,6 +854,54 @@ mod tests {
     }
 
     #[test]
+    fn a_monitor_that_wakes_late_keeps_its_scale_until_it_is_there() {
+        let mut journal = Journal::default();
+        merge(
+            &mut journal,
+            scales(&[("desk", 150), ("side", 125), ("waking", 200)]),
+        );
+        let drifted = note_restored(
+            &mut journal,
+            &dpi_settle::Settled {
+                absent: vec!["waking".into()],
+                // Another stream leased the second one meanwhile.
+                drifted: vec!["side".into(), "leased".into()],
+                ..Default::default()
+            },
+        );
+        assert_eq!(drifted, ["side"]);
+        assert_eq!(
+            journal.entries[ID].dpi_baseline,
+            Some(scales(&[("side", 125), ("waking", 200)]))
+        );
+        // All there and right: nothing is owed.
+        note_restored(&mut journal, &dpi_settle::Settled::default());
+        assert_eq!(journal.entries[ID].dpi_baseline, None);
+    }
+
+    #[test]
+    fn a_new_virtual_display_records_the_scale_somebody_chose_since_the_last_try() {
+        let mut journal = Journal::default();
+        merge(&mut journal, scales(&[("desk", 150), ("side", 100)]));
+        let refused = dpi_settle::Settled {
+            drifted: vec!["desk".into(), "side".into()],
+            left: scales(&[("desk", 100), ("side", 125)]),
+            ..Default::default()
+        };
+        for _ in 0..passes::SETTLED_PASSES {
+            assert_eq!(note_restored(&mut journal, &refused), ["desk", "side"]);
+        }
+        // Somebody scaled the first one; the second is as the last try left it.
+        merge(&mut journal, scales(&[("desk", 125), ("side", 125)]));
+        let entry = &journal.entries[ID];
+        assert_eq!(
+            entry.dpi_baseline,
+            Some(scales(&[("desk", 125), ("side", 100)]))
+        );
+        assert!(entry.scale_tries.is_empty());
+    }
+
+    #[test]
     fn a_journal_from_an_older_host_reads_without_the_new_fields() {
         let old = r#"{"pid":4,"started":9,"entries":{"primary":{"output":"DISPLAY1","mode":null,"hdr":null,"scale":[150,100]}}}"#;
         let journal: Journal = serde_json::from_str(old).unwrap();
@@ -810,7 +941,9 @@ mod tests {
             done_thread.store(true, Ordering::Release);
         });
         *crate::lock_unpoisoned(&RESTORE_THREAD) = Some(handle);
+        assert!(restore_settling());
         join_pending_restore();
+        assert!(!restore_settling());
         assert!(done.load(Ordering::Acquire));
         assert!(crate::lock_unpoisoned(&RESTORE_THREAD).is_none());
         // Calling again when idle is a clean no-op.

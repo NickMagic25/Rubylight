@@ -185,6 +185,17 @@ fn forget_slot(id: &str) {
         leases.remove(id);
     }
 }
+/// Whether a stream holds the display's profile. One at work on it counts, and is not waited
+/// for: it writes the recovery journal under its lock, and this is asked under the journal's.
+pub(crate) fn leased(id: &str) -> bool {
+    crate::lock_unpoisoned(&LEASES)
+        .get(id)
+        .is_some_and(|slot| match slot.try_lock() {
+            Ok(held) => held.is_some(),
+            Err(std::sync::TryLockError::Poisoned(held)) => held.into_inner().is_some(),
+            Err(std::sync::TryLockError::WouldBlock) => true,
+        })
+}
 pub struct Lease {
     identity: String,
 }

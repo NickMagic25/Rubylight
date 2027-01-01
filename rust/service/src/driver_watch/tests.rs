@@ -118,6 +118,17 @@ fn a_driver_removed_while_the_service_runs_is_repaired_after_a_minute() {
     assert_eq!(watch.interval(), Duration::from_secs(60));
 }
 #[test]
+fn a_late_display_driver_gets_a_full_minute_to_start_before_repair() {
+    let (asks, runs) = drive_both(
+        180,
+        |driver, second| driver != Driver::Display || second >= 55,
+        |second| Some(second >= 70),
+    );
+    assert_eq!(asks, [55, 115]);
+    assert!(runs.is_empty());
+}
+
+#[test]
 fn the_host_is_asked_once_unless_it_refuses_and_never_on_a_timer() {
     // A day with the driver there and usable: one ask, at the start.
     let (asks, repairs) = drive(86_400, |_| true, |_| Some(true));
@@ -302,4 +313,46 @@ fn display_driver_watch_is_skipped_below_windows_11_23h2() {
         watched_drivers(install.path(), None),
         vec![Display, Gamepad]
     );
+}
+
+#[test]
+fn a_timeout_hint_requires_independent_confirmation_and_respects_cooldown() {
+    let mut watch = DriverWatch::new(Driver::Display);
+    let start = Instant::now();
+    watch.answered(Some(true), start);
+    watch.timeout_hint(start);
+    assert_eq!(watch.poll(true, start), Step::AskHost);
+    watch.answered(Some(false), start);
+    assert_eq!(watch.poll(true, start), Step::Wait);
+    let later = start + DriverWatch::GRACE;
+    watch.timeout_hint(later);
+    assert_eq!(watch.poll(true, later), Step::AskHost);
+    watch.answered(Some(false), later);
+    assert_eq!(watch.poll(true, later), Step::Repair);
+    for sec in 0..3600 {
+        let now = later + Duration::from_secs(sec);
+        watch.timeout_hint(now);
+        assert_eq!(watch.poll(true, now), Step::Wait);
+    }
+}
+
+#[test]
+fn display_restart_requires_consecutive_timeouts_and_a_fresh_idle_answer() {
+    let mut silence = Silence::default();
+    silence.observed(Some(&tasks::Driver::Missing(String::new())));
+    silence.observed(Some(&tasks::Driver::Silent));
+    assert!(!silence.claim(|| panic!("only one timeout")));
+    silence.observed(Some(&tasks::Driver::Silent));
+    assert!(!silence.claim(|| Some(false)));
+    assert!(!silence.claim(|| None));
+    assert!(silence.claim(|| Some(true)));
+    silence.observed(Some(&tasks::Driver::Silent));
+    assert!(!silence.claim(|| panic!("already attempted")));
+    silence.observed(Some(&tasks::Driver::Installed));
+    silence.observed(Some(&tasks::Driver::Silent));
+    silence.observed(None);
+    silence.observed(Some(&tasks::Driver::Silent));
+    assert!(!silence.claim(|| Some(true)));
+    silence.observed(Some(&tasks::Driver::Silent));
+    assert!(silence.claim(|| Some(true)));
 }

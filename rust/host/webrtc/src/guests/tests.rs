@@ -16,7 +16,7 @@ fn owner() -> Owner {
 }
 
 fn v4(last: u8) -> IpAddr {
-    IpAddr::V4(Ipv4Addr::new(192, 168, 4, last))
+    IpAddr::V4(Ipv4Addr::new(192, 168, 6, last))
 }
 
 /// Guests with an owner streaming and one invite of `permission`; returns its id and token.
@@ -431,7 +431,7 @@ fn a_page_that_sends_no_token_counts_as_a_wrong_one() {
 
 #[test]
 fn a_hosts_name_is_its_address_without_the_port() {
-    assert_eq!(host_name("192.168.4.69:47990"), "192.168.4.69");
+    assert_eq!(host_name("192.168.6.69:47990"), "192.168.6.69");
     assert_eq!(host_name("[2001:db8::1]:47990"), "2001:db8::1");
     assert_eq!(host_name("home.example.org"), "home.example.org");
 }

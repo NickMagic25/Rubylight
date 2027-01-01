@@ -8,6 +8,7 @@
 //! a copy taken at launch: a grant or revoke in the console applies to the
 //! next request.
 mod audio;
+mod auto_rate_check;
 pub mod coop;
 mod core_routes;
 mod curtain;
@@ -20,12 +21,15 @@ mod frame_generation;
 mod game_updates;
 mod guests;
 mod hub;
+mod launch_monitors;
 pub mod pairing;
 mod party_audio;
 mod power;
 mod privacy_curtain;
 mod quick_suspend;
 pub mod radeon;
+mod usb_attach;
+mod usb_setup;
 pub mod wake;
 mod wake_relay;
 mod workstation;
@@ -45,8 +49,8 @@ use butterpollo_session::{
     state::Client,
 };
 pub use butterpollo_stream::session_actions::{
-    Action, Failure, permission_required, require, require_host_control, require_view_or_launch,
-    session_action,
+    Action, Failure, permission_required, permission_required_for, require, require_host_control,
+    require_view_or_launch, session_action,
 };
 use butterpollo_stream::{
     extensions, network, nvhttp, state::Shared, stream, tls::Connection, updater,
@@ -147,280 +151,173 @@ fn json_unless_known<T: Serialize>(headers: &HeaderMap, body: &T) -> Response {
 pub fn router() -> Router<Shared> {
     let path = |rest: &str| format!("{}{rest}", native_api::PREFIX);
     Router::new()
-        .route(&path("/capabilities"), get(capabilities).fallback(unknown))
+        .route(&path("/capabilities"), get(capabilities))
+        .route(&path("/library"), get(core_routes::library))
+        .route(&path("/library/update"), post(game_updates::update))
+        .route(&path("/session"), get(core_routes::session))
+        .route(&path("/session/disconnect"), post(core_routes::disconnect))
+        .route(&path("/session/end"), post(core_routes::end))
         .route(
-            &path("/library"),
-            get(core_routes::library).fallback(unknown),
-        )
-        .route(
-            &path("/library/update"),
-            post(game_updates::update).fallback(unknown),
-        )
-        .route(
-            &path("/session"),
-            get(core_routes::session).fallback(unknown),
-        )
-        .route(
-            &path("/session/disconnect"),
-            post(core_routes::disconnect).fallback(unknown),
-        )
-        .route(
-            &path("/session/end"),
-            post(core_routes::end).fallback(unknown),
+            &path("/session/auto-rate-check"),
+            post(auto_rate_check::write),
         )
         .route(
             &path("/session/continue-here"),
-            post(core_routes::continue_here).fallback(unknown),
+            post(core_routes::continue_here),
         )
-        .route(
-            &path("/session/close-game"),
-            post(core_routes::close_game).fallback(unknown),
-        )
-        .route(
-            &path("/session/restore-pc"),
-            post(core_routes::restore_pc).fallback(unknown),
-        )
-        .route(
-            &path("/session/quit-game"),
-            post(core_routes::quit_game).fallback(unknown),
-        )
-        .route(
-            &path("/session/couch-menu"),
-            post(core_routes::couch_menu).fallback(unknown),
-        )
+        .route(&path("/session/close-game"), post(core_routes::close_game))
+        .route(&path("/session/restore-pc"), post(core_routes::restore_pc))
+        .route(&path("/session/quit-game"), post(core_routes::quit_game))
+        .route(&path("/session/couch-menu"), post(core_routes::couch_menu))
         .route(
             &path("/session/suspend"),
-            get(quick_suspend::read)
-                .post(quick_suspend::suspend)
-                .fallback(unknown),
+            get(quick_suspend::read).post(quick_suspend::suspend),
         )
-        .route(
-            &path("/session/resume"),
-            post(quick_suspend::resume).fallback(unknown),
-        )
-        .route(
-            &path("/session/curtain"),
-            get(curtain::read).fallback(unknown),
-        )
-        .route(
-            &path("/session/curtain/dismiss"),
-            post(curtain::dismiss).fallback(unknown),
-        )
+        .route(&path("/session/resume"), post(quick_suspend::resume))
+        .route(&path("/session/curtain"), get(curtain::read))
+        .route(&path("/session/curtain/dismiss"), post(curtain::dismiss))
         .route(
             &path("/session/privacy-curtain"),
-            get(privacy_curtain::read)
-                .post(privacy_curtain::toggle)
-                .fallback(unknown),
+            get(privacy_curtain::read).post(privacy_curtain::toggle),
         )
         .route(
             &path("/session/frame-generation"),
-            get(frame_generation::read)
-                .post(frame_generation::change)
-                .fallback(unknown),
+            get(frame_generation::read).post(frame_generation::change),
         )
         .route(
-            &path("/session/displays"),
-            get(displays::list).fallback(unknown),
+            &path("/session/launch-monitors"),
+            get(launch_monitors::list),
         )
-        .route(
-            &path("/session/displays/switch"),
-            post(displays::switch).fallback(unknown),
-        )
-        .route(&path("/radeon"), get(radeon::read).fallback(unknown))
-        .route(
-            &path("/radeon/settings"),
-            post(radeon::write).fallback(unknown),
-        )
-        .route(
-            &path("/radeon/restore"),
-            post(radeon::restore).fallback(unknown),
-        )
+        .route(&path("/session/displays"), get(displays::list))
+        .route(&path("/session/displays/switch"), post(displays::switch))
+        .route(&path("/radeon"), get(radeon::read))
+        .route(&path("/radeon/settings"), post(radeon::write))
+        .route(&path("/radeon/restore"), post(radeon::restore))
         // An upload streams to disk: the inner limit replaces the 1 MiB one
         // `nvhttp::router` sets, and the route checks Content-Length itself.
         .route(
             &path("/files"),
-            get(files::list)
-                .merge(post(files::upload).layer(DefaultBodyLimit::disable()))
-                .fallback(unknown),
+            get(files::list).merge(post(files::upload).layer(DefaultBodyLimit::disable())),
         )
-        .route(
-            &path("/files/content"),
-            get(files::content).fallback(unknown),
-        )
-        .route(&path("/folders"), get(folders::list).fallback(unknown))
-        .route(
-            &path("/folders/{id}/entries"),
-            get(folders::entries).fallback(unknown),
-        )
+        .route(&path("/files/content"), get(files::content))
+        .route(&path("/folders"), get(folders::list))
+        .route(&path("/folders/{id}/entries"), get(folders::entries))
         .route(
             &path("/folders/{id}/content"),
-            get(folders::content)
-                .merge(put(folders::upload).layer(DefaultBodyLimit::disable()))
-                .fallback(unknown),
+            get(folders::content).merge(put(folders::upload).layer(DefaultBodyLimit::disable())),
         )
-        .route(&path("/wake"), get(wake::read).fallback(unknown))
-        .route(&path("/stream/doctor"), get(doctor::read).fallback(unknown))
-        .route(
-            &path("/stream/doctor/apply"),
-            post(doctor::apply).fallback(unknown),
-        )
-        .route(&path("/dvr"), get(dvr::status).fallback(unknown))
-        .route(&path("/dvr/clip"), post(dvr::clip).fallback(unknown))
-        .route(&path("/dvr/record"), post(dvr::record).fallback(unknown))
-        .route(&path("/dvr/clips"), get(dvr::clips).fallback(unknown))
-        .route(
-            &path("/dvr/clips/{id}"),
-            axum::routing::delete(dvr::delete).fallback(unknown),
-        )
-        .route(
-            &path("/dvr/clips/{id}/content"),
-            get(dvr::content).fallback(unknown),
-        )
-        .route(
-            &path("/wake/relay"),
-            get(wake_relay::read).fallback(unknown),
-        )
-        .route(
-            &path("/wake/relay/enroll"),
-            post(wake_relay::enroll).fallback(unknown),
-        )
-        .route(&path("/audio"), get(audio::read).fallback(unknown))
-        .route(
-            &path("/audio/settings"),
-            post(audio::write).fallback(unknown),
-        )
+        .route(&path("/wake"), get(wake::read))
+        .route(&path("/stream/doctor"), get(doctor::read))
+        .route(&path("/stream/doctor/apply"), post(doctor::apply))
+        .route(&path("/dvr"), get(dvr::status))
+        .route(&path("/dvr/clip"), post(dvr::clip))
+        .route(&path("/dvr/record"), post(dvr::record))
+        .route(&path("/dvr/clips"), get(dvr::clips))
+        .route(&path("/dvr/clips/{id}"), axum::routing::delete(dvr::delete))
+        .route(&path("/dvr/clips/{id}/content"), get(dvr::content))
+        .route(&path("/wake/relay"), get(wake_relay::read))
+        .route(&path("/wake/relay/enroll"), post(wake_relay::enroll))
+        .route(&path("/audio"), get(audio::read))
+        .route(&path("/audio/settings"), post(audio::write))
         .route(
             &path("/audio/party"),
-            get(party_audio::read)
-                .post(party_audio::write)
-                .fallback(unknown),
+            get(party_audio::read).post(party_audio::write),
         )
-        .route(&path("/power"), get(power::read).fallback(unknown))
-        .route(
-            &path("/power/restart"),
-            post(power::restart).fallback(unknown),
-        )
-        .route(
-            &path("/power/shutdown"),
-            post(power::shutdown).fallback(unknown),
-        )
-        .route(
-            &path("/power/hibernate"),
-            post(power::hibernate).fallback(unknown),
-        )
-        .route(&path("/update"), get(power::update).fallback(unknown))
-        .route(
-            &path("/update/install"),
-            post(power::install).fallback(unknown),
-        )
-        .route(
-            &path("/pairing/requests"),
-            get(pairing::requests).fallback(unknown),
-        )
-        .route(
-            &path("/pairing/approve"),
-            post(pairing::approve).fallback(unknown),
-        )
-        .route(
-            &path("/pairing/deny"),
-            post(pairing::deny).fallback(unknown),
-        )
-        .route(
-            &path("/session/guests"),
-            get(guests::list).fallback(unknown),
-        )
-        .route(
-            &path("/session/guests/approve"),
-            post(guests::approve).fallback(unknown),
-        )
-        .route(
-            &path("/session/guests/deny"),
-            post(guests::deny).fallback(unknown),
-        )
-        .route(
-            &path("/session/guests/kick"),
-            post(guests::kick).fallback(unknown),
-        )
-        .route(
-            &path("/session/guests/revoke"),
-            post(guests::revoke).fallback(unknown),
-        )
+        .route(&path("/power"), get(power::read))
+        .route(&path("/power/restart"), post(power::restart))
+        .route(&path("/power/shutdown"), post(power::shutdown))
+        .route(&path("/power/hibernate"), post(power::hibernate))
+        .route(&path("/update"), get(power::update))
+        .route(&path("/update/install"), post(power::install))
+        .route(&path("/pairing/requests"), get(pairing::requests))
+        .route(&path("/pairing/approve"), post(pairing::approve))
+        .route(&path("/pairing/deny"), post(pairing::deny))
+        .route(&path("/session/guests"), get(guests::list))
+        .route(&path("/session/guests/approve"), post(guests::approve))
+        .route(&path("/session/guests/deny"), post(guests::deny))
+        .route(&path("/session/guests/kick"), post(guests::kick))
+        .route(&path("/session/guests/revoke"), post(guests::revoke))
         .route(
             &path("/session/guests/permission"),
-            post(guests::set_permission).fallback(unknown),
+            post(guests::set_permission),
         )
         .route(
             &path("/session/guests/keyboard-mouse"),
-            post(guests::keyboard_mouse).fallback(unknown),
+            post(guests::keyboard_mouse),
         )
         .route(
             &path("/session/guests/invites"),
-            get(guests::invites).post(guests::invite).fallback(unknown),
+            get(guests::invites).post(guests::invite),
         )
         .route(
             &path("/session/guests/invites/revoke"),
-            post(guests::revoke_invite).fallback(unknown),
+            post(guests::revoke_invite),
         )
-        .route(&path("/coop"), get(coop::list).fallback(unknown))
-        .route(&path("/coop/join"), post(coop::join).fallback(unknown))
+        .route(&path("/coop"), get(coop::list))
+        .route(&path("/coop/join"), post(coop::join))
         .route(
             &path(native_api::workstation_workspaces::PATH),
-            post(workstation_workspaces::write).fallback(unknown),
+            post(workstation_workspaces::write),
         )
         .route(
             &path(native_api::workstation::STATUS_PATH),
-            get(workstation::status).fallback(unknown),
+            get(workstation::status),
         )
         .route(
             &path(native_api::workstation::SESSION_PATH),
-            post(workstation::session).fallback(unknown),
+            post(workstation::session),
         )
         .route(
             &path(native_api::workstation::VIEWERS_PATH),
-            post(workstation::viewers).fallback(unknown),
+            post(workstation::viewers),
         )
         .route(
             &path(native_api::workstation::DISPLAYS_PATH),
-            post(workstation::displays).fallback(unknown),
+            post(workstation::displays),
         )
         .route(
             &path(native_api::workstation::APPS_PATH),
-            post(workstation::apps).fallback(unknown),
+            post(workstation::apps),
         )
         .route(
             &path(native_api::workstation::FILES_PATH),
-            post(workstation::files).fallback(unknown),
+            post(workstation::files),
         )
         .route(
             &path(native_api::workstation::MANAGE_PATH),
-            post(workstation::manage).fallback(unknown),
+            post(workstation::manage),
         )
         .route(
             &path(native_api::workstation::BROWSER_PATH),
-            post(workstation::browser).fallback(unknown),
+            post(workstation::browser),
         )
         .route(
             &path(native_api::workstation_agent::PATH),
-            get(workstation_agent::read)
-                .post(workstation_agent::act)
-                .fallback(unknown),
+            get(workstation_agent::read).post(workstation_agent::act),
         )
-        .route(&path("/hub/snapshot"), get(hub::snapshot).fallback(unknown))
+        .route(&path("/hub/snapshot"), get(hub::snapshot))
         .route(
             &path("/hub/profiles/{id}"),
             put(hub::put_profile)
                 .layer(DefaultBodyLimit::disable())
-                .merge(axum::routing::delete(hub::delete_profile))
-                .fallback(unknown),
+                .merge(axum::routing::delete(hub::delete_profile)),
         )
-        .route(
-            &path("/hub/covers/{app_id}"),
-            get(hub::cover).fallback(unknown),
-        )
+        .route(&path("/hub/covers/{app_id}"), get(hub::cover))
         .route(
             &path(native_api::usb::TUNNEL_PATH),
-            get(core_routes::usb_tunnel).fallback(unknown),
+            get(core_routes::usb_tunnel),
         )
+        .route(
+            &path(native_api::usb::SETUP_PATH),
+            get(usb_setup::read).post(usb_setup::start),
+        )
+        .route(
+            &path(native_api::usb::ATTACH_PATH),
+            post(usb_attach::attach),
+        )
+        // Wrong methods share the JSON 404 for unknown paths. Axum applies
+        // this only to endpoints already registered above.
+        .method_not_allowed_fallback(unknown)
         .route(native_api::PREFIX, any(unknown))
         .route(&path("/"), any(unknown))
         .route(&path("/{*rest}"), any(unknown))
@@ -436,7 +333,7 @@ async fn unknown() -> ApiFailure {
 /// The paired device behind this connection, as the console has it now; its second screen for a
 /// request of that screen ([`nvhttp::as_requested`]). A device the PC knows but refuses is told
 /// what to turn on, under the same code: pairing again would not help it.
-pub(super) fn caller(h: &Shared, connection: &Connection) -> Result<Client, Failure> {
+fn paired_caller(h: &Shared, connection: &Connection) -> Result<Client, Failure> {
     let not_paired = || {
         Failure::new(
             ErrorCode::NotPaired,
@@ -465,6 +362,21 @@ pub(super) fn caller(h: &Shared, connection: &Connection) -> Result<Client, Fail
             .explained("This device needs a permission", None),
         None => not_paired(),
     })
+}
+
+/// Apply guest rights after releasing the pairing lock, on every live recheck.
+pub(super) fn caller(h: &Shared, connection: &Connection) -> Result<Client, Failure> {
+    let mut client = paired_caller(h, connection)?;
+    if let Some(id) = h.device_guests.guest_id(h, &client.uuid) {
+        h.device_guests.restrict_guest(&mut client, id);
+    }
+    Ok(client)
+}
+
+/// A stream grant never includes recordings or the PC's agent activity.
+fn guest(h: &Shared, client: &Client) -> bool {
+    butterpollo_session::invites::invited_guest(client).is_some()
+        || h.device_guests.guest_id(h, &client.uuid).is_some()
 }
 
 fn validate_json_content_type(request: &Request) -> Result<(), Failure> {
@@ -594,7 +506,7 @@ pub(super) async fn build_capabilities(h: &Shared, client: &Client) -> Capabilit
         },
         |config| config.couch_menu(),
     );
-    let (name, extension_features, pairing, guests) = {
+    let (name, extension_features, pairing, guests, auto_rate) = {
         let config = h.config.read().unwrap_or_else(PoisonError::into_inner);
         (
             network::host_name(&config),
@@ -602,6 +514,7 @@ pub(super) async fn build_capabilities(h: &Shared, client: &Client) -> Capabilit
             config.boolean("enable_pairing", true),
             butterpollo_session::multiclient::JoinPolicy::from_config(&config)
                 != butterpollo_session::multiclient::JoinPolicy::Off,
+            config.link_rate_adaptation(),
         )
     };
     let coop = h.nucleus.unavailable().is_none();
@@ -701,6 +614,10 @@ pub(super) async fn build_capabilities(h: &Shared, client: &Client) -> Capabilit
         .chain((client.allows(VIEW) || client.allows(LAUNCH)).then_some(feature::PRIVACY_CURTAIN))
         // Live mid-stream monitor switching, for a device that may view or launch.
         .chain((client.allows(VIEW) || client.allows(LAUNCH)).then_some(feature::MONITOR_SWITCH))
+        // Only a device that can launch may ask for paced video before play.
+        .chain((auto_rate && client.allows(LAUNCH)).then_some(feature::AUTO_RATE_CHECK))
+        // The monitor a launch starts on, for a device that could also change it during the stream.
+        .chain(launch_monitors::offered(client).then_some(feature::LAUNCH_MONITOR))
         // Generated frames for the game being streamed, while Lossless Scaling is on this PC;
         // switching them needs Launch and Host control.
         .chain(
@@ -710,12 +627,11 @@ pub(super) async fn build_capabilities(h: &Shared, client: &Client) -> Capabilit
         // Stream DVR clip download (`GET /dvr/clips/{id}/content`), for a device that may view or
         // launch and was not paired from an invite.
         .chain(
-            ((client.allows(VIEW) || client.allows(LAUNCH))
-                && butterpollo_session::invites::invited_guest(client).is_none())
-            .then_some(feature::DVR_DOWNLOAD),
+            ((client.allows(VIEW) || client.allows(LAUNCH)) && !guest(h, client))
+                .then_some(feature::DVR_DOWNLOAD),
         )
         // Workstation AI agent safety HUD and remote takeover.
-        .chain(workstation_agent::may_read(client).then_some(feature::WORKSTATION_AGENT))
+        .chain(workstation_agent::may_read(h, client).then_some(feature::WORKSTATION_AGENT))
         // While full hibernation (S4 + full hiberfile) is enabled on this PC.
         .chain(
             h.power
@@ -732,6 +648,23 @@ pub(super) async fn build_capabilities(h: &Shared, client: &Client) -> Capabilit
         .chain(guests.then_some(feature::SESSION_GUESTS))
         .chain(pairing.then_some(feature::GUEST_INVITES))
         .chain(extension_features)
+        // A Mac's sound is stereo to begin with; the rest isn't there yet.
+        .filter(|name| {
+            !cfg!(target_os = "macos")
+                || !matches!(
+                    *name,
+                    feature::AUDIO_HEADPHONE_SURROUND
+                        | feature::MIC_ONLY
+                        | feature::POWER_RESTART
+                        | feature::POWER_SHUTDOWN
+                        | feature::COUCH_MENU
+                        | feature::PRIVACY_CURTAIN
+                        | feature::DVR_DOWNLOAD
+                        | feature::WORKSTATION_AGENT
+                        | feature::SESSION_GUESTS
+                        | feature::GUEST_INVITES
+                )
+        })
         .map(String::from)
         .collect(),
         permissions: Permissions {
@@ -748,6 +681,7 @@ pub(super) async fn build_capabilities(h: &Shared, client: &Client) -> Capabilit
             pairing_approve: client.allows_pairing_approve(),
             sleep: client.allows_sleep(),
         },
+        usb: usb_setup::offered(h, client),
     }
 }
 
@@ -759,6 +693,62 @@ mod tests {
     use tokio_util::io::ReaderStream;
 
     const LIMIT: usize = 64 * 1024;
+
+    #[test]
+    fn guest_rights_limit_both_screens_without_changing_the_pairing() {
+        let f = butterpollo_stream::state::test_support::Fixture::new();
+        let device = f.client(u32::MAX);
+        {
+            let mut paired = f.host.paired.write().unwrap();
+            let extra = &mut paired.clients[0].extra;
+            for key in [
+                "host_control",
+                "pairing_approve",
+                "allow_sleep",
+                "allow_restart_shutdown",
+                "allow_usb",
+            ] {
+                extra.insert(key.into(), true.into());
+            }
+            extra.insert(
+                "shared_folders".into(),
+                serde_json::json!({"games":"write"}),
+            );
+        }
+        let mut c = f.connection(true);
+        let guest = f.guest_stream(device);
+        for second in [false, true] {
+            c.second_screen = second;
+            let caller = caller(&f.host, &c).unwrap();
+            assert!(caller.allows(VIEW));
+            assert_eq!(
+                caller.perm & (LAUNCH | FILE_UPLOAD | FILE_DOWNLOAD | (1 << 20)),
+                0
+            );
+            assert!(!caller.allows_host_control());
+            assert!(!caller.may_approve_pairing());
+            assert!(!caller.allows_sleep());
+            assert!(!caller.allows_restart_shutdown());
+            assert!(!caller.allows_usb());
+            assert!(!caller.has_folders());
+            for error in [
+                require(&caller, LAUNCH, "Launch apps").unwrap_err(),
+                permission_required_for(&caller, "Approve new devices"),
+                permission_required_for(&caller, "Can join co-op games"),
+                permission_required_for(&caller, "Sleep PC"),
+                require_host_control(&caller).unwrap_err(),
+            ] {
+                assert!(error.message.contains("as a guest"));
+                assert!(!error.message.contains("Turn on"));
+            }
+        }
+        guest.stop();
+        let normal = caller(&f.host, &c).unwrap();
+        assert!(
+            normal.allows_host_control() && normal.allows(LAUNCH | FILE_UPLOAD | FILE_DOWNLOAD)
+        );
+        assert!(normal.has_folders() && normal.allows_usb());
+    }
 
     #[test]
     fn a_switched_off_device_is_told_what_to_turn_on_and_not_to_pair() {

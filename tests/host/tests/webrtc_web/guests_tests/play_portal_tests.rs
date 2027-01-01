@@ -102,13 +102,13 @@ async fn an_internet_peer_gets_no_play_page_or_socket_whatever_its_headers_say()
     open_guests(&f);
     let spoofed: [Vec<(&str, String)>; 5] = [
         vec![],
-        vec![("x-forwarded-for", "192.168.4.20".into())],
+        vec![("x-forwarded-for", "192.168.6.20".into())],
         vec![("x-real-ip", "127.0.0.1".into())],
-        vec![("forwarded", "for=192.168.4.20;proto=https".into())],
+        vec![("forwarded", "for=192.168.6.20;proto=https".into())],
         vec![
-            ("x-forwarded-for", "127.0.0.1, 192.168.4.20".into()),
-            ("x-client-ip", "192.168.4.20".into()),
-            ("true-client-ip", "192.168.4.20".into()),
+            ("x-forwarded-for", "127.0.0.1, 192.168.6.20".into()),
+            ("x-client-ip", "192.168.6.20".into()),
+            ("true-client-ip", "192.168.6.20".into()),
         ],
     ];
     // A router forwarding TCP 47991 hands the internet peer's address to the LAN socket as it is.
@@ -116,12 +116,12 @@ async fn an_internet_peer_gets_no_play_page_or_socket_whatever_its_headers_say()
     // behind the ISP's carrier-grade NAT arrives from 100.64/10 on the LAN address.
     let gateway = format!("{}:50000", butterpollo_stream::network::TEST_GATEWAY);
     let peers = [
-        (WAN, "192.168.4.69:47991"),
-        ("[2001:db8::7]:50000", "192.168.4.69:47991"),
-        ("8.8.8.8:443", "192.168.4.69:47991"),
-        (gateway.as_str(), "192.168.4.69:47991"),
-        ("100.101.102.103:50000", "192.168.4.69:47991"),
-        ("100.64.0.9:50000", "[::ffff:192.168.4.69]:47991"),
+        (WAN, "192.168.6.69:47991"),
+        ("[2001:db8::7]:50000", "192.168.6.69:47991"),
+        ("8.8.8.8:443", "192.168.6.69:47991"),
+        (gateway.as_str(), "192.168.6.69:47991"),
+        ("100.101.102.103:50000", "192.168.6.69:47991"),
+        ("100.64.0.9:50000", "[::ffff:192.168.6.69]:47991"),
     ];
     // The guest port's answer to a path it does not serve: what the internet gets for /play too.
     let unserved = guest(&f, WAN, "GET", "/nothing", &[]).await;
@@ -183,9 +183,9 @@ async fn with_no_link_open_the_internet_gets_the_closed_guest_port_for_play_too(
     let closed = guest(&f, WAN, "GET", "/", &[]).await;
     assert_eq!(closed.status, StatusCode::NOT_FOUND);
     for (peer, local) in [
-        (WAN, "192.168.4.69:47991"),
-        ("100.101.102.103:50000", "192.168.4.69:47991"),
-        ("192.168.4.1:50000", "192.168.4.69:47991"),
+        (WAN, "192.168.6.69:47991"),
+        ("100.101.102.103:50000", "192.168.6.69:47991"),
+        ("192.168.6.1:50000", "192.168.6.69:47991"),
     ] {
         for path in ["/play", "/play/", "/play/signal"] {
             let refused = guest_on(&f, peer, local, "GET", path).await;
@@ -257,11 +257,11 @@ async fn a_play_pairing_request_may_not_carry_its_pin_in_the_name_and_shows_its_
 
 #[test]
 fn a_pairing_notice_shows_the_address_apart_from_a_name_that_could_hide_or_fake_it() {
-    let lan = "192.168.4.20".parse().unwrap();
+    let lan = "192.168.6.20".parse().unwrap();
     assert_eq!(
         butterpollo_stream::state::pairing_notice("Living room TV 2024", lan),
         (
-            "Pairing request from 192.168.4.20".into(),
+            "Pairing request from 192.168.6.20".into(),
             "Living room TV 2024 wants to pair. Enter the PIN it shows in the Rubylight console."
                 .into()
         )
@@ -270,17 +270,17 @@ fn a_pairing_notice_shows_the_address_apart_from_a_name_that_could_hide_or_fake_
     let long: String = std::iter::repeat_n('\u{1d400}', 128).collect();
     butterpollo_crypto::pairing::validate_device_name(&long).unwrap();
     let (title, text) = butterpollo_stream::state::pairing_notice(&long, lan);
-    assert_eq!(title, "Pairing request from 192.168.4.20");
+    assert_eq!(title, "Pairing request from 192.168.6.20");
     assert!(text.encode_utf16().count() < 256, "{text}");
     assert!(text.starts_with(&format!("{}…", "\u{1d400}".repeat(40))));
     // A name that names an address does not change the one in the title.
     let (title, text) = butterpollo_stream::state::pairing_notice(
-        "Living room TV (from 192.168.4.20)",
+        "Living room TV (from 192.168.6.20)",
         "::1".parse().unwrap(),
     );
     assert_eq!(title, "Pairing request from this PC (a tunnel or proxy)");
     assert!(!title.contains("192.168"), "{title}");
-    assert!(text.starts_with("Living room TV (from 192.168.4.20) wants"));
+    assert!(text.starts_with("Living room TV (from 192.168.6.20) wants"));
     // The longest address still fits Windows' 63-unit title.
     let (title, _) = butterpollo_stream::state::pairing_notice(
         "TV",
@@ -297,7 +297,7 @@ fn a_pairing_notice_shows_the_address_apart_from_a_name_that_could_hide_or_fake_
             "{address}"
         );
     }
-    for address in ["192.168.4.20", "100.101.102.103", "fd12::7", "::1"] {
+    for address in ["192.168.6.20", "100.101.102.103", "fd12::7", "::1"] {
         let (_, text) =
             butterpollo_stream::state::pairing_notice("Phone", address.parse().unwrap());
         assert!(!text.contains("internet"), "{address}: {text}");

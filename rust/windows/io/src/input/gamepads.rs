@@ -67,6 +67,15 @@ impl attached::Slot for Slot {
 }
 
 impl attached::Importer for UsbipDriver {
+    #[cfg(windows)]
+    fn bus_frame() -> u32 {
+        // Match usbip-win2's root hub filter (ude_filter/query_interface.cpp).
+        // QueryBusTime counts interrupt time in milliseconds, wrapping at 32 bits.
+        // SAFETY: the Windows binding supplies its own output buffer.
+        let ticks =
+            unsafe { windows::Win32::System::WindowsProgramming::QueryInterruptTimePrecise() };
+        (ticks / 10_000) as u32
+    }
     fn start_thread() -> Box<dyn std::any::Any> {
         #[cfg(not(test))]
         return Box::new(crate::os_helpers::InputPriority::enter());
@@ -105,6 +114,8 @@ pub struct Gamepads {
     last_submitted_state: BTreeMap<u16, steam_pad::ControllerState>,
     policy: butterpollo_input_policy::input_policy::Policy,
     started: std::time::Instant,
+    /// Effective controls and last send time for each Windows VHF PlayStation pad.
+    ps_reports: BTreeMap<u16, (steam_pad::ControllerState, Instant)>,
     pointers: BTreeMap<(u8, u32), u8>,
     unsupported_touchpads: BTreeSet<u8>,
     /// The last feedback report forwarded for each controller.
@@ -147,6 +158,9 @@ pub struct Gamepads {
     /// DualShock 4. They keep it until they leave, so no pad changes in the middle of a game
     /// because another one left.
     past_xinput: BTreeSet<u16>,
+    /// Which of these pads games can't see, and which got another pad for that.
+    #[cfg(windows)]
+    sight: super::unseen_pads::Sight,
     /// [`Gamepads::steam_at_arrival`] of the pads before, closed after the
     /// driver refused their handle: each controller's replayed arrival keeps
     /// its answer instead of asking again (#138).
@@ -299,6 +313,8 @@ impl Gamepads {
         if !self.past_xinput.is_empty() {
             self.tell_past_xinput();
         }
+        #[cfg(windows)]
+        self.sight.tell(&self.warnings);
     }
     pub(super) fn preserves_native_paddles(&self, id: u16) -> bool {
         self.decks.contains_key(&id)
@@ -392,6 +408,7 @@ impl Gamepads {
             last_submitted_state: BTreeMap::new(),
             policy,
             started: std::time::Instant::now(),
+            ps_reports: BTreeMap::new(),
             pointers: BTreeMap::new(),
             unsupported_touchpads: BTreeSet::new(),
             last_feedback: BTreeMap::new(),
@@ -411,6 +428,10 @@ impl Gamepads {
             xinput: Box::leak(Box::new(XinputPlayers::new())),
             xinput_players: BTreeMap::new(),
             past_xinput: BTreeSet::new(),
+            #[cfg(windows)]
+            sight: super::unseen_pads::Sight::new(
+                available & (1 << (butterpollo_input_policy::input_policy::XINPUT_X360 - 1)) != 0,
+            ),
             carried_steam: BTreeMap::new(),
             dualsenses: BTreeMap::new(),
             dualsense_failed: BTreeSet::new(),
@@ -502,6 +523,7 @@ impl Gamepads {
         self.dualsense_failed.retain(|i| active & (1 << *i) != 0);
         self.batteries.retain(|i, _| active & (1 << *i) != 0);
         self.states.retain(|i, _| active & (1 << *i) != 0);
+        self.ps_reports.retain(|i, _| active & (1 << *i) != 0);
         self.last_submitted_state
             .retain(|i, _| active & (1 << *i) != 0);
         if self

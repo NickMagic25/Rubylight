@@ -2,6 +2,7 @@
 //! with PrintWindow and closes it. `RUBYLIGHT_SETUP_DUMP_DIR=<folder>` turns it on;
 //! it needs an interactive desktop.
 use super::*;
+use crate::questions::{self, Pages};
 use windows::Win32::{
     Foundation::RECT,
     Graphics::{
@@ -150,14 +151,48 @@ fn setup_dialog_dump() {
         let shot = |name: &str| {
             *TARGET.lock().unwrap() = Some(folder.join(format!("setup-{name}-{theme}.png")));
         };
+        let every_page = Pages::all(false, None, None);
+        shot("first");
+        ask(
+            crate::TITLE,
+            &heading,
+            &crate::detect::summary(
+                &crate::detect::Found::default(),
+                std::path::Path::new("C:\\Program Files\\Rubylight"),
+                false,
+                false,
+            ),
+            questions::start(false),
+            &questions::others(true, every_page),
+            None,
+        );
         shot("question");
         ask(
             crate::TITLE,
             &heading,
             "Rubylight installs in C:\\Program Files\\Rubylight and replaces Vibepollo, keeping its settings and paired devices.",
-            "Install Rubylight",
-            Some("Change folder…"),
-            Some(("Install the virtual gamepad driver for controllers", true)),
+            questions::start(false),
+            &questions::others(true, every_page),
+            None,
+        );
+        shot("controllers");
+        let [controllers, text, checkbox] = questions::GAMEPAD;
+        ask(
+            crate::TITLE,
+            controllers,
+            text,
+            "Next",
+            &[],
+            Some((checkbox, true)),
+        );
+        shot("wake");
+        ask(
+            crate::TITLE,
+            "Wake this PC from a client",
+            &crate::wake::question(&["Realtek PCIe 2.5GbE Family Controller".to_owned()]),
+            questions::start(false),
+            &[],
+            Some(("Turn on Wake-on-LAN", false)),
         );
         shot("progress");
         progress(crate::TITLE, "Installing Rubylight", false, |p| {

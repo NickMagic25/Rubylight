@@ -176,7 +176,7 @@ fn virtual_gamepad_round_trip() {
             RUMBLE.load(std::sync::atomic::Ordering::SeqCst),
             0x1234_5678
         );
-        pads.disable_rumble = true;
+        pads.rumble_feel = nightjar_policy::rumble::RumbleFeel::Off;
         pads.rumble(0, 0x4321, 0x8765);
         assert_eq!(
             RUMBLE.load(std::sync::atomic::Ordering::SeqCst),
@@ -196,13 +196,13 @@ fn virtual_gamepad_round_trip() {
             0,
             "the pad's arrival says it has trigger rumble"
         );
-        pads.disable_rumble = false;
+        pads.rumble_feel = nightjar_policy::rumble::RumbleFeel::Standard;
         pads.rumble_triggers(0, 0x1234, 0x5678);
         assert_eq!(
             TRIGGERS.load(std::sync::atomic::Ordering::SeqCst),
             0x1234_5678
         );
-        pads.disable_rumble = true;
+        pads.rumble_feel = nightjar_policy::rumble::RumbleFeel::Off;
         pads.rumble_triggers(0, 0x4321, 0x8765);
         assert_eq!(
             TRIGGERS.load(std::sync::atomic::Ordering::SeqCst),
@@ -215,7 +215,7 @@ fn virtual_gamepad_round_trip() {
             0,
             "a trigger stop still goes through with vibration turned off"
         );
-        pads.disable_rumble = false;
+        pads.rumble_feel = nightjar_policy::rumble::RumbleFeel::Standard;
 
         pads.release(&mut queue);
         assert_eq!(pads.pads[0].buttons, 0);
@@ -1086,12 +1086,20 @@ fn a_steam_overlay_lets_go_of_what_is_held_and_keeps_its_own_presses() {
             while SDL_PollEvent(&mut event) {
                 if crate::stream::controller_gate(true, true, false).stream {
                     pads.handle(&event, queue);
+                } else {
+                    pads.went_elsewhere(&event);
                 }
             }
             if overlay::take_opened() {
                 pads.release(queue);
+                pads.leave_out_triggers();
             }
         };
+        let pull = |axis: SDL_GamepadAxis, value: i16| {
+            SDL_SetJoystickVirtualAxis(joystick, axis.0, value);
+        };
+        pull(SDL_GAMEPAD_AXIS_LEFT_TRIGGER, i16::MIN);
+        pull(SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, i16::MIN);
 
         press(SDL_GAMEPAD_BUTTON_SOUTH, true);
         SDL_SetJoystickVirtualAxis(joystick, SDL_GAMEPAD_AXIS_LEFTY.0, -32768);
@@ -1114,7 +1122,38 @@ fn a_steam_overlay_lets_go_of_what_is_held_and_keeps_its_own_presses() {
         assert_eq!((queue.len(), pads.pads[0].raw_buttons), (quiet, 0));
 
         // It closed on B's press: its release is no press for the PC, and the next one counts.
+        // A trigger pulled in it tells every change. It is up until it is let go once.
+        pull(SDL_GAMEPAD_AXIS_LEFT_TRIGGER, i16::MAX);
+        pump(&mut pads, &mut queue);
         overlay::set_for_test(false);
+        for value in [30_000, 10_000] {
+            pull(SDL_GAMEPAD_AXIS_LEFT_TRIGGER, value);
+            pump(&mut pads, &mut queue);
+            assert_eq!((pads.pads[0].buttons, pads.pads[0].lt), (0, 0));
+        }
+        pull(SDL_GAMEPAD_AXIS_LEFT_TRIGGER, i16::MIN);
+        pump(&mut pads, &mut queue);
+        pull(SDL_GAMEPAD_AXIS_LEFT_TRIGGER, i16::MAX);
+        pump(&mut pads, &mut queue);
+        assert_eq!(pads.pads[0].lt, 255);
+
+        // Held as the next one opens, without a change while it is open. A worn trigger that never
+        // gets back to its rest: the next pull counts all the same.
+        overlay::set_for_test(true);
+        pump(&mut pads, &mut queue);
+        overlay::set_for_test(false);
+        for (value, sent) in [(30_000, 0), (6_000, 0), (32_767, 255)] {
+            pull(SDL_GAMEPAD_AXIS_LEFT_TRIGGER, value);
+            pump(&mut pads, &mut queue);
+            assert_eq!(pads.pads[0].lt, sent, "{value}");
+        }
+        // Nothing of it stays for the next stream.
+        pads.leave_out_triggers();
+        assert!(pads.pads[0].triggers_elsewhere[0].is_held());
+        pads.reset();
+        assert!(!pads.pads[0].triggers_elsewhere[0].is_held());
+        pads.announce_all(&mut queue);
+        pull(SDL_GAMEPAD_AXIS_LEFT_TRIGGER, i16::MIN);
         press(SDL_GAMEPAD_BUTTON_EAST, false);
         press(SDL_GAMEPAD_BUTTON_DPAD_DOWN, false);
         pump(&mut pads, &mut queue);
@@ -1126,5 +1165,60 @@ fn a_steam_overlay_lets_go_of_what_is_held_and_keeps_its_own_presses() {
         pads.close_all();
         SDL_DetachVirtualJoystick(id);
         SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
+    }
+}
+
+#[test]
+fn split_guide_hold_stays_local_on_the_side_without_a_wheel() {
+    use std::time::{Duration, Instant};
+    let _sdl = crate::sdl::TEST_LOCK.lock().unwrap();
+    // SAFETY: all SDL calls on this thread, only a virtual pad.
+    unsafe {
+        assert!(SDL_Init(SDL_INIT_GAMEPAD), "{}", crate::sdl::error());
+        let desc = pad_desc();
+        let id = SDL_AttachVirtualJoystick(&desc);
+        assert_ne!(id.0, 0);
+        let settings = crate::config::Settings {
+            guide_hold_ms: 450,
+            gamepad_radial_wheel: true,
+            gamepad_radial_wheel_button: nightjar_policy::radial_wheel::HoldButton::Guide,
+            ..Default::default()
+        };
+        let mut first = Gamepads::default();
+        first.configure(&settings);
+        assert!(first.guide_hold.is_none());
+        let mut other = first.for_second_side(&settings);
+        other.added(id).unwrap();
+        let mut queue = input_queue();
+        other.announce_all(&mut queue);
+        let before = queue.len();
+        press_button(&mut other, &mut queue, id, SDL_GAMEPAD_BUTTON_GUIDE.0, true);
+        let opens = other.guide_tick(Instant::now() + Duration::from_millis(500), &mut queue);
+        press_button(
+            &mut other,
+            &mut queue,
+            id,
+            SDL_GAMEPAD_BUTTON_GUIDE.0,
+            false,
+        );
+        other.set_split_parked(false, &settings);
+        assert!(other.guide_hold.is_none());
+        let mut settings = settings;
+        settings.guide_hold_ms = 0;
+        first.set_split_parked(true, &settings);
+        first.configure(&settings);
+        assert_eq!(
+            first.guide_hold,
+            Some(Duration::from_millis(
+                nightjar_policy::radial_wheel::HOLD_DELAY_MS
+            ))
+        );
+        first.set_split_parked(false, &settings);
+        assert!(first.guide_hold.is_none());
+        other.close_all();
+        SDL_DetachVirtualJoystick(id);
+        SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
+        assert!(opens);
+        assert_eq!(queue.len(), before, "neither edge reaches the PC");
     }
 }

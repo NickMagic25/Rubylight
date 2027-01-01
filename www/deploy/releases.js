@@ -2,10 +2,10 @@
  *  The build (tools/releases.mjs, in Node) and the running server (refresh.js, inside nginx) both use this file,
  *  so the same answer from GitHub always gives the same data. */
 
-/** What to ask GitHub's API for. Rubylight's list also holds many previews, so it has to be longer to reach six finished releases. */
+/** What to ask GitHub's API for. Both lists also hold the daily betas, so they have to be longer to reach six finished releases. */
 export const lists = {
   rubylight: '/repos/RamazanKara/Rubylight/releases?per_page=40',
-  nightjar: '/repos/RamazanKara/nightjar/releases?per_page=15',
+  nightjar: '/repos/RamazanKara/nightjar/releases?per_page=40',
 }
 
 /** Nothing here says who asks. The name GitHub demands of every program (User-Agent) is "node" or "nginx-js", as these two send it by themselves. */

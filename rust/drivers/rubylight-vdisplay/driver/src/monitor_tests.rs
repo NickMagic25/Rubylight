@@ -64,7 +64,7 @@ fn swap_chain_processor_reports_not_running_before_run() {
     assert_eq!(status.render_luid_low, 7);
     let swap_chain = control::MONITOR_SWAP_CHAIN | control::MONITOR_D3D12;
     assert_eq!(status.flags & swap_chain, 0);
-    drop(monitor.take_swap());
+    assert!(monitor.stop_swap());
 }
 
 #[test]
@@ -172,4 +172,85 @@ fn a_slower_custom_rate_keeps_the_stream_rate_but_not_stale_history() {
         assert_eq!(&history[0].refresh_mhz[..2], &[90_000, 120_000]);
         assert!(flatten(&history).all(|m| m.refresh_mhz <= 120_000));
     }
+}
+
+#[test]
+fn a_live_display_keeps_the_rate_it_runs_at_when_another_is_offered() {
+    // Windows switched a display off that ran at 120 Hz when only 240 Hz was left in its list.
+    let requested = Mode {
+        width: 2560,
+        height: 1440,
+        refresh_mhz: vec![120_000],
+    };
+    let created = modes::advertised_modes(requested, &[]);
+    let monitor = Monitor::pending(1, 1, 1, created, false, false);
+    let offer = |rate| {
+        let modes = monitor.updated_modes(2560, 1440, rate, &monitor.modes());
+        let rates = modes[0].refresh_mhz.clone();
+        assert!(modes.iter().all(|m| m.refresh_mhz == rates), "{modes:?}");
+        *lock(&monitor.modes) = modes;
+        rates
+    };
+    for (rate, live, settled) in [
+        (240_000, &[240_000, 120_000][..], &[240_000][..]),
+        (119_880, &[119_880, 240_000], &[119_880]),
+        (120_000, &[120_000, 119_880], &[120_000]),
+    ] {
+        assert_eq!(offer(rate), live);
+        assert_eq!(offer(rate), settled);
+    }
+}
+
+#[test]
+fn own_sizes_are_listed_after_a_resize_too_but_never_remembered() {
+    let requested = Mode {
+        width: 1920,
+        height: 1080,
+        refresh_mhz: vec![120_000],
+    };
+    let created = modes::advertised_modes(requested, &[]);
+    let monitor = Monitor::pending(1, 1, 1, created, false, false);
+    assert!(!monitor.listed_modes().iter().any(|m| m.height == 1024));
+    let own = OwnSize {
+        width: 1280,
+        height: 1024,
+        refresh_mhz: 60_000,
+    };
+    monitor.own.set(vec![own]).unwrap();
+    for (width, height, count) in [(1920, 1080, 1), (2560, 1440, 1), (1280, 720, 0)] {
+        let modes = monitor.updated_modes(width, height, 120_000, &monitor.modes());
+        let listed = monitor.listed(modes.clone());
+        assert_eq!((listed[0].width, listed[0].height), (width, height));
+        assert_eq!(listed.iter().filter(|m| m.height == 1024).count(), count);
+        assert!(!modes.iter().any(|m| m.height == 1024));
+        *lock(&monitor.modes) = modes;
+    }
+}
+
+#[test]
+fn departure_waits_for_a_replacement_that_already_took_the_worker() {
+    let monitor = Monitor::pending(1, 1, 101, Vec::new(), false, false);
+    *lock(&monitor.swap) = Some(SwapChainProcessor::new());
+    let (worker, guard) = monitor.take_swap().unwrap();
+    assert!(worker.is_some());
+    let (depart, departed) = std::sync::mpsc::channel();
+    thread::scope(|scope| {
+        let removal = scope.spawn(|| {
+            monitor.teardown();
+            depart.send(()).unwrap();
+        });
+        while !monitor.is_gone() {
+            thread::yield_now();
+        }
+        assert!(monitor.take_swap().is_none());
+        // The old two-second drain deadline used to allow departure here.
+        assert_eq!(
+            departed.recv_timeout(Duration::from_millis(2200)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        );
+        drop(worker);
+        drop(guard);
+        removal.join().unwrap();
+        departed.recv().unwrap();
+    });
 }

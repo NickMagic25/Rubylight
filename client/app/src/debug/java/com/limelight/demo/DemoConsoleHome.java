@@ -32,7 +32,11 @@ public final class DemoConsoleHome extends ConsoleHomeActivity {
 
     @Override public boolean dispatchKeyEvent(android.view.KeyEvent event) {
         if (focusLatency != null) focusLatency.onKey(event);
-        return super.dispatchKeyEvent(event);
+        boolean handled = super.dispatchKeyEvent(event);
+        if (event.getAction() == android.view.KeyEvent.ACTION_UP && getIntent().getBooleanExtra("checkShelf", false)) {
+            findViewById(R.id.console_list).postDelayed(() -> DemoShelfCheck.check(this), 600);
+        }
+        return handled;
     }
 
     @Override protected void onStart() {
@@ -92,7 +96,7 @@ public final class DemoConsoleHome extends ConsoleHomeActivity {
             com.limelight.nvstream.http.ComputerDetails pc = new com.limelight.nvstream.http.ComputerDetails();
             pc.name = "Living-room PC";
             showWaitingToPair(java.util.Collections.singletonList(new com.limelight.computers.PairingWatch.Waiting(pc,
-                    new com.limelight.nativeapi.NativePairing.Request("1", DemoConsole.PAIRING_DEVICE, "192.168.4.2", 3))));
+                    new com.limelight.nativeapi.NativePairing.Request("1", DemoConsole.PAIRING_DEVICE, "192.168.6.2", 3))));
         }
         super.onResume();
         showDemoDialog();

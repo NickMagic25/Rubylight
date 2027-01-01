@@ -1,6 +1,6 @@
 <script lang="ts">
   import FailureText from '../FailureText.svelte';
-  import { onDestroy, onMount, type Snippet } from 'svelte';
+  import { onDestroy, onMount, untrack, type Snippet } from 'svelte';
   import Button from '../Button.svelte';
   import Disclosure from '../Disclosure.svelte';
   import Icon from '../Icon.svelte';
@@ -11,12 +11,12 @@
   import { confirm, failed } from '../../lib/feedback.svelte';
   import { ago, marked, when } from '../../lib/format';
   import { link } from '../../lib/router.svelte';
-  import { linuxHost } from '../../lib/platform';
+  import { posixHost } from '../../lib/platform';
   import { refreshMetadata, session } from '../../lib/session.svelte';
   import { localTime, reason } from './util';
 
-  /** `settings`: update settings shown above the status. */
-  let { title = 'Updates', id, settings }: { title?: string; id?: string; settings?: Snippet } = $props();
+  /** `settings`: update settings shown above the status. `betas`: Beta releases as saved, which changes the status. */
+  let { title = 'Updates', id, settings, betas }: { title?: string; id?: string; settings?: Snippet; betas?: unknown } = $props();
 
   let updates = $state<UpdatesState | null>(null);
   let loadError = $state('');
@@ -77,6 +77,12 @@
     catch (error) { failed('Update request failed', error); }
     finally { acting = null; }
   }
+  let shown = untrack(() => betas);
+  $effect(() => {
+    if (betas === shown) return;
+    shown = betas;
+    untrack(() => void load());
+  });
   onMount(() => {
     const visibility = () => {
       clearTimeout(timer);
@@ -103,7 +109,7 @@
         <dt>Latest release</dt>
         <dd>
           {#if latest}<span class="num">{latest.tag_name}</span>
-            {#if latest.prerelease}<span class="muted"> · Pre-release</span>{/if}
+            {#if latest.prerelease}<span class="muted"> · Beta</span>{/if}
             {#if latest.published_at}<span class="muted"> · {localTime(latest.published_at)}</span>{/if}
           {:else}<span class="muted">{updates.checked_at ? 'No releases found for your update settings' : updates.previous_check_at ? 'Not checked since Rubylight started' : 'Not checked yet'}</span>{/if}
         </dd>
@@ -159,7 +165,7 @@
           {#if updates.next_check_at != null}
             <dt>Next check</dt><dd>{updates.deferred ? 'After the stream' : updates.next_check_at * 1000 <= Date.now() ? 'Shortly' : when(updates.next_check_at)}</dd>
           {/if}
-          <dt>Automatic installation</dt><dd>{!updates.install_supported ? linuxHost ? 'Unavailable — requires a release package' : 'Unavailable — requires the Windows service' : updates.update_check_interval <= 0 ? 'Off — automatic update checks are disabled' : updates.auto_update ? 'On — installs when idle' : 'Off — notify me first'}</dd>
+          <dt>Automatic installation</dt><dd>{!updates.install_supported ? posixHost ? 'Unavailable — requires a release package' : 'Unavailable — requires the Windows service' : updates.update_check_interval <= 0 ? 'Off — automatic update checks are disabled' : updates.auto_update ? 'On — installs when idle' : 'Off — notify me first'}</dd>
         </dl>
         <Disclosure variant="inline" title="How installing works">
           <p class="about"><strong>Install when idle</strong> waits for streams, pending connections and running apps to stop, then installs after one minute of idle time. <strong>Install now</strong> installs right away: the stream ends, games started from a device close, and you can connect again once Rubylight has restarted. Settings and paired devices stay in place.</p>

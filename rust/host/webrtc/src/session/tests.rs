@@ -409,6 +409,39 @@ fn commands_inbox_is_bounded_without_blocking() {
 }
 
 #[tokio::test]
+async fn a_ready_inbox_cannot_extend_an_offer_or_keep_a_replaced_launch_alive() {
+    use actor::{Actor, Waited};
+    let f = Fixture::new();
+    let (commands, inbox) = Commands::test_channel(1);
+    let mut actor = Actor {
+        h: f.host.clone(),
+        media: test_media(&f),
+        client_id: String::new(),
+        peer: "127.0.0.1:5000".parse().unwrap(),
+        local: "127.0.0.1".parse().unwrap(),
+        this_pc: false,
+        inbox,
+        out: tokio::sync::mpsc::channel(1).0,
+        live: None,
+        last_start: None,
+    };
+    assert!(commands.send(Command::Answer {
+        session_id: 7,
+        sdp: String::new(),
+    }));
+    let now = tokio::time::Instant::now();
+    assert!(matches!(
+        actor.wait_for_answer(7, "gone", now - ANSWER_TIMEOUT).await,
+        Waited::TimedOut
+    ));
+    assert!(matches!(
+        actor.wait_for_answer(7, "gone", now - WATCH).await,
+        Waited::Superseded
+    ));
+    assert!(matches!(actor.inbox.try_recv(), Ok(Command::Answer { .. })));
+}
+
+#[tokio::test]
 async fn switch_session_is_refused_when_another_device_owns_remote_session() {
     use butterpollo_session::webrtc::protocol::{
         AudioSettings, ErrorCode, ServerMessage, VideoSettings,
@@ -486,6 +519,7 @@ async fn switch_session_is_refused_when_another_device_owns_remote_session() {
     f.host.stop.store(true, Ordering::Release);
 }
 
+#[cfg(any(windows, target_os = "linux"))]
 #[tokio::test]
 async fn same_app_switch_allows_resume_alongside_remote_monitor_and_enforces_webrtc_exclusivity() {
     use butterpollo_session::{
@@ -712,6 +746,7 @@ async fn quit_queued_behind_a_failed_pause_and_play_keeps_the_first_game() {
     }
 }
 
+#[cfg(any(windows, target_os = "linux"))]
 #[tokio::test]
 async fn late_stop_streams_refusal_emits_failed_host_session_status() {
     use butterpollo_session::{
@@ -890,6 +925,8 @@ fn ice_restart_needed_emits_offer_event_for_session_actor() {
 
 /// The console's own device can have HEVC or AV1 turned off like any other. The Stream page and a
 /// room for guests both stream as that device, so both say so instead of streaming it anyway.
+/// A Mac refuses both whatever the codec.
+#[cfg(any(windows, target_os = "linux"))]
 #[tokio::test]
 async fn a_codec_turned_off_for_the_console_is_refused_in_the_stream_and_in_a_guest_room() {
     use butterpollo_session::webrtc::{

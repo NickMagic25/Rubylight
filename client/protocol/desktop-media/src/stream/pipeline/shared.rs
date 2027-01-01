@@ -24,6 +24,22 @@ pub(in crate::stream) struct DecoderDescription {
 }
 
 impl Shared {
+    #[cfg(target_os = "ios")]
+    pub(in crate::stream) fn changing_microphone(&self) {
+        // Only the UI thread changes the session and opens/closes SDL input.
+        // Its next mobile tick forwards any route news before starting the timer.
+        self.microphone_changed_us
+            .store(u64::MAX, Ordering::Release);
+    }
+
+    #[cfg(target_os = "ios")]
+    pub(in crate::stream) fn microphone_route_forwarded(&self) {
+        if self.microphone_changed_us.load(Ordering::Relaxed) == u64::MAX {
+            self.microphone_changed_us
+                .store(nightjar_core::session::now_us().max(1), Ordering::Release);
+        }
+    }
+
     pub(in crate::stream) fn set_decoder(
         &self,
         name: String,
@@ -171,6 +187,8 @@ pub enum Notice {
     },
     /// A client start or end command failed or did not finish; the text is the short notice.
     ClientCommand(String),
+    /// The game started without a USB device that comes along; the text says which and why.
+    UsbMissing(String),
 }
 
 #[derive(Default)]
@@ -249,6 +267,8 @@ pub struct Shared {
     pub host_client: Mutex<Option<Arc<nightjar_core::http::HostClient>>>,
     /// The launch reply identifies this stream's game, even after a Home poll finds another.
     pub game_target: Mutex<(bool, Option<GameTarget>)>,
+    /// The launch reply says that this stream shows the PC's desktop, not a game.
+    pub desktop: std::sync::atomic::AtomicBool,
     pub frames: Mutex<VecDeque<Decoded>>,
     pub frame_sizes: FrameSizes,
     /// The pacer's queue (`Pacer::with_backlog`), reachable from the decoder thread for `evict_oldest`.
@@ -293,6 +313,8 @@ pub struct Shared {
     /// Deferred USB capability check (`usb_ask`) so slow hosts never delay the first video frame.
     pub usb_pending: std::sync::atomic::AtomicBool,
     pub usb_native: Mutex<Option<Result<nightjar_core::http::NativeCapabilities, String>>>,
+    /// The devices that were attached before the launch, for the stream to go on with.
+    pub usb_ahead: Mutex<Option<crate::usb::Panel>>,
     /// When the last of the pictures in a row the presenter could not show was ready (session
     /// clock, us; 0 for none): the decoder that made it gives way (`Decoder::presenter_refused`).
     pub present_refused: AtomicU64,
@@ -306,11 +328,14 @@ pub struct Shared {
     /// Another sound output picked during the stream, by the name the pickers list it under (empty:
     /// the system's default), until the audio thread has moved the sound there.
     pub audio_output_picked: Mutex<Option<String>>,
+    /// What "Sound buffer: Automatic" settled on, and the way the sound takes
+    /// (`audio_memory::way`), until the app has kept it with the PC.
+    pub sound_settled: Mutex<Option<(String, nightjar_policy::audio_memory::Settled)>>,
     /// The output places the stream's surround around the player right now (Spatial sound).
     pub sound_placed: Arc<std::sync::atomic::AtomicBool>,
-    /// SDL opened a microphone in this stream. On iOS SDL then owns the audio session and gives it
-    /// the category its own open devices need, so the sound has to play through SDL as well.
-    pub sdl_microphone: std::sync::atomic::AtomicBool,
+    /// Recheck that RemoteIO is pulling promptly after SDL opens or closes the iOS microphone.
+    #[cfg(target_os = "ios")]
+    pub microphone_changed_us: AtomicU64,
     /// The stream ends into a reconnect (`Streaming::keep_decoder_for_reconnect`): the decoder's
     /// device and codec context are kept for the session that follows it, when they serve it
     /// (`Decoder::cleanup`).
@@ -318,6 +343,10 @@ pub struct Shared {
     /// "Mute in background": the window is not focused, and the audio plays silence
     /// (`Streaming::audio_follows_focus`, `Playout::set_muted`).
     pub background_muted: std::sync::atomic::AtomicBool,
+    /// Since when (`now_us`) "Mute in background" leaves the sound output without use, 0 while it
+    /// is in use. After a moment the stream closes it for others
+    /// (`Audio::follow_background`).
+    pub output_unused_us: AtomicU64,
     /// Local stream playback gain stored as `f32::to_bits()` in `0.0..=1.0` (default `1.0`).
     pub stream_gain: Arc<AtomicU32>,
     /// Local stream quick-mute toggle (independent of background/host mute).
@@ -352,12 +381,19 @@ impl Shared {
         Ok(game)
     }
 
+    /// The devices that were attached before the launch. A PC that takes none after all gives them back at once.
+    pub fn take_usb_ahead(&self, offer: crate::usb::Offer) -> Option<crate::usb::Panel> {
+        let ahead = lock(&self.usb_ahead).take();
+        ahead.filter(|_| offer.availability.is_supported())
+    }
+
     pub fn new(waker: Waker, queue_limit: usize) -> Arc<Self> {
         Arc::new(Self {
             fps_millihz: AtomicU32::new(60_000),
             decode_window: Mutex::new(DecodeWindow::default()),
             host_client: Mutex::new(None),
             game_target: Mutex::new((true, None)),
+            desktop: std::sync::atomic::AtomicBool::new(false),
             frames: Mutex::new(VecDeque::new()),
             frame_sizes: FrameSizes::default(),
             pacer_backlog: Default::default(),
@@ -380,14 +416,18 @@ impl Shared {
             mic_failed_noted: std::sync::atomic::AtomicBool::new(false),
             usb_pending: std::sync::atomic::AtomicBool::new(false),
             usb_native: Mutex::new(None),
+            usb_ahead: Mutex::new(None),
             present_refused: AtomicU64::new(0),
             render_device_lost: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             audio_devices_changed: AtomicU64::new(0),
             audio_output_picked: Mutex::new(None),
+            sound_settled: Mutex::new(None),
             sound_placed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            sdl_microphone: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(target_os = "ios")]
+            microphone_changed_us: AtomicU64::new(0),
             keep_decoder: std::sync::atomic::AtomicBool::new(false),
             background_muted: std::sync::atomic::AtomicBool::new(false),
+            output_unused_us: AtomicU64::new(0),
             stream_gain: Arc::new(AtomicU32::new(1.0_f32.to_bits())),
             stream_muted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             audio_haptics_enabled: std::sync::atomic::AtomicBool::new(false),

@@ -11,6 +11,9 @@ on:
     paths:
       - 'client/protocol/**'
       - 'client/design/sounds/**'
+      - 'client/plugins/**'
+      - 'client/app/src/main/res/font/plugin_*'
+      - 'client/app/src/main/assets/PluginFonts-OFL.txt'
       - 'client/scripts/**'
       - 'client/app/build.gradle'
       - 'client/app/src/main/assets/pyrowave_notices.txt'
@@ -18,11 +21,16 @@ on:
       - 'client/app/src/main/assets/NOTICE-SGSR1.txt'
       - 'client/app/src/main/assets/bench/**'
       - '.github/workflows/nightjar-ios.yml'
-  # Same paths as push, so a pull request is gated before it lands.
+  # Only when the maintainer asks with the label `full checks`, for the commit the pull request is at then
+  # (docs/building.md, "What a pull request runs"). A later push runs nothing here and stops what still runs.
   pull_request:
+    types: [labeled, synchronize]
     paths:
       - 'client/protocol/**'
       - 'client/design/sounds/**'
+      - 'client/plugins/**'
+      - 'client/app/src/main/res/font/plugin_*'
+      - 'client/app/src/main/assets/PluginFonts-OFL.txt'
       - 'client/scripts/**'
       - 'client/app/build.gradle'
       - 'client/app/src/main/assets/pyrowave_notices.txt'
@@ -40,7 +48,7 @@ on:
 concurrency:
   group: >-
     nightjar-ios-${{ github.ref }}${{ github.event_name == 'schedule' && '-weekly' ||
-    startsWith(github.event.head_commit.message, 'release(') && github.sha || '' }}
+    startsWith(github.event.head_commit.message, 'release(') && github.sha || '' }}${{ github.event.action == 'labeled' && github.event.label.name != 'full checks' && github.run_id || '' }}
   cancel-in-progress: true
 
 permissions:
@@ -56,6 +64,7 @@ env:
 jobs:
   # Seconds: whether this commit already passed here (.github/actions/already-green).
   gate:
+    if: github.event_name != 'pull_request' || github.event.label.name == 'full checks'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -76,6 +85,10 @@ jobs:
     if: needs.gate.outputs.green != 'true'
     name: iOS device on xcode-27
     runs-on: xcode-27
+    # Pull requests get one Mac at a time here, so that a release finds the others free.
+    concurrency:
+      group: ${{ github.event_name == 'pull_request' && 'pull-request-ios' || format('{0}-ios-device', github.run_id) }}
+      queue: max
     timeout-minutes: 75
     env:
       RUBYLIGHT_NETWORK_SDKS: '1'
@@ -147,6 +160,10 @@ jobs:
     if: needs.gate.outputs.green != 'true'
     name: iOS simulator on xcode-27
     runs-on: xcode-27
+    # Pull requests get one Mac at a time here, so that a release finds the others free.
+    concurrency:
+      group: ${{ github.event_name == 'pull_request' && 'pull-request-ios' || format('{0}-ios-simulator', github.run_id) }}
+      queue: max
     timeout-minutes: 75
     env:
       RUBYLIGHT_NETWORK_SDKS: '1'
@@ -228,6 +245,10 @@ jobs:
     name: Apple TV
     # The tvOS SDK comes with Xcode but is downloaded on demand; this image has room for it.
     runs-on: xcode-27
+    # Pull requests get one Mac at a time here, so that a release finds the others free.
+    concurrency:
+      group: ${{ github.event_name == 'pull_request' && 'pull-request-ios' || format('{0}-tvos', github.run_id) }}
+      queue: max
     timeout-minutes: 120
     env:
       RUBYLIGHT_NETWORK_SDKS: '1'
@@ -269,7 +290,7 @@ jobs:
         id: media-cache
         with:
           path: client/protocol/target/ios-native/appletvos-*/prefix
-          key: tvos-media-${{ runner.arch }}-${{ hashFiles('client/protocol/desktop-media/ios-deps.sh', 'client/protocol/desktop-media/ffmpeg-patches/macos/*.patch', 'client/protocol/vendor/sdl3-src/patches/metal-command-queue.patch', 'client/protocol/vendor/sdl3-src/patches/ios-dualsense-triggers.patch', 'client/protocol/vendor/sdl3-src/patches/mfi-back-buttons.patch', 'client/protocol/vendor/sdl3-src/patches/ios-audio-session-close.patch', 'client/protocol/vendor/sdl3-src/patches/tvos-pq-present.patch', 'client/protocol/vendor/sdl3-src/patches/tvos-back-leaves.patch', 'client/protocol/vendor/sdl3-src/patches/tvos-remote-keys.patch') }}
+          key: tvos-media-${{ runner.arch }}-${{ hashFiles('client/protocol/desktop-media/ios-deps.sh', 'client/protocol/desktop-media/ffmpeg-patches/macos/*.patch', 'client/protocol/vendor/sdl3-src/patches/metal-command-queue.patch', 'client/protocol/vendor/sdl3-src/patches/ios-dualsense-triggers.patch', 'client/protocol/vendor/sdl3-src/patches/mfi-back-buttons.patch', 'client/protocol/vendor/sdl3-src/patches/ios-audio-session-close.patch', 'client/protocol/vendor/sdl3-src/patches/tvos-pq-present.patch', 'client/protocol/vendor/sdl3-src/patches/tvos-back-leaves.patch', 'client/protocol/vendor/sdl3-src/patches/tvos-remote-keys.patch', 'client/protocol/vendor/sdl3-src/patches/tvos-keyboard-text.patch', 'client/protocol/vendor/sdl3-src/patches/tvos-remote-swipe.patch') }}
       - name: Build and verify the Apple TV .ipa (aarch64-apple-tvos)
         run: |
           python3 desktop/package-ios.py --tvos --ipa

@@ -6,6 +6,10 @@ This is the dated measurement record. For a guided comparison, start with the [p
 
 | Find a result | Recorded evidence |
 | --- | --- |
+| Text that flickers on a quiet PyroWave desktop: two picture sizes in turn, a contributor's measurement and the replay behind the fix | [December 31, PyroWave repeats on a quiet desktop](#december-31-pyrowave-repeats-on-a-quiet-desktop) |
+| Windows GPU encoding after a keyframe | [December 30, NVENC keyframes and overlap](#december-30-nvenc-keyframes-and-overlap) |
+| Windows timers and claim CPU cost | [December 30, Windows frame claim timers](#december-30-windows-frame-claim-timers) |
+| Host readback, native XInput, AMF H.264 header repair, packet recording and x264 wrapper | [December 29, host CPU work](#december-29-host-cpu-work) |
 | Linux host | [December 24, UDP, audio and capture measurements](#december-24-linux-host-integration) |
 | Nightjar PyroWave on Apple silicon | [December 16, contributor measurements on an M6 at 4K120](../client/docs/pyrowave-decode.md#apple-silicon-with-native-metal) · CPU, KosmicKrisp and native Metal across two client builds |
 | Each game frame sent once, as it arrives: frames held back, lost and repeated in ten replayed 60 fps sessions and in twenty runs on the RX 7900 XT, beside a second animated window, with hitches, at exactly 60 and 120 fps, 8.0.1 against the change | [December 22, each game frame once, as it arrives](#december-22-each-game-frame-once-as-it-arrives) |
@@ -44,6 +48,191 @@ This is the dated measurement record. For a guided comparison, start with the [p
 | PyroWave encode overlap, send buffer, Nightjar receive path | [November 10, PyroWave at 1.4 Gbps](#november-10-pyrowave-at-14-gbps-to-a-780m-laptop) |
 | Temporal upscaler for Nightjar (SGSR 2 adaptation), not landed | [November 16, temporal upscaler](#november-16-a-temporal-upscaler-for-nightjar-measured-offline-not-landed) |
 | A capped path and a busy PC | [November 17, a capped path holds its learned rate](#november-17-a-capped-path-holds-its-learned-rate-and-a-busy-pc-is-not-the-network) |
+
+## December 31, PyroWave repeats on a quiet desktop
+
+Host: 8.1.5 on Linux 7.4, KWin 6.8.4, RX 9070 XT (Mesa 26.3.3), Ryzen 7 7800X3D.
+Client: Nightjar 8.1.3 on Windows 11, GTX 1070 Ti, 144 Hz. Measured by a
+contributor (#505). "Larger repeats" is their build, which raised the repeats to the
+size of the new pictures. It did not land; see the replay below. The stream was 1440p at
+110 fps with VRR, HDR 10-bit 4:4:4 PyroWave at 850 Mbps, between two sites. This is
+above the 607 Mbps floor and below the 1296 Mbps recommendation for that size.
+
+A full-screen page of white text on blue scrolled for 5 s, stood still for 12 s and
+then changed one 40×40 square ten times a second. The client's screen was read back
+in the still part and in the square's part, 100 times in about 2 s each, over
+1280×960 pixels of text that did not include the square. A pixel counts as changed
+when a channel moved by more than 4 of 255 between two reads. Fringe is the mean
+difference between red and green on the letters, which are white in the source. Four
+runs of the old build, the last one after a restart, then four of the new one.
+
+| | Before | Larger repeats |
+| --- | ---: | ---: |
+| Text pixels changed at once, largest per run, square blinking | 71.6, 85.8, 82.3, 78.5 % | 2.6, 2.6, 2.6, 41.5 % |
+| Fringe on the still page after scrolling | 14.3–15.9 | 8.6 |
+| Sent, still page | 406 Mbps | 685 Mbps |
+| Sent, square blinking (log windows wholly inside that part) | 376–391 Mbps | 656–713 Mbps |
+| Mean send stage, square blinking | 12.6–13.3 ms | 13.2–14.7 ms |
+
+Before, new pictures got 16.7 ms of the bitrate and the repeats between them 9.1 ms,
+so the same text alternated between two qualities. The last run with larger repeats
+still had three large changes in 2 s. Their cause was not traced; a new picture less
+than 16.7 ms after the previous encode still gets only the time since that encode.
+Unrecoverable frames came at 1.0 and 3.9 a minute in the two longer sessions before
+(39 and 3 minutes) and at 3.3 a minute in the one after (6 minutes). Those sessions
+differ in length and content, so they do not show whether the larger repeats lose
+more on this link.
+
+The installed 8.1.5 was measured, not `main`, with this change rebuilt from its tag.
+That build left out PipeWire explicit sync, as the published package does. A first
+build with it stopped capturing on KWin after a few seconds, the fault 2c1e3be4c6
+describes, and its three runs are left out. The Windows host was not measured.
+
+**What landed instead.** A new picture waits until the one before it has left: the
+sender replaces only a picture it has not begun. Larger repeats therefore delay the
+next change, and a still VRR desktop is sent again 48 times a second for as long as
+it stays still. So the repeats keep one stream period, and new pictures on a desktop
+whose picture is sent again between them get the same. Video at 24-60 fps has no
+repeats between its pictures and keeps up to 1/60 s.
+
+A replay without hardware ran the budget rule and the resend clock for 20 s a case,
+the first 2 s left out. The sender's pace equals the bitrate, the slowest that still
+fits. "Wait" is what a change at a random moment waits for the picture in flight,
+"sent" is from the encode of a new picture to its last packet (mean / largest),
+"changes" how often per second the size of the pictures changes by over an eighth.
+
+| Case | Rule | Bitrate used | Changes a second | Wait | Sent |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 110 fps VRR, still | before | 44 % | 0 | 2.0 ms | - |
+| | larger repeats | 80 % | 0 | 6.7 ms | - |
+| | landed | 44 % | 0 | 2.0 ms | - |
+| 110 fps VRR, caret at 2 Hz | before | 46 % | 3.8 | 2.2 ms | 17.1 / 18.6 ms |
+| | larger repeats | 82 % | 0 | 6.8 ms | 24.1 / 26.2 ms |
+| | landed | 45 % | 0 | 2.0 ms | 9.5 / 11.0 ms |
+| 110 fps VRR, typing | before | 50 % | 11.1 | 2.6 ms | 18.3 / 25.4 ms |
+| | larger repeats | 84 % | 0 | 7.0 ms | 22.6 / 33.0 ms |
+| | landed | 46 % | 0 | 2.1 ms | 10.7 / 17.8 ms |
+| 120 fps without VRR, spinner at 10 Hz | before | 50 % | 19.9 | 2.4 ms | 16.7 / 16.7 ms |
+| | larger repeats | 67 % | 20.0 | 4.5 ms | 16.7 / 16.7 ms |
+| | landed | 42 % | 0 | 1.7 ms | 8.3 / 8.3 ms |
+
+At 60 fps all three are the same. In no case (60, 110, 120 and 240 fps, with and
+without VRR; still, caret, spinner, typing, video at 24, 30 and 60 fps, full rate)
+did the landed rule use more of the bitrate or wait longer than before. The price:
+new pictures on a quiet desktop are as sharp as its repeats already were, not
+sharper, and after a hitch long enough for a repeat the next four pictures of a
+video get one stream period too. Two new pictures less than a stream period apart
+still give the second a smaller one, about 0.7 changes a second with a spinner and a
+caret together on VRR, before 19.7. The landed rule was not run on hardware.
+
+## December 30, NVENC keyframes and overlap
+
+NVIDIA L4 (data center card), Windows Server 2022, driver 621.40. A hardware test
+cycled four synthetic D3D12 textures through HEVC. A separate loopback UDP sender
+paced 1280-byte chunks at 50 or 100 Mbps. Presentation times came from a simulated
+latest-picture source. The test omitted physical capture, packet headers, FEC and
+client display. The recovery, HDR, chroma, CUDA and fence checks passed.
+
+The candidate admitted only one picture while NVENC held a requested keyframe,
+unless the driver requested another input. Each arm ran twice in reverse order,
+180 pictures per run. Every 14 pictures a keyframe request arrived 400 µs before
+the next source tick, with an additional burst of consecutive requests. The age is
+the median time from presentation to the first send of the following inter picture
+(26 samples per arm, excluding startup). Rates include the bursts and exclude the
+first 20 pictures of each run.
+
+| Source | Mbps | Age, two slots → guard (ms) | Pictures/s, two slots → guard |
+| --- | ---: | ---: | ---: |
+| 1440p120 | 50 | 14.74 → 13.76 | 118.70 → 110.01 |
+| 1440p120 | 100 | 15.72 → 13.76 | 117.83 → 109.74 |
+| 4K60 | 50 | 26.85 → 21.06 | 59.94 → 55.29 |
+| 4K60 | 100 | 29.15 → 21.98 | 60.02 → 55.16 |
+| 4K120 | 50 | 15.94 → 12.20 | 118.95 → 110.57 |
+| 4K120 | 100 | 16.06 → 13.68 | 119.07 → 109.56 |
+
+Waiting through the keyframe often skipped a source picture. The default keeps two
+slots. A second trial compared two slots, one slot and timed overlap on steady
+120 and 240 Hz sources. At 1440p240, the two runs with two slots ranged from
+187.88 to 239.99 pictures/s. That variation precludes a reliable timing rule.
+Replaying the published December 2 median and p99 conversion and encode times
+with a 2.25× pixel-count extrapolation to 4K also produced a counterexample.
+At 240 Hz, timed overlap with a 500 µs margin fell from 187.0 to 186.2 pictures/s
+even with a punctual timer. These extrapolated rates are model results.
+
+## December 30, Windows frame claim timers
+
+Only streams set to **Fixed grid** without VRR use the grid timer. **On arrival**
+is the default, and VRR always uses it. Its wait changes when the next picture
+is due while the encoder still has an output signal armed. Earlier output
+polls and repeats stay on ordinary waits.
+
+On a Windows laptop with a fixed 60 Hz panel, an optimized timing probe scheduled
+240 claims per second. It used the real waitable timer on an input-priority thread.
+Each arm ran twice for 1,440 deadlines in reverse order. The grid case always had
+a fresh picture. The arrival case armed two signals, simulating pending capture
+and encoder wakes without interrupting the wait.
+
+| Wait | Mean overshoot, µs | p95 overshoot, µs | Thread CPU, % of one logical core |
+| --- | ---: | ---: | ---: |
+| Fixed grid, ordinary → precise | 532 → 260 | 1087 → 756 | 0.39 → 0.26 |
+| Two signals, ordinary → precise | 632 → 237 | 1164 → 741 | 1.30 → 0.39 |
+
+Each number averages the two legs. Windows charged thread CPU in increments of
+about 0.26 percentage points per leg, too coarse to infer a saving. The 400 µs
+tail could use at most 96 ms/s of additional spin time at 240 claims per second.
+Late wakes, early signals and grid ticks without a new picture reduce that cost.
+The panel did not present 240 pictures per second.
+
+On a separate Windows PC, two 17-second AMF streams per build requested 120 fps
+from a synthetic WGC window. Both builds delivered 4,043 frames. After discarding
+two seconds per session, p95 time between claims moved from 8.924 to 8.858 ms
+and p95 age at claim from 1.678 to 1.509 ms. The three 10-second 60 fps sessions
+per build showed a wider p95 interval (17.206 → 17.407 ms). Both sets used
+arrival pacing. The fixed-grid figures above are timer measurements only.
+
+### Windows input during the streams
+
+The client sent 1,000 mouse moves and 250 controller reports per second.
+The median of the windows' receive-to-injection medians rose from 90 to 100 µs
+with ordered desktop delivery. The median of their p99 values rose from 120 to
+150 µs. The receive-to-injection clock includes the new handoff, the worker
+wake and the driver call. The test did not time these steps individually.
+The first 60 fps connection's peak control pass fell from 8.274 to
+1.773 ms. The next two fell from 1.466 and 1.444 to 0.326 and 0.388 ms.
+
+In separate 68-second laptop runs at full CPU load after second seven, the
+median of the post-start control maxima fell from 1.740 to 0.336 ms. The largest
+virtual mouse call in each run took 3.17 and 2.59 ms. The control maxima in
+those windows were 3.331 and 0.281 ms. One window reached 6.1 ms when the load
+started, with a 0.58 ms mouse maximum. The queue isolates desktop driver calls,
+but a scheduler delay can still interrupt the control thread.
+
+## December 29, host CPU work
+
+Release microbenchmarks on Linux. Times are median thread CPU times
+from nine warm runs during concurrent builds.
+The XInput fixture counts writes to a stand-in device within one 250 ms
+refresh interval. It excludes Windows driver time.
+
+| Work | Before | After |
+| --- | ---: | ---: |
+| 100,000 identical native XInput reports | 100,000 writes | 1 write |
+| H.264 recovery, 256 KiB keyframe | 70.5 µs | 12.8 µs |
+| Same keyframe, SPS flag already set | 73.5 µs | 7.5 µs |
+| 64 plain datagrams, all sent | 76.7 ns | 58.7 ns |
+| 64 encrypted datagrams, all sent | 72.7 ns | 54.6 ns |
+| x264 wrapper allocations and reallocations over 300 frames | 1,252 | 19 |
+
+H.264 uses the first 64 bytes of the AMF LTR fixture padded with 0x55,
+400 frames per run. The first case clears bit 6 of byte 10 before each run.
+Each ledger run records 200,000 batches of 1,392-byte
+datagrams. With every other packet sent, the plain and encrypted cases
+went from 46.1 to 36.7 ns and 38.3 to 32.6 ns respectively.
+
+The x264 result is the median of nine runs at 640×360, QP 18, four threads
+and four slices, forcing a keyframe every 30 frames. Counts exclude
+libx264 itself. The emitted bytes and piece lengths matched the previous
+wrapper, including oversized slices and a 40-slice case.
 
 ## December 24, Linux host integration
 
@@ -143,6 +332,17 @@ padding, at 8 and 10 bits, 10–150 Mbps and 720p to 4K, and the streams
 above ran without a kernel fault. A still 1080p60 desktop at 40 Mbps now takes 0.25 Mbps
 in H.264 or HEVC instead of 40. Moving pictures kept their quality, at about
 32.0 dB PSNR either way.
+
+Since December 31, 2026, HEVC runs at a constant rate again and the host cuts
+the padding off. At a variable rate the encoder does not keep to its buffer of
+one picture: the first moving picture after a still scene took 12 times its
+share (#511). H.264 and AV1 stay at a variable rate.
+
+Measured by the reporter of #511 on an RX 9060 XT (VCN 5, Mesa 26.3.3), 1080p60
+in 4:4:4 at 85 Mbps, ten times from still to moving: that picture shrank from
+3.79 to 3.06 MB after a cut and from 2.25 to 1.66 MB in a pan, so it is smaller
+but still far over its share. Encoding a moving picture takes 4.3 ms instead of
+7.9, and a still screen stays at 1.6 Mbps.
 
 ## December 22, each game frame once, as it arrives
 
@@ -380,9 +580,9 @@ Replaced pure-Rust `chacha20poly1305` with `ring` (AVX2/AVX-512), added a persis
 | | 576 shards encrypted | 617.12 | **447.48** | **-27.5%** |
 | Ryzen 7 5800X3D (AVX2) | 576 shards encrypted | — | — | **-51.4% (2.06×)** |
 
-### 3. NVENC SDK 13.0 optimizations (not run on NVIDIA hardware)
+### 3. NVENC SDK 13.0 optimizations
 
-No local NVIDIA GPU is present; all five Wave 4 NVENC changes were verified line-by-line against `rust/windows/abi/include/nvEncodeAPI.h` and `dynlink_cuda.h` plus fake-driver / fake-CUDA unit tests in `rust/windows/graphics/src/nvenc/tests/opt_tests.rs` and `cuda.rs`, and are recorded under **Not run on NVIDIA hardware** in [docs/nvenc.md](../docs/nvenc.md):
+All five Wave 4 NVENC changes were verified line-by-line against `rust/windows/abi/include/nvEncodeAPI.h` and `dynlink_cuda.h` plus fake-driver / fake-CUDA unit tests in `rust/windows/graphics/src/nvenc/tests/opt_tests.rs` and `cuda.rs`, and are recorded under **Behaviour taken from NVIDIA's headers** in [docs/nvenc.md](../docs/nvenc.md):
 
 - Zero-SM-contention `lowest_latency` preset (`MULTI_PASS_DISABLED`, `enableAQ = 0`; `balanced`/`reference` keep quarter-res two-pass and spatial AQ).
 - 3-engine Blackwell scaling (`2.45×` vs 2-engine `1.75×`) and `500 Mpix/s` pixel-rate auto-split threshold (`1440p144–360`, `4K120–240`).
@@ -1241,7 +1441,7 @@ These ran while device builds loaded the CPU, so the larger cases' ranges overla
 
 **Short first FEC block (not kept).** Making a spare block into a 32-shard block 0 for whole frames: HEVC 4K60 500 Mbps encoded to first packet 0.417 / 0.505 off against 0.414 / 0.507 on. Frames that large already go block by block (`video_send_early_blocks`), so the option was removed.
 
-**NVENC reference invalidation.** The drain before an invalidation waits on the oldest frame's output fence or completion event instead of 1 ms sleeps; a written frame whose lock stays busy still pauses rather than spins. No NVIDIA hardware here: unit tests only.
+**NVENC reference invalidation.** The drain before an invalidation waits on the oldest frame's output fence or completion event instead of 1 ms sleeps; a written frame whose lock stays busy still pauses rather than spins. Unit tests only.
 
 **Nightjar desktop on Windows** (780M laptop, timing CSV after 5 s, ABBA). PyroWave, D3D11 4:4:4 and planar pictures are drawn straight into the back buffer instead of through a full-size RGBA64 float texture that SDL then copies. `NIGHTJAR_DIRECT_PLANES=0` is the A side.
 

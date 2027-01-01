@@ -46,6 +46,11 @@ final class MediaCodecSession {
     volatile List<String> lowLatencyKeysDropped = new ArrayList<>();
     volatile String lowLatencyKeysDecoder;
     boolean lowLatencyKeysExperimental;
+    // User-supplied custom MediaFormat flags parsed from settings and applied before configure().
+    volatile List<String> customDecoderFlagsApplied = new ArrayList<>();
+    volatile List<String> customDecoderFlagsSkipped = new ArrayList<>();
+    volatile List<String> customDecoderFlagsDropped = new ArrayList<>();
+    private boolean customDecoderFlagsDroppedNoticeShown;
     // Whether the configured decoder is still to be recorded for the next streams once it ran well without vendor keys.
     final AtomicBoolean vendorKeyHangUnrecorded = new AtomicBoolean();
     volatile boolean frameRenderedListenerSet;
@@ -91,8 +96,8 @@ final class MediaCodecSession {
         if (requiredInputBufferSize <= 0) {
             return;
         }
-        int requested = format.containsKey(MediaFormat.KEY_MAX_INPUT_SIZE) ?
-                format.getInteger(MediaFormat.KEY_MAX_INPUT_SIZE) : 0;
+        Integer current = CustomDecoderFlags.tryGetInteger(format, MediaFormat.KEY_MAX_INPUT_SIZE);
+        int requested = current != null ? current : 0;
         format.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, Math.max(requested, requiredInputBufferSize));
     }
 
@@ -160,13 +165,12 @@ final class MediaCodecSession {
     }
 
     static boolean isHdr10PlusProfile(MediaFormat format) {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q || format == null ||
-                !format.containsKey(MediaFormat.KEY_PROFILE)) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q || format == null) {
             return false;
         }
-        int profile = format.getInteger(MediaFormat.KEY_PROFILE);
-        return profile == MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10HDR10Plus ||
-                profile == MediaCodecInfo.CodecProfileLevel.AV1ProfileMain10HDR10Plus;
+        Integer profile = CustomDecoderFlags.tryGetInteger(format, MediaFormat.KEY_PROFILE);
+        return profile != null && (profile == MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10HDR10Plus ||
+                profile == MediaCodecInfo.CodecProfileLevel.AV1ProfileMain10HDR10Plus);
     }
 
     private boolean shouldRequestHdr10PlusProfile(String mimeType) {
@@ -181,10 +185,36 @@ final class MediaCodecSession {
         if (profile == 0) {
             return false;
         }
-        if (!HdrFormatPolicy.passesHdr10Plus(HdrPolicy.displayHdrTypes(r.outputDisplay), r.getStreamTransfer())) {
+        if (!HdrFormatPolicy.passesHdr10Plus(r.displayHdrTypes(), r.getStreamTransfer())) {
             return false;
         }
         return DecoderSelection.supportsProfile(r.decoderFor(r.videoFormat), mimeType, profile);
+    }
+
+    /** The decoder's own output reaches a screen that takes HDR10+. 0 for Dolby Vision's own mime type. */
+    private boolean directHdr10Plus(String mimeType) {
+        return Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+                r.vulkanRenderer == null && r.upscaler == null && r.packing == null &&
+                hdr10PlusProfileForMime(mimeType) != 0 &&
+                (r.videoFormat & MoonBridge.VIDEO_FORMAT_MASK_10BIT) != 0 &&
+                (r.videoFormat & MoonBridge.VIDEO_FORMAT_MASK_YUV444) == 0 &&
+                !r.codecSelector.sdr10 &&
+                (r.prefs == null || r.prefs.hdrFormat != HdrFormatChoice.HDR10) &&
+                HdrFormatPolicy.passesHdr10Plus(r.displayHdrTypes(), r.getStreamTransfer());
+    }
+
+    /**
+     * Newer Snapdragon decoders drop each picture's HDR10+ data once the output fence and decode-order output are both
+     * on, however the data came in. Without the fence it arrives, but a picture takes longer: measured on one such chip,
+     * 13.4 instead of 6.3 ms at 1080p120, 16 instead of 6.5 ms at 60 fps. That is felt more than the data is seen, so
+     * the fence goes only for "HDR10+ (adds delay)", where a PC that sends HDR10+ meets a screen that shows it.
+     */
+    void keepHdr10PlusData(MediaFormat format, String mimeType) {
+        if (r.prefs != null && r.prefs.hdrFormat == HdrFormatChoice.HDR10_PLUS &&
+                r.codecSelector.hostSendsHdr10Plus && !r.wantVulkan && !Boolean.FALSE.equals(r.currentHdrMode) &&
+                directHdr10Plus(mimeType)) {
+            VendorLowLatencyKeys.dropOutputFence(format);
+        }
     }
 
     private boolean owns(MediaCodec codec) {
@@ -201,6 +231,7 @@ final class MediaCodecSession {
         if (!r.vulkanHelper.handOverFromVulkan() || !owns(codec)) {
             return false;
         }
+        boolean configureHdr = false;
         // Set HDR metadata if present
         if (r.packing != null) {
             Packed444.sampleDataFormat(format);
@@ -209,16 +240,17 @@ final class MediaCodecSession {
                 throw new IllegalStateException("Packed full-chroma reconstruction is unavailable");
             }
         } else {
-            boolean hdr = r.currentHdrMode != null ? r.currentHdrMode : r.codecSelector.assumesHdr();
-            MediaCodecHdrControl.applyConfigureColor(format, hdr, r.getPreferredColorSpace(), r.currentHdrMetadata, r.getStreamTransfer());
+            configureHdr = r.currentHdrMode != null ? r.currentHdrMode : r.codecSelector.assumesHdr();
+            if (r.upscaler != null) {
+                if (configureHdr != r.upscaler.drawsPqWarp()) r.upscalingPolicy.fail(UpscalingPolicy.Reason.HDR);
+                if (r.upscalingPolicy.getReason() != UpscalingPolicy.Reason.NONE) r.vulkanHelper.closeUpscaler();
+            }
+            MediaCodecHdrControl.applyConfigureColor(format, configureHdr, r.getPreferredColorSpace(),
+                    r.upscaler == null ? r.currentHdrMetadata : null, r.getStreamTransfer());
         }
 
         LimeLog.info("Configuring with format: " + format);
 
-        if (r.upscaler != null && r.packing == null) {
-            if (Boolean.TRUE.equals(r.currentHdrMode)) r.upscalingPolicy.fail(UpscalingPolicy.Reason.HDR);
-            if (r.upscalingPolicy.getReason() != UpscalingPolicy.Reason.NONE) r.vulkanHelper.closeUpscaler();
-        }
         if (r.wantVulkan && r.vulkanRenderer == null) {
             VulkanRendererBridge created = r.vulkanHelper.createVulkanRenderer();
             r.reconfigure.publishVulkanRenderer(created);
@@ -281,24 +313,27 @@ final class MediaCodecSession {
         // Set dolbyVisionActive BEFORE start() so an immediate async MediaCodec.Callback.onError
         // triggers dvRuntimeFallback cleanly instead of retrying the broken DV decoder (nightjar#249).
         r.dolbyVisionActive = dolbyVision;
+        if (r.packing == null) {
+            MediaCodecHdrControl.noteConfiguredHdrStaticInfo(r, configureHdr, r.currentHdrMetadata);
+        }
         try {
             codec.start();
         } catch (RuntimeException e) {
             r.dolbyVisionActive = false;
+            r.hdrStaticMetadataState.compareAndSet(HdrDisplayDiagnostics.StaticMetadataState.CONFIGURED,
+                    HdrDisplayDiagnostics.StaticMetadataState.ABSENT);
             throw e;
         }
 
         if (!owns(codec)) return false;
         r.configuredFormat = format;
-        boolean directSurface = r.vulkanRenderer == null && r.upscaler == null && r.packing == null;
         int hdr10PlusProfile = hdr10PlusProfileForMime(mimeType);
-        boolean directHdr10Plus = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
-                directSurface && !dolbyVision && hdr10PlusProfile != 0 &&
-                (r.videoFormat & MoonBridge.VIDEO_FORMAT_MASK_10BIT) != 0 &&
-                (r.videoFormat & MoonBridge.VIDEO_FORMAT_MASK_YUV444) == 0 &&
-                !r.codecSelector.sdr10 &&
-                (r.prefs == null || r.prefs.hdrFormat != HdrFormatChoice.HDR10) &&
-                HdrFormatPolicy.passesHdr10Plus(HdrPolicy.displayHdrTypes(r.outputDisplay), r.getStreamTransfer());
+        boolean directHdr10Plus = directHdr10Plus(mimeType);
+        if (directHdr10Plus && VendorLowLatencyKeys.asksForFenceInDecodeOrder(format) &&
+                MediaCodecHelper.losesHdr10PlusWithFence(r.decoderFor(r.videoFormat).getName())) {
+            LimeLog.info("HDR10+ is left out, the stream is HDR10: this decoder needs longer for HDR10+");
+            directHdr10Plus = false;
+        }
         r.vulkanHelper.noteHdr10PlusSeen();
         r.directHdr10Plus = directHdr10Plus;
         r.directHdr10PlusProfileSupported = directHdr10Plus &&
@@ -346,14 +381,15 @@ final class MediaCodecSession {
             return;
         }
         Bundle params = new Bundle();
-        if (format.containsKey(MediaFormat.KEY_LOW_LATENCY)) {
-            params.putInt(MediaCodec.PARAMETER_KEY_LOW_LATENCY, format.getInteger(MediaFormat.KEY_LOW_LATENCY));
+        Integer lowLatency = CustomDecoderFlags.tryGetInteger(format, MediaFormat.KEY_LOW_LATENCY);
+        if (lowLatency != null) {
+            params.putInt(MediaCodec.PARAMETER_KEY_LOW_LATENCY, lowLatency);
         }
         List<String> vendorParams = MediaCodecHelper.getIntegerVendorParameters(codec.getName());
         if (vendorParams != null) {
             for (String key : vendorParams) {
                 if (format.containsKey(key)) {
-                    params.putInt(key, format.getInteger(key));
+                    CustomDecoderFlags.copyScalarToBundle(params, key, format, key);
                 }
             }
         }
@@ -646,8 +682,45 @@ final class MediaCodecSession {
         return vendorLowLatency;
     }
 
+    CustomDecoderFlags prepareCustomDecoderFlags() {
+        String raw = r.prefs != null ? r.prefs.customDecoderFlags : null;
+        CustomDecoderFlags flags = CustomDecoderFlags.parse(raw);
+        customDecoderFlagsApplied = new ArrayList<>();
+        customDecoderFlagsDropped = new ArrayList<>();
+        customDecoderFlagsSkipped = new ArrayList<>(flags.invalidLabels());
+        if (flags.hasEntries()) {
+            LimeLog.info("Custom decoder flags configured: " + flags.describeEntries());
+        }
+        if (flags.hasInvalid()) {
+            LimeLog.warning("Custom decoder flags skipped (invalid): " + flags.describeInvalid());
+        }
+        return flags;
+    }
+
+    void recordCustomFlagsAttempt(CustomDecoderFlags flags, CustomDecoderFlags.ApplyResult result, boolean dropped) {
+        List<String> skipped = new ArrayList<>(flags.invalidLabels());
+        if (result != null && result.hasSkipped()) {
+            skipped.addAll(result.skipped);
+        }
+        customDecoderFlagsSkipped = skipped;
+        if (dropped) {
+            customDecoderFlagsApplied = new ArrayList<>();
+            customDecoderFlagsDropped = new ArrayList<>(flags.entryLabels());
+        } else {
+            customDecoderFlagsApplied = result != null ? new ArrayList<>(result.applied) : new ArrayList<>();
+            customDecoderFlagsDropped = new ArrayList<>();
+        }
+    }
+
     List<String> recordTryKeys(MediaFormat mediaFormat, MediaCodecInfo selectedDecoderInfo, String mimeType,
                                int tryNumber, boolean vendorLowLatency, List<String> firstTryKeys) {
+        return recordTryKeys(mediaFormat, selectedDecoderInfo, mimeType, tryNumber, vendorLowLatency,
+                firstTryKeys, CustomDecoderFlags.empty());
+    }
+
+    List<String> recordTryKeys(MediaFormat mediaFormat, MediaCodecInfo selectedDecoderInfo, String mimeType,
+                               int tryNumber, boolean vendorLowLatency, List<String> firstTryKeys,
+                               CustomDecoderFlags activeCustomFlags) {
         List<String> vendorParams = MediaCodecHelper.getIntegerVendorParameters(selectedDecoderInfo.getName());
         List<String> triedKeys = MediaCodecHelper.requestedTuningKeys(mediaFormat, vendorParams);
         if (firstTryKeys == null) {
@@ -655,8 +728,16 @@ final class MediaCodecSession {
         }
         lowLatencyKeysDropped = MediaCodecHelper.droppedTuningKeys(firstTryKeys, triedKeys);
         lowLatencyKeysApplied = triedKeys;
-        r.lowLatencyKeysVendor = vendorLowLatency ?
+        List<String> vendorAdded = vendorLowLatency ?
                 vendorAddedKeys(triedKeys, mimeType, selectedDecoderInfo, tryNumber, vendorParams) : new ArrayList<>();
+        if (activeCustomFlags != null && activeCustomFlags.hasEntries() && !vendorAdded.isEmpty()) {
+            java.util.Set<String> customKeys = activeCustomFlags.keys();
+            vendorAdded.removeIf(entry -> {
+                int eq = entry.indexOf('=');
+                return eq > 0 && customKeys.contains(entry.substring(0, eq));
+            });
+        }
+        r.lowLatencyKeysVendor = vendorAdded;
         if (!r.lowLatencyKeysVendor.isEmpty()) {
             vendorKeysRequestedOnTry = true;
         }
@@ -685,12 +766,22 @@ final class MediaCodecSession {
                 " tuning keys applied: " +
                 MediaCodecTelemetry.describeKeys(lowLatencyKeysApplied) + "; dropped after rejected configures: " +
                 MediaCodecTelemetry.describeKeys(lowLatencyKeysDropped) +
-                (hung != null ? "; dropped after a hang: " + MediaCodecTelemetry.describeKeys(hung.keys) : ""));
+                (hung != null ? "; dropped after a hang: " + MediaCodecTelemetry.describeKeys(hung.keys) : "") +
+                (!customDecoderFlagsApplied.isEmpty() ? "; custom flags applied: " +
+                        MediaCodecTelemetry.describeKeys(customDecoderFlagsApplied) : "") +
+                (!customDecoderFlagsDropped.isEmpty() ? "; custom flags dropped after rejected configures: " +
+                        MediaCodecTelemetry.describeKeys(customDecoderFlagsDropped) : "") +
+                (!customDecoderFlagsSkipped.isEmpty() ? "; custom flags skipped: " +
+                        MediaCodecTelemetry.describeKeys(customDecoderFlagsSkipped) : ""));
         r.dolbyVisionActive = dolbyVision;
         r.restartRecreates = MediaCodecHdrControl.restartRecreates(selectedDecoderInfo.getName(), lowLatencyKeysApplied);
         if (r.restartRecreates) {
             LimeLog.info("Decoder " + selectedDecoderInfo.getName() + " restarts as a new codec:" +
                     " stop() and configure() are not safe on it as it is set up");
+        }
+        if (!customDecoderFlagsDroppedNoticeShown && !customDecoderFlagsDropped.isEmpty()) {
+            customDecoderFlagsDroppedNoticeShown = true;
+            showNoticeOnce(R.string.custom_decoder_flags_dropped_notice);
         }
         if (!vendorKeysHangNoticeShown && "hang".equals(vendorLowLatencyOffReason) && hung != null) {
             vendorKeysHangNoticeShown = true;
@@ -775,6 +866,8 @@ final class MediaCodecSession {
         if (r.streamStartMs < 0) {
             r.streamStartMs = System.currentTimeMillis();
             r.streamStartUptimeMs = SystemClock.uptimeMillis();
+            r.hdrDisplayDiagnostics.reset();
+            r.hdrStaticMetadataState.set(HdrDisplayDiagnostics.StaticMetadataState.ABSENT);
         }
         synchronized (r.reconfigure.vulkanRateLock) {
             r.streamFrameRateMilliHz = FramePacingPolicy.negotiatedFrameRateMilliHz(
@@ -812,8 +905,7 @@ final class MediaCodecSession {
                 r.activity.runOnUiThread(() -> {
                     StreamMessages messages = StreamMessages.activeFor(r.activity);
                     if (messages != null) {
-                        if (r.prefs != null && r.prefs.disableWarnings) messages.note(r.context.getString(fallback));
-                        else messages.alert(fallback, Toast.LENGTH_LONG);
+                        messages.fullColorLost(r.context.getString(fallback));
                     } else {
                         Toast.makeText(r.context, fallback, Toast.LENGTH_LONG).show();
                     }
@@ -890,7 +982,8 @@ final class MediaCodecSession {
             String diagnostics = vulkan.getDiagnosticsText();
             if (diagnostics != null) r.vulkanHelper.vulkanDiagnostics = diagnostics;
             r.vulkanHelper.noteHdr10PlusSeen();
-            vulkan.stop();
+            r.vulkanHelper.report.drain(r, vulkan);
+            vulkan.stop();  // addRecentStreamRow takes what it still counted
         }
         // Volatile read, never the recovery monitor: a publish racing this stop is either seen
         // here or refused by publishUpscaler (stopping is already set above) and closed by its

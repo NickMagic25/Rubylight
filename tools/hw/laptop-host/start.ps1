@@ -30,7 +30,7 @@ param(
     [string]$Root = 'C:\tests\laptop-host',
     [string]$Package = 'C:\Users\ramaz\rc4\pkg',
     [int]$Port = 48123,
-    [string]$Bind = '192.168.4.12',
+    [string]$Bind = '192.168.6.12',
     [int]$Seconds = 1500,
     [string]$Motion = 'jitter:8.333,16.667,8.333,25,16.667',
     [switch]$WindowCapture,

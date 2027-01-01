@@ -62,7 +62,7 @@ public class PcViewHostActionsTest {
             String web = TestHosts.serverInfo("apollo-http-serverinfo.xml");
             String[] replies = {web.replace("</root>", "<PairingGuide>1</PairingGuide></root>"), web,
                     "<root status_code=\"200\"><PairStatus>0</PairStatus><PairingGuide>2</PairingGuide></root>"};
-            int[] guides = {R.string.pair_guide_devices, R.string.pair_pairing_help, R.string.pair_guide_generic};
+            int[] guides = {R.string.pair_guide_devices, R.string.pair_guide_generic, R.string.pair_guide_generic};
             for (int i = 0; i < guides.length; i++) {
                 ShadowBuild.setModel(i == 0 ? "Pocket 2" : i == 1 ? "" : "bad\nname");
                 pc.caps = TestHosts.caps(replies[i]);
@@ -226,6 +226,10 @@ public class PcViewHostActionsTest {
             ComputerDetails running = pc("running", "Den", ComputerDetails.State.ONLINE, PairingManager.PairState.PAIRED);
             running.runningGameId = 7;
             support.report(running);
+            ComputerDetails shared = pc("shared", "Studio", ComputerDetails.State.ONLINE, PairingManager.PairState.PAIRED);
+            shared.runningGameId = 7;
+            shared.caps = com.limelight.nvstream.http.TestHosts.quitTarget("none");
+            support.report(shared);
             ComputerDetails ready = pc("ready", "Office", ComputerDetails.State.ONLINE, PairingManager.PairState.PAIRED);
             support.report(ready);
             ComputerDetails apollo = pc("apollo", "Apollo", ComputerDetails.State.ONLINE, PairingManager.PairState.NOT_PAIRED);
@@ -237,6 +241,9 @@ public class PcViewHostActionsTest {
 
             assertEquals(labels(screen, R.string.applist_menu_resume, R.string.library_open, R.string.pc_menu_settings,
                     R.string.host_menu_manage, R.string.applist_menu_quit), HostMenuFixture.titles(sheetFor(screen, "Den")));
+            java.util.List<String> anotherDevices = HostMenuFixture.titles(sheetFor(screen, "Studio"));
+            assertTrue(anotherDevices.contains(screen.getString(R.string.applist_menu_resume)));
+            assertFalse("only another device may quit it", anotherDevices.contains(screen.getString(R.string.applist_menu_quit)));
             assertEquals(labels(screen, R.string.library_open, R.string.pc_menu_settings, R.string.host_menu_manage),
                     HostMenuFixture.titles(sheetFor(screen, "Office")));
             assertEquals(labels(screen, R.string.pcview_menu_pair_pc, R.string.pair_otp_title, R.string.discovery_help,
@@ -250,6 +257,36 @@ public class PcViewHostActionsTest {
             support.report(pc("lost", "Loft", ComputerDetails.State.OFFLINE, PairingManager.PairState.PAIRED));
             assertEquals(labels(screen, R.string.pc_menu_settings, R.string.host_menu_manage),
                     HostMenuFixture.titles(sheetFor(screen, "Loft")));
+        } finally {
+            controller.pause().stop().destroy();
+        }
+    }
+
+    /** One that was set up again shows another certificate and counts as away. Its way back is a new PIN. */
+    @Test
+    public void aPcWithAnotherCertificateOffersToPairAgainInsteadOfWaking() throws Exception {
+        ActivityController<Library> controller = support.pairingScreen(new CountDownLatch(1), 47989);
+        try {
+            Library screen = controller.get();
+            ComputerDetails away = pc("host-uuid", "PC", ComputerDetails.State.OFFLINE, PairingManager.PairState.PAIRED);
+            away.macAddress = "02:00:00:00:00:01";
+            away.anotherCertificate = true;
+            support.report(away);
+            assertEquals(labels(screen, R.string.pair_again, R.string.pcview_menu_send_wol, R.string.pc_menu_settings,
+                    R.string.host_menu_manage), HostMenuFixture.titles(sheetFor(screen, "PC")));
+
+            GridView grid = screen.findViewById(R.id.fragmentView);
+            grid.performItemClick(null, 0, 0);
+            assertTrue(screen.woken.isEmpty());
+            AlertDialog reason = ReflectionHelpers.getField(screen.hostActions(), "errorDialog");
+            assertEquals(screen.getString(R.string.pc_another_answers), text(reason, android.R.id.message));
+            assertEquals(screen.getString(R.string.pair_again),
+                    reason.getButton(AlertDialog.BUTTON_POSITIVE).getText().toString());
+            assertFalse("only the player starts it", screen.hostActions().isPairing());
+            reason.getButton(AlertDialog.BUTTON_POSITIVE).performClick();
+            Shadows.shadowOf(Looper.getMainLooper()).idle();
+            assertTrue(screen.hostActions().isPairing());
+            screen.hostActions().cancelPairing();
         } finally {
             controller.pause().stop().destroy();
         }
@@ -462,6 +499,59 @@ public class PcViewHostActionsTest {
     }
 
     @Test
+    public void hiddenDevicesReturnByKeyAndCanAlwaysBeRevealed() {
+        ActivityController<Library> controller = support.emptyScreen(new CountDownLatch(0));
+        try {
+            Library screen = controller.get();
+            ComputerDetails paired = pc("a", "Office", ComputerDetails.State.ONLINE, PairingManager.PairState.PAIRED);
+            ComputerDetails found = pc("b", "Office", ComputerDetails.State.ONLINE, PairingManager.PairState.NOT_PAIRED);
+            support.report(paired);
+            support.report(found);
+            GridView grid = screen.findViewById(R.id.fragmentView);
+            assertEquals(2, grid.getCount());
+            changeVisibility(screen, "b", R.string.hide_device);
+            assertEquals(1, grid.getCount());
+            assertSame(screen.findComputer("a"), grid.getItemAtPosition(0));
+            changeVisibility(screen, "a", R.string.hide_device);
+            assertEquals(0, grid.getCount());
+            assertEquals(PairingManager.PairState.PAIRED, paired.pairState);
+            controller.pause().stop().destroy();
+            controller = support.emptyScreen(new CountDownLatch(0));
+            screen = controller.get();
+            found.name = "Renamed";
+            found.activeAddress = new ComputerDetails.AddressTuple("192.0.2.9", 47989);
+            support.report(found);
+            support.report(paired);
+            support.report(found);
+            grid = screen.findViewById(R.id.fragmentView);
+            assertEquals(0, grid.getCount());
+            TextView reveal = screen.findViewById(R.id.show_hidden_devices);
+            assertTrue(reveal.isShown());
+            assertEquals(screen.getString(R.string.show_hidden_devices, 2), reveal.getText().toString());
+            reveal.performClick();
+            assertEquals(2, grid.getCount());
+            changeVisibility(screen, "b", R.string.unhide_device);
+            reveal.performClick();
+            assertEquals(1, grid.getCount());
+            assertSame(screen.findComputer("b"), grid.getItemAtPosition(0));
+            reveal.performClick();
+            changeVisibility(screen, "a", R.string.unhide_device);
+            assertFalse(reveal.isShown());
+            assertEquals(2, grid.getCount());
+        } finally {
+            controller.pause().stop().destroy();
+        }
+    }
+
+    private static void changeVisibility(Library screen, String key, int action) {
+        screen.showComputerMenu(screen.findComputer(key));
+        com.limelight.ui.ActionSheet menu = (com.limelight.ui.ActionSheet) ShadowDialog.getLatestDialog();
+        HostMenuFixture.open(menu, R.string.host_menu_manage);
+        assertTrue(HostMenuFixture.button(menu, action).performClick());
+        Shadows.shadowOf(Looper.getMainLooper()).idle();
+    }
+
+    @Test
     public void aRenamedPcTakesItsNewPlaceInTheList() {
         ActivityController<Library> controller = support.pairingScreen(new CountDownLatch(0), 47989);
         try {
@@ -492,8 +582,8 @@ public class PcViewHostActionsTest {
             assertNotNull(sheet);
             assertTrue(sheet.isShowing());
             android.view.View choices = sheet.findViewById(android.R.id.content);
-            assertNotNull(button(choices, screen.getString(R.string.ip_hint)));
-            assertTrue(button(choices, screen.getString(R.string.addpc_scan_code)).performClick());
+            assertNotNull(button(choices, screen.getString(R.string.addpc_type_address)));
+            assertTrue(button(choices, screen.getString(R.string.addpc_scan_qr)).performClick());
             Intent scan = Shadows.shadowOf(screen).getNextStartedActivity();
             assertTrue(scan.getBooleanExtra(com.limelight.preferences.AddComputerManually.EXTRA_SCAN, false));
         } finally {
@@ -605,6 +695,7 @@ public class PcViewHostActionsTest {
                     java.util.List<String> actions = new java.util.ArrayList<>();
                     collectActions(sheet.findViewById(android.R.id.content), actions);
                     assertTrue(where + ": " + actions, actions.contains(screen.getString(R.string.host_menu_rename)));
+                    assertTrue(where + ": " + actions, actions.contains(screen.getString(R.string.hide_device)));
                     assertTrue(where + ": " + actions, actions.contains(screen.getString(R.string.pcview_menu_delete_pc)));
                     sheet.dismiss();
                     Shadows.shadowOf(Looper.getMainLooper()).idle();

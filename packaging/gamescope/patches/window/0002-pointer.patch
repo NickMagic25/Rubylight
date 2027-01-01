@@ -1,0 +1,77 @@
+Punktfunk 0002 by Enrico Bühler (unom), MIT, Copyright (c) 2026 unom - Enrico Bühler.
+Adapted 2026-12-31 for RamazanKara’s Rubylight (formerly Butterpollo), Gamescope 3.17.3,
+single PipeWire stream and packed RGB capture. See ../../README.md for licensing.
+
+Gamescope, Valve Corporation and NVIDIA Corporation, BSD-2-Clause.
+https://github.com/RamazanKara/Rubylight
+
+diff --git a/src/steamcompmgr.cpp b/src/steamcompmgr.cpp
+index d92719df18dad735aba7822b2eab67cf0f44b042..8cf507fc84063c9a940ee5f684bee2427621d96f 100644
+--- a/src/steamcompmgr.cpp
++++ b/src/steamcompmgr.cpp
+@@ -2385,0 +2386 @@ bool MouseCursor::getTexture()
++	m_ulImageGeneration++;
+@@ -3107,0 +3109 @@ static global_focus_t s_PipewireFocus{};
++bool ShouldDrawCursor();
+@@ -3241,0 +3244,5 @@ static void paint_pipewire()
++	static bool s_bLastCursorDrawn = false;
++	static int s_nLastCursorX = 0;
++	static int s_nLastCursorY = 0;
++	static uint64_t s_ulLastCursorImage = 0;
++	static uint64_t s_ulLastContentPushNs = 0;
+@@ -3254,0 +3262,15 @@ static void paint_pipewire()
++	// The capture has no cursor plane, so the pointer is painted into it, and its state joins the
++	// repaint test. It comes from the global focus: the synthetic one above carries no cursor.
++	// undirty() first, as the scanout does, so that the test and the paint see the same pointer.
++	// paint() draws nothing for an empty or hidden image, and the test must agree to erase it.
++	global_focus_t *pGlobalFocus = GetCurrentFocus();
++	MouseCursor *pCursor = pGlobalFocus ? pGlobalFocus->cursor : nullptr;
++	if ( pCursor )
++		pCursor->undirty();
++	const bool bDrawCursor = pCursor && ShouldDrawCursor() && !pCursor->isHidden();
++	const int nCursorX = bDrawCursor ? pCursor->x() : 0;
++	const int nCursorY = bDrawCursor ? pCursor->y() : 0;
++	const uint64_t ulCursorImage = bDrawCursor ? pCursor->imageGeneration() : 0;
++	const bool bSameCursor = bDrawCursor == s_bLastCursorDrawn && nCursorX == s_nLastCursorX &&
++		nCursorY == s_nLastCursorY && ulCursorImage == s_ulLastCursorImage;
++
+@@ -3256 +3278 @@ static void paint_pipewire()
+-	if ( ( start == lastStart || !ulFocusCommitId ) &&
++	const bool bSameContent = ( start == lastStart || !ulFocusCommitId ) &&
+@@ -3263 +3285,8 @@ static void paint_pipewire()
+-	     uOverlayOpacity == s_uLastOverlayOpacity )
++	     uOverlayOpacity == s_uLastOverlayOpacity;
++	if ( bSameContent && bSameCursor )
++		return;
++
++	// A picture for the pointer alone would take the turn of the game's next one and hold that
++	// back. As on the scanout, content at or above adaptive_sync_cursor_min_fps carries the pointer.
++	if ( bSameContent && cv_adaptive_sync_cursor_min_fps > 0 &&
++	     get_time_in_nanos() - s_ulLastContentPushNs < 1'000'000'000ul / uint64_t( cv_adaptive_sync_cursor_min_fps ) )
+@@ -3298,0 +3328,6 @@ static void paint_pipewire()
++	s_bLastCursorDrawn = bDrawCursor;
++	s_nLastCursorX = nCursorX;
++	s_nLastCursorY = nCursorY;
++	s_ulLastCursorImage = ulCursorImage;
++	if ( !bSameContent )
++		s_ulLastContentPushNs = get_time_in_nanos();
+@@ -3314,2 +3349,2 @@ static void paint_pipewire()
+-	// Leave room for the overlay painted below.
+-	const int nReservedLayers = ( ulOverlayCommitId ? 1 : 0 ) + ( pExternalOverlay ? 1 : 0 );
++	// Leave room for the overlay and the pointer painted below.
++	const int nReservedLayers = ( ulOverlayCommitId ? 1 : 0 ) + ( pExternalOverlay ? 1 : 0 ) + ( bDrawCursor ? 1 : 0 );
+@@ -3381,0 +3417,5 @@ static void paint_pipewire()
++	// currentOutputWidth and Height are the capture's here, which is what paint() scales against.
++	if ( bDrawCursor )
++		pCursor->paint( pFocus->focusWindow,
++			pFocus->focusWindow == pFocus->overrideWindow ? nullptr : pFocus->overrideWindow, &frameInfo );
++
+diff --git a/src/steamcompmgr.hpp b/src/steamcompmgr.hpp
+index 29ab280dcff7227e08a4dfaf88f2a5c74ca415e4..e2a7d3ae70979118dbf581c3a019348162af3a5a 100644
+--- a/src/steamcompmgr.hpp
++++ b/src/steamcompmgr.hpp
+@@ -91,0 +92,2 @@ public:
++	// Counts image rebuilds, so that the capture can tell a new shape from a moved one.
++	uint64_t imageGeneration() const { return m_ulImageGeneration; }
+@@ -117,0 +120 @@ private:
++	uint64_t m_ulImageGeneration = 0;

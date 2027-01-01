@@ -12,17 +12,24 @@ const ANOTHER_DEVICE_PAIRING_MSG: &str =
     "another device is pairing with this PC; finish or cancel that first";
 
 /// Whether a legacy `/pair` initiation may start from `peer` on `local`:
-/// from this PC or the local network only ([`crate::network::peer_at_home`]).
+/// from this PC or the local network ([`crate::network::peer_at_home`]), or from a device of
+/// the built-in Tailscale.
 /// The legacy handshake derives its PIN key from the salt it sends in the clear,
 /// so a passive observer who captures a pairing started from the internet can
 /// recover the 4-digit PIN offline and finish it; a LAN-only start keeps that
 /// oracle off the internet. SPAKE2 (`/access/v1/pake/*`) is untouched, and a
 /// stock LAN pairing is unaffected.
+///
+/// Tailscale encrypts what a tailnet device sends, so nobody on the way sees the salt, as with
+/// the Tailscale app on this PC. Only `tsnet/pairing.go` connects from 127.78.x.y, after the
+/// tailnet named the device: an address of its own each, by which wrong PINs are counted. No
+/// other machine can send from a loopback address. A tunnel of Play over the internet comes from
+/// 127.77.x.y or the host's own address and stays refused.
 pub(super) fn pairing_initiation_allowed(
     peer: std::net::SocketAddr,
     local: std::net::SocketAddr,
 ) -> bool {
-    crate::network::peer_at_home(peer, local)
+    crate::network::peer_at_home(peer, local) || rubylight_traverse::peers::on_tailnet(peer.ip())
 }
 
 pub(super) async fn pair(
@@ -717,6 +724,63 @@ mod notice_tests {
         assert_eq!(ask(args, own).await, PAIRING_OFF);
     }
 
+    /// Moonlight's apps share one unique ID. Devices of the built-in Tailscale are told apart by
+    /// the address each has here, and so are their wrong PINs.
+    #[tokio::test]
+    async fn moonlight_pairs_over_the_built_in_tailscale_and_each_device_counts_alone() {
+        let f = crate::state::test_support::Fixture::new();
+        let peers = ["127.78.4.5:5000", "127.78.4.6:5000"]
+            .map(|peer| peer.parse::<std::net::SocketAddr>().unwrap());
+        let ask = |peer: std::net::SocketAddr| {
+            let h = f.host.clone();
+            let device = crypto::Identity::generate().unwrap();
+            let args: Args = [
+                ("uniqueid", "0123456789ABCDEF".to_owned()),
+                ("phrase", "getservercert".to_owned()),
+                ("salt", "00".repeat(16)),
+                ("clientcert", hex::encode(&device.certificate)),
+            ]
+            .map(|(key, value)| (key.to_owned(), value))
+            .into();
+            let local = "127.0.0.1:47989".parse().unwrap();
+            async move { do_pair_peer(h, &args, peer, local, None).await }
+        };
+        let waiting = peers.map(|peer| tokio::spawn(ask(peer)));
+        let started = Instant::now();
+        while f.host.pins.lock().unwrap().len() < 2 {
+            assert!(started.elapsed() < Duration::from_secs(20), "no PIN asked");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // The same PC reached through Play over the internet asks nobody for a PIN.
+        let tunnelled = ask("127.77.4.5:5000".parse().unwrap()).await;
+        assert!(
+            tunnelled
+                .unwrap_err()
+                .to_string()
+                .contains("only on its own network")
+        );
+        assert_eq!(f.host.pins.lock().unwrap().len(), 2);
+        // The PIN typed for one device goes to that one.
+        let id = pairing_id("0123456789ABCDEF", peers[1].ip());
+        let pending = f.host.pins.lock().unwrap().remove(&id).unwrap();
+        assert_eq!(pending.address, peers[1].ip());
+        let entry = ("1234".into(), "TV".into(), None, None);
+        assert!(pending.sender.send(entry).is_ok());
+        let [first, second] = waiting;
+        assert!(second.await.unwrap().is_ok());
+        assert!(!first.is_finished());
+        first.abort();
+
+        let mut codes = crate::state::OtpMisses::default();
+        let mut approvals = crate::pairing_approvals::approvals(&f.host);
+        for _ in 0..crate::state::OtpMisses::PER_PEER {
+            codes.miss(peers[0].ip());
+            approvals.strike_at(peers[0].ip());
+        }
+        assert!(codes.refuses(peers[0].ip()) && !codes.refuses(peers[1].ip()));
+        assert!(approvals.ended(peers[0].ip()) && !approvals.ended(peers[1].ip()));
+    }
+
     #[test]
     fn one_peer_raises_three_tray_notices_per_30_seconds_across_its_ipv6_prefix() {
         let mut notices = Notices::new();
@@ -732,9 +796,9 @@ mod notice_tests {
         // Another prefix and an IPv4 peer have their own count, however the address is written.
         assert!(may_notify(&mut notices, ip("fd00:1:2:4::1"), soon));
         for _ in 0..NOTICE_BURST {
-            assert!(may_notify(&mut notices, ip("::ffff:192.168.4.9"), soon));
+            assert!(may_notify(&mut notices, ip("::ffff:192.168.1.9"), soon));
         }
-        assert!(!may_notify(&mut notices, ip("192.168.4.9"), soon));
+        assert!(!may_notify(&mut notices, ip("192.168.1.9"), soon));
         // The first notice leaves the window: one more may show.
         assert!(may_notify(
             &mut notices,
@@ -757,11 +821,14 @@ mod notice_tests {
         // start a legacy pairing, as a stock LAN client does.
         for (peer, local) in [
             ("127.0.0.1:47984", "127.0.0.1:47984"),
-            ("192.168.4.20:5000", "192.168.4.69:47984"),
+            ("192.168.1.20:5000", "192.168.1.69:47984"),
             ("10.0.0.2:9", "10.0.0.1:47984"),
             ("100.64.1.2:9", "100.64.1.1:47984"),
             ("[::1]:9", "[::1]:47984"),
             ("[fd00:1:2:3::1]:9", "[fd00::1]:47984"),
+            // A device of the built-in Tailscale, also on a host that listens on one address.
+            ("127.78.4.5:9", "127.0.0.1:47989"),
+            ("127.78.4.5:9", "192.168.1.69:47989"),
         ] {
             assert!(
                 pairing_initiation_allowed(addr(peer), addr(local)),
@@ -770,13 +837,19 @@ mod notice_tests {
         }
         // An internet peer may not: it would get the offline PIN oracle.
         for (peer, local) in [
-            ("8.8.8.8:5000", "192.168.4.69:47984"),
-            ("203.0.113.9:47984", "192.168.4.69:47984"),
+            ("8.8.8.8:5000", "192.168.1.69:47984"),
+            ("203.0.113.9:47984", "192.168.1.69:47984"),
             // A CGNAT neighbour is in the same 100.64/10 space by address, but
             // arriving on this PC's LAN address puts it on the internet side
             // of the NAT, not on the local network: refused like `/play`.
-            ("100.64.1.2:9", "192.168.4.69:47984"),
+            ("100.64.1.2:9", "192.168.1.69:47984"),
             ("100.64.1.2:9", "127.0.0.1:47984"),
+            // A tunnel of Play over the internet.
+            ("127.77.4.5:9", "127.0.0.1:47989"),
+            // Addresses that only read like it.
+            ("78.127.4.5:9", "192.168.1.69:47989"),
+            ("[::127.78.4.5]:9", "[::1]:47989"),
+            ("[64:ff9b::7f4e:405]:9", "[::1]:47989"),
         ] {
             assert!(
                 !pairing_initiation_allowed(addr(peer), addr(local)),

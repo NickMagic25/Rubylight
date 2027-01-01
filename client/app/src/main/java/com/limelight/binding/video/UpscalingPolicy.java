@@ -3,6 +3,8 @@ package com.limelight.binding.video;
 import android.media.MediaCodecInfo;
 import android.media.MediaFormat;
 
+import java.util.function.LongSupplier;
+
 /**
  * GPU video upscaling mode parsing, eligibility and crop-rect calculation, and frame-time
  * watchdog tracking for FSR 1 and SGSR 1 output.
@@ -70,9 +72,28 @@ public final class UpscalingPolicy {
     private int ringIndex, ringFilled, ringSlow;
     private volatile Reason reason = Reason.NONE;
     private volatile float addedMs = -1;
+    // When the picture last came into view, on System.nanoTime; Long.MAX_VALUE while it is hidden. A hidden window may
+    // hold the GPU's pictures back as long as it likes. Read from the stream, which outlives a policy.
+    private final LongSupplier inViewSinceNs;
 
     public UpscalingPolicy(int fps) {
+        this(fps, () -> Long.MIN_VALUE);
+    }
+
+    UpscalingPolicy(int fps, LongSupplier inViewSinceNs) {
+        this.inViewSinceNs = inViewSinceNs;
         setFrameRate(fps);
+    }
+
+    /** {@link #checkStall} for work that has been waiting since {@code sinceNs}. */
+    void checkStall(long sinceNs, long nowNs) {
+        long inViewNs = inViewSinceNs.getAsLong();
+        if (inViewNs != Long.MAX_VALUE) checkStall(nowNs - Math.max(sinceNs, inViewNs));
+    }
+
+    /** {@link #recordFrame} for a draw begun at {@code startNs}; one that was hidden for any part of it says nothing. */
+    void recordFrame(long startNs, long addedNs, int dropped) {
+        if (startNs >= inViewSinceNs.getAsLong()) recordFrame(addedNs, dropped);
     }
 
     synchronized void setFrameRate(int fps) {
@@ -124,7 +145,13 @@ public final class UpscalingPolicy {
      * the size: its picture has no left or top crop and its colour is its own.
      */
     static float[] checkOutputFormat(MediaFormat format, boolean packed, int streamWidth, int streamHeight,
-                                     boolean insetEdges, boolean hostHdr, boolean sdr10, UpscalingPolicy policy) {
+                                     boolean hostHdr, boolean sdr10, UpscalingPolicy policy) {
+        return checkOutputFormat(format, packed, streamWidth, streamHeight, hostHdr, sdr10, false, policy);
+    }
+
+    static float[] checkOutputFormat(MediaFormat format, boolean packed, int streamWidth, int streamHeight,
+                                     boolean hostHdr, boolean sdr10, boolean pqWarp,
+                                     UpscalingPolicy policy) {
         int width = format.getInteger(MediaFormat.KEY_WIDTH);
         int height = format.getInteger(MediaFormat.KEY_HEIGHT);
         if (packed) {
@@ -138,11 +165,11 @@ public final class UpscalingPolicy {
         } else {
             if (format.containsKey(MediaFormat.KEY_COLOR_TRANSFER)) {
                 int transfer = format.getInteger(MediaFormat.KEY_COLOR_TRANSFER);
-                if (transfer == MediaFormat.COLOR_TRANSFER_ST2084 || transfer == MediaFormat.COLOR_TRANSFER_HLG) {
+                if (transfer == MediaFormat.COLOR_TRANSFER_HLG || (transfer == MediaFormat.COLOR_TRANSFER_ST2084) != pqWarp) {
                     policy.fail(Reason.HDR);
                 }
             }
-            if (format.containsKey(MediaFormat.KEY_COLOR_FORMAT) &&
+            if (!pqWarp && format.containsKey(MediaFormat.KEY_COLOR_FORMAT) &&
                     format.getInteger(MediaFormat.KEY_COLOR_FORMAT) == MediaCodecInfo.CodecCapabilities.COLOR_FormatYUVP010) {
                 policy.fail(colorReason(Reason.HDR, hostHdr, sdr10));
             }
@@ -153,7 +180,7 @@ public final class UpscalingPolicy {
                 height = format.getInteger("crop-bottom") - format.getInteger("crop-top") + 1;
             }
         }
-        float[] crop = pictureCrop(width, height, streamWidth, streamHeight, insetEdges);
+        float[] crop = pictureCrop(width, height, streamWidth, streamHeight);
         if (crop == null) policy.fail(Reason.SIZE_CHANGED);
         return crop;
     }
@@ -164,23 +191,16 @@ public final class UpscalingPolicy {
      * before the SurfaceTexture transform, whose origin is the bottom left, or null when the picture
      * is not the stream's size plus alignment padding (StreamResizePolicy.paddedVisibleSize, the
      * rule desktop Nightjar crops by). AMD's AV1 encoder pads at the right and bottom, so the crop
-     * keeps the top left. insetEdges ends a cropped edge half a texel inside the picture, as
-     * desktop's source rect does, for bilinear sampling that would blend in the first padding
-     * texel; EASU, SGSR and packed chroma clamp to texel centres themselves.
+     * keeps the top left. The shaders clamp at texel centres, so the transform always
+     * maps the full visible extent even on a bilinear draw.
      */
-    static float[] pictureCrop(int decodedWidth, int decodedHeight, int streamWidth, int streamHeight,
-                               boolean insetEdges) {
+    static float[] pictureCrop(int decodedWidth, int decodedHeight, int streamWidth, int streamHeight) {
         int[] visible = StreamResizePolicy.paddedVisibleSize(decodedWidth, decodedHeight,
                 new int[][] {{streamWidth, streamHeight}});
         if (visible[0] != streamWidth || visible[1] != streamHeight) return null;
-        float scaleX = cropScale(visible[0], decodedWidth, insetEdges);
-        float scaleY = cropScale(visible[1], decodedHeight, insetEdges);
+        float scaleX = (float) visible[0] / decodedWidth;
+        float scaleY = (float) visible[1] / decodedHeight;
         return new float[] {scaleX, scaleY, 0f, 1f - scaleY};
-    }
-
-    private static float cropScale(int visible, int decoded, boolean insetEdges) {
-        if (visible == decoded) return 1f;
-        return (insetEdges ? visible - 0.5f : visible) / decoded;
     }
 
     /** Applies a pictureCrop() to a column-major texture transform in place: transform * crop. */

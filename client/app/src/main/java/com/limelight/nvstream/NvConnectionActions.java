@@ -19,6 +19,7 @@ import com.limelight.nvstream.http.HostCapabilities;
 import com.limelight.nvstream.http.NvApp;
 import com.limelight.nvstream.http.NvHTTP;
 import com.limelight.nvstream.http.PairingManager;
+import com.limelight.nvstream.http.TransferCancel;
 import com.limelight.nvstream.jni.MoonBridge;
 import com.limelight.nvstream.jni.NightjarPolicyJni;
 import com.limelight.nvstream.jni.NightjarSessionJni;
@@ -136,8 +137,7 @@ final class NvConnectionActions {
             connection = conn.http;
         }
         try {
-            String reason = connection.probePairedComputer().hostLastFailure;
-            return reason == null || reason.isEmpty() ? null : reason;
+            return connection.probePairedComputer().hostLastFailure;
         } catch (IOException | XmlPullParserException e) {
             LimeLog.warning("The host's failure reason could not be read: " + e);
             return null;
@@ -326,8 +326,10 @@ final class NvConnectionActions {
                                 conn.nativeCouchMenu =
                                         capabilities.has(NativeCapabilities.COUCH_MENU);
                                 conn.nativeUsbForwarding = capabilities.offersUsbForwarding();
+                                conn.nativeUsbMissing = capabilities.usbMissing();
                                 conn.nativeImageClipboard =
                                         capabilities.has(NativeCapabilities.CLIPBOARD_IMAGE);
+                                conn.nativeMayInvite = capabilities.mayInvite();
                                 conn.nativeSessionGuests =
                                         capabilities.has(NativeCapabilities.SESSION_GUESTS)
                                                 || capabilities.has(
@@ -472,7 +474,8 @@ final class NvConnectionActions {
         }
     }
 
-    static NvHTTP.ClipboardBlobRef uploadClipboardBlob(NvConnection conn, String mime, File file)
+    static NvHTTP.ClipboardBlobRef uploadClipboardBlob(
+            NvConnection conn, String mime, File file, TransferCancel cancel)
             throws IOException, XmlPullParserException {
         if (!conn.nativeImageClipboard) {
             throw noImageClipboard();
@@ -484,10 +487,10 @@ final class NvConnectionActions {
         if (conn.isMonkey) {
             throw new IOException("Unavailable in monkey mode");
         }
-        return conn.http.uploadClipboardBlob(mime, file);
+        return conn.http.uploadClipboardBlob(mime, file, cancel);
     }
 
-    static String downloadClipboardBlob(NvConnection conn, String id, File dest)
+    static String downloadClipboardBlob(NvConnection conn, String id, File dest, TransferCancel cancel)
             throws IOException, XmlPullParserException {
         if (!conn.nativeImageClipboard) {
             throw noImageClipboard();
@@ -499,7 +502,7 @@ final class NvConnectionActions {
         if (conn.isMonkey) {
             throw new IOException("Unavailable in monkey mode");
         }
-        return conn.http.downloadClipboardBlob(id, dest);
+        return conn.http.downloadClipboardBlob(id, dest, cancel);
     }
 
     static boolean sendServerCommand(NvConnection conn, int index, String name)

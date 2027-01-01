@@ -322,8 +322,9 @@ fn a_vibeshine_profile_imports_and_loads() {
     assert!(apps[0].prep[0].elevated && !apps[0].prep[1].elevated);
     assert_eq!(apps[0].extra["uuid"], uuid);
     assert_eq!(apps[0].extra["detached"], json!(["steam://rungameid/1"]));
-    let image = PathBuf::from(apps[0].extra["image-path"].as_str().unwrap());
-    assert!(image.starts_with(next.canonicalize().unwrap()));
+    let image = apps[0].extra["image-path"].as_str().unwrap();
+    assert!(Path::new(image).starts_with(plain(&next.canonicalize().unwrap())));
+    assert_eq!(crate::network_path::refused(image), None, "{image}");
 }
 #[test]
 fn covers_survive_original_profile_removal_and_a_failed_import_rolls_back() {
@@ -339,8 +340,11 @@ fn covers_survive_original_profile_removal_and_a_failed_import_rolls_back() {
     let destination = temp.path().join("rust");
     import(&old, &destination).unwrap();
     let imported = state::load_json(&destination.join("apps.json"), serde_json::json!({})).unwrap();
-    let owned = PathBuf::from(imported["apps"][0]["image-path"].as_str().unwrap());
-    assert!(owned.starts_with(destination.canonicalize().unwrap()));
+    let owned = imported["apps"][0]["image-path"].as_str().unwrap();
+    // Not `\\?\` as `canonicalize` gives on Windows: the host would refuse it as a device path.
+    assert_eq!(crate::network_path::refused(owned), None, "{owned}");
+    let owned = PathBuf::from(owned);
+    assert!(owned.starts_with(plain(&destination.canonicalize().unwrap())));
     std::fs::remove_dir_all(&old).unwrap();
     assert_eq!(std::fs::read(owned).unwrap(), bytes);
     assert_eq!(imported["apps"][0]["uuid"], "same-identity");
@@ -513,4 +517,44 @@ fn a_file_two_settings_share_or_that_keeps_its_name_stays() -> Result<()> {
         ]
     );
     Ok(())
+}
+
+/// Profiles imported before covers were stored without `\\?\` show their own covers again: the
+/// next start rewrites the path, once, and leaves every other cover alone.
+#[test]
+fn a_cover_an_earlier_import_wrote_as_a_device_path_is_repaired_once() {
+    let hash = "0123456789abcdef".repeat(4);
+    let earlier = format!(r"\\?\C:\ProgramData\Rubylight\config\covers\{hash}.png");
+    let mut app = json!({"name": "Game", "image-path": earlier})
+        .as_object()
+        .cloned()
+        .unwrap();
+    assert!(repair_imported_cover(&mut app));
+    let repaired = format!(r"C:\ProgramData\Rubylight\config\covers\{hash}.png");
+    assert_eq!(app["image-path"], json!(repaired));
+    assert_eq!(crate::network_path::refused(&repaired), None);
+    assert!(!repair_imported_cover(&mut app));
+    assert_eq!(app["image-path"], json!(repaired));
+    for image in [
+        // The user's own choice, which the host keeps refusing.
+        r"\\?\C:\Games\cover.png".to_owned(),
+        format!(r"\\?\C:\Games\{hash}.png"),
+        format!(r"\\?\C:\covers\{}.png", &hash[1..]),
+        format!(r"\\?\C:\covers\{}g.png", &hash[1..]),
+        format!(r"\\?\C:\covers\{}.png", hash.to_uppercase()),
+        format!(r"\\?\C:\covers\{hash}.jpg"),
+        format!(r"\\?\UNC\server\share\covers\{hash}.png"),
+        format!(r"\\?\C:\x\..\covers\{hash}.png"),
+        format!(r"\\server\share\covers\{hash}.png"),
+        format!(r"C:\covers\{hash}.png"),
+        "./assets/steam.png".to_owned(),
+    ] {
+        let mut app = json!({"image-path": image}).as_object().cloned().unwrap();
+        assert!(!repair_imported_cover(&mut app), "{image}");
+        assert_eq!(app["image-path"], json!(image));
+    }
+    let mut app = json!({"name": "No cover"}).as_object().cloned().unwrap();
+    assert!(!repair_imported_cover(&mut app));
+    let mut app = json!({"image-path": 3}).as_object().cloned().unwrap();
+    assert!(!repair_imported_cover(&mut app));
 }

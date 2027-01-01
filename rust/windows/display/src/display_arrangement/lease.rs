@@ -1,14 +1,15 @@
 //! Shared stream arrangement leases, reapplication after hotplug, and teardown.
 
 use super::{
-    FollowStep, LeftWatch, Released, State, WakeEnd, active_ids, add_owner, applied_primary_for,
-    apply, beside_the_streams, connected, connected_ports, disabled_original_displays,
-    display_left, displays_to_watch, ensure_desktop_origin, first_baseline, first_layout,
-    forget_saved_layout, joins_a_cut_watch, lay_out_after_wake, layout_matches_current,
-    left_as_applied, note_device, owner_target_slot, persist, physical_displays, recall_to_undo,
-    reconcile_committed_positions, release_owner, remembered, remove_added_owner, repair_saves,
-    settle_layout, settled, start_left_watch, start_post_unplug_watch, start_wake_watch, state,
-    switch_off_strays, unchanged, undo_recall_after_departure, wake_follow,
+    FollowStep, LeftWatch, Released, State, WakeEnd, active_ids, add_owner, all_isolated,
+    applied_primary_for, apply, beside_the_streams, connected, connected_ports,
+    disabled_original_displays, display_left, displays_to_watch, ensure_desktop_origin,
+    first_baseline, first_layout, forget_saved_layout, join_owner, joins_a_cut_watch,
+    lay_out_after_wake, layout_matches_current, lays_out_again, monitors_come_back, note_device,
+    owner_target_slot, persist, physical_displays, recall_to_undo, reconcile_committed_positions,
+    release_owner, remembered, remove_added_owner, repair_saves, settle_layout, settled,
+    start_left_watch, start_post_unplug_watch, start_wake_watch, state, switch_off_strays,
+    unchanged, undo_recall_after_departure, wake_follow,
 };
 use crate::display::{Snapshot, Topology};
 use anyhow::Result;
@@ -206,7 +207,7 @@ impl Lease {
             // Another stream owns the layout: join without coercing an Isolated
             // lease into a physical/extended/exclusive layout (or vice versa).
             let after_cut = joins_a_cut_watch(state.following.as_ref());
-            let prev_arrangement = state.arrangement;
+            let previous = (state.arrangement, state.persisted);
             let requester_isolated = arrangement == Arrangement::Isolated;
             if let Some(pos) = state.owners.iter().position(|(t, _)| *t == target_id) {
                 let owner_isolated = state.isolated_owners.contains(&target_id);
@@ -233,14 +234,9 @@ impl Lease {
                     after_cut,
                 });
             }
-            let existing_all_isolated = !state.owners.is_empty()
-                && state
-                    .owners
-                    .iter()
-                    .all(|(id, _)| state.isolated_owners.contains(id));
             let lease_arrangement = if requester_isolated {
                 Arrangement::Isolated
-            } else if existing_all_isolated {
+            } else if all_isolated(state) {
                 // Keep existing owners isolated while applying the new
                 // non-isolated requester's arrangement to its own display.
                 arrangement
@@ -282,12 +278,7 @@ impl Lease {
                         failed_repair("putting back the saved display layout failed", error)
                     });
             }
-            add_owner(state, &target_id, virtual_target);
-            let added_isolated =
-                requester_isolated && state.isolated_owners.insert(target_id.clone());
-            if !requester_isolated && existing_all_isolated {
-                state.arrangement = Some(lease_arrangement);
-            }
+            join_owner(state, &target_id, lease_arrangement, virtual_target);
             let added: Vec<_> = retained
                 .into_iter()
                 .filter(|id| !state.retained.contains(id))
@@ -295,10 +286,7 @@ impl Lease {
             state.retained.extend(added.iter().cloned());
             if let Err(error) = apply(state, apply_arrangement, None) {
                 remove_added_owner(state, &target_id);
-                if added_isolated {
-                    state.isolated_owners.remove(&target_id);
-                }
-                state.arrangement = prev_arrangement;
+                (state.arrangement, state.persisted) = previous;
                 state.retained.retain(|id| !added.contains(id));
                 return Err(error);
             }
@@ -795,20 +783,20 @@ impl Drop for Lease {
         if state.users != 0 {
             // Other streams continue: lay out their displays without this one.
             if left {
-                if !state.owners.is_empty()
-                    && state
-                        .owners
-                        .iter()
-                        .all(|(id, _)| state.isolated_owners.contains(id))
-                {
-                    state.arrangement = Some(Arrangement::Isolated);
-                }
                 let arrangement = state.arrangement.unwrap_or(self.arrangement);
-                let as_applied = left_as_applied(|| unchanged(&state.applied));
+                let as_applied = lays_out_again(&state, arrangement, || unchanged(&state.applied));
                 let result = display_left(&mut state, &target, as_applied, |state| {
                     let modes = LayoutModes::capture(state, None)?;
                     Topology::verified_layout(
-                        || apply(state, arrangement, Some(&target)),
+                        || {
+                            monitors_come_back(
+                                state,
+                                arrangement,
+                                || Ok((Topology::query()?.nodes()?, physical_displays()?)),
+                                Snapshot::restore_excluding,
+                            );
+                            apply(state, arrangement, Some(&target))
+                        },
                         || modes.verify(None),
                     )
                 });

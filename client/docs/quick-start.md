@@ -11,13 +11,13 @@ Start with both devices on the same local network. Connect the PC by Ethernet if
 
 1. **Prepare the PC.** Start the host, open its web UI and check that the game is in its app list.
 2. **Install Nightjar.** Choose the [package for your device](../README.md#install). On macOS, drag Nightjar to Applications and [allow it to open](../protocol/desktop/README.md#install). See the [Steam Deck guide](steam-deck.md) for Game Mode and Flatpak.
-3. **Find the PC.** Select the PC in Nightjar. If it is missing, choose **Add PC** and enter its local IP address or host name. Use the address of the PC running the host. The address `127.0.0.1` always refers to the device you are using.
+3. **Find the PC.** The PC appears in Nightjar by itself once its host runs and both devices are on the same router. Select it. Until one shows, the first page lists what it takes and says so when this device has no network or only mobile data. If the PC stays missing, choose **Add PC** and enter its local IP address or host name. Use the address of the PC running the host. The address `127.0.0.1` always refers to the device you are using.
 4. **Pair.** In Rubylight, choose **Pair a device** on Home or in Devices. On Android, iPhone or iPad, choose **Add PC → Scan QR code** in Nightjar. On desktop, choose **Copy pairing link** on the PC, then **Paste link** in Nightjar. If you started pairing in Nightjar, a request showing your device’s name replaces the QR code. Check the name, enter Nightjar’s PIN and choose **Approve**. See [pairing and permissions](pairing.md) for other hosts.
 5. **Play.** Select a game on Home or in the PC library. If the host offers **Desktop**, try it first to check the picture, sound and input. For a refused launch, check that the host allows your device to list, view and launch apps and use the controls you need.
 
 Start with **Settings → Quick settings**. With **Bitrate** on **Auto**, Nightjar uses recent connection measurements when available. If playback stutters, Nightjar can adjust the stream and tell you what changed. See [stream health](stream-health.md) for details and [which value the stream uses](settings.md#which-value-a-stream-uses) for changes specific to a game or PC.
 
-The pairing guide shown on first launch can be skipped and reopened from **Pairing help** on the empty PC list. The **?** button opens the built-in help, which works offline.
+The first page’s **How to connect** (**Pairing help** on Android) shows the way to a first stream step by step. The **?** button opens the built-in help, which works offline. The first game says once how to open the menu and leave, for the controller, keyboard, remote or touch you are using; on iPhone and iPad, touch has a round button for it.
 
 ## Use a lower bitrate on Wi-Fi
 
@@ -43,7 +43,7 @@ Open the **Control Center** without leaving your game.
 | [Apple TV](tvos.md) | Press **Play/Pause** on the remote. | See [Apple TV controls](tvos.md#controls). |
 | [LG webOS](webos.md) | Hold **BACK** on the remote. | **Start+Back** |
 
-The first page shows the most useful actions for this stream. On a compatible PC, **Quality** opens bitrate controls. Choose **More** for the [full Control Center](controls.md#the-control-center).
+The first page shows the most useful actions for this stream. On a compatible PC, **Quality** on Android and **Picture** elsewhere open bitrate controls. Choose **More** for the [full Control Center](controls.md#the-control-center).
 
 - **Leave** stops this stream. The game stays open unless you or the host chose to quit on leaving. Select the same game to resume.
 - **Pause** pauses the game and keeps the stream connected. See [Pause a game](console.md#quick-suspend) for setup or [Pause and play](console.md#a-games-page) to switch games.

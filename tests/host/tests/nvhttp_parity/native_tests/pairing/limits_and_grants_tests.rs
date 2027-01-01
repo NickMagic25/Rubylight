@@ -25,7 +25,7 @@ async fn after_a_wrong_pin_the_address_waits_and_another_one_does_not() {
     let client = unused_test_identity(&f.host);
     let request = device_request(&client, "Console", None);
     let host = f.host.clone();
-    let elsewhere: std::net::IpAddr = "192.168.4.9".parse().unwrap();
+    let elsewhere: std::net::IpAddr = "192.168.6.9".parse().unwrap();
     tokio::spawn(async move { do_pair(host, &request, elsewhere).await });
     let other = pairing_id("Console", elsewhere);
     until("the device's request", || {
@@ -57,8 +57,8 @@ fn an_ipv6_prefix_counts_as_one_and_another_prefix_does_not() {
     assert_eq!(approvals.wrong_pins_at("fd00:1:2:3::77"), 3);
     assert_eq!(approvals.wrong_pins_at("fd00:1:2:4::1"), 0);
     // An IPv4 peer counts the same however it reached the socket.
-    approvals.strike_at("::ffff:192.168.4.9".parse().unwrap());
-    assert_eq!(approvals.wrong_pins_at("192.168.4.9"), 1);
+    approvals.strike_at("::ffff:192.168.6.9".parse().unwrap());
+    assert_eq!(approvals.wrong_pins_at("192.168.6.9"), 1);
 }
 
 #[tokio::test]
@@ -295,8 +295,8 @@ fn the_notices_name_both_devices_and_cut_long_names() {
     let (_, text) =
         butterpollo_stream::state::pairing_approved_notice("Phone\u{202e}", "\u{2067}TV");
     assert!(text.contains("Phone approved TV."), "{text}");
-    let (_, text) = butterpollo_stream::state::pairing_ended_notice("192.168.4.9".parse().unwrap());
-    assert!(text.contains("Three wrong PINs from 192.168.4.9"), "{text}");
+    let (_, text) = butterpollo_stream::state::pairing_ended_notice("192.168.6.9".parse().unwrap());
+    assert!(text.contains("Three wrong PINs from 192.168.6.9"), "{text}");
 }
 
 /// A device paired with the console's one-time PIN, nobody approving.

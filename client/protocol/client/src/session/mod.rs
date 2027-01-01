@@ -8,7 +8,8 @@
 //! `ControlStream.c`, with Nightjar's `android_connection.c` (input-only sessions, the
 //! microphone with the last stage), its network grace and video receive buffer patches.
 //! Modified 2026-12-24 by RamazanKara and contributors for [Rubylight](https://github.com/RamazanKara/Rubylight)
-//! to read packet and frame counters together.
+//! to read packet and frame counters together. On 2026-12-29, pass the optional retry
+//! interval to both the video and control streams at startup.
 //!
 //! Applications plug in a [`VideoDecoder`], an [`AudioRenderer`] and a [`Listener`]; the
 //! session never decodes, renders or plays anything itself. It is platform-neutral: the
@@ -17,6 +18,8 @@
 mod audio;
 mod gauges;
 mod net;
+mod packet_trial;
+pub use packet_trial::{PacketAction, PacketPath, PacketWrite};
 mod roam;
 mod shared;
 mod start;
@@ -66,7 +69,8 @@ pub fn now_us() -> u64 {
 /// ([`crate::control::events::termination`]) and socket errors.
 pub mod error {
     pub use crate::control::events::termination::*;
-    /// No video packet arrived within 10 seconds (`ML_ERROR_NO_VIDEO_TRAFFIC`).
+    /// No video packet arrived within [`super::SessionConfig::first_video_wait`]
+    /// (`ML_ERROR_NO_VIDEO_TRAFFIC`).
     pub const NO_VIDEO_TRAFFIC: i32 = -100;
     /// Video arrived but no complete key frame within 10 seconds (`ML_ERROR_NO_VIDEO_FRAME`).
     pub const NO_VIDEO_FRAME: i32 = -101;
@@ -182,6 +186,15 @@ pub struct SessionConfig {
     /// requested. 0 (the default) keeps moonlight-common-c's 15, and so does anything larger
     /// ([`video::decode_queue_bound`]). A direct-submit decoder has no queue.
     pub decode_queue_bound: usize,
+    /// Minimum interval between outbound `REQUEST_IDR_FRAME` (`0x0302`) control messages, and
+    /// floor for decoder-driven key-frame refresh pacing. `Duration::ZERO` (the default) keeps
+    /// unthrottled control-channel IDR requests and the standard `100 ms + 4 frames` decoder
+    /// refresh window.
+    pub idr_request_interval: Duration,
+    /// How long the PC may take to its first video packet before the session ends the stream
+    /// ([`error::NO_VIDEO_TRAFFIC`]). Zero (the default) keeps moonlight-common-c's ten seconds;
+    /// [`nightjar_policy::launch::first_video_wait_ms`] picks it.
+    pub first_video_wait: Duration,
     /// Client roaming (Experimental), with hosts that advertise it.
     pub roaming: RoamingConfig,
     /// Frame Warp: the session counts input for it, asks a host that lists 0x5543 for its
@@ -199,6 +212,8 @@ pub struct SessionConfig {
     /// The path the packet size was picked for: how the stream ends decides whether the next start
     /// there needs a jumbo packet test.
     pub jumbo_path: Option<JumboPath>,
+    /// Auto packet sizing on a path the doctor can identify.
+    pub packet_path: Option<PacketPath>,
     /// The launch this session belongs to, begun by the app; logged with the first frame.
     pub timeline: Arc<Timeline>,
 }
@@ -326,6 +341,11 @@ pub struct AudioSetup {
 /// decoder thread, or from the receive thread with `CAPABILITY_DIRECT_SUBMIT` in the
 /// stream's audio capabilities.
 pub trait AudioRenderer: Send {
+    /// May init run alongside video setup? Shared media engines such as
+    /// webOS NDL need the video load to finish before reading its audio mode.
+    fn independent_init(&self) -> bool {
+        false
+    }
     fn init(&mut self, setup: &AudioSetup) -> Result<(), i32>;
     fn start(&mut self) {}
     /// A packet in [`AudioSetup::codec`] in order, or `None` for a lost one (run packet loss
@@ -782,13 +802,17 @@ impl Session {
     /// roaming on both sides it does while the route toward the host leaves from the address
     /// the session started on, or there is no route yet.
     pub fn network_changed(&self, hint: NetworkHint) -> NetworkChange {
-        if let Some(roamer) = &self.parts.roamer {
-            return roamer.network_changed(hint);
+        let change = if let Some(roamer) = &self.parts.roamer {
+            roamer.network_changed(hint)
+        } else if let Some(remote) = self.parts.remote {
+            self.network_changed_on(net::local_address_toward(remote))
+        } else {
+            NetworkChange::CarriesOn
+        };
+        if change == NetworkChange::CannotContinue {
+            self.parts.shared.packet_route_changed();
         }
-        match self.parts.remote {
-            Some(remote) => self.network_changed_on(net::local_address_toward(remote)),
-            None => NetworkChange::CarriesOn,
-        }
+        change
     }
 
     /// [`Session::network_changed`] without roaming, with the route toward the host given:

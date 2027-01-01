@@ -1,0 +1,194 @@
+//! What a stream asks of VideoToolbox, or why it can't have it.
+
+use super::{NotOnThisGpu, SizeTooLarge};
+use anyhow::Result;
+use butterpollo_config::config::Config;
+use butterpollo_media_policy::{encoder_policy, rtsp::Negotiated};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Codec {
+    H264,
+    Hevc,
+    Av1,
+}
+
+impl Codec {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::H264 => "H.264",
+            Self::Hevc => "HEVC",
+            Self::Av1 => "AV1",
+        }
+    }
+    /// The largest picture of the codec's highest level that Apple's encoders take.
+    fn largest(self) -> (u32, u32) {
+        match self {
+            Self::H264 => (4096, 4096),
+            Self::Hevc | Self::Av1 => (8192, 8192),
+        }
+    }
+}
+
+/// How VideoToolbox controls the size of pictures.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Control {
+    /// Low-latency rate control. It keeps to the bitrate and takes a floor for the quantizer
+    /// that holds from the very next picture, which is what bounds keyframes. It works on one
+    /// picture at a time.
+    Bounded,
+    /// The ordinary real-time control. It works on several pictures at once, so it carries sizes
+    /// and rates the other one falls behind at. Its keyframes only partly follow the bitrate.
+    Streaming,
+}
+
+/// Low-latency control took 7.3 ms for 2560x1440 and 15.2 ms for 3840x2160 on an M6, one picture
+/// at a time: about 500 million pixels a second. Beyond this many it has too little time in
+/// reserve for slower chips and busy moments. H.264 at 4K120 got no picture out of it at all.
+const BOUNDED_PIXELS_PER_SECOND: u64 = 300_000_000;
+
+/// Low-latency control leaves the media engine fast from this size on.
+const STAYS_FAST: u32 = 1920 * 1080;
+/// The most macroblocks a second it is told to expect. Near the 2,073,600 of H.264's level 5.2 it
+/// left out pictures after a keyframe at 20 Mbps, and beyond them it gave no H.264 at all. At
+/// 10 Mbps up to three are left out with less, too.
+const MOST_EXPECTED: f64 = 1_800_000.;
+/// What H.264's level 4.2 allows. Many devices for 1080p60 stop there.
+const LEVEL_4_2: f64 = 522_240.;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Matrix {
+    Bt601,
+    Bt709,
+    Pq,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Plan {
+    pub codec: Codec,
+    pub width: u32,
+    pub height: u32,
+    pub rate_millihz: u32,
+    pub kbps: u32,
+    pub matrix: Matrix,
+    pub ten_bit: bool,
+    pub yuv444: bool,
+    pub full_range: bool,
+    /// The most pictures the client keeps to refer to; 0 when it set no limit.
+    pub references: u32,
+    pub control: Control,
+}
+
+fn refuse<T>(reason: &str) -> Result<T> {
+    Err(NotOnThisGpu(reason.into()).into())
+}
+
+impl Plan {
+    pub(super) fn native_capture(self) -> Option<crate::capture::Yuv420> {
+        // ScreenCaptureKit still attaches BT.709 primaries when asked for a
+        // BT.601 matrix. The encoder would have to convert the colours again.
+        (!self.ten_bit && !self.yuv444 && !self.full_range && self.matrix == Matrix::Bt709)
+            .then_some(crate::capture::Yuv420 {
+                size: (self.width, self.height),
+            })
+    }
+
+    pub fn new(stream: &Negotiated, tuning: &Config) -> Result<Self> {
+        let codec = match stream.codec {
+            0 => Codec::H264,
+            1 => Codec::Hevc,
+            2 => Codec::Av1,
+            _ => {
+                return refuse(
+                    "PyroWave isn't available on macOS. Choose HEVC or H.264 on the device.",
+                );
+            }
+        };
+        if let named @ ("amf" | "nvenc" | "qsv") =
+            encoder_policy::canonical_name(tuning.get("encoder", "auto"))
+        {
+            anyhow::bail!(
+                "The encoder setting asks for {named}, but a Mac encodes with VideoToolbox. Set the encoder to Automatic."
+            );
+        }
+        if stream.chroma_packing != 0 {
+            return refuse("Choose native 4:4:4 instead of packed colour on the device.");
+        }
+        if codec != Codec::Hevc && (stream.ten_bit() || stream.yuv444) {
+            return refuse("Choose HEVC for 10-bit or 4:4:4 video on a Mac.");
+        }
+        if stream.hlg() {
+            return refuse("Choose HDR10 on the device for a Mac host.");
+        }
+        // Nightjar asks for BT.2020 with HDR on, whatever comes of it: 10-bit SDR where the
+        // display has no HDR, 8-bit where the codec has no HDR. macOS hands standard pictures over
+        // in BT.709, and every client reads the colours from the stream itself, so BT.709 loses
+        // nothing. The request stays as it is for a return to HDR.
+        let matrix = match stream.color_matrix() {
+            0 => Matrix::Bt601,
+            2 if stream.hdr => Matrix::Pq,
+            _ => Matrix::Bt709,
+        };
+        let (width, height) = stream.coded_size();
+        let max = codec.largest();
+        if width > max.0 || height > max.1 {
+            return Err(SizeTooLarge {
+                encoder: codec.name(),
+                width,
+                height,
+                max: Some(max),
+            }
+            .into());
+        }
+        let rate_millihz = stream.fps_millihz().max(1000);
+        let pixels = u64::from(width) * u64::from(height) * u64::from(rate_millihz) / 1000;
+        Ok(Self {
+            codec,
+            width,
+            height,
+            rate_millihz,
+            kbps: stream.bitrate_kbps.max(1),
+            matrix,
+            ten_bit: stream.ten_bit(),
+            yuv444: stream.yuv444,
+            full_range: stream.full_range(),
+            references: stream.references,
+            // With one picture in flight the M5 misses 1080p120 deadlines.
+            // At low rates the same control discards up to three pictures
+            // after each keyframe, even when submitted on time.
+            control: if codec != Codec::Av1
+                && !stream.ten_bit()
+                && !stream.yuv444
+                && pixels <= BOUNDED_PIXELS_PER_SECOND
+                && !(rate_millihz > 60_000
+                    && (stream.bitrate_kbps < 20_000 || pixels >= 240_000_000))
+            {
+                Control::Bounded
+            } else {
+                Control::Streaming
+            },
+        })
+    }
+
+    pub fn fps(&self) -> f64 {
+        f64::from(self.rate_millihz) / 1000.
+    }
+
+    /// The rate to expect so that macOS does not slow the media engine down three seconds into the
+    /// stream. On an M6 a picture then took twice as long: 14 ms at 2560x1440, and at 1728x1080
+    /// too long for 120 fps. None where that does not happen, or would do harm.
+    pub fn hurried_fps(&self) -> Option<f64> {
+        let twice = self.fps() * 2.;
+        let macroblocks = f64::from(self.width.div_ceil(16) * self.height.div_ceil(16));
+        match self.control {
+            Control::Streaming => Some(twice),
+            Control::Bounded if self.width * self.height >= STAYS_FAST => None,
+            // Here it raises the level named in the stream.
+            Control::Bounded
+                if self.codec == Codec::H264 && macroblocks * self.fps() <= LEVEL_4_2 =>
+            {
+                None
+            }
+            Control::Bounded => Some(twice.min(MOST_EXPECTED / macroblocks)),
+        }
+    }
+}

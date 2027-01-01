@@ -148,7 +148,10 @@ class ScaffoldTests(unittest.TestCase):
         self.assertIn('send(&s.f, true, &s.connection, "POST", &format!("{PREFIX}/audio-boost")', parity)
         self.assertIn('.assert_error(403, "host_control_required");', parity)
         self.assertNotIn('post_json', parity)
-        self.assertIn('.route(&path("/audio-boost"), post(audio_boost::write).fallback(unknown))', out)
+        self.assertIn(
+            '`.route(&path("/audio-boost"), post(audio_boost::write))` before `.method_not_allowed_fallback(unknown)`',
+            out,
+        )
 
     def test_setting_types_validation_and_note(self):
         # Bool + note dry-run
@@ -310,7 +313,7 @@ class ScaffoldTests(unittest.TestCase):
                         path = ROOT / doc.path
                         current = path.read_text(encoding='utf-8') if path.exists() else None
                         rendered[doc.path] = doc.render(cat, current)
-                check_paths = ['rust/web/src/lib/schema/video_stream.gen.ts', 'docs/configuration.md']
+                check_paths = ['rust/web/src/lib/schema/video_stream.gen.ts', 'docs/settings.md']
                 if accessor:
                     check_paths.insert(0, 'rust/core/config/src/config/catalog_gen.rs')
                 for path in check_paths:

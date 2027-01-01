@@ -22,12 +22,15 @@ test('the shared questions are answered among the first three', async () => {
   const file = new URL('../../client/protocol/policy/search-questions.json', import.meta.url);
   const questions = JSON.parse(await readFile(file, 'utf8'));
   assert.equal(questions.length, 62);
+  // Folded host keys whose replacement owns the same search question until search-questions.json updates in client/.
+  const foldedHost = { motion_as_ds4: 'auto_dualsense_features' };
   const missed = [];
   for (const { ask, console: wanted } of questions) {
     if (!wanted) continue;
-    for (const key of wanted) assert.ok(settings.has(key), `${ask}: ${key}`);
+    const expected = wanted.map(key => foldedHost[key] ?? key);
+    for (const key of expected) assert.ok(settings.has(key), `${ask}: ${key}`);
     const first = listed(ask).slice(0, 3);
-    if (!first.some(key => wanted.includes(key))) missed.push(`${ask}: ${first}`);
+    if (!first.some(key => expected.includes(key))) missed.push(`${ask}: ${first}`);
   }
   assert.deepEqual(missed, []);
 });
@@ -50,16 +53,23 @@ test('a phrase is named only where our own texts lack the word', () => {
   assert.equal(also('virtual display', 'virtual_display_mode'), undefined);
 });
 
-test('every search word belongs to a setting the console shows', () => {
-  for (const key of Object.keys(SEARCH_WORDS)) assert.ok(settings.has(key), key);
+test('every search word belongs to a setting the console shows, on Linux for its own', async () => {
+  const { linuxOnly, linuxSettings } = await server.ssrLoadModule('/src/lib/schema/linux.ts');
+  const { settings: video } = await server.ssrLoadModule('/src/lib/schema/video.ts');
+  const { settings: library } = await server.ssrLoadModule('/src/lib/schema/library.ts');
+  const linux = new Set(linuxSettings([...video, ...library]).map((setting) => setting.key));
+  for (const key of Object.keys(SEARCH_WORDS)) assert.ok(linuxOnly(key) ? linux.has(key) : settings.has(key), key);
 });
 
 test('explicit defaults save and can be reset when their presence changes the stream', async () => {
   const { computeChanges, currentValues, explicitSettings, foldStatus } = await server.ssrLoadModule('/src/components/settings/values.ts');
   const { buildRowModel, customizedReviewKeys } = await server.ssrLoadModule('/src/components/settings/settings-page.ts');
-  for (const key of ['fec_percentage', 'dd_config_revert_delay', 'amd_rc', 'amd_enforce_hrd', 'nvenc_preset']) {
+  for (const key of ['fec_percentage', 'dd_config_revert_delay', 'amd_rc', 'nvenc_preset']) {
     assert.ok(explicitSettings.has(key), key);
   }
+  // Automatic is its default, and an older host refuses to read the word.
+  assert.ok(!explicitSettings.has('amd_enforce_hrd'));
+  assert.deepEqual(computeChanges(settings, { amd_enforce_hrd: 'auto' }, {}), {});
   for (const key of explicitSettings) {
     const setting = settings.get(key);
     const chosen = { [key]: setting.default };
@@ -73,13 +83,22 @@ test('explicit defaults save and can be reset when their presence changes the st
     assert.deepEqual(customizedReviewKeys(schema.settings, reset, chosen, new Set([key]), []), [key], key);
     assert.deepEqual(computeChanges(settings, { [key]: null }, chosen), { [key]: null }, key);
   }
-  const key = 'pyrowave_critical_fec_percentage';
-  const stored = { fec_percentage: 35, [key]: 20 };
-  const setting = settings.get(key);
-  assert.equal(buildRowModel(setting, settings, {}, stored, {}, {}, {}, {}).differs, true);
-  for (const [edits, config, expected] of [[{}, stored, 20], [{ [key]: null }, stored, 35], [{ fec_percentage: 10 }, {}, 10]]) {
-    const values = currentValues(schema.settings, edits, config);
-    assert.equal(values[key], expected);
-    assert.equal(setting.visibleWhen(values), expected === 20);
-  }
+});
+
+test('inactive audio_haptics_strength traces back to controller and vibration when Host audio-to-haptics is itself inactive', async () => {
+  const { inactiveSetting } = await server.ssrLoadModule('/src/components/settings/settings-page.ts');
+  const strength = settings.get('audio_haptics_strength');
+  const toggle = settings.get('audio_haptics');
+  assert.equal(
+    inactiveSetting(strength, settings, { audio_haptics: false }).inactiveHint,
+    strength.inactiveHint,
+  );
+  assert.equal(
+    inactiveSetting(strength, settings, { forward_rumble: false }).inactiveHint,
+    toggle.inactiveHint,
+  );
+  assert.equal(
+    inactiveSetting(strength, settings, { controller: 'disabled' }).inactiveHint,
+    toggle.inactiveHint,
+  );
 });

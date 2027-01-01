@@ -1,3 +1,8 @@
+/**
+ * Based on Moonlight Android by Cameron Gutman and contributors (GPL-3.0).
+ * 2026-12-30 · RamazanKara's Rubylight (formerly Butterpollo) updated the stream layout for side cutouts.
+ * https://github.com/RamazanKara/Rubylight
+ */
 package com.limelight;
 
 import com.limelight.binding.input.ControllerHandler;
@@ -17,7 +22,6 @@ import com.limelight.binding.video.MediaCodecDecoderRenderer;
 import com.limelight.binding.video.PerfOverlayListener;
 import com.limelight.binding.video.PerformanceOverlay;
 import com.limelight.binding.video.StagedStreamExit;
-import com.limelight.binding.video.UpscalingPolicy;
 import com.limelight.nvstream.AdaptiveBitrateController;
 import com.limelight.nvstream.AdaptiveQualityController;
 import com.limelight.nvstream.NvConnection;
@@ -51,7 +55,6 @@ import android.content.Intent;
 import android.content.ServiceConnection;
 import android.content.SharedPreferences;
 import android.content.res.Configuration;
-import android.graphics.SurfaceTexture;
 import android.hardware.display.DisplayManager;
 import android.hardware.input.InputManager;
 import android.net.wifi.WifiManager;
@@ -65,7 +68,6 @@ import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.Surface;
 import android.view.SurfaceHolder;
-import android.view.TextureView;
 import android.view.View;
 import android.view.View.OnGenericMotionListener;
 import android.view.View.OnSystemUiVisibilityChangeListener;
@@ -78,7 +80,7 @@ import java.util.Locale;
  * Primary streaming session activity coordinating video surfaces, input routing, overlays,
  * recovery, and lifecycle helpers.
  */
-public class Game extends Activity implements SurfaceHolder.Callback, TextureView.SurfaceTextureListener,
+public class Game extends Activity implements SurfaceHolder.Callback,
         OnGenericMotionListener, OnTouchListener, NvConnectionListener,
         OnSystemUiVisibilityChangeListener, GameGestures, StreamView.InputCallbacks,
         PerfOverlayListener, UsbDriverService.UsbDriverStateListener, View.OnKeyListener,
@@ -132,10 +134,11 @@ public class Game extends Activity implements SurfaceHolder.Callback, TextureVie
     final GameStagedExit stagedExitController = new GameStagedExit(this);
     final GameRadialWheel radialWheel = new GameRadialWheel(this);
     final GameMagnifier magnifier = new GameMagnifier(this);
-    private final GameOnscreenControls onscreenControls = new GameOnscreenControls(this);
+    final GameOnscreenControls onscreenControls = new GameOnscreenControls(this);
     private final GameStreamLoops streamLoops = new GameStreamLoops(this);
     final GameLifecycle lifecycle = new GameLifecycle(this);
     final GameBackground background = new GameBackground(this);
+    final GameScreenHold screenHold = new GameScreenHold(this);
     private final RumbleLogFilter rumbleLogFilter = new RumbleLogFilter();
 
     static final class RumbleLogFilter {
@@ -185,6 +188,7 @@ public class Game extends Activity implements SurfaceHolder.Callback, TextureVie
     final PointerMove pointerMove = new PointerMove();
 
     ControllerHandler controllerHandler;
+    com.limelight.binding.input.pad.CoverControls coverControls;
     com.limelight.binding.audio.AudioHapticsEngine audioHapticsEngine;
     com.limelight.binding.input.haptics.UsbWaveformCompanion usbWaveformCompanion;
     com.limelight.binding.input.haptics.UsbRumbleCompanion usbRumbleCompanion;
@@ -375,7 +379,9 @@ public class Game extends Activity implements SurfaceHolder.Callback, TextureVie
     // Every message of the stream goes through here: one at a time, lasting facts once per PC.
     final com.limelight.ui.StreamMessages messages = new com.limelight.ui.StreamMessages(
             this, () -> prefConfig != null && prefConfig.disableWarnings);
-    // From the first time the user opens USB devices until the stream stops.
+    /** USB devices during the stream: who comes along, the list and the question. */
+    final GameUsb usb = new GameUsb(this);
+    // Once the PC is known to take USB devices, until the stream stops.
     com.limelight.binding.usb.UsbForwarding usbForwarding;
     /** Join requests and guests of this device's game, on hosts that offer them. */
     StreamGuests streamGuests;
@@ -449,9 +455,12 @@ public class Game extends Activity implements SurfaceHolder.Callback, TextureVie
     public static final String EXTRA_SERVER_CERT = "ServerCert";
     // The network the stream started on (StreamLayers.Network), kept across reconnects and handoffs.
     static final String EXTRA_STREAM_NETWORK = "StreamNetwork";
+    static final String EXTRA_STREAM_PROFILE = "StreamProfile";
     static final String EXTRA_RECOVERY_MEDIA_FAILURE = "RecoveryMediaFailure";
     // Packed full chroma failed in this session and the reconnect runs without it (not the setting).
     static final String EXTRA_PACKED_OFF = "PackedChromaOff";
+    // No output took Dolby Digital in IEC 61937 bursts: this chain of starts goes on with Opus.
+    static final String EXTRA_SPDIF_OFF = "SpdifOff";
     // Recovery carries the shown flag in the launch intent. Each connection reports its own status.
     private static final String EXTRA_PASSTHROUGH_NOTICE = "rubylight.passthroughNotice";
     static final String EXTRA_MICROPHONE_MUTED = "rubylight.microphoneMuted";
@@ -494,9 +503,14 @@ public class Game extends Activity implements SurfaceHolder.Callback, TextureVie
         super.finish();
     }
 
+    private Context preparedControls;
+
+    @Override public Context preparedControls() { return preparedControls; }
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         com.limelight.ui.AppTheme.apply(this);
+        com.limelight.nvstream.AutoRateCheck.streamOpened();
         super.onCreate(savedInstanceState);
         // A return notification that outlived its process has no authority to open a stream.
         if (ACTION_RETURN_TO_STREAM.equals(getIntent().getAction())) {
@@ -511,6 +525,7 @@ public class Game extends Activity implements SurfaceHolder.Callback, TextureVie
         // One connection to a PC at a time: a stream ends Microphone only, whose close it then waits for.
         com.limelight.mic.MicOnlyService.stop(this);
         xboxRumbleQuestion.streamStarts();
+        preparedControls = com.limelight.ui.PluginSession.prepareControls(this);
         streamConnection.onCreate(savedInstanceState);
         if (!streamConnection.streamFailed) {
             lifecycle.registerScreenStateReceiver();
@@ -528,6 +543,7 @@ public class Game extends Activity implements SurfaceHolder.Callback, TextureVie
     @Override
     public void onConfigurationChanged(Configuration newConfig) {
         super.onConfigurationChanged(newConfig);
+        if (coverControls != null) coverControls.release();
         lifecycle.onConfigurationChanged(newConfig);
     }
 
@@ -569,6 +585,25 @@ public class Game extends Activity implements SurfaceHolder.Callback, TextureVie
         return prefConfig != null && prefConfig.sendsSystemKeys(inWindow(), systemKeysToggled());
     }
 
+    /**
+     * Strict runtime gate for {@link com.limelight.binding.input.KeyboardAccessibilityService}:
+     * true only while this stream activity is active, focused, grabbed, unobstructed by menus or
+     * dialogs, without the system soft keyboard open, and configured to send system keys.
+     */
+    boolean isCapturingAccessibilitySystemKeys() {
+        return foreground
+                && desktopWindowFocused
+                && connected
+                && grabbedInput
+                && !isFinishing()
+                && !isDestroyed()
+                && streamMenu == null
+                && spinner == null
+                && (streamConnection == null || streamConnection.launchConfirmationDialog == null)
+                && (keyboardInput == null || !keyboardInput.isSystemKeyboardVisible())
+                && sendsSystemKeys();
+    }
+
     @Override
     public void onUserLeaveHint() {
         super.onUserLeaveHint();
@@ -583,6 +618,7 @@ public class Game extends Activity implements SurfaceHolder.Callback, TextureVie
 
     @Override
     public boolean dispatchTouchEvent(MotionEvent event) {
+        screenHold.noteInput(event);
         // A direct press can reach a split-screen window before its focus notification.
         // Only callbacks inside this dispatch may use that press as evidence of interaction.
         boolean previous = dispatchingDesktopTouch;
@@ -597,12 +633,14 @@ public class Game extends Activity implements SurfaceHolder.Callback, TextureVie
     @Override
     public void onWindowFocusChanged(boolean hasFocus) {
         super.onWindowFocusChanged(hasFocus);
+        if (coverControls != null) coverControls.sync();
         lifecycle.onWindowFocusChanged(hasFocus);
     }
 
     @Override public boolean isWindowedStream() { return videoOutput.isWindowedStream(); }
     protected boolean windowCoversDisplay() { return videoOutput.windowCoversDisplay(); }
     @Override public boolean usesFullDisplayForVideo() { return videoOutput.usesFullDisplayForVideo(); }
+    @Override public boolean fitsFullWidth(int width, int height) { return videoOutput.fitsFullWidth(width, height); }
     @Override public boolean keepsCornersClear() { return prefConfig != null && VideoScaling.keepsCornersClear(prefConfig.videoScaling); }
 
     @Override
@@ -614,6 +652,7 @@ public class Game extends Activity implements SurfaceHolder.Callback, TextureVie
     @Override
     public void onMultiWindowModeChanged(boolean isInMultiWindowMode) {
         super.onMultiWindowModeChanged(isInMultiWindowMode);
+        if (coverControls != null) coverControls.sync();
         lifecycle.onMultiWindowModeChanged(isInMultiWindowMode);
     }
 
@@ -622,6 +661,7 @@ public class Game extends Activity implements SurfaceHolder.Callback, TextureVie
         com.limelight.ui.UiSoundscape.releaseForStream(this);
         com.limelight.ui.UiSoundscape.resumeAfterStream(this);
         com.limelight.binding.input.GyroDiagnosticOverlay.detach(this);
+        com.limelight.nvstream.AutoRateCheck.streamClosed();
         lifecycle.onDestroy();
         super.onDestroy();
     }
@@ -646,6 +686,7 @@ public class Game extends Activity implements SurfaceHolder.Callback, TextureVie
     @Override
     protected void onResume() {
         super.onResume();
+        if (coverControls != null) coverControls.resume(true);
         com.limelight.ui.UiSoundscape.suspendForStream(this);
         if (!playedOnWhilePaused) lifecycle.onResume();
         playedOnWhilePaused = false;
@@ -653,6 +694,7 @@ public class Game extends Activity implements SurfaceHolder.Callback, TextureVie
 
     @Override
     protected void onPause() {
+        if (coverControls != null) coverControls.resume(false);
         playedOnWhilePaused = playsWhilePaused() && !isFinishing();
         if (!playedOnWhilePaused) lifecycle.onPause();
         super.onPause();
@@ -715,6 +757,7 @@ public class Game extends Activity implements SurfaceHolder.Callback, TextureVie
     }
 
     public void leaveStreamFromController() { menuActions.leaveStreamFromController(); }
+    @Override public void onControllerInput() { screenHold.noteInput(); }
     public void showStreamMenu() { menuActions.showStreamMenu(false); }
     /** A controller, remote or key opened the menu: its first tile shows focus at once, so the next press moves it. */
     public void showStreamMenuFromController() { menuActions.showStreamMenu(true); }
@@ -752,6 +795,7 @@ public class Game extends Activity implements SurfaceHolder.Callback, TextureVie
     @Override
     public boolean dispatchKeyEvent(KeyEvent event) {
         com.limelight.binding.input.InputArrival.note(conn, event);
+        screenHold.noteInput();
         if (event.getKeyCode() == KeyEvent.KEYCODE_UNKNOWN
                 && (event.getFlags() & KeyEvent.FLAG_FALLBACK) == 0
                 && (com.limelight.binding.input.JoyConMapping.isLeftDpadScanCode(event.getScanCode())
@@ -804,7 +848,7 @@ public class Game extends Activity implements SurfaceHolder.Callback, TextureVie
     }
 
     @Override public boolean onKeyDown(int keyCode, KeyEvent event) { return handleKeyDown(event) || super.onKeyDown(keyCode, event); }
-    @Override public boolean handleKeyDown(KeyEvent event) { return keyboardInput.handleKeyDown(event); }
+    @Override public boolean handleKeyDown(KeyEvent event) { return usb.key(event) || keyboardInput.handleKeyDown(event); }
 
     @Override
     public boolean onKeyUp(int keyCode, KeyEvent event) {
@@ -819,7 +863,7 @@ public class Game extends Activity implements SurfaceHolder.Callback, TextureVie
         }
     }
 
-    @Override public boolean handleKeyUp(KeyEvent event) { return keyboardInput.handleKeyUp(event); }
+    @Override public boolean handleKeyUp(KeyEvent event) { return usb.key(event) || keyboardInput.handleKeyUp(event); }
     @Override public boolean onKeyMultiple(int keyCode, int repeatCount, KeyEvent event) {
         return keyboardInput.handleKeyMultiple(event) || super.onKeyMultiple(keyCode, repeatCount, event);
     }
@@ -865,6 +909,7 @@ public class Game extends Activity implements SurfaceHolder.Callback, TextureVie
     @Override public void connectionStarted() { streamConnection.connectionStarted(); }
     @Override public void automaticStartStopped() { streamConnection.automaticStartStopped(); }
     @Override public void displayMessage(final String message) { streamConnection.displayMessage(message); }
+    @Override public void fullColorLost(String message) { runOnUiThread(() -> messages.fullColorLost(message)); }
     @Override public void audioPassthroughFallback(String message) {
         runOnUiThread(() -> {
             if (!connected || isFinishing() || isDestroyed()) return;
@@ -910,6 +955,8 @@ public class Game extends Activity implements SurfaceHolder.Callback, TextureVie
             if (isFinishing() || isDestroyed()) return;
             if (videoOutput != null) {
                 videoOutput.updateHdrMaxBrightness();
+                videoOutput.updateHdrWindowColorMode();
+                videoOutput.sampleHdrDiagnostics();
             }
         });
     }
@@ -966,6 +1013,11 @@ public class Game extends Activity implements SurfaceHolder.Callback, TextureVie
     }
     @Override public void clipboardSyncRefused(int reason) { fromClipboard(sync -> sync.refused(reason)); }
     @Override public void launchCurtainChanged() { streamConnection.launchCurtain.changed(); }
+    @Override public void guestsChanged() {
+        runOnUiThread(() -> {
+            if (streamGuests != null) streamGuests.changed();
+        });
+    }
     @Override public void partyAudio(byte[] payload) { runOnUiThread(() -> menuActions.onPartyAudioWire(payload)); }
 
     @Override
@@ -1057,31 +1109,6 @@ public class Game extends Activity implements SurfaceHolder.Callback, TextureVie
     }
 
     @Override
-    public void onSurfaceTextureAvailable(SurfaceTexture texture, int width, int height) {
-        texture.setDefaultBufferSize(prefConfig.upscalingMode == UpscalingPolicy.Mode.OFF ? prefConfig.width : width,
-                prefConfig.upscalingMode == UpscalingPolicy.Mode.OFF ? prefConfig.height : height);
-        streamConnection.configureVideoSurface(new Surface(texture));
-        streamConnection.startConnectionOnSurface();
-    }
-
-    @Override
-    public void onSurfaceTextureSizeChanged(SurfaceTexture texture, int width, int height) {
-        if (decoderRenderer != null) decoderRenderer.updateRenderSize(width, height);
-        texture.setDefaultBufferSize(prefConfig.upscalingMode == UpscalingPolicy.Mode.OFF ? prefConfig.width : width,
-                prefConfig.upscalingMode == UpscalingPolicy.Mode.OFF ? prefConfig.height : height);
-    }
-
-    @Override
-    public boolean onSurfaceTextureDestroyed(SurfaceTexture texture) {
-        Surface surface = videoSurface;
-        streamConnection.destroyVideoSurface();
-        if (surface != null) surface.release();
-        return true;
-    }
-
-    @Override public void onSurfaceTextureUpdated(SurfaceTexture texture) {}
-
-    @Override
     public void onSystemUiVisibilityChange(int visibility) {
         if (!connected) return;
         if ((visibility & View.SYSTEM_UI_FLAG_FULLSCREEN) == 0 || (visibility & View.SYSTEM_UI_FLAG_HIDE_NAVIGATION) == 0) {
@@ -1132,6 +1159,7 @@ public class Game extends Activity implements SurfaceHolder.Callback, TextureVie
     }
 
     @Override public void onSafeAreaChanged(int left, int top, int right, int bottom) {
+        onscreenControls.updatePlacement();
         if (modernController != null) modernController.setSafeInsets(left, top, right, bottom);
     }
 

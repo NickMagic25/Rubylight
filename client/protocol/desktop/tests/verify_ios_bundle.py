@@ -8,6 +8,7 @@ import sys
 from pathlib import Path
 import plistlib
 import re
+import struct
 import subprocess
 import tempfile
 import zipfile
@@ -74,6 +75,13 @@ def check_info_plist(info, *, platform, bundle_id=None):
     if tvos:
         if "NSSupportsLiveActivities" in info:
             raise ValueError("Apple TV does not use Live Activities")
+        for ios_only in (
+            "NSMicrophoneUsageDescription",
+            "NSCameraUsageDescription",
+            "NSPhotoLibraryAddUsageDescription",
+        ):
+            if ios_only in info:
+                raise ValueError(f"Apple TV must not declare iOS-only key {ios_only}")
         if info.get("UIDeviceFamily") != [3] or info["DTPlatformName"] != "appletvos":
             raise ValueError("Expected the Apple TV device family and platform")
         if not info["DTSDKBuild"] or info["DTSDKName"] != "appletvos" + info["DTPlatformVersion"]:
@@ -81,6 +89,8 @@ def check_info_plist(info, *, platform, bundle_id=None):
         profiles = {controller.get("ProfileName") for controller in info["GCSupportedGameControllers"]}
         if not {"MicroGamepad", "ExtendedGamepad"} <= profiles:
             raise ValueError("Both the Siri Remote and extended gamepads must be supported")
+        if info.get("GCSupportsControllerUserInteraction") is not True:
+            raise ValueError("Apple TV must enable GCSupportsControllerUserInteraction for remote/pad UI")
         if info.get("GCSupportsMultipleMicroGamepads") is not True:
             raise ValueError("The Siri Remote must be separate from the Apple TV Remote app")
     elif info["NSSupportsLiveActivities"] is not True:
@@ -107,10 +117,46 @@ def check_info_plist(info, *, platform, bundle_id=None):
 def check_links(binary):
     """Ensures an Apple binary links exclusively against Apple system frameworks and /usr/lib."""
     lines = subprocess.check_output(["otool", "-L", str(binary)], text=True).splitlines()[1:]
+    names = []
     for line in lines:
         name = line.strip().rsplit(" (compatibility version ", 1)[0]
         if not name.startswith(("/usr/lib/", "/System/Library/")):
             raise ValueError(f"{binary.name} links a non-system dynamic library: {name}")
+        names.append(name)
+    return names
+
+
+def check_top_shelf_links(binary):
+    """Privacy contract: the Top Shelf extension never accesses the Keychain or network."""
+    for name in check_links(binary):
+        for forbidden in ("/Security.framework/", "/Network.framework/", "/CFNetwork.framework/"):
+            if forbidden in name:
+                raise ValueError(
+                    f"Top Shelf extension {binary.name} must stay offline and Keychain-free (linked {name})"
+                )
+
+
+def check_extension_entry(binary):
+    """An extension that starts anywhere but in the system's entry point crashes at launch, though it builds,
+    signs and installs. Reads the address the process starts at and which import that is."""
+    commands = subprocess.check_output(["otool", "-l", str(binary)], text=True)
+    base = re.search(r"segname __TEXT\n\s+vmaddr (0x[0-9a-f]+)", commands)
+    entry = re.search(r"cmd LC_MAIN\n\s+cmdsize \d+\n\s+entryoff (\d+)", commands)
+    if not base or not entry:
+        raise ValueError(f"Could not read where {binary.name} starts")
+    start = int(base.group(1), 16) + int(entry.group(1))
+    imports = subprocess.check_output(["otool", "-Iv", str(binary)], text=True)
+    names = [name for address, name in re.findall(r"^(0x[0-9a-f]+)\s+\d+\s+(\S+)$", imports, re.MULTILINE)
+             if int(address, 16) == start]
+    if names != ["_NSExtensionMain"]:
+        raise ValueError(f"{binary.name} does not start at _NSExtensionMain")
+
+
+def check_widget_main(binary):
+    """The system's entry point goes on to the widget's own @main. The linker does not miss it."""
+    symbols = subprocess.check_output(["nm", "-gU", str(binary)], text=True)
+    if not re.search(r" T _main$", symbols, re.MULTILINE):
+        raise ValueError(f"{binary.name} has no @main widget")
 
 
 def check_vtool(binary, *, platform, max_minos):
@@ -148,13 +194,14 @@ def check_widget_info(info, widget):
             raise ValueError(f"Unexpected widget {key}: {widget.get(key)!r}")
 
 
-def check_activity_link(binary):
-    # Both processes have to launch on iOS 16.0, which shipped without ActivityKit.
+def check_weak_link(binary, framework):
+    # Both processes have to launch on iOS 16.0, which shipped without ActivityKit and with the first
+    # AppIntents.
     commands = subprocess.check_output(["otool", "-l", str(binary)], text=True)
     links = [block for block in commands.split("Load command ")
-             if "/ActivityKit.framework/ActivityKit " in block]
+             if f"/{framework}.framework/{framework} " in block]
     if not links or not all("cmd LC_LOAD_WEAK_DYLIB" in block for block in links):
-        raise ValueError(f"{binary.name} must weak-link ActivityKit for iOS 16.0")
+        raise ValueError(f"{binary.name} must weak-link {framework} for iOS 16.0")
 
 
 def check_binary(binary, *, platform, arch, max_minos):
@@ -166,7 +213,59 @@ def check_binary(binary, *, platform, arch, max_minos):
     check_vtool(binary, platform=platform, max_minos=max_minos)
     check_links(binary)
     if not platform.startswith("tvos"):
-        check_activity_link(binary)
+        check_weak_link(binary, "ActivityKit")
+
+
+# What ios_bridge/tv_mode.m leaves in a program: the interface's names, then its own.
+UNDOCUMENTED = ("CADisplay", "TVOut", "setCurrentMode:", "hdrMode", "NightjarTvMode")
+UNDOCUMENTED_SYMBOLS = ("nj_tv_mode", "nj_tv_modes", "nj_tv_set_mode", "nj_tv_hold", "nj_tv_keep", "nj_tv_kept")
+
+
+def check_undocumented(data, *, app_store):
+    """The interface behind Apple TV's 120 Hz output (ios_bridge/tv_mode.m): in the downloads, in no build for
+    the App Store. To the end of each string, as CADisplayLink is an interface of its own. What comes before
+    is no matter: the first string of a section follows anything. package-ios.py checks its builds with this."""
+    found = [name for name in UNDOCUMENTED + UNDOCUMENTED_SYMBOLS if f"{name}\0".encode() in data]
+    if app_store and found:
+        raise ValueError(f"The App Store refuses undocumented interfaces: {', '.join(found)}")
+    if not app_store and not set(UNDOCUMENTED) <= set(found):
+        raise ValueError("The Apple TV app lacks its switch to 120 Hz: built with NIGHTJAR_APP_STORE=1?")
+
+
+# What an iPhone's and iPad's way to the Home Screen leaves in a program: the undocumented call and its function
+# (ios_bridge/home_screen.m). Ours is quick_suspend, a word of its own.
+HOME_SCREEN = {
+    "suspend": rb"(?<!\w)suspend\0",
+    "nj_ios_go_home": rb"nj_ios_go_home\0",
+}
+
+
+def loaded_part(data):
+    """A program without its link table (__LINKEDIT, always last): there an unstripped build has the names of
+    Nightjar's own functions, cut into pieces such as "suspend"."""
+    if data[:4] != b"\xcf\xfa\xed\xfe":
+        return data
+    at = 32
+    for _ in range(struct.unpack_from("<I", data, 16)[0]):
+        command, size = struct.unpack_from("<II", data, at)
+        if command == 0x19 and data[at + 8 : at + 24].rstrip(b"\0") == b"__LINKEDIT":
+            return data[: struct.unpack_from("<Q", data, at + 40)[0]]
+        at += size
+    return data
+
+
+def check_home_screen(data, *, app_store):
+    """As check_undocumented, for iPhone and iPad."""
+    loaded = loaded_part(data)
+    found = [
+        name
+        for name, pattern in HOME_SCREEN.items()
+        if re.search(pattern, data if name == "nj_ios_go_home" else loaded)
+    ]
+    if app_store and found:
+        raise ValueError(f"The App Store refuses undocumented interfaces: {', '.join(found)}")
+    if not app_store and "suspend" not in found:
+        raise ValueError("The iPhone app lacks its way to the Home Screen: built with NIGHTJAR_APP_STORE=1?")
 
 
 def check_top_shelf_info(info, extension):
@@ -228,7 +327,7 @@ def check_top_shelf_resources(bundle):
         if not path.is_file():
             raise ValueError(f"Top Shelf extension is missing {locale} strings")
         strings = plistlib.loads(path.read_bytes())
-        if not all(strings.get(key) for key in ("Continue", "Games", "PCs")):
+        if not all(strings.get(key) for key in ("Continue", "Games", "PCs", "Recently played")):
             raise ValueError(f"Top Shelf extension has incomplete {locale} strings")
 
 
@@ -274,8 +373,15 @@ def check_profile(profile, entitlements, identifier, *, platform):
     return team
 
 
-def report_provisioning(bundle, *, platform, resigned):
-    """Prints what a re-signed install is diagnosed with, and refuses app groups."""
+def check_app_group(bundle, info):
+    group = "group." + info["CFBundleIdentifier"]
+    if signed_entitlements(bundle).get(APP_GROUPS) != [group]:
+        raise ValueError(f"{bundle.name} requires exactly {group}")
+    return group
+
+
+def report_provisioning(bundle, *, platform, resigned, group=None):
+    """Prints what a re-signed install is diagnosed with, and checks shared storage access."""
     entitlements = signed_entitlements(bundle)
     details = subprocess.run(["codesign", "-d", "--verbose=2", str(bundle)],
                              check=True, capture_output=True, text=True).stderr
@@ -284,7 +390,7 @@ def report_provisioning(bundle, *, platform, resigned):
     path = bundle / "embedded.mobileprovision"
     print(f"{bundle.name}: {', '.join(signature)}, profile present={path.is_file()}, "
           f"entitlement keys={sorted(entitlements)}")
-    if APP_GROUPS in entitlements:
+    if group is None and APP_GROUPS in entitlements:
         raise ValueError(f"{bundle.name} must not have an app group entitlement")
     if not path.is_file():
         if resigned or "application-identifier" in entitlements:
@@ -292,6 +398,8 @@ def report_provisioning(bundle, *, platform, resigned):
         return None
     profile = plistlib.loads(subprocess.check_output(["security", "cms", "-D", "-i", str(path)]))
     identifier = plistlib.loads((bundle / "Info.plist").read_bytes())["CFBundleIdentifier"]
+    if group and group not in profile.get("Entitlements", {}).get(APP_GROUPS, []):
+        raise ValueError(f"{bundle.name} profile does not grant {group}")
     team = check_profile(profile, entitlements, identifier, platform=platform)
     if re.findall(r"^TeamIdentifier=([A-Z0-9]+)$", details, re.MULTILINE) != [team]:
         raise ValueError(f"{bundle.name} signing team does not match the provisioning profile")
@@ -302,8 +410,13 @@ def check_provisioning(app, extension, *, platform, resigned):
     if platform == "simulator" or (platform == "device" and not resigned):
         return
     expected = "tvOS" if platform == "tvos" else "iOS"
-    team = report_provisioning(app, platform=expected, resigned=resigned)
-    if extension and report_provisioning(extension, platform=expected, resigned=resigned) != team:
+    group = None
+    if platform == "tvos" and extension:
+        info = plistlib.loads((app / "Info.plist").read_bytes())
+        group = check_app_group(app, info)
+        check_app_group(extension, info)
+    team = report_provisioning(app, platform=expected, resigned=resigned, group=group)
+    if extension and report_provisioning(extension, platform=expected, resigned=resigned, group=group) != team:
         raise ValueError(f"App and {extension.name} must be provisioned together by the same team")
 
 
@@ -324,12 +437,32 @@ def check_tvos_extensions(app, info, *, top_shelf, platform, arch, max_minos):
     check_top_shelf_info(info, extension)
     binary = bundle / extension["CFBundleExecutable"]
     check_binary(binary, platform=platform, arch=arch, max_minos=max_minos)
+    check_top_shelf_links(binary)
+    check_extension_entry(binary)
     check_principal_class(binary, extension["NSExtension"]["NSExtensionPrincipalClass"])
     check_top_shelf_resources(bundle)
     return bundle
 
 
-def verify_app(app_path, *, platform, arch, max_minos=(16, 0, 0), top_shelf=False, bundle_id=None, resigned=False):
+def check_shortcuts(app):
+    """iOS offers Siri and Shortcuts only the actions this metadata names."""
+    path = app / "Metadata.appintents/extract.actionsdata"
+    if not path.is_file():
+        raise ValueError("The Siri and Shortcuts metadata is missing")
+    metadata = json.loads(path.read_text(encoding="utf-8"))
+    offered = {shortcut["actionIdentifier"] for shortcut in metadata.get("autoShortcuts", [])}
+    actions = metadata["actions"]
+    if offered != {"ContinueLastGame", "ShowGames", "ShowPCs"} or offered != set(actions):
+        raise ValueError(f"Unexpected Siri and Shortcuts actions: {sorted(offered)}")
+    if any(action.get("parameters") for action in actions.values()):
+        raise ValueError("Siri actions must take no parameters")
+    # The tool that trains the phrases also ends well when it found none.
+    if not (app / "en.lproj/nlu.appintents").is_dir():
+        raise ValueError("The Siri phrases are not trained")
+
+
+def verify_app(app_path, *, platform, arch, max_minos=(16, 0, 0), top_shelf=False, bundle_id=None, resigned=False,
+               app_store=False):
     if top_shelf and platform != "tvos":
         raise ValueError("The Top Shelf extension is only for Apple TV")
     app = Path(app_path)
@@ -356,19 +489,26 @@ def verify_app(app_path, *, platform, arch, max_minos=(16, 0, 0), top_shelf=Fals
     check_binary(app / info["CFBundleExecutable"], platform=platform, arch=arch, max_minos=max_minos)
 
     if platform == "tvos":
+        check_undocumented((app / info["CFBundleExecutable"]).read_bytes(), app_store=app_store)
         bundle = check_tvos_extensions(app, info, top_shelf=top_shelf, platform=platform, arch=arch,
                                        max_minos=max_minos)
     else:
+        check_home_screen((app / info["CFBundleExecutable"]).read_bytes(), app_store=app_store)
         bundle = app / "PlugIns/NightjarWidget.appex"
         if not (bundle / "Info.plist").is_file():
             raise ValueError("Missing NightjarWidget.appex or its Info.plist")
         widget = plistlib.loads((bundle / "Info.plist").read_bytes())
         check_widget_info(info, widget)
         check_binary(bundle / widget["CFBundleExecutable"], platform=platform, arch=arch, max_minos=max_minos)
+        check_extension_entry(bundle / widget["CFBundleExecutable"])
+        check_widget_main(bundle / widget["CFBundleExecutable"])
         storyboardc = app / f"{info['UILaunchStoryboardName']}.storyboardc"
         if not storyboardc.is_dir():
             raise ValueError(f"{app} is missing compiled launch storyboard {storyboardc.name}")
     check_provisioning(app, bundle, platform=platform, resigned=resigned)
+    if platform != "tvos":
+        check_shortcuts(app)
+        check_weak_link(app / info["CFBundleExecutable"], "AppIntents")
     if not (app / "Assets.car").is_file() and (platform == "tvos" or not (app / "AppIcon-1024.png").is_file()):
         raise ValueError(f"{app} is missing Assets.car and fallback AppIcon PNGs")
 
@@ -382,6 +522,8 @@ def verify_app(app_path, *, platform, arch, max_minos=(16, 0, 0), top_shelf=Fals
     for notice in (
         "Nightjar-GPL-3.0.txt",
         "Figtree-OFL.txt",
+        "EguiFonts-LICENSES.txt",
+        "PluginFonts-OFL.txt",
         "NOTICE-SONORA.txt",
         "NOTICE-DECODERS.txt",
         "libde265/COPYING",
@@ -399,7 +541,8 @@ def verify_app(app_path, *, platform, arch, max_minos=(16, 0, 0), top_shelf=Fals
     )
 
 
-def verify_ipa(ipa_path, *, platform, arch, max_minos=(16, 0, 0), top_shelf=False, bundle_id=None, resigned=False):
+def verify_ipa(ipa_path, *, platform, arch, max_minos=(16, 0, 0), top_shelf=False, bundle_id=None, resigned=False,
+               app_store=False):
     ipa = Path(ipa_path)
     if not ipa.is_file():
         raise ValueError(f"{ipa} does not exist")
@@ -415,7 +558,7 @@ def verify_ipa(ipa_path, *, platform, arch, max_minos=(16, 0, 0), top_shelf=Fals
             platform=platform,
             arch=arch,
             max_minos=max_minos,
-            top_shelf=top_shelf, bundle_id=bundle_id, resigned=resigned,
+            top_shelf=top_shelf, bundle_id=bundle_id, resigned=resigned, app_store=app_store,
         )
 
 
@@ -429,12 +572,18 @@ def main():
         help="expected Mach-O platform (device=IOS, simulator=IOSSIMULATOR, tvos=TVOS)",
     )
     parser.add_argument("--arch", choices=("arm64", "x86_64"), default="arm64")
-    parser.add_argument("--max-minos", default="16.0")
+    parser.add_argument(
+        "--max-minos",
+        default=None,
+        help="maximum allowed deployment target (defaults to 17.0 for tvos, 16.0 for iOS)",
+    )
     parser.add_argument(
         "--top-shelf", action=argparse.BooleanOptionalAction,
         help="require the Top Shelf extension on Apple TV (default on, disable for single-profile builds)")
     parser.add_argument("--resigned", action="store_true",
                         help="check the new signing team and SDK inventory after re-signing a verified release")
+    parser.add_argument("--app-store", action="store_true",
+                        help="the build is for Apple's App Store, without undocumented interfaces")
     parser.add_argument("--bundle-id", help="expected app identifier after re-signing")
     args = parser.parse_args()
     if args.bundle_id and args.platform != "tvos" and not args.resigned:
@@ -443,13 +592,16 @@ def main():
         parser.error("--top-shelf needs --platform tvos")
     if args.top_shelf is None:
         args.top_shelf = args.platform == "tvos"
-    max_minos = parse_version_tuple(args.max_minos)
+    max_minos_raw = args.max_minos or ("17.0" if args.platform == "tvos" else "16.0")
+    max_minos = parse_version_tuple(max_minos_raw)
     if args.target.suffix.lower() == ".ipa":
         verify_ipa(args.target, platform=args.platform, arch=args.arch, max_minos=max_minos,
-                   top_shelf=args.top_shelf, bundle_id=args.bundle_id, resigned=args.resigned)
+                   top_shelf=args.top_shelf, bundle_id=args.bundle_id, resigned=args.resigned,
+                   app_store=args.app_store)
     else:
         verify_app(args.target, platform=args.platform, arch=args.arch, max_minos=max_minos,
-                   top_shelf=args.top_shelf, bundle_id=args.bundle_id, resigned=args.resigned)
+                   top_shelf=args.top_shelf, bundle_id=args.bundle_id, resigned=args.resigned,
+                   app_store=args.app_store)
 
 
 if __name__ == "__main__":

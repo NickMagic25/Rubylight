@@ -42,6 +42,54 @@ use std::{
 #[cfg(test)]
 use submit::{acknowledge_keyframe, frame_cap_target};
 use windows::core::Interface;
+// A stream (including the D3D11 retry), rehearsal and startup checks
+// all reach Encoder::create. The parent takes the same lock on behalf
+// of a packed or graphics check running in a separate process.
+type WaitForExit = Box<dyn Fn() -> Result<()> + Send>;
+pub(crate) static OPENING: Opening = Opening(std::sync::Mutex::new(None));
+#[derive(Default)]
+pub(crate) struct Opening(std::sync::Mutex<Option<WaitForExit>>);
+
+#[derive(Debug)]
+pub(crate) struct OpeningBusy;
+impl std::fmt::Display for OpeningBusy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Another AMD video encoder is still opening or closing. Try again, or restart Rubylight if this continues.")
+    }
+}
+impl std::error::Error for OpeningBusy {}
+
+impl Opening {
+    pub(crate) fn enter(&self) -> Result<std::sync::MutexGuard<'_, Option<WaitForExit>>> {
+        self.enter_for(Duration::from_secs(20))
+    }
+
+    fn enter_for(&self, limit: Duration) -> Result<std::sync::MutexGuard<'_, Option<WaitForExit>>> {
+        use std::sync::TryLockError;
+        let deadline = Instant::now() + limit;
+        let mut guard = loop {
+            match self.0.try_lock() {
+                Ok(guard) => break guard,
+                Err(TryLockError::Poisoned(error)) => break error.into_inner(),
+                Err(TryLockError::WouldBlock) => {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        return Err(OpeningBusy.into());
+                    }
+                    std::thread::sleep(left.min(Duration::from_millis(5)));
+                }
+            }
+        };
+        if let Some(wait) = guard.as_ref() {
+            // TerminateJobObject only requested exit. A timeout must leave the
+            // process handle here so the next attempt also checks for exit.
+            wait().context(OpeningBusy)?;
+            *guard = None;
+        }
+        Ok(guard)
+    }
+}
+
 /// A call this slow held the stream thread: a stalled VCN or compute queue
 /// blocks inside the driver, where nothing can time it out.
 const SLOW_CALL: Duration = Duration::from_millis(50);
@@ -499,9 +547,6 @@ pub struct Encoder {
     drain_telemetry: submit::QueueDrainTelemetry,
     /// How long the compute conversion took to set up, for the stream's timing line.
     pub(crate) conversion_setup: std::time::Duration,
-    /// Every output unit, with when QueryOutput returned it. Set by the
-    /// slice/tile delivery probe only.
-    unit_log: Option<Vec<OutputUnit>>,
     /// Blocks a P-frame is sent in when `video_slice_delivery` is on, else 0:
     /// AMF then outputs slice by slice.
     slice_blocks: u8,
@@ -533,19 +578,6 @@ pub struct Encoder {
     #[cfg(test)]
     converted_reuses: u64,
 }
-/// One output buffer from QueryOutput: a frame, or with slice/tile output one
-/// slice or tile of it.
-pub struct OutputUnit {
-    pub pts: i64,
-    /// The driver's buffer type: 0 frame, 1 slice or tile, 2 last slice or tile.
-    pub kind: Option<i64>,
-    pub bytes: usize,
-    /// QueryOutput returned the unit.
-    pub at: Instant,
-    /// The call that submitted the frame began, and AMF accepted the input.
-    pub started: Option<Instant>,
-    pub accepted: Option<Instant>,
-}
 struct ComputeInput {
     converter: crate::compute::Converter,
     context: gpu::D3d12Context,
@@ -563,20 +595,6 @@ impl Encoder {
     /// Whether this encoder's frames are converted on a compute queue.
     pub fn converts_on_compute(&self) -> bool {
         self.compute.is_some()
-    }
-    /// Start recording every output unit (see [`OutputUnit`]). With slice or
-    /// tile output, `poll` then keeps a frame in flight until its last unit.
-    pub fn record_units(&mut self) {
-        self.unit_log = Some(Vec::new());
-        if let Some(thread) = &self.output_thread {
-            thread.set_extract(false);
-        }
-    }
-    pub fn take_units(&mut self) -> Vec<OutputUnit> {
-        self.unit_log
-            .as_mut()
-            .map(std::mem::take)
-            .unwrap_or_default()
     }
     /// The GPU this encoder opened on.
     pub fn adapter(&self) -> &str {

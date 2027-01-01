@@ -47,13 +47,51 @@ public class GameLifecycleTest {
         prefs.muteOnFocusLoss = true;
         lifecycle.followFocusForAudio(false);
         assertTrue(ReflectionHelpers.<Boolean>getField(lifecycle, "backgroundMuted"));
+        assertTrue("the controller speaker too", controllerSpeakerMuted());
         activity.onTopResumedActivityChanged(true);
         assertFalse("back in front", ReflectionHelpers.<Boolean>getField(lifecycle, "backgroundMuted"));
+        assertFalse(controllerSpeakerMuted());
         activity.onTopResumedActivityChanged(false);
         assertTrue(ReflectionHelpers.<Boolean>getField(lifecycle, "backgroundMuted"));
         prefs.muteOnFocusLoss = false;
         lifecycle.followFocusForAudio(false);
         assertFalse("turned off: the sound comes back", ReflectionHelpers.<Boolean>getField(lifecycle, "backgroundMuted"));
+    }
+
+    private static boolean controllerSpeakerMuted() {
+        return ReflectionHelpers.<Boolean>getStaticField(
+                com.limelight.binding.input.driver.DualSenseController.class, "streamMuted");
+    }
+
+    // A Vibepollo host's controller speaker plays past the audio renderer, which has these mutes.
+    @Test
+    public void theControllerSpeakerIsSilentWheneverTheStreamsSoundIs() {
+        Game activity = Robolectric.buildActivity(Game.class).get();
+        PreferenceConfiguration prefs = new PreferenceConfiguration();
+        ReflectionHelpers.setField(activity, "prefConfig", prefs);
+        GameLifecycle lifecycle = ReflectionHelpers.getField(activity, "lifecycle");
+        GameMenuActions menu = new GameMenuActions(activity);
+        lifecycle.followFocusForAudio(true);
+        assertFalse(controllerSpeakerMuted());
+
+        menu.toggleLocalStreamMute();
+        assertTrue("muted in the Control Center", controllerSpeakerMuted());
+        lifecycle.followFocusForAudio(true);
+        assertTrue("coming to the front leaves that mute", controllerSpeakerMuted());
+        menu.setLocalStreamVolume(40);
+        assertFalse("a volume ends the mute", controllerSpeakerMuted());
+        menu.setLocalStreamVolume(0);
+        assertTrue(controllerSpeakerMuted());
+        menu.setLocalStreamVolume(100);
+        assertFalse(controllerSpeakerMuted());
+
+        // The stream's own setting, which a PC, game or profile can set.
+        prefs.muteAudio = true;
+        lifecycle.silenceControllerSpeaker();
+        assertTrue(controllerSpeakerMuted());
+        prefs.muteAudio = false;
+        lifecycle.silenceControllerSpeaker();
+        assertFalse(controllerSpeakerMuted());
     }
 
     @Test
@@ -866,16 +904,22 @@ public class GameLifecycleTest {
     /** The marker by which the next start of the app counts a crash as one of the decoder's. */
     @Test
     @Config(shadows = PcViewLifecycleTest.NoNativeMoonBridge.class, instrumentedPackages = "com.limelight.nvstream.jni")
-    public void aReplacedStreamLeavesTheCrashMarkerToItsSuccessor() {
+    public void aReplacedStreamLeavesTheCrashMarkerToItsSuccessor() throws Exception {
         SharedPreferences tombstone = org.robolectric.RuntimeEnvironment.getApplication()
                 .getSharedPreferences("DecoderTombstone", 0);
         ActivityController<Game> replaced = openedStream(false);
-        replaced.get().streamConnection.markVideoActive();
+        Runnable cancelled = replaced.get().streamConnection.markVideoActive();
+        assertFalse("only the worker writes the marker", tombstone.getBoolean("StreamActive", false));
+        Thread worker = new Thread(replaced.get().streamConnection.markVideoActive());
+        worker.start();
+        worker.join();
+        assertTrue(tombstone.getBoolean("StreamActive", false));
         ActivityController<Game> successor = openedStream(false);
-        successor.get().streamConnection.markVideoActive();
+        successor.get().streamConnection.markVideoActive().run();
         replaced.destroy();
         assertTrue("the new stream's decoder can still crash", tombstone.getBoolean("StreamActive", false));
         successor.destroy();
+        cancelled.run();
         assertFalse(tombstone.getBoolean("StreamActive", false));
     }
 

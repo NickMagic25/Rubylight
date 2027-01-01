@@ -15,7 +15,7 @@ use super::{
 };
 use crate::{capture::Device, encoder::NotOnThisGpu};
 use anyhow::{Context, Result, bail, ensure};
-use butterpollo_media_policy::{rate_change::Settled, rtsp::Negotiated};
+use butterpollo_media_policy::{encoder_padding, rate_change::Settled, rtsp::Negotiated};
 use butterpollo_win_abi::qsv::*;
 use std::{
     mem::zeroed,
@@ -74,6 +74,8 @@ pub(super) struct Session {
     coding1_enabled: bool,
     coding2_enabled: bool,
     coding3_enabled: bool,
+    /// The encoder is told to keep to one quantization matrix ([`config::has_matrix_choice`]).
+    one_matrix: bool,
     /// The driver did not open with it. The stream stays at the rate before until another is asked for.
     refused_bitrate_kbps: Option<u32>,
     bitstream: AlignedBuffer,
@@ -227,6 +229,7 @@ impl Session {
             coding1_enabled: true,
             coding2_enabled: true,
             coding3_enabled: api_version.0 == 2,
+            one_matrix: config::has_matrix_choice(coded.codec, api_version),
             refused_bitrate_kbps: None,
             bitstream,
             bitstream_limit: MAX_BITSTREAM_BYTES,
@@ -272,8 +275,12 @@ impl Session {
             self.keep_on_card(&device.device)?;
         }
         self.refused = refused;
-        if self.coded.references > 1 && !self.takes_wishes()? {
-            self.coded.references = 1;
+        self.check_reports()?;
+        if self.coded.references > 1 {
+            let mut list = config::reference_list(&Wishes::default());
+            if !self.supports_extension(&raw mut list.Header)? {
+                self.coded.references = 1;
+            }
         }
         let coded = self.coded.clone();
         match self.configure(&coded, bitrate_kbps) {
@@ -291,10 +298,16 @@ impl Session {
         }
     }
 
-    /// Whether the encoder can be told which references to use and keep.
-    fn takes_wishes(&self) -> Result<bool> {
-        let mut list = config::reference_list(&Wishes::default());
-        let mut header = &raw mut list.Header;
+    fn check_reports(&mut self) -> Result<()> {
+        if self.coded.codec == 2 && self.uses_vpl() {
+            let mut report = config::picture_report();
+            self.untold = !self.supports_extension(&raw mut report.Header)?;
+        }
+        Ok(())
+    }
+
+    /// oneVPL Query mode 1 checks support before attaching a per-picture buffer.
+    fn supports_extension(&self, mut header: *mut mfxExtBuffer) -> Result<bool> {
         // SAFETY: plain C structure; zero is every field's "not asked about".
         let mut answer: mfxVideoParam = unsafe { zeroed() };
         answer.__bindgen_anon_1.mfx.CodecId = config::codec_id(self.coded.codec)?;
@@ -344,7 +357,7 @@ impl Session {
     fn order_runs_out(&self) -> bool {
         self.coded.codec == 1
             && self.frame_index.saturating_sub(self.last_idr_frame)
-                >= butterpollo_media_policy::ltr::HEVC_POC_ROLLOVER_FRAMES
+                >= butterpollo_media_policy::ltr::hevc_rollover_frames(self.repeat)
     }
 
     /// Why its pictures go through main memory, if they do.
@@ -387,7 +400,35 @@ impl Session {
                 "Intel Quick Sync did not read the picture on the graphics card"
             );
         }
+        // SAFETY: validate_param checked the progressive CBR encoding members returned by GetVideoParam.
+        let (mfx, enc, size, maximum, delay) = unsafe {
+            let mfx = self.base_param.__bindgen_anon_1.mfx;
+            let enc = mfx.__bindgen_anon_1.__bindgen_anon_1;
+            (
+                mfx,
+                enc,
+                mfx.FrameInfo.__bindgen_anon_1.__bindgen_anon_1,
+                enc.__bindgen_anon_3.MaxKbps,
+                enc.__bindgen_anon_1.InitialDelayInKB,
+            )
+        };
+        let scale = u32::from(mfx.BRCParamMultiplier.max(1));
         tracing::info!(
+            preset = self.stream_preset,
+            profile = mfx.CodecProfile,
+            level = mfx.CodecLevel,
+            low_power = mfx.LowPower,
+            target_usage = enc.TargetUsage,
+            references = enc.NumRefFrame,
+            slices = enc.NumSlice,
+            async_depth = self.base_param.AsyncDepth,
+            gop_ref_dist = enc.GopRefDist,
+            surface_width = size.Width,
+            surface_height = size.Height,
+            cbr_kbps = self.applied_bitrate_kbps,
+            maximum_kbps = u32::from(maximum) * scale,
+            buffer_kb = u32::from(enc.BufferSizeInKB) * scale,
+            initial_delay_kb = u32::from(delay) * scale,
             pictures = match self.memory() {
                 Memory::Card => "stay on the graphics card",
                 Memory::Main => "go through main memory",
@@ -454,8 +495,9 @@ impl Session {
             self.api_version.0,
             self.api_version.1
         );
-        let mut ext = Box::new(ExtBuffers::new(coded));
-        let mut requested = Box::new(ExtBuffers::new(coded));
+        let mut one_matrix = self.one_matrix;
+        let mut ext = Box::new(ExtBuffers::new(coded, one_matrix));
+        let mut requested = Box::new(ExtBuffers::new(coded, one_matrix));
         let asked = |session: &Self| {
             let (preset, memory) = (session.stream_preset, session.memory());
             let mut param = config::video_param(coded, bitrate_kbps, preset, memory)?;
@@ -483,6 +525,17 @@ impl Session {
             // whose extended buffers and pointer arrays live for the entire call.
             let status =
                 unsafe { (self.api.encode_query)(self.raw, &mut query_in, &mut query_out) };
+            if one_matrix && ext_buffer_refused(status) {
+                tracing::debug!(
+                    status = %status_name(status),
+                    "Intel Quick Sync refused the parameters; retrying with its own choice of quantization matrices"
+                );
+                one_matrix = false;
+                *ext = ExtBuffers::new(coded, one_matrix);
+                *requested = ExtBuffers::new(coded, one_matrix);
+                param = asked(self)?;
+                continue;
+            }
             if coded.codec == 2 && coding3 && ext_buffer_refused(status) {
                 tracing::debug!(
                     status = %status_name(status),
@@ -490,8 +543,8 @@ impl Session {
                 );
                 coding3 = false;
                 self.coding3_enabled = false;
-                *ext = ExtBuffers::new(coded);
-                *requested = ExtBuffers::new(coded);
+                *ext = ExtBuffers::new(coded, one_matrix);
+                *requested = ExtBuffers::new(coded, one_matrix);
                 param = asked(self)?;
                 continue;
             }
@@ -503,8 +556,8 @@ impl Session {
                     );
                     coding2 = false;
                     self.coding2_enabled = false;
-                    *ext = ExtBuffers::new(coded);
-                    *requested = ExtBuffers::new(coded);
+                    *ext = ExtBuffers::new(coded, one_matrix);
+                    *requested = ExtBuffers::new(coded, one_matrix);
                     param = asked(self)?;
                     continue;
                 }
@@ -515,8 +568,8 @@ impl Session {
                     );
                     coding1 = false;
                     self.coding1_enabled = false;
-                    *ext = ExtBuffers::new(coded);
-                    *requested = ExtBuffers::new(coded);
+                    *ext = ExtBuffers::new(coded, one_matrix);
+                    *requested = ExtBuffers::new(coded, one_matrix);
                     param = asked(self)?;
                     continue;
                 }
@@ -525,6 +578,8 @@ impl Session {
                 return Err(no_av1().into());
             }
             self.check_status(status, "MFXVideoENCODE_Query")?;
+            // Kept only now: another option may have been the reason, and it may be tried again.
+            self.one_matrix = one_matrix;
             break (ptrs, ext_count, query_out);
         };
         query_out.ExtParam = ptrs.as_mut_ptr();
@@ -784,7 +839,12 @@ impl Session {
         let busy_deadline = Instant::now() + BUSY_TIMEOUT;
         let (syncp, told) = loop {
             self.submission.output = self.make_bitstream();
-            let asks = self.coded.codec == 0 && !self.stepped && !self.untold;
+            let asks = !self.untold
+                && match self.coded.codec {
+                    0 => !self.stepped,
+                    2 => !self.repeat && self.usage.sample_due(),
+                    _ => false,
+                };
             if asks {
                 self.ask_quantizer();
             }
@@ -876,13 +936,18 @@ impl Session {
 
         // SAFETY: the completed encode used the original allocation and the
         // checked range lies inside that allocation.
-        let bytes = unsafe {
+        let mut bytes = unsafe {
             let data = self.bitstream.as_mut_ptr().add(start);
             let slice = std::slice::from_raw_parts(data, length);
             crate::frame_pool::copy_with_headroom(slice, headroom)
         };
         let bitrate = self.applied_bitrate_kbps;
+        if self.coded.codec == 2 {
+            let report = told.then_some(&self.submission.told);
+            self.usage.av1(self.repeat, report);
+        }
         let (real, far) = self.usage.picture(&bytes, &self.coded, bitrate);
+        encoder_padding::cut(&mut bytes, real, self.coded.codec);
         if let Some(far) = far {
             tracing::info!(
                 bitrate_kbps = bitrate,
@@ -892,7 +957,7 @@ impl Session {
             );
         }
         self.stall.picture(real, idr, self.repeat, &self.coded);
-        if told {
+        if told && self.coded.codec == 0 {
             let quantizer = self.submission.told.QP;
             self.blur.picture(real, quantizer, self.repeat, &self.coded);
         }

@@ -66,7 +66,7 @@ fn peers_are_classified_like_vibepollo() {
     for (address, expected) in [
         ("127.0.0.1", Reach::Pc),
         ("::1", Reach::Pc),
-        ("192.168.4.20", Reach::Lan),
+        ("192.168.6.20", Reach::Lan),
         ("10.1.2.3", Reach::Lan),
         ("172.20.0.1", Reach::Lan),
         ("169.254.10.1", Reach::Lan),
@@ -89,11 +89,11 @@ fn peers_are_classified_like_vibepollo() {
 #[test]
 fn play_takes_tailscale_only_on_its_address_and_never_the_gateway() {
     let ip = |text: &str| text.parse::<IpAddr>().unwrap();
-    let gateways = [ip("192.168.4.1"), ip("fe80::1")];
-    let lan = ip("192.168.4.69");
+    let gateways = [ip("192.168.6.1"), ip("fe80::1")];
+    let lan = ip("192.168.6.69");
     let tailnet = ip("100.90.1.2");
     for (peer, local, allowed) in [
-        ("192.168.4.20", lan, true),
+        ("192.168.6.20", lan, true),
         ("127.0.0.1", ip("127.0.0.1"), true),
         ("fd00::5", ip("fd00::69"), true),
         // Tailscale traffic arrives on the PC's Tailscale address.
@@ -103,8 +103,8 @@ fn play_takes_tailscale_only_on_its_address_and_never_the_gateway() {
         ("100.101.102.103", lan, false),
         ("::ffff:100.64.0.9", lan, false),
         // A router that source-NATs the forward: its own address, on either family.
-        ("192.168.4.1", lan, false),
-        ("::ffff:192.168.4.1", lan, false),
+        ("192.168.6.1", lan, false),
+        ("::ffff:192.168.6.1", lan, false),
         ("fe80::1", ip("fe80::69"), false),
         ("203.0.113.7", lan, false),
         ("100.128.0.1", tailnet, false),
@@ -116,24 +116,24 @@ fn play_takes_tailscale_only_on_its_address_and_never_the_gateway() {
         );
     }
     // With no gateway known, the LAN router's address is a LAN peer like any other.
-    assert!(play_refusal(ip("192.168.4.1"), lan, &[]).is_none());
+    assert!(play_refusal(ip("192.168.6.1"), lan, &[]).is_none());
 }
 #[test]
 fn play_reads_the_routing_table_only_for_peers_the_address_checks_let_in() {
     let reads = || GATEWAY_READS.with(std::cell::Cell::get);
     let at = |text: &str| text.parse::<SocketAddr>().unwrap();
-    let lan = at("192.168.4.69:47991");
+    let lan = at("192.168.6.69:47991");
     let before = reads();
     assert!(play_refused(at("203.0.113.7:50000"), lan).is_some());
     assert!(play_refused(at("100.101.102.103:50000"), lan).is_some());
     assert_eq!(reads(), before);
-    assert!(play_refused(at("192.168.4.20:50000"), lan).is_none());
+    assert!(play_refused(at("192.168.6.20:50000"), lan).is_none());
     assert!(play_refused(at(&format!("{TEST_GATEWAY}:50000")), lan).is_some());
     assert_eq!(reads(), before + 2);
 }
 #[test]
 fn a_browser_on_this_pc_gets_media_at_an_address_every_browser_sends_to() {
-    let lan: IpAddr = "192.168.4.69".parse().unwrap();
+    let lan: IpAddr = "192.168.6.69".parse().unwrap();
     let any_v4 = IpAddr::from([0, 0, 0, 0]);
     let any = IpAddr::from([0u16; 8]);
     // Opened at 127.0.0.1 or localhost, on a host listening everywhere (issue 67).
@@ -155,7 +155,7 @@ fn a_browser_on_this_pc_gets_media_at_an_address_every_browser_sends_to() {
         loopback
     );
     // Every other browser keeps the address its signalling reached.
-    for signalled in ["192.168.4.69", "100.101.102.103", "fd43::1", "2001:db8::1"] {
+    for signalled in ["192.168.6.69", "100.101.102.103", "fd43::1", "2001:db8::1"] {
         let signalled: IpAddr = signalled.parse().unwrap();
         assert_eq!(
             media_address(signalled, any_v4, || panic!("no LAN lookup")),
@@ -166,7 +166,7 @@ fn a_browser_on_this_pc_gets_media_at_an_address_every_browser_sends_to() {
 #[test]
 fn the_console_offers_only_addresses_the_host_listens_on() {
     let ips = |list: &[&str]| -> Vec<IpAddr> { list.iter().map(|a| a.parse().unwrap()).collect() };
-    let lan = ["192.168.4.69", "10.0.0.1"];
+    let lan = ["192.168.6.69", "10.0.0.1"];
     let v6 = ["2001:db8::69"];
     let cases: [(&str, &[&str], &[&str]); 7] = [
         ("", &lan, &lan),
@@ -187,12 +187,12 @@ fn the_console_offers_only_addresses_the_host_listens_on() {
             "{settings:?} with {ipv4:?}"
         );
     }
-    assert_eq!(url_host(&"192.168.4.69".parse().unwrap()), "192.168.4.69");
+    assert_eq!(url_host(&"192.168.6.69".parse().unwrap()), "192.168.6.69");
     assert_eq!(url_host(&"2001:db8::69".parse().unwrap()), "[2001:db8::69]");
 }
 #[test]
 fn a_peer_on_this_pc_comes_over_loopback_or_from_the_address_it_reached() {
-    let lan: IpAddr = "192.168.4.69".parse().unwrap();
+    let lan: IpAddr = "192.168.6.69".parse().unwrap();
     let loopback = IpAddr::from([127, 0, 0, 1]);
     assert!(peer_is_this_pc(
         "127.0.0.1:50000".parse().unwrap(),
@@ -202,12 +202,12 @@ fn a_peer_on_this_pc_comes_over_loopback_or_from_the_address_it_reached() {
         "[::1]:50000".parse().unwrap(),
         "::1".parse().unwrap()
     ));
-    assert!(peer_is_this_pc("192.168.4.69:50000".parse().unwrap(), lan));
+    assert!(peer_is_this_pc("192.168.6.69:50000".parse().unwrap(), lan));
     assert!(peer_is_this_pc(
-        "[::ffff:192.168.4.69]:50000".parse().unwrap(),
+        "[::ffff:192.168.6.69]:50000".parse().unwrap(),
         lan
     ));
-    assert!(!peer_is_this_pc("192.168.4.10:50000".parse().unwrap(), lan));
+    assert!(!peer_is_this_pc("192.168.6.10:50000".parse().unwrap(), lan));
 }
 
 /// An internet play tunnel reaches the host's ports from this PC: from a loopback address of
@@ -216,7 +216,7 @@ fn a_peer_on_this_pc_comes_over_loopback_or_from_the_address_it_reached() {
 #[test]
 fn a_tunnelled_peer_is_never_this_pc_or_the_local_network() {
     let loopback = IpAddr::from([127, 0, 0, 1]);
-    let lan: IpAddr = "192.168.4.69".parse().unwrap();
+    let lan: IpAddr = "192.168.6.69".parse().unwrap();
     let per_device: SocketAddr = "127.77.4.2:50000".parse().unwrap();
     assert_eq!(reach(per_device.ip()), Reach::Wan);
     assert_eq!(reach("127.78.1.1".parse().unwrap()), Reach::Wan);
@@ -234,9 +234,18 @@ fn a_tunnelled_peer_is_never_this_pc_or_the_local_network() {
         crate::state::pairing_source(per_device.ip()),
         "a device over the internet"
     );
+    let tailnet = "127.78.1.1".parse().unwrap();
+    assert_eq!(
+        crate::state::pairing_source(tailnet),
+        "a device on Tailscale"
+    );
+    let (title, text) = crate::state::pairing_notice("Phone", tailnet);
+    assert_eq!(title, "Pairing request from a device on Tailscale");
+    assert!(text.contains("over Tailscale") && text.contains("only if you expect it"));
+    assert!(!text.contains("internet"), "{text}");
 
     // The address the host listens on, registered by the tunnel for this connection only.
-    let shared: SocketAddr = "192.168.4.69:50011".parse().unwrap();
+    let shared: SocketAddr = "192.168.6.69:50011".parse().unwrap();
     let loopback_shared: SocketAddr = "127.0.0.1:50012".parse().unwrap();
     assert_eq!(peer_reach(shared), Reach::Lan);
     assert!(peer_is_this_pc(shared, lan));
@@ -255,7 +264,7 @@ fn a_tunnelled_peer_is_never_this_pc_or_the_local_network() {
         "127.0.0.1:47990".parse().unwrap(),
         &HeaderMap::new()
     ));
-    assert!(play_refused(shared, "192.168.4.69:47990".parse().unwrap()).is_some());
+    assert!(play_refused(shared, "192.168.6.69:47990".parse().unwrap()).is_some());
     // Another connection from the same address is still this PC.
     assert!(from_this_pc("127.0.0.1:50013".parse().unwrap()));
     drop(marks);
@@ -274,7 +283,7 @@ fn a_tunnelled_peer_needs_the_internets_encryption() {
         encryption_mode(&config, "127.77.9.9:50020".parse().unwrap()),
         2
     );
-    let shared: SocketAddr = "192.168.4.69:50021".parse().unwrap();
+    let shared: SocketAddr = "192.168.6.69:50021".parse().unwrap();
     assert_eq!(encryption_mode(&config, shared), 0);
     let mark = rubylight_traverse::peers::register(shared, "phone");
     assert_eq!(encryption_mode(&config, shared), 2);
@@ -314,7 +323,7 @@ fn an_unencrypted_stream_over_the_internet_warns() {
         assert_eq!(unencrypted_internet_warning(2, peer, 0), None);
     }
     for peer in [
-        "192.168.4.20:50020",
+        "192.168.6.20:50020",
         "100.101.102.103:50020",
         "[fd12::7]:50020",
         "127.0.0.1:50020",
@@ -343,7 +352,7 @@ fn request(pairs: &[(&'static str, &str)]) -> HeaderMap {
 fn a_browser_on_this_pc_names_this_pc_however_it_opened_the_console() {
     let loopback: SocketAddr = "127.0.0.1:47990".parse().unwrap();
     let v6: SocketAddr = "[::1]:47990".parse().unwrap();
-    let lan: SocketAddr = "192.168.4.69:47990".parse().unwrap();
+    let lan: SocketAddr = "192.168.6.69:47990".parse().unwrap();
     let tailnet: SocketAddr = "100.90.1.2:47990".parse().unwrap();
     for (local, host, origin) in [
         (loopback, "127.0.0.1:47990", "https://127.0.0.1:47990"),
@@ -362,7 +371,7 @@ fn a_browser_on_this_pc_names_this_pc_however_it_opened_the_console() {
         ),
         (v6, "[::1]:47990", "https://[::1]:47990"),
         // At the PC's network address the connection reaches that address.
-        (lan, "192.168.4.69:47990", "https://192.168.4.69:47990"),
+        (lan, "192.168.6.69:47990", "https://192.168.6.69:47990"),
         (tailnet, "100.90.1.2:47990", "https://100.90.1.2:47990"),
         (lan, "gaming-pc:47990", "https://Gaming-PC:47990"),
         (
@@ -388,7 +397,7 @@ fn a_browser_on_this_pc_names_this_pc_however_it_opened_the_console() {
 #[test]
 fn a_proxy_on_this_pc_is_not_a_browser_on_this_pc() {
     let loopback: SocketAddr = "127.0.0.1:47990".parse().unwrap();
-    let lan: SocketAddr = "192.168.4.69:47990".parse().unwrap();
+    let lan: SocketAddr = "192.168.6.69:47990".parse().unwrap();
     let this_pc = [
         ("host", "127.0.0.1:47990"),
         ("origin", "https://127.0.0.1:47990"),
@@ -425,14 +434,14 @@ fn a_proxy_on_this_pc_is_not_a_browser_on_this_pc() {
         // `ssh -L 9000:localhost:47990`, opened on the far side as localhost.
         (loopback, "localhost:9000", "https://localhost:9000"),
         // `netsh portproxy` from the network address to loopback, or to another port.
-        (loopback, "192.168.4.69:47990", "https://192.168.4.69:47990"),
-        (lan, "192.168.4.69:8443", "https://192.168.4.69:8443"),
+        (loopback, "192.168.6.69:47990", "https://192.168.6.69:47990"),
+        (lan, "192.168.6.69:8443", "https://192.168.6.69:8443"),
         // `netsh portproxy` from 443, so the browser sends no port.
-        (lan, "192.168.4.69", "https://192.168.4.69"),
+        (lan, "192.168.6.69", "https://192.168.6.69"),
         (lan, "gaming-pc", "https://gaming-pc"),
         (loopback, "127.0.0.1", "https://127.0.0.1"),
         // Another address than the connection reached.
-        (lan, "192.168.4.70:47990", "https://192.168.4.70:47990"),
+        (lan, "192.168.6.70:47990", "https://192.168.6.70:47990"),
         // No address at all.
         (loopback, "127.0.0.1:47990", "null"),
     ] {
@@ -457,7 +466,7 @@ fn a_proxy_on_this_pc_is_not_a_browser_on_this_pc() {
 fn the_address_and_the_headers_both_have_to_say_this_pc() {
     let peer: SocketAddr = "127.0.0.1:50000".parse().unwrap();
     let loopback: SocketAddr = "127.0.0.1:47990".parse().unwrap();
-    let lan: SocketAddr = "192.168.4.69:47990".parse().unwrap();
+    let lan: SocketAddr = "192.168.6.69:47990".parse().unwrap();
     let clean = request(&[("host", "127.0.0.1:47990")]);
     assert!(browser_on_this_pc(peer, loopback, &clean));
     let proxied = request(&[
@@ -466,11 +475,11 @@ fn the_address_and_the_headers_both_have_to_say_this_pc() {
     ]);
     assert!(!browser_on_this_pc(peer, loopback, &proxied));
     // Clean headers grant nothing to a browser elsewhere.
-    let elsewhere: SocketAddr = "192.168.4.10:50000".parse().unwrap();
-    let named = request(&[("host", "192.168.4.69:47990")]);
+    let elsewhere: SocketAddr = "192.168.6.10:50000".parse().unwrap();
+    let named = request(&[("host", "192.168.6.69:47990")]);
     assert!(!browser_on_this_pc(elsewhere, lan, &named));
     assert!(browser_on_this_pc(
-        "192.168.4.69:50000".parse().unwrap(),
+        "192.168.6.69:50000".parse().unwrap(),
         lan,
         &named
     ));

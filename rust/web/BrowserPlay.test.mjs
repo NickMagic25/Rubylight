@@ -178,6 +178,62 @@ test('a rumble lasts until the host changes it, the pad goes or the stream ends'
   second.played.length = 0;
   pass(t, 2000);
   assert.deepEqual(second.played, []);
+
+  // Out of the game it stops at once, and nothing the host says starts it.
+  say(0, 0.5);
+  first.stopped = 0;
+  first.played.length = 0;
+  gamepad.pauseRumble(true);
+  assert.equal(first.stopped, 1);
+  say(1, 0.75);
+  pass(t, 3000);
+  assert.deepEqual([first.played, second.played], [[], []]);
+  // Back in it the current one goes on, and one that ended meanwhile does not.
+  say(0, 0);
+  gamepad.pauseRumble(false);
+  assert.deepEqual([first.played, second.played.map(([strong]) => strong)], [[], [0.75]]);
+  pass(t, 2000);
+  assert.ok(second.played.length > 2);
+
+  // A hidden tab lists no pads, also for a moment after the return. The newest level counts, and no timer runs.
+  const listed = pads.splice(0);
+  gamepad.pauseRumble(true);
+  say(1, 0.5);
+  say(1, 0.25);
+  second.played.length = 0;
+  let timers = 0;
+  const { setTimeout: mocked } = globalThis;
+  globalThis.setTimeout = (...args) => (timers++, mocked(...args));
+  pass(t, 60_000);
+  globalThis.setTimeout = mocked;
+  assert.equal(timers, 0);
+  gamepad.pauseRumble(false);
+  pads.push(...listed);
+  pass(t, 1000);
+  assert.ok(second.played.length > 0);
+  assert.ok(second.played.every(([strong]) => strong === 0.25));
+
+  // A pad that stays away is forgotten.
+  pads.length = 0;
+  pass(t, 1000);
+  pads.push(...listed);
+  second.played.length = 0;
+  pass(t, 3000);
+  assert.deepEqual(second.played, []);
+  gamepad.stopRumble();
+});
+
+test('both pages keep the pads still in the menu, behind another window and in a hidden tab', () => {
+  for (const [file, when] of [['play/Play.svelte', 'menu || isPlayGamepadPaused'], ['guest/Guest.svelte', 'isGuestGamepadPaused']]) {
+    const page = readFileSync(new URL(`./src/${file}`, import.meta.url), 'utf8');
+    assert.ok(page.includes(`pauseRumble(${when}(document.hidden, windowFocused))`), file);
+    // Whatever changes the focus says so before anything else.
+    const changes = page.match(/^ +windowFocused = .*;\n.*$/gm);
+    assert.equal(changes.length, 4, file);
+    for (const change of changes) assert.match(change, /syncRumble\(\);$/, file);
+  }
+  const player = readFileSync(new URL('./src/play/Play.svelte', import.meta.url), 'utf8');
+  assert.match(player, /\$effect\(\(\) => \{\s*void menu;\s*syncRumble\(\);/);
 });
 
 test('the Stream page offers full screen only where the browser has it', () => {
@@ -352,9 +408,9 @@ test('the player and guest pages read pads between frames only while a game has 
 });
 
 /** A surface that has the focus, and what a page on it sends. */
-function focusedSurface(t, pointerLocked) {
+function focusedSurface(t, pointerLocked, preferLock = pointerLocked) {
   const real = Object.getOwnPropertyDescriptor(globalThis, 'document');
-  const surface = { focus() {}, setPointerCapture() {} };
+  const surface = { focus() {}, setPointerCapture: t.mock.fn(), requestPointerLock: t.mock.fn() };
   Object.defineProperty(globalThis, 'document', { configurable: true, writable: true, value: { activeElement: surface } });
   t.after(() => (real ? Object.defineProperty(globalThis, 'document', real) : delete globalThis.document));
   const sent = [];
@@ -365,18 +421,66 @@ function focusedSurface(t, pointerLocked) {
     getVideoRect: () => ({ read: () => ({ left: 0, top: 0, width: 1000, height: 1000 }) }),
     getTargetSize: () => null,
     getPointerLocked: () => pointerLocked,
-    getPointerLockPref: () => pointerLocked,
+    getPointerLockPref: () => preferLock,
     getStream: () => ({ send: (message) => sent.push(message), releaseAll() {} }),
     appleKeyboard: false,
   });
-  return { controls, sent };
+  return { controls, sent, surface };
 }
 
+function assertAbsoluteDrag({ controls, sent, surface }, pointerType, capture) {
+  surface.setPointerCapture.mock.resetCalls();
+  const event = { pointerType, pointerId: 1, isPrimary: true, clientY: 500, movementX: 8, movementY: -2, preventDefault() {} };
+  controls.pointer({ ...event, type: 'pointerdown', buttons: 1, clientX: 250 });
+  assert.equal(surface.setPointerCapture.mock.callCount(), capture ? 1 : 0, pointerType);
+  controls.pointer({ ...event, type: 'pointermove', buttons: 1, clientX: 750 });
+  controls.pointer({ ...event, type: 'pointerup', buttons: 0, clientX: 750 });
+  assert.equal(surface.setPointerCapture.mock.callCount(), capture ? 1 : 0, pointerType);
+  assert.deepEqual(sent.splice(0), [
+    { v: 1, type: 'mouse-position', x: 0.25, y: 0.5 },
+    { v: 1, type: 'mouse-button', button: 0, down: true },
+    { v: 1, type: 'mouse-position', x: 0.75, y: 0.5 },
+    { v: 1, type: 'mouse-position', x: 0.75, y: 0.5 },
+    { v: 1, type: 'mouse-button', button: 0, down: false },
+  ], pointerType);
+}
+
+test('an unlocked mouse drag captures the pointer and sends absolute positions', (t) => {
+  const page = focusedSurface(t, false);
+  assertAbsoluteDrag(page, 'mouse', true);
+  assert.equal(page.surface.requestPointerLock.mock.callCount(), 0);
+});
+
+test('with pointer lock preferred only a mouse click requests lock and skips capture', (t) => {
+  const page = focusedSurface(t, false, true);
+  page.controls.pointer({ type: 'pointerdown', pointerType: 'mouse', buttons: 1, preventDefault() {} });
+  assert.equal(page.surface.requestPointerLock.mock.callCount(), 1);
+  assert.equal(page.surface.setPointerCapture.mock.callCount(), 0);
+  assert.deepEqual(page.sent, []);
+  for (const type of ['touch', 'pen']) assertAbsoluteDrag(page, type, true);
+  assert.equal(page.surface.requestPointerLock.mock.callCount(), 1);
+});
+
+test('while locked, touch and pen still send absolute positions without capture', (t) => {
+  const page = focusedSurface(t, true);
+  for (const type of ['touch', 'pen']) assertAbsoluteDrag(page, type, false);
+  assert.equal(page.surface.requestPointerLock.mock.callCount(), 0);
+});
+
 test('the mouse is heard between frames, and none of its motion counts twice', (t) => {
-  const { controls, sent } = focusedSurface(t, true);
+  const { controls, sent, surface } = focusedSurface(t, true);
   const mouse = (type, movementX, buttons = 0) =>
     controls.pointer({ type, pointerType: 'mouse', pointerId: 1, isPrimary: true, movementX, movementY: 0, buttons, preventDefault() {} });
   const moved = () => sent.splice(0).filter((message) => message.type === 'mouse-move').map((message) => message.dx);
+
+  // Only moves contribute motion, even when the browser reports deltas on button events.
+  mouse('pointerdown', 5, 1);
+  mouse('pointerup', 5);
+  assert.equal(surface.setPointerCapture.mock.callCount(), 0);
+  assert.deepEqual(sent.splice(0), [
+    { v: 1, type: 'mouse-button', button: 0, down: true },
+    { v: 1, type: 'mouse-button', button: 0, down: false },
+  ]);
 
   // Firefox before 148: the raw event says nothing of the way, the frame's event does.
   mouse('pointerrawupdate', 0);

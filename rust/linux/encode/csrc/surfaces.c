@@ -4,6 +4,7 @@
 #include "surfaces.h"
 #include <dlfcn.h>
 #include <stdio.h>
+#include <stdatomic.h>
 #include <string.h>
 #include <unistd.h>
 #include <libavutil/error.h>
@@ -16,7 +17,7 @@
 #include "dynlink_cuda.h"
 #include <libavutil/hwcontext_cuda.h>
 
-/* One is enough, as an encoder gives its picture back before it returns; not so after an error. */
+/* Rotation spreads writes. Only retirement makes a CUDA slot reusable. */
 #define PICTURES 3
 #define VULKAN_FUNCTIONS(X) \
 	X(CreateBuffer) X(DestroyBuffer) X(GetBufferMemoryRequirements) X(AllocateMemory) X(FreeMemory) \
@@ -26,7 +27,14 @@
 	X(ExternalMemoryGetMappedBuffer) X(ImportExternalSemaphore) X(DestroyExternalSemaphore) \
 	X(WaitExternalSemaphoresAsync)
 
+struct lease {
+	atomic_int busy;
+	struct rl_surfaces *pool;
+};
+
 struct rl_surfaces {
+	atomic_uint owners;
+	struct lease leases[PICTURES];
 	AVBufferRef *vulkan, *device, *frames;
 	AVVulkanDeviceContext *vk;
 	AVCUDADeviceContext *cuda;
@@ -160,10 +168,43 @@ static int share_picture(struct rl_surfaces *c, int i)
 						  &(CUDA_EXTERNAL_MEMORY_BUFFER_DESC){ .size = c->size })) == CUDA_SUCCESS ? 0 : -1;
 }
 
-struct rl_surfaces *rl_surfaces_open(AVBufferRef *vulkan, AVBufferRef *vaapi, AVBufferRef *drm,
-				     const struct rl_settings *s, enum AVPixelFormat format, char *error, size_t room)
+static struct rl_surfaces *new_pool(void)
 {
 	struct rl_surfaces *c = av_mallocz(sizeof(*c));
+	if (!c) return NULL;
+	atomic_init(&c->owners, 1);
+	for (int i = 0; i < PICTURES; i++) {
+		c->leases[i].pool = c;
+		atomic_init(&c->leases[i].busy, 0);
+	}
+	return c;
+}
+
+typedef int (*va_init)(struct rl_surfaces *, AVBufferRef *, AVBufferRef *, const struct rl_settings *, enum AVPixelFormat);
+
+static int init_va_frames(struct rl_surfaces *c, AVBufferRef *vaapi, AVBufferRef *drm,
+			  const struct rl_settings *s, enum AVPixelFormat format)
+{
+	AVHWFramesContext *frames;
+	int ret;
+	c->drm_frames = av_hwframe_ctx_alloc(drm);
+	if (!c->drm_frames) return AVERROR(ENOMEM);
+	frames = (AVHWFramesContext *)c->drm_frames->data;
+	frames->format = AV_PIX_FMT_DRM_PRIME;
+	frames->sw_format = format;
+	frames->width = s->width;
+	frames->height = s->height;
+	ret = av_hwframe_ctx_init(c->drm_frames);
+	if (ret >= 0) ret = av_hwframe_ctx_create_derived(&c->frames, AV_PIX_FMT_VAAPI, vaapi, c->drm_frames, AV_HWFRAME_MAP_READ);
+	for (int i = 0; i < PICTURES && ret >= 0; i++) ret = share_picture(c, i);
+	return ret;
+}
+
+static struct rl_surfaces *open_pool(AVBufferRef *vulkan, AVBufferRef *vaapi, AVBufferRef *drm,
+				     const struct rl_settings *s, enum AVPixelFormat format, char *error, size_t room,
+				     va_init init_va)
+{
+	struct rl_surfaces *c = new_pool();
 	PFN_vkGetDeviceProcAddr get;
 	AVHWFramesContext *frames;
 	CUcontext current;
@@ -171,7 +212,7 @@ struct rl_surfaces *rl_surfaces_open(AVBufferRef *vulkan, AVBufferRef *vaapi, AV
 
 	if (!c || !(c->vulkan = av_buffer_ref(vulkan))) {
 		snprintf(error, room, "no memory for the encoder");
-		av_free(c);
+		rl_surfaces_close(c);
 		return NULL;
 	}
 	c->vk = ((AVHWDeviceContext *)vulkan->data)->hwctx;
@@ -192,19 +233,7 @@ struct rl_surfaces *rl_surfaces_open(AVBufferRef *vulkan, AVBufferRef *vaapi, AV
 			snprintf(error, room, "cannot share this surface with VA-API");
 			goto fail;
 		}
-		c->drm_frames = av_hwframe_ctx_alloc(drm);
-		if (!c->drm_frames) {
-			snprintf(error, room, "no memory for VA-API surfaces");
-			goto fail;
-		}
-		frames = (AVHWFramesContext *)c->drm_frames->data;
-		frames->format = AV_PIX_FMT_DRM_PRIME;
-		frames->sw_format = format;
-		frames->width = s->width;
-		frames->height = s->height;
-		ret = av_hwframe_ctx_init(c->drm_frames);
-		if (ret >= 0) ret = av_hwframe_ctx_create_derived(&c->frames, AV_PIX_FMT_VAAPI, vaapi, c->drm_frames, AV_HWFRAME_MAP_READ);
-		for (int i = 0; i < PICTURES && ret >= 0; i++) ret = share_picture(c, i);
+		ret = init_va(c, vaapi, drm, s, format);
 		if (ret >= 0) return c;
 		if (ret == AVERROR(ENOMEM)) rl_out_of_memory = 1;
 		snprintf(error, room, "sharing pictures with VA-API: %s", av_err2str(ret));
@@ -251,11 +280,17 @@ fail:
 	return NULL;
 }
 
+struct rl_surfaces *rl_surfaces_open(AVBufferRef *vulkan, AVBufferRef *vaapi, AVBufferRef *drm,
+				     const struct rl_settings *s, enum AVPixelFormat format, char *error, size_t room)
+{
+	return open_pool(vulkan, vaapi, drm, s, format, error, room, init_va_frames);
+}
+
 void rl_surfaces_close(struct rl_surfaces *c)
 {
 	CUcontext current;
 
-	if (!c) return;
+	if (!c || atomic_fetch_sub(&c->owners, 1) != 1) return;
 	if (c->cuda && cuda_result(c->cuCtxPushCurrent_v2(c->cuda->cuda_ctx)) == CUDA_SUCCESS) {
 		for (int i = 0; i < PICTURES; i++)
 			if (c->pictures[i].shared) {
@@ -279,14 +314,42 @@ void rl_surfaces_close(struct rl_surfaces *c)
 	av_free(c);
 }
 
-void rl_surfaces_next(struct rl_surfaces *c, struct rl_linear *to)
+int rl_surfaces_next(struct rl_surfaces *c, struct rl_linear *to, char *error, size_t room)
 {
-	c->next = (c->next + 1) % PICTURES;
-	*to = (struct rl_linear){ .buffer = c->pictures[c->next].buffer, .done = c->done, .value = ++c->value, .pitch = c->pitch };
+	/* A single encoder thread selects and converts. FFmpeg may release elsewhere. */
+	for (int i = 0; i < PICTURES; i++) {
+		c->next = (c->next + 1) % PICTURES;
+		if (atomic_load(&c->leases[c->next].busy)) continue;
+		/* The VA pool owns one reference. A codec that still reads this
+		 * surface must keep it out of the rotation as well as out of repeats. */
+		AVFrame *va = c->pictures[c->next].va;
+		if (va && av_buffer_get_ref_count(va->buf[0]) != 1) continue;
+		*to = (struct rl_linear){ .buffer = c->pictures[c->next].buffer, .done = c->done,
+					  .value = ++c->value, .pitch = c->pitch };
+		return 0;
+	}
+	snprintf(error, room, "all encoder surfaces are still in use");
+	return AVERROR(EBUSY);
 }
 
-/* The memory stays ours. */
-static void keep(void *opaque, uint8_t *data) { (void)opaque; (void)data; }
+static void retire(void *opaque, uint8_t *data)
+{
+	struct lease *lease = opaque;
+	struct rl_surfaces *pool = lease->pool;
+	atomic_store(&lease->busy, 0);
+	rl_surfaces_close(pool);
+}
+
+static AVBufferRef *lend(struct rl_surfaces *c, uint8_t *at)
+{
+	struct lease *lease = &c->leases[c->next];
+	AVBufferRef *ref = av_buffer_create(at, c->size, retire, lease, 0);
+	if (ref) {
+		atomic_fetch_add(&c->owners, 1);
+		atomic_store(&lease->busy, 1);
+	}
+	return ref;
+}
 
 int rl_surfaces_frame(struct rl_surfaces *c, AVFrame *frame, char *error, size_t room)
 {
@@ -318,7 +381,7 @@ int rl_surfaces_frame(struct rl_surfaces *c, AVFrame *frame, char *error, size_t
 		return AVERROR_EXTERNAL;
 	}
 	frame->hw_frames_ctx = av_buffer_ref(c->frames);
-	frame->buf[0] = av_buffer_create(at, c->size, keep, NULL, 0);
+	frame->buf[0] = lend(c, at);
 	if (!frame->hw_frames_ctx || !frame->buf[0]) {
 		snprintf(error, room, "no memory for a picture");
 		return AVERROR(ENOMEM);
@@ -331,4 +394,106 @@ int rl_surfaces_frame(struct rl_surfaces *c, AVFrame *frame, char *error, size_t
 		frame->linesize[i] = (int)c->pitch;
 	}
 	return 0;
+}
+
+/* Real AVBufferRef ownership, with no CUDA or Vulkan objects. */
+int rl_test_surface_retirement(void)
+{
+	struct rl_surfaces *c = new_pool();
+	struct rl_linear to;
+	AVBufferRef *refs[PICTURES] = {0}, *extra = NULL;
+	uint8_t bytes[PICTURES];
+	char error[128];
+	int ret = -1;
+	if (!c) return -1;
+	c->size = 1;
+	for (int i = 0; i < PICTURES; i++) {
+		if (rl_surfaces_next(c, &to, error, sizeof(error)) < 0 ||
+		    !(refs[i] = lend(c, &bytes[i]))) goto done;
+	}
+	if (!(extra = av_buffer_ref(refs[1]))) goto done;
+	av_buffer_unref(&refs[1]);
+	if (rl_surfaces_next(c, &to, error, sizeof(error)) != AVERROR(EBUSY)) goto done;
+	av_buffer_unref(&extra);
+	if (rl_surfaces_next(c, &to, error, sizeof(error)) < 0 || c->next != 2) goto done;
+	/* Make the one free slot a mapped VA frame with an outstanding reader. */
+	AVFrame *va = c->pictures[2].va = av_frame_alloc();
+	if (!va || !(va->buf[0] = av_buffer_alloc(1)) || !(extra = av_buffer_ref(va->buf[0]))) goto done;
+	if (rl_surfaces_next(c, &to, error, sizeof(error)) != AVERROR(EBUSY)) goto done;
+	av_buffer_unref(&extra);
+	if (rl_surfaces_next(c, &to, error, sizeof(error)) < 0 || c->next != 2) goto done;
+	ret = 0;
+done:
+	/* Close first. The last encoder reference must own the pool until retirement. */
+	rl_surfaces_close(c);
+	av_buffer_unref(&extra);
+	for (int i = 0; i < PICTURES; i++) av_buffer_unref(&refs[i]);
+	return ret;
+}
+
+/* Drive production open through missing entry points and VA-API semaphore failure. */
+static VKAPI_ATTR VkResult VKAPI_CALL fake_semaphore(VkDevice device, const VkSemaphoreCreateInfo *info,
+						       const VkAllocationCallbacks *alloc, VkSemaphore *out)
+{
+	if (!device) return VK_ERROR_INITIALIZATION_FAILED;
+	*out = (VkSemaphore)1;
+	return VK_SUCCESS;
+}
+
+static VKAPI_ATTR void VKAPI_CALL fake_destroy_semaphore(VkDevice device, VkSemaphore semaphore,
+							const VkAllocationCallbacks *alloc)
+{
+	if (semaphore == (VkSemaphore)1) (*(int *)device)++;
+}
+
+static int fake_va_frames(struct rl_surfaces *c, AVBufferRef *vaapi, AVBufferRef *drm,
+			  const struct rl_settings *s, enum AVPixelFormat format)
+{
+	c->frames = av_buffer_ref(vaapi);
+	if (!c->frames) return AVERROR(ENOMEM);
+	for (int i = 0; i < PICTURES; i++)
+		if (!(c->pictures[i].va = av_frame_alloc())) return AVERROR(ENOMEM);
+	return 0;
+}
+
+static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL fake_device_proc(VkDevice device, const char *name)
+{
+	if (!strcmp(name, "vkDestroySemaphore")) return (PFN_vkVoidFunction)fake_destroy_semaphore;
+	return (PFN_vkVoidFunction)fake_semaphore;
+}
+
+static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL fake_instance_proc(VkInstance instance, const char *name)
+{
+	return instance ? (PFN_vkVoidFunction)fake_device_proc : NULL;
+}
+
+int rl_test_surface_open(void)
+{
+	AVBufferRef *device = av_buffer_allocz(sizeof(AVHWDeviceContext));
+	AVVulkanDeviceContext vk = { .get_proc_addr = fake_instance_proc };
+	struct rl_settings settings = { .width = 64, .height = 64 };
+	char error[128];
+	int ret = -1;
+	if (!device) return -1;
+	((AVHWDeviceContext *)device->data)->hwctx = &vk;
+	for (int va = 0; va <= 1; va++) {
+		vk.inst = va ? (VkInstance)&vk : VK_NULL_HANDLE;
+		struct rl_surfaces *c = rl_surfaces_open(device, va ? device : NULL, NULL, &settings,
+							AV_PIX_FMT_NV12, error, sizeof(error));
+		if (c) { rl_surfaces_close(c); goto done; }
+		if (!strstr(error, va ? "VA-API" : "vkCreateBuffer") || av_buffer_get_ref_count(device) != 1)
+			goto done;
+	}
+	/* A VA-API stream can end after setup without ever lending a picture. */
+	int destroyed = 0;
+	vk.act_dev = (VkDevice)&destroyed;
+	struct rl_surfaces *pool = open_pool(device, device, NULL, &settings, AV_PIX_FMT_NV12,
+					     error, sizeof(error), fake_va_frames);
+	if (!pool) goto done;
+	rl_surfaces_close(pool);
+	if (destroyed != 1 || av_buffer_get_ref_count(device) != 1) goto done;
+	ret = 0;
+done:
+	av_buffer_unref(&device);
+	return ret;
 }

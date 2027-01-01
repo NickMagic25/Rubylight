@@ -11,11 +11,15 @@ use axum::{
     extract::{Request, State},
     http::StatusCode,
 };
-use butterpollo_media_policy::hdr_picture::Plan;
+use butterpollo_media_policy::{
+    hdr_picture::Plan,
+    pipeline_rates::PipelineRates,
+    stutter_report::{MIN_PICTURES, Report},
+};
 use butterpollo_session::{
     native::{
         LAUNCH,
-        doctor::{self, Facts, HdrFacts, Refusal, Trials},
+        doctor::{self, Facts, HdrFacts, Refusal, Trials, XinputPad},
     },
     state::Client,
 };
@@ -26,8 +30,8 @@ use butterpollo_stream::{
 };
 use rubylight_native_api::{
     doctor::{
-        DoctorAction, DoctorApplyRequest, DoctorSnapshot, EncoderFacts, HostProblem, RemedyId,
-        WINDOW_SECONDS,
+        DoctorAction, DoctorApplyRequest, DoctorSnapshot, EncoderFacts, HostProblem, HostStages,
+        RemedyId, WINDOW_SECONDS,
     },
     error::ErrorCode,
 };
@@ -103,28 +107,31 @@ fn run(
             // The bitrate with the launch's FEC share inside it: the step keeps the share,
             // so the encoder's rate moves by the same fifth and an undo gives back the same.
             let (live, share) = s.client_bitrate();
-            let (kbps, launch_share) = if undo {
-                trials.begin_undo(
-                    owner,
-                    request.remedy,
-                    request.trial_id.as_deref(),
-                    live,
-                    ceiling,
-                )
+            let left = s.left_bitrate();
+            let (kbps, set) = if undo {
+                trials
+                    .begin_undo(
+                        owner,
+                        request.remedy,
+                        request.trial_id.as_deref(),
+                        live,
+                        ceiling,
+                    )
+                    .map(|(kbps, before)| (kbps, s.undo_client_bitrate_from(live, before)))
             } else {
                 trials
                     .check_apply(owner, request.remedy, live, ceiling)
-                    .map(|target| (target, share))
+                    .map(|kbps| (kbps, s.set_client_bitrate_from(live, kbps, share)))
             }
             .map_err(refused)?;
-            if !s.set_client_bitrate_from(live, kbps, launch_share) {
+            if !set {
                 return Err(refused(Refusal::Moved));
             }
             nvhttp::client_bitrate_set(&s, kbps, kbps);
             if undo {
                 trials.undone();
             } else {
-                trials.applied(live, share, kbps);
+                trials.applied(live, left, kbps);
             }
             tracing::info!(
                 client = %client.name,
@@ -210,10 +217,57 @@ fn run(
                 if undo { "undone" } else { "saved" }
             );
         }
+        RemedyId::XinputPad => {
+            if undo {
+                trials.undo_xinput_pad(owner, request.trial_id.as_deref())
+            } else {
+                trials.check_apply_xinput_pad(owner, xinput_pad(h, &s, true))
+            }
+            .map_err(refused)?;
+            h.controller_sessions.set_xinput_instead(&s.launch, !undo);
+            if !undo {
+                trials.applied_xinput_pad();
+            }
+            tracing::info!(
+                client = %client.name,
+                undo,
+                "stream doctor: the controller type games see on this Windows {}",
+                if undo { "undone" } else { "applied" }
+            );
+            drop(trials);
+            // The answer shows the pads as they are then, so the player's line stays in its place.
+            if !(h.controller_sessions).followed(&s.launch, Duration::from_secs(2)) {
+                tracing::warn!("the controllers still change their type");
+            }
+            return Ok(snapshot(h, client, true, Some(&s)));
+        }
         RemedyId::Unknown => return Err(refused(Refusal::UnknownRemedy)),
     }
     drop(trials);
     Ok(snapshot(h, client, true, Some(&s)))
+}
+
+/// The pad that works without focus, for this stream's Xbox controllers. The driver is asked for
+/// it only when `asked`.
+fn xinput_pad(h: &Shared, s: &Session, asked: bool) -> XinputPad {
+    XinputPad {
+        in_force: h.controller_sessions.xinput_instead(&s.launch),
+        refusal: asked.then(no_xinput_pad).flatten(),
+    }
+}
+
+/// Why this PC can't give a controller the pad that works without focus.
+fn no_xinput_pad() -> Option<Refusal> {
+    #[cfg(windows)]
+    {
+        use butterpollo_win_io::input::PrivatePads;
+        if !PrivatePads::lately() {
+            return Some(Refusal::NoSuchPad);
+        }
+        (!PrivatePads::place_free()).then_some(Refusal::XinputFull)
+    }
+    #[cfg(not(windows))]
+    Some(Refusal::NoSuchPad)
 }
 
 /// The most a client may set on `s` now: `max_bitrate` and its codec's
@@ -266,6 +320,7 @@ fn snapshot(h: &Shared, client: &Client, may_change: bool, s: Option<&Session>) 
             stages: None,
             problems: Vec::new(),
             hdr: HdrFacts::default(),
+            xinput_pad: XinputPad::default(),
         };
         return doctor::snapshot(idle, &Default::default());
     };
@@ -292,6 +347,7 @@ fn snapshot(h: &Shared, client: &Client, may_change: bool, s: Option<&Session>) 
     let problems = doctor::problems(&s.warnings());
     let trials = s.doctor.lock().unwrap_or_else(PoisonError::into_inner);
     let asked = problems.contains(&HostProblem::HdrNeedsRealDisplay);
+    let unseen = problems.contains(&HostProblem::XboxControllerUnseen);
     let facts = Facts {
         session_active: true,
         owner: owns(s),
@@ -299,9 +355,77 @@ fn snapshot(h: &Shared, client: &Client, may_change: bool, s: Option<&Session>) 
         ceiling_kbps: ceiling_kbps(h, s),
         live_keepawake_ms: s.wifi_keepawake_ms(),
         encoder: Some(encoder),
-        stages: doctor::stages(&report, rates.as_ref()),
+        stages: recent_stages(&report, rates.as_ref()),
         problems,
         hdr: hdr_facts(h, client, s, &trials, asked),
+        xinput_pad: xinput_pad(h, s, unseen),
     };
     doctor::snapshot(facts, &trials)
+}
+
+fn recent_stages(report: &Report, rates: Option<&PipelineRates>) -> Option<HostStages> {
+    // The console samples on demand. After a long gap its first average can span more
+    // than the entire diagnosis, and the wire carries no duration to tell clients that.
+    let rates = rates.filter(|r| (1..=WINDOW_SECONDS * 1000).contains(&r.window_ms));
+    let mut stages = doctor::stages(report, rates)?;
+    // A provisional window includes even the first few pictures. Keep their counters,
+    // but wait for the same minimum as the video thread before naming a bottleneck.
+    if stages.pictures < MIN_PICTURES as u64 {
+        stages.dominant_stage = None;
+    }
+    Some(stages)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use butterpollo_media_policy::stutter_report::{Picture, Totals};
+    use rubylight_native_api::doctor::HostStage;
+
+    #[test]
+    fn provisional_pictures_need_a_baseline_before_naming_a_stage() {
+        let period = Duration::from_millis(16);
+        let mut pictures = [Picture::default(); MIN_PICTURES];
+        pictures[0] = Picture::new(0, 0, 20_000, 0, 0);
+        let mut totals = Totals::default();
+        assert!(recent_stages(&totals.report(), None).is_none());
+        totals.add(&pictures[..MIN_PICTURES - 1], period);
+        let sparse = recent_stages(&totals.report(), None).unwrap();
+        assert_eq!(sparse.late_pictures, 1);
+        assert_eq!(sparse.lost_us.encode, 20_000);
+        assert_eq!(sparse.dominant_stage, None);
+        totals.add(&pictures[MIN_PICTURES - 1..], period);
+        let ready = recent_stages(&totals.report(), None).unwrap();
+        assert_eq!(ready.dominant_stage, Some(HostStage::Encode));
+    }
+
+    #[test]
+    fn expired_capture_stall_and_old_rates_do_not_mask_sender_pacing() {
+        let period = Duration::from_millis(16);
+        let mut pictures = [Picture::default(); MIN_PICTURES];
+        pictures[0] = Picture::new(50_000, 0, 0, 0, 0);
+        let mut totals = Totals::default();
+        totals.add(&pictures, period);
+        let old = totals.report();
+        assert_eq!(
+            recent_stages(&old, None).unwrap().dominant_stage,
+            Some(HostStage::Capture)
+        );
+        assert!(recent_stages(&old.since(&old), None).is_none());
+        pictures[0] = Picture::new(0, 0, 0, 0, 12_000);
+        totals.add(&pictures, period);
+        let recent = totals.report().since(&old);
+        let mut rates = PipelineRates {
+            window_ms: WINDOW_SECONDS * 1000 + 1,
+            output_mhz: Some(0),
+            ..Default::default()
+        };
+        let stages = recent_stages(&recent, Some(&rates)).unwrap();
+        assert_eq!(stages.dominant_stage, Some(HostStage::Send));
+        assert_eq!(stages.lost_us.capture, 0);
+        assert!(stages.pipeline_rates.is_none());
+        rates.window_ms = 1000;
+        let fresh = recent_stages(&recent, Some(&rates)).unwrap();
+        assert_eq!(fresh.pipeline_rates.unwrap().output_mhz, Some(0));
+    }
 }

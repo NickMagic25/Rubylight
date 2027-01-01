@@ -1,5 +1,5 @@
 //! Exercise the live drawer over a synthetic stream. Only the effects that need a session
-//! (the clipboard, commands, shortcuts and exits) stop at the test boundary.
+//! (the clipboard, commands, shortcuts, the picture's settings and exits) stop at the test boundary.
 
 use super::*;
 use egui::{Event, Key, Modifiers, accesskit};
@@ -20,13 +20,21 @@ struct Menu {
     shortcuts: shortcuts::Shortcuts,
     commands: Vec<String>,
     pending: Option<usize>,
+    /// The one setting of the tuning line, on its first value until a test changes it.
+    scaling: usize,
+    /// A PC without anything to tune while it streams has no tuning line.
+    tunes: bool,
+    /// More has the way to Nightjar's settings, as on an iPhone.
+    app_settings: bool,
     actions: Vec<Choice>,
     exits: Vec<Leave>,
+    /// How often the PC was asked how it stands.
+    asked: usize,
     tree: Option<accesskit::TreeUpdate>,
 }
 
 impl Menu {
-    fn new(disconnect_quits: bool) -> Self {
+    fn new(leaving: Leaving) -> Self {
         theme::own_palette();
         shortcuts::isolate_thread_hotkeys_for_test();
         let ctx = egui::Context::default();
@@ -59,7 +67,7 @@ impl Menu {
             &Gates::default(),
         );
         let mut overlay = StreamOverlay::default();
-        overlay.disconnect_quits = disconnect_quits;
+        overlay.leaving = leaving;
         let mut menu = Self {
             ctx,
             overlay,
@@ -68,8 +76,12 @@ impl Menu {
             shortcuts,
             commands: vec!["Mute".into(), String::new(), LONG.into()],
             pending: None,
+            scaling: 0,
+            tunes: true,
+            app_settings: false,
             actions: Vec::new(),
             exits: Vec::new(),
+            asked: 0,
             tree: None,
         };
         menu.settle();
@@ -86,9 +98,10 @@ impl Menu {
             ..Default::default()
         };
         let overlay = &mut self.overlay;
+        self.asked += usize::from(overlay.menu.asks());
         let mut output = self.ctx.run_ui(input, |ui| {
             let frame = center::Frame {
-                title: overlay.menu.title(overlay.disconnect_quits),
+                title: overlay.menu.title(overlay.leaving),
                 line: "Demo",
                 telemetry_dot: None,
                 surface: surface(ui.ctx()),
@@ -97,33 +110,70 @@ impl Menu {
                 side: None,
                 sides: None,
             };
-            let leave = drawer(
+            let settings: &[_] = if self.tunes {
+                &[("scaling", "Video scaling")]
+            } else {
+                &[]
+            };
+            let around = Around {
+                favorites: String::new(),
+                curtain: None,
+                now: stream_menu::Now::default(),
+                vitals: center::Vitals::default(),
+                app_settings: self.app_settings,
+                notice: None,
+                settings,
+                can_undo: self.scaling != 0,
+                swap: self.swap,
+                leaving: overlay.leaving,
+            };
+            let mut choice = Choice::Stay;
+            let done = drawer(
                 ui.ctx(),
                 &self.dock,
                 &frame,
                 &mut overlay.menu,
-                self.swap,
-                overlay.disconnect_quits,
-                &mut None,
-                |ui, input| {
-                    let choice = Controls {
-                        platform: nightjar_policy::http::HostPlatform::Windows,
-                        shortcuts: &mut self.shortcuts,
-                        commands: &self.commands,
-                        tiles: &[],
-                        pending_command: &mut self.pending,
-                        command_focus: &mut overlay.command_focus,
+                &around,
+                |ui, part| match part {
+                    Part::Page(input) => {
+                        choice = Controls {
+                            platform: nightjar_policy::http::HostPlatform::Windows,
+                            shortcuts: &mut self.shortcuts,
+                            commands: &self.commands,
+                            tiles: &[],
+                            pending_command: &mut self.pending,
+                            command_focus: &mut overlay.command_focus,
+                        }
+                        .page(ui, input);
                     }
-                    .page(ui, input);
-                    match choice {
-                        Choice::Stay => {}
-                        Choice::Open(next) => return Some(next),
-                        action => self.actions.push(action),
+                    Part::Setting(id, focus_first) => {
+                        assert_eq!(id, "scaling");
+                        let values = ["Fit", "Fill", "Stretch"].map(|name| center::Value {
+                            name,
+                            enabled: true,
+                        });
+                        let now = self.scaling;
+                        if let Some(at) = center::values(ui, &values, now, false, focus_first) {
+                            self.scaling = at;
+                        }
                     }
-                    None
                 },
             );
-            self.exits.extend(leave);
+            match done.act {
+                Some(Act::Card(chosen)) => choice = Choice::of(chosen),
+                Some(Act::Undo) => self.scaling = 0,
+                Some(act) => panic!("nothing here asks for {act:?}"),
+                None => {}
+            }
+            if done.back {
+                overlay.menu.back_from_page(ui.ctx(), &mut self.pending);
+            }
+            match choice {
+                Choice::Stay => {}
+                Choice::Open(next) => overlay.menu.change(ui.ctx(), next),
+                action => self.actions.push(action),
+            }
+            self.exits.extend(done.leave);
         });
         output.textures_delta.clear();
         self.tree = output.platform_output.accesskit_update;
@@ -155,6 +205,14 @@ impl Menu {
                         .collect::<Vec<_>>()
                 )
             })
+    }
+
+    fn shows(&self, label: &str) -> bool {
+        let nodes = &self.tree.as_ref().unwrap().nodes;
+        nodes.iter().any(|(_, node)| {
+            node.label()
+                .is_some_and(|name| name.split(", ").next() == Some(label))
+        })
     }
 
     #[track_caller]
@@ -234,7 +292,7 @@ impl Menu {
             false,
             false,
             false,
-            self.overlay.menu.page != Page::Grid || self.overlay.menu.more,
+            self.overlay.menu.is_nested(),
         );
         if step == MenuStep::Pass {
             return false;
@@ -284,50 +342,79 @@ impl Menu {
 
 #[test]
 fn more_is_one_level_down_and_returns_to_its_opener() {
-    let mut menu = Menu::new(false);
-    let visible = |menu: &Menu, label: &str| {
-        menu.tree
-            .as_ref()
-            .unwrap()
-            .nodes
-            .iter()
-            .any(|(_, node)| node.label() == Some(label))
-    };
+    let mut menu = Menu::new(Leaving::Game);
     for label in [
-        "Quality",
-        "Shortcuts",
-        "More",
+        "Microphone",
+        "Overlay",
         "Return to stream",
+        "Picture",
+        "Send clipboard",
+        "More",
         "Leave",
         "Quit game",
     ] {
         menu.node(label);
     }
-    menu.focus("Overlay");
-    for label in ["Quick", "Picture", "PC", "Power"] {
-        assert!(!visible(&menu, label), "hidden on the first page: {label}");
+    menu.focus("Return to stream");
+    for label in ["Quick", "PC", "Power"] {
+        assert!(!menu.shows(label), "hidden on the row: {label}");
     }
     menu.click("More");
     menu.click("PC");
+    assert_eq!(menu.overlay.menu.center.tab, Module::Pc);
+    assert!(menu.shows("Get clipboard"));
+    menu.click("Back");
+    menu.focus("PC");
     menu.click("Back");
     menu.focus("More");
     menu.key(Key::Enter, Modifiers::NONE);
-    assert_eq!(menu.overlay.menu.center.tab, Module::Pc);
+    menu.focus("Quick");
+    menu.key(Key::Enter, Modifiers::NONE);
+    assert_eq!(menu.overlay.menu.center.tab, Module::Quick);
+    menu.escape();
+    menu.focus("Quick");
     menu.escape();
     menu.focus("More");
     assert!(menu.actions.is_empty() && menu.exits.is_empty());
 }
 
+/// The PC is asked about its displays, its curtain and its game's frames once as the menu opens. Split
+/// screen's other side is another PC under the menu that stays open where it was: that one is asked too.
+#[test]
+fn each_side_of_split_screen_is_asked_for_its_own_controls() {
+    let mut menu = Menu::new(Leaving::Game);
+    assert_eq!(menu.asked, 1);
+    menu.click("More");
+    menu.click("PC");
+    assert_eq!(menu.asked, 1, "the menu only turned a page");
+    for side in 2..4 {
+        // As `split_show_side` does.
+        let center = menu.overlay.menu.center.clone();
+        menu.overlay.menu.closed();
+        menu.overlay.menu.center = center;
+        menu.overlay.forget_pc();
+        assert!(menu.overlay.menu.center.is_open());
+        menu.settle();
+        assert_eq!(menu.asked, side);
+        assert!(menu.shows("Get clipboard"), "the page stays");
+    }
+    menu.overlay.menu.closed();
+    menu.settle();
+    assert_eq!(menu.asked, 4, "opened again");
+}
+
 #[test]
 fn keyboard_pointer_and_accessibility_reach_both_clipboard_directions() {
-    let mut menu = Menu::new(false);
-    menu.focus("Overlay");
+    let mut menu = Menu::new(Leaving::Game);
+    menu.focus("Return to stream");
+    menu.key(Key::Tab, Modifiers::CTRL);
+    assert_eq!(menu.overlay.menu.center.tab, Module::Quick);
     menu.key(Key::Tab, Modifiers::CTRL);
     assert_eq!(menu.overlay.menu.center.tab, Module::Picture);
     menu.key(Key::Tab, Modifiers::CTRL);
     assert_eq!(menu.overlay.menu.center.tab, Module::Audio);
     menu.focus("Microphone");
-    menu.click("PC");
+    menu.key(Key::Tab, Modifiers::CTRL);
     assert_eq!(menu.overlay.menu.center.tab, Module::Pc);
     menu.click("Send clipboard");
     menu.access("Get clipboard", accesskit::Action::Focus);
@@ -346,14 +433,22 @@ fn keyboard_pointer_and_accessibility_reach_both_clipboard_directions() {
     );
     menu.key(Key::Tab, Modifiers::CTRL | Modifiers::SHIFT);
     assert_eq!(menu.overlay.menu.center.tab, Module::Audio);
+    // The keyboard went past More, so one step back is the row.
+    menu.escape();
+    menu.focus("Return to stream");
+    menu.actions.clear();
+    menu.click("Send clipboard");
+    assert!(matches!(
+        menu.actions.as_slice(),
+        [Choice::Card(Chosen::Tile("clipboard_send"))]
+    ));
     assert!(menu.exits.is_empty());
 }
 
 #[test]
 fn controller_commands_cancel_back_and_restore_the_chosen_row() {
-    let mut menu = Menu::new(false);
+    let mut menu = Menu::new(Leaving::Game);
     menu.button(SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER);
-    assert_eq!(menu.overlay.menu.center.tab, Module::Pc);
     assert_eq!(menu.overlay.menu.page, Page::Commands);
     assert_eq!(menu.node("Back").1.label(), Some("Back, B"));
     menu.focus("Mute");
@@ -373,63 +468,121 @@ fn controller_commands_cancel_back_and_restore_the_chosen_row() {
     menu.click("Back");
     menu.focus("Mute");
     menu.button(SDL_GAMEPAD_BUTTON_BACK);
+    menu.focus("Return to stream");
+    menu.click("More");
+    menu.click("PC");
+    menu.click("PC commands");
+    menu.escape();
     menu.focus("PC commands");
     assert!(menu.actions.is_empty() && menu.exits.is_empty());
 }
 
+/// Nothing on a sub-page ends the stream, so neither an open question nor a half-written shortcut is lost to
+/// a way out, and the controller's buttons for one wait until the page is left.
 #[test]
-fn cancelling_a_nested_exit_keeps_the_command_question_and_its_original_index() {
-    let mut menu = Menu::new(true);
-    menu.click("More");
-    menu.click("PC");
-    menu.click("PC commands");
-    menu.click(LONG);
-    menu.click("Quit game");
-    menu.focus("Cancel");
-    menu.click("Cancel");
-    assert!(menu.actions.is_empty() && menu.exits.is_empty());
-    assert_eq!(menu.pending, Some(2));
-    menu.focus("Cancel");
-    for label in ["Cancel", "Run command"] {
-        let rect = menu.node(label).1.bounds().unwrap();
-        assert!(rect.y1 - rect.y0 >= 48.0);
+fn a_sub_page_has_no_way_out_beside_what_it_asks() {
+    for leaving in [Leaving::Game, Leaving::QuitsGame, Leaving::Desktop] {
+        let mut menu = Menu::new(leaving);
+        let leaves = |menu: &mut Menu| {
+            for label in ["Leave", "Quit game"] {
+                assert!(
+                    !menu.shows(label),
+                    "{label} beside {:?}",
+                    menu.overlay.menu.page
+                );
+            }
+            let page = menu.overlay.menu.page.clone();
+            menu.button(SDL_GAMEPAD_BUTTON_NORTH);
+            menu.button(SDL_GAMEPAD_BUTTON_WEST);
+            assert_eq!(menu.overlay.menu.page, page);
+            assert!(menu.exits.is_empty());
+        };
+        menu.click("More");
+        menu.click("PC");
+        menu.click("PC commands");
+        menu.click(LONG);
+        menu.focus("Cancel");
+        leaves(&mut menu);
+        assert_eq!(menu.pending, Some(2));
+        menu.focus("Cancel");
+        for label in ["Cancel", "Run command"] {
+            let rect = menu.node(label).1.bounds().unwrap();
+            assert!(rect.y1 - rect.y0 >= 48.0);
+        }
+        menu.click("Run command");
+        assert!(matches!(menu.actions.as_slice(), [Choice::Run(2)]));
+        assert!(menu.pending.is_none());
+        menu.focus(LONG);
+        menu.escape();
+        menu.focus("PC commands");
+        menu.escape();
+        menu.focus("PC");
+
+        menu.actions.clear();
+        menu.click("Quick");
+        menu.click("Shortcuts");
+        menu.access("Add shortcut", accesskit::Action::Click);
+        assert!(matches!(menu.overlay.menu.page, Page::Editor(_)));
+        menu.access("Shortcut name", accesskit::Action::Focus);
+        menu.frame(vec![Event::Text("Quick chat".to_owned())]);
+        menu.settle();
+        let draft = menu.overlay.menu.page.clone();
+        assert!(matches!(&draft, Page::Editor(draft) if draft.name == "Quick chat"));
+        leaves(&mut menu);
+        menu.escape();
+        assert_eq!(menu.overlay.menu.page, Page::Shortcuts);
+        menu.swap = true;
+        menu.button(SDL_GAMEPAD_BUTTON_SOUTH);
+        menu.focus("Shortcuts");
+        assert!(menu.actions.is_empty() && menu.exits.is_empty());
     }
-    menu.click("Run command");
-    assert!(matches!(menu.actions.as_slice(), [Choice::Run(2)]));
-    assert!(menu.pending.is_none());
-    menu.focus(LONG);
-    menu.escape();
-    menu.focus("PC commands");
 }
 
 #[test]
 fn clicking_shortcuts_then_escape_or_back_restores_the_card() {
-    let mut menu = Menu::new(false);
+    let mut menu = Menu::new(Leaving::Game);
+    menu.click("More");
+    menu.click("Quick");
     menu.click("Shortcuts");
     menu.focus("Map");
     menu.escape();
     menu.focus("Shortcuts");
     menu.key(Key::Enter, Modifiers::NONE);
-    // The rows to edit stand before it, so Back is past the page's fold.
+    // Back stays in the header, however far the page is scrolled.
     menu.wheel_down("Map");
     menu.click("Back");
     menu.focus("Shortcuts");
     assert!(menu.actions.is_empty() && menu.exits.is_empty());
 }
 
+/// The PC's desktop has no game to quit: Leave is the one way out, and it is direct.
 #[test]
-fn ordinary_disconnect_is_direct_but_quit_requires_an_explicit_confirmation() {
-    let mut menu = Menu::new(false);
+fn the_desktop_is_left_by_leave_alone() {
+    let mut menu = Menu::new(Leaving::Desktop);
+    assert!(menu.shows("Leave") && !menu.shows("Quit game"));
     menu.click("Leave");
     assert_eq!(menu.exits, [Leave::Disconnect]);
-    let mut menu = Menu::new(false);
+}
+
+#[test]
+fn ordinary_disconnect_is_direct_but_quit_requires_an_explicit_confirmation() {
+    let mut menu = Menu::new(Leaving::Game);
+    menu.click("Leave");
+    assert_eq!(menu.exits, [Leave::Disconnect]);
+    // A press too many returns to the game, as it does on the row.
+    let mut menu = Menu::new(Leaving::Game);
     menu.click("Quit game");
-    menu.focus("Cancel");
+    menu.focus("Return to stream");
     menu.key(Key::Enter, Modifiers::NONE);
+    assert_eq!(menu.exits, [Leave::Close]);
+    let mut menu = Menu::new(Leaving::Game);
+    menu.click("Quit game");
+    menu.click("Cancel");
     assert!(menu.exits.is_empty());
     assert_eq!(menu.overlay.menu.page, Page::Grid);
+    menu.focus("Quit game");
     menu.button(SDL_GAMEPAD_BUTTON_WEST);
-    menu.focus("Cancel");
+    menu.focus("Return to stream");
     menu.key(Key::ArrowRight, Modifiers::NONE);
     menu.focus("Quit game");
     menu.key(Key::Enter, Modifiers::NONE);
@@ -438,7 +591,7 @@ fn ordinary_disconnect_is_direct_but_quit_requires_an_explicit_confirmation() {
 
 #[test]
 fn quitting_cannot_be_confirmed_after_the_session_withdraws_that_action() {
-    let mut menu = Menu::new(false);
+    let mut menu = Menu::new(Leaving::Game);
     menu.click("Quit game");
     menu.key(Key::ArrowRight, Modifiers::NONE);
     menu.focus("Quit game");
@@ -454,91 +607,105 @@ fn quitting_cannot_be_confirmed_after_the_session_withdraws_that_action() {
 }
 
 #[test]
-fn controller_disconnect_and_quit_on_leave_never_bypass_cancel() {
-    for auto_quit in [false, true] {
-        let mut menu = Menu::new(auto_quit);
+fn controller_disconnect_and_quit_on_leave_never_bypass_the_question() {
+    for leaving in [Leaving::Game, Leaving::QuitsGame] {
+        let auto_quit = leaving == Leaving::QuitsGame;
+        let mut menu = Menu::new(leaving);
+        let way_out = if auto_quit { "Quit game" } else { "Leave" };
         if auto_quit {
-            let labels = menu
-                .tree
-                .as_ref()
-                .unwrap()
-                .nodes
-                .iter()
-                .filter_map(|(_, n)| n.label());
-            let exits: Vec<_> = labels
-                .filter_map(|label| {
-                    let name = label.split(", ").next()?;
-                    matches!(name, "Leave" | "Quit game").then_some(name)
-                })
-                .collect();
-            assert_eq!(exits, ["Quit game"]);
+            assert!(menu.shows("Quit game") && !menu.shows("Leave"));
+            let nodes = &menu.tree.as_ref().unwrap().nodes;
+            let exits = nodes.iter().filter_map(|(_, node)| node.label());
+            let exits = exits.filter(|name| name.split(", ").next() == Some("Quit game"));
+            assert_eq!(exits.count(), 1);
             // A separately assigned Quit button is still bound, and still asks first.
             menu.button(SDL_GAMEPAD_BUTTON_WEST);
-            menu.focus("Cancel");
+            menu.focus("Return to stream");
             menu.escape();
             assert!(menu.exits.is_empty());
         }
         menu.button(SDL_GAMEPAD_BUTTON_NORTH);
-        assert_eq!(
-            menu.overlay.menu.title(auto_quit),
-            if auto_quit { "Quit game" } else { "Leave" }
-        );
-        menu.focus("Cancel");
+        assert_eq!(menu.overlay.menu.title(leaving), way_out);
+        assert!(menu.shows("Cancel"));
         menu.button(SDL_GAMEPAD_BUTTON_EAST);
-        menu.focus("Overlay");
+        assert_eq!(menu.overlay.menu.page, Page::Grid);
+        menu.focus("Return to stream");
         if auto_quit {
             menu.click("Quit game");
         } else {
             menu.button(SDL_GAMEPAD_BUTTON_NORTH);
         }
-        menu.focus("Cancel");
+        menu.focus("Return to stream");
         menu.key(Key::Tab, Modifiers::CTRL);
         assert_eq!(menu.overlay.menu.page, Page::ConfirmDisconnect);
         menu.click("Cancel");
         assert_eq!(menu.overlay.menu.page, Page::Grid);
         assert!(menu.exits.is_empty());
         menu.button(SDL_GAMEPAD_BUTTON_NORTH);
-        menu.focus("Cancel");
-        menu.access(
-            if auto_quit { "Quit game" } else { "Leave" },
-            accesskit::Action::Click,
-        );
+        menu.access(way_out, accesskit::Action::Click);
         assert_eq!(menu.exits, [Leave::Disconnect]);
     }
 }
 
+/// Settings under More leaves the stream, so it asks first, and Cancel goes back to More.
 #[test]
-fn abandoning_an_exit_keeps_the_unfinished_shortcut() {
-    for auto_quit in [false, true] {
-        let mut menu = Menu::new(auto_quit);
-        menu.click("Shortcuts");
-        menu.access("Add shortcut", accesskit::Action::Click);
-        assert!(matches!(menu.overlay.menu.page, Page::Editor(_)));
-        menu.access("Shortcut name", accesskit::Action::Focus);
-        menu.frame(vec![Event::Text("Quick chat".to_owned())]);
-        menu.settle();
-        let draft = menu.overlay.menu.page.clone();
-        assert!(matches!(&draft, Page::Editor(draft) if draft.name == "Quick chat"));
-        menu.click("Quit game");
-        menu.focus("Cancel");
-        if auto_quit {
-            menu.escape();
-        } else {
-            menu.click("Cancel");
-        }
-        assert_eq!(menu.overlay.menu.page, draft);
-        menu.escape();
-        assert_eq!(menu.overlay.menu.page, Page::Shortcuts);
-        menu.swap = true;
-        menu.button(SDL_GAMEPAD_BUTTON_SOUTH);
-        menu.focus("Shortcuts");
-        assert!(menu.actions.is_empty() && menu.exits.is_empty());
-    }
+fn the_way_to_the_settings_asks_before_it_leaves_the_stream() {
+    let mut menu = Menu::new(Leaving::Game);
+    menu.app_settings = true;
+    menu.click("More");
+    menu.click("Settings");
+    assert_eq!(menu.overlay.menu.page, Page::ConfirmSettings);
+    assert!(menu.shows("Cancel"));
+    menu.focus("Return to stream");
+    menu.click("Cancel");
+    assert_eq!(menu.overlay.menu.page, Page::Grid);
+    assert_eq!(menu.overlay.menu.center.view(), center::View::More);
+    assert!(menu.actions.is_empty() && menu.exits.is_empty());
+    menu.click("Settings");
+    menu.access("Leave", accesskit::Action::Click);
+    assert!(
+        matches!(
+            menu.actions[..],
+            [Choice::Card(Chosen::Tile(center::SETTINGS))]
+        ),
+        "{:?}",
+        menu.actions
+    );
+}
+
+/// The question comes back to the page it was asked on, with the focus where it was.
+#[test]
+fn a_question_asked_on_a_module_returns_to_it() {
+    let mut menu = Menu::new(Leaving::Game);
+    menu.key(Key::Tab, Modifiers::CTRL);
+    menu.key(Key::Tab, Modifiers::CTRL);
+    menu.key(Key::Tab, Modifiers::CTRL);
+    menu.focus("Microphone");
+    menu.button(SDL_GAMEPAD_BUTTON_NORTH);
+    assert_eq!(menu.overlay.menu.page, Page::ConfirmDisconnect);
+    menu.button(SDL_GAMEPAD_BUTTON_EAST);
+    assert_eq!(menu.overlay.menu.page, Page::Grid);
+    assert_eq!(menu.overlay.menu.center.view(), center::View::Module);
+    menu.focus("Microphone");
+    assert!(menu.exits.is_empty());
 }
 
 #[test]
-fn a_controller_trigger_steps_tabs_and_a_hotkey_selects_the_clipboard_card() {
-    let mut menu = Menu::new(false);
+fn a_controller_trigger_steps_groups_and_a_hotkey_selects_the_clipboard_card() {
+    let mut menu = Menu::new(Leaving::Game);
+    // One step for each pull, however long it is held: on the row from group to group.
+    for (value, label) in [
+        (20000, "Picture"),
+        (32000, "Picture"),
+        (0, "Picture"),
+        (17000, "Quit game"),
+        (0, "Quit game"),
+    ] {
+        menu.overlay.menu.trigger(true, value, false);
+        menu.settle();
+        menu.focus(label);
+    }
+    menu.key(Key::Tab, Modifiers::CTRL);
     for (value, tab) in [
         (20000, Module::Picture),
         (32000, Module::Picture),
@@ -557,4 +724,28 @@ fn a_controller_trigger_steps_tabs_and_a_hotkey_selects_the_clipboard_card() {
     ));
     menu.click("Return to stream");
     assert_eq!(menu.exits, [Leave::Close]);
+}
+
+/// Picture opens its line over the game; the controller's left button takes the changes back there and
+/// never runs what it is assigned to on the row.
+#[test]
+fn the_picture_is_tuned_on_its_line_and_undone_with_one_button() {
+    let mut menu = Menu::new(Leaving::Game);
+    menu.click("Picture");
+    assert_eq!(menu.overlay.menu.center.view(), center::View::Tune);
+    menu.click("Fill");
+    assert_eq!(menu.scaling, 1);
+    menu.button(SDL_GAMEPAD_BUTTON_WEST);
+    assert_eq!((menu.scaling, &menu.overlay.menu.page), (0, &Page::Grid));
+    assert_eq!(menu.overlay.menu.center.view(), center::View::Tune);
+    menu.button(SDL_GAMEPAD_BUTTON_EAST);
+    menu.focus("Picture");
+    assert_eq!(menu.overlay.menu.center.view(), center::View::Row);
+    assert!(menu.actions.is_empty() && menu.exits.is_empty());
+
+    // Where nothing can be tuned while it plays, Picture is its page.
+    menu.tunes = false;
+    menu.click("Picture");
+    assert_eq!(menu.overlay.menu.center.view(), center::View::Module);
+    assert_eq!(menu.overlay.menu.center.tab, Module::Picture);
 }

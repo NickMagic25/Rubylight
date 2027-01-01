@@ -379,11 +379,31 @@ fn a_shared_virtual_display_raised_by_a_joining_stream_is_no_finding() {
     assert_eq!(codes(&own), ["display_refresh"]);
 }
 
+/// macOS rounds the refresh a device measured on its own screen to a whole one, which is no fault.
+#[test]
+fn only_a_mac_may_show_the_whole_rate_instead_of_the_measured_one() {
+    let shown = |asked, actual, stream| {
+        let warnings = Arc::new(Warnings::default());
+        let requested = (Some((2560, 1600)), Some(asked), None);
+        ModeReport::new(warnings.clone(), requested, stream)
+            .publish(Ok((2560, 1600, actual, false)));
+        codes(&warnings)
+    };
+    let elsewhere: &[&str] = if cfg!(target_os = "macos") {
+        &[]
+    } else {
+        &["display_refresh"]
+    };
+    assert_eq!(shown(119_988, 120_000, 119_988), elsewhere);
+    assert_eq!(shown(59_940, 60_000, 59_940), elsewhere);
+    assert_eq!(shown(119_988, 60_000, 119_988), ["display_refresh"]);
+}
+
 #[test]
 fn a_display_that_cannot_follow_a_turned_stream_says_so_on_the_card() {
     let first = Arc::new(Warnings::default());
     let report = ModeReport::new(first.clone(), (None, None, None), 60_000);
-    report.followed(&Err(anyhow::anyhow!("rotation refused")));
+    report.followed::<()>(&Err(anyhow::anyhow!("rotation refused")));
     assert_eq!(codes(&first), ["display_follow"]);
     assert!(first.snapshot()[0].message.contains("rotation refused"));
     // A later mode finding keeps it; a resumed launch sees it on its own card.
@@ -409,6 +429,78 @@ fn a_monitor_left_on_after_repeated_returns_says_so_on_the_card() {
     let second = Arc::new(Warnings::default());
     report.attach(second.clone());
     assert_eq!(codes(&second), ["display_kept_on"]);
+}
+
+#[test]
+fn a_display_something_keeps_switching_off_says_so_on_the_card() {
+    let first = Arc::new(Warnings::default());
+    let report = ModeReport::new(first.clone(), (None, None, None), 60_000);
+    report.keep_on();
+    report.switched_off(true);
+    // One notice, with the cause: not the advice for a single monitor too.
+    assert_eq!(codes(&first), ["display_switched_off"]);
+    assert!(
+        first.snapshot()[0]
+            .message
+            .contains("left your monitors on")
+    );
+    let second = Arc::new(Warnings::default());
+    report.attach(second.clone());
+    assert_eq!(codes(&second), ["display_switched_off"]);
+    // Other layouts never turned the monitors off.
+    let other = Arc::new(Warnings::default());
+    ModeReport::new(other.clone(), (None, None, None), 60_000).switched_off(false);
+    assert_eq!(codes(&other), ["display_switched_off"]);
+    assert!(!other.snapshot()[0].message.contains("your monitors"));
+}
+
+#[test]
+fn the_notice_of_a_display_that_keeps_dropping_goes_unless_monitors_were_left_on() {
+    for (exclusive, after) in [(false, &[][..]), (true, &["display_switched_off"][..])] {
+        let warnings = Arc::new(Warnings::default());
+        let report = ModeReport::new(warnings.clone(), (None, None, None), 60_000);
+        report.switched_off(exclusive);
+        assert_eq!(codes(&warnings), ["display_switched_off"]);
+        report.stays_on();
+        assert_eq!(codes(&warnings), after);
+    }
+}
+
+#[test]
+fn a_layout_put_back_after_drops_sets_the_mode_and_a_refused_one_is_tried_again() {
+    use butterpollo_media_policy::display_policy::DropWatch;
+    let fixture = crate::state::test_support::Fixture::new();
+    let mut prepared = test_prepared(&fixture.host);
+    let start = std::time::Instant::now();
+    for s in 0..3 {
+        let now = start + Duration::from_secs(s);
+        prepared
+            .machine
+            .begin_display_recovery(true, Some(false), now);
+    }
+    assert!(prepared.machine.recovery.leave_alone);
+    let due = start + Duration::from_secs(2) + DropWatch::PLACE_AFTER;
+    assert!(prepared.machine.display_drops.place_due(due, true));
+    let captured = prepared.capture_target();
+    prepared.place_again(
+        due,
+        |_| anyhow::bail!("refused"),
+        |_| panic!("the mode has no layout to follow"),
+    );
+    assert!(prepared.machine.recovery.leave_alone);
+    assert_eq!(prepared.capture_target(), captured);
+    let drops = &mut prepared.machine.display_drops;
+    assert!(!drops.place_due(due + Duration::from_secs(1), true));
+    let retry = due + DropWatch::RETRY;
+    assert!(drops.place_due(retry, true));
+    let mut applied = false;
+    prepared.place_again(retry, |_| Ok(()), |_| applied = true);
+    assert!(applied);
+    // The display was moved: the capture opens again, or its picture can stand still.
+    assert_ne!(prepared.capture_target(), captured);
+    // The layout is back: a later recovery without a drop does all of it.
+    assert!(!prepared.machine.recovery.leave_alone);
+    assert!(!prepared.machine.display_drops.placing());
 }
 
 #[test]
@@ -596,8 +688,8 @@ fn monitor_override_outranks_window_survives_heartbeat_and_restores_on_clear() {
     // Shared MonitorOverride keeps sibling targets (reconnected owner / guests) synchronized.
     let shared = Arc::new(crate::display_session::MonitorOverride::default());
     let peer = CaptureTarget::new((r"\\.\DISPLAY1".into(), 1));
-    target.bind_monitor_override(shared.clone());
-    peer.bind_monitor_override(shared);
+    target.bind_monitor_override(shared.clone(), Part::Alone);
+    peer.bind_monitor_override(shared, Part::Alone);
     let peer_rev = peer.revision();
     assert!(target.set_monitor_override(Some(r"\\.\DISPLAY3".into())));
     assert!(peer.revision() > peer_rev);

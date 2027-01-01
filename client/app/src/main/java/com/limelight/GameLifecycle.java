@@ -40,6 +40,8 @@ final class GameLifecycle {
     private boolean wasInPictureInPicture;
     // What followFocusForAudio last told the engine, for tests and the log.
     private boolean backgroundMuted;
+    // The same, also where the engine is not there to be told.
+    private boolean soundSilenced;
     // The newest stream's screen, whose state the engine's one mute follows. A reconnect's hand-off
     // destroys the old screen only after the new one started, so the old one must leave the mute alone.
     private static GameLifecycle soundOwner;
@@ -74,6 +76,8 @@ final class GameLifecycle {
     // abandoned on leaving it), never for the whole stream.
     private boolean transientFocusHeld;
     private AudioManager.OnModeChangedListener modeListener;
+    private com.limelight.binding.audio.SpokenSound spokenSound;
+    private boolean spokenOver;
     private final AudioManager.OnAudioFocusChangeListener focusListener = this::onAudioFocusChange;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     // Android reported the unlock (ACTION_USER_PRESENT) since the device last went to sleep.
@@ -276,7 +280,7 @@ final class GameLifecycle {
 
                 if (game.modernController != null) {
                     game.modernController.finishEditing(false);
-                    game.modernController.hide();
+                    if (game.modernController != null) game.modernController.hide();
                 }
                 game.touchInput.updateMicButton();
                 game.touchInput.updateMenuButton();
@@ -347,6 +351,7 @@ final class GameLifecycle {
         }
         game.videoOutput.updatePlaybackState();
         game.videoOutput.updateHdrMaxBrightness();
+        game.videoOutput.updateHdrWindowColorMode();
         game.overlays.updateHardwareMetricsPolling();
     }
 
@@ -413,8 +418,13 @@ final class GameLifecycle {
 
     void onWindowFocusChanged(boolean hasFocus) {
         game.desktopWindowFocused = hasFocus;
+        if (game.keyboardInput != null) {
+            game.keyboardInput.setAccessibilityKeyTargetActive(hasFocus);
+        }
 
         if (!hasFocus) {
+            // Android's own words about its full screen stand over the first game: the line waits until they are read.
+            game.overlays.dismissStreamMenuHint(false);
             game.radialWheel.dismiss(true);
             game.touchInput.cancelTouchInput();
             game.keyboardInput.releaseKeyboardInput();
@@ -448,8 +458,11 @@ final class GameLifecycle {
             game.clipboardSync.focusChanged(hasFocus);
         }
         if (hasFocus) {
+            // Back from the Control Center or another window, whose input the stream did not see.
+            game.screenHold.noteInput();
             if (game.connected && game.streamMenu == null) {
                 game.videoOutput.hideSystemUi(150);
+                game.streamConnection.sayWayOut();
                 if (game.grabbedInput) {
                     game.keyboardInput.rearmMetaKeyCaptureIfEnabled();
                 }
@@ -486,6 +499,10 @@ final class GameLifecycle {
         } else {
             mainHandler.post(callPoll);
         }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
+                && (game.prefConfig == null || !game.prefConfig.keepPlayingDuringCalls)) {
+            spokenSound = new com.limelight.binding.audio.SpokenSound(audioManager, mainHandler, this::onSpokenOver);
+        }
         int mode = audioManager.getMode();
         // Ringing hides the call that the old screen knows of and that still goes on.
         if (mode == AudioManager.MODE_RINGTONE && replaced != null && replaced != this && replaced.inCall) {
@@ -495,6 +512,30 @@ final class GameLifecycle {
         // The old screen may have silenced the engine for a call that is over. It no longer gives the sound back, and
         // before Android 10 nothing tells this one that it is in front.
         if (replaced != null) applyAudioFrontState(replaced.lastInFront);
+    }
+
+    /** The game's sound goes down while the assistant or a navigation app speaks, and comes back after it. */
+    private void onSpokenOver(boolean speaking) {
+        spokenOver = speaking;
+        com.limelight.binding.audio.AndroidAudioRenderer audio = game.audioRenderer;
+        if (audio == null) return;
+        audio.setLocalVolume(streamVolume());
+        // Dolby Digital goes to the receiver as it is: nothing here can lower it.
+        if (speaking && audio.supportsLocalGain()) {
+            game.messages.notice(game.getIntent().getStringExtra(Game.EXTRA_PC_UUID), com.limelight.computers.HostNotices.Notice.SPOKEN_OVER,
+                    game.getString(R.string.spoken_over_stream));
+        }
+    }
+
+    /** The stream's volume on this device, from 0 to 1. */
+    float streamVolume() {
+        return game.localStreamVolumePct / 100f * (spokenOver ? com.limelight.binding.audio.SpokenSound.GAME_VOLUME : 1f);
+    }
+
+    /** With the stream: nothing is left to lower, and the volume is whole again. */
+    void stopSpokenSound() {
+        if (spokenSound != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) spokenSound.stop();
+        spokenSound = null;
     }
 
     /** Releases the call watch: focus abandoned, mode listener/poll stopped, call mutes undone. */
@@ -508,6 +549,7 @@ final class GameLifecycle {
             audioManager.removeOnModeChangedListener(modeListener);
         }
         modeListener = null;
+        stopSpokenSound();
         abandonTransientAudioFocus();
         audioManager = null;
         if (tearingDown) {
@@ -701,6 +743,8 @@ final class GameLifecycle {
         if (soundOwner != null && soundOwner != this) return;
         boolean muted = (!inFront && game.prefConfig != null && game.prefConfig.muteOnFocusLoss)
                 || awayMuted || callMuted || audioFocusMuted;
+        soundSilenced = muted;
+        silenceControllerSpeaker();
         // Every screen sets it whenever it gains or loses the front: a stream screen that takes over from another
         // (a recovery hand-off) never trusts an older screen to have cleared it.
         if (!com.limelight.nvstream.jni.NightjarJni.isAvailable()) return;
@@ -708,6 +752,17 @@ final class GameLifecycle {
         backgroundMuted = muted;
         com.limelight.nvstream.jni.NightjarJni.setBackgroundAudioMuted(muted);
         engineMuted = muted;
+    }
+
+    /**
+     * The controller speaker of a host that sends only its sound plays past the engine and the audio renderer,
+     * so everything that silences those reaches it here. Again whenever one of them changes.
+     */
+    void silenceControllerSpeaker() {
+        if (soundOwner != null && soundOwner != this) return;
+        com.limelight.binding.input.driver.DualSenseController.muteStreamSound(soundSilenced
+                || game.localStreamMuted || game.localStreamVolumePct == 0
+                || (game.prefConfig != null && game.prefConfig.muteAudio));
     }
 
     /** Whether a call on this device keeps the stream silent, which has its own words and way out. */
@@ -761,7 +816,10 @@ final class GameLifecycle {
         boolean silenced = awayMuted || callSilencesSound();
         stopCallAudioWatch(true);
         giveSoundBack(silenced ? android.os.SystemClock.uptimeMillis() + GameConnection.STOP_REPORT_MS : 0);
-        if (game.keyboardInput != null) game.keyboardInput.cancelShortcutReleases();
+        if (game.keyboardInput != null) {
+            game.keyboardInput.setAccessibilityKeyTargetActive(false);
+            game.keyboardInput.cancelShortcutReleases();
+        }
         game.streamConnection.dropAllCovers();
         game.streamConnection.clearVideoActive();
         // Nothing of TV display compatibility outlives the screen, the stream ended or not.
@@ -886,6 +944,11 @@ final class GameLifecycle {
 
     void onResume() {
         game.foreground = true;
+        game.screenHold.noteInput();
+        if (game.streamGuests != null) game.streamGuests.resumed();
+        if (game.keyboardInput != null && game.desktopWindowFocused) {
+            game.keyboardInput.setAccessibilityKeyTargetActive(true);
+        }
         game.background.resume();
         game.callNotice.refresh();
         if (game.audioHapticsEngine != null) {
@@ -939,6 +1002,9 @@ final class GameLifecycle {
         // Shown again on the next stream unless it was read.
         game.overlays.dismissStreamMenuHint(false);
         game.foreground = false;
+        if (game.keyboardInput != null) {
+            game.keyboardInput.setAccessibilityKeyTargetActive(false);
+        }
         mainHandler.removeCallbacks(unlockCheck);
         game.callNotice.refresh();
         if (game.modernController != null) game.modernController.refreshGyro();
@@ -978,6 +1044,9 @@ final class GameLifecycle {
     }
 
     void onStopAfterLinkGate() {
+        if (game.keyboardInput != null) {
+            game.keyboardInput.setAccessibilityKeyTargetActive(false);
+        }
         game.overlays.unregisterBatteryReceiver();
         if (game.adaptiveLayout != null) game.adaptiveLayout.stop();
         maybeAutoSuspendForSleep(game.isScreenInteractive());
@@ -993,6 +1062,8 @@ final class GameLifecycle {
 
         if (game.modernController != null) {
             game.modernController.finishEditing(false);
+        }
+        if (game.modernController != null) {
             game.modernController.clearTransientPreset();
             game.modernController.hide();
         }
@@ -1002,6 +1073,7 @@ final class GameLifecycle {
         if (game.conn != null) {
             game.displayedFailureDialog = true;
             game.streamConnection.stopConnection();
+            game.videoOutput.refresh.releaseHdrMode();
 
             // Clear the tombstone count if we terminated normally
             synchronized (game.tombstonePrefs) {

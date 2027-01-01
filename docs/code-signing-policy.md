@@ -12,7 +12,7 @@ Rubylight has one maintainer, who holds every role.
 | --- | --- | --- |
 | Committers | May change the source code in the repository without another review. | [Ramazan Kara (RamazanKara)](https://github.com/RamazanKara) |
 | Reviewers | Review every change proposed by someone who is not a committer, such as a pull request, before it is merged. | [Ramazan Kara (RamazanKara)](https://github.com/RamazanKara) |
-| Releasers | Push the release tag, which builds, signs and publishes the release, deciding whether a build may be released as signed. | [Ramazan Kara (RamazanKara)](https://github.com/RamazanKara) |
+| Releasers | Push the release tag, which builds, signs and publishes the release, deciding whether a build may be released as signed. Turn the daily beta releases on or off, or start one. | [Ramazan Kara (RamazanKara)](https://github.com/RamazanKara) |
 
 Team members use multi-factor authentication for GitHub. Anyone who can push a release tag or change the release workflow can have a build signed, so only the maintainer can. When the team grows, this table is updated before a new member gets any of these roles.
 
@@ -60,11 +60,13 @@ Drivers from other projects that setup installs come with their own install scri
 3. The script checks every signature, its signer and its timestamp, and that the catalogs cover the drivers' files. The signed files are then tested: updating from earlier releases, going back and uninstalling.
 4. Pushing a version tag (`v2.*` to `v9.*`), or the maintainer starting the workflow's release on `main`, publishes exactly those signed files. The workflow checks first that they come from the green build of that commit, are unchanged since they were signed and passed that test ([signed_files.py](../rust/release/signed_files.py)), and checks every signature again. If anything doesn't fit, nothing is published, signed or unsigned.
 
+**Beta releases** are made by [beta.yml](../.github/workflows/beta.yml): on a daily schedule while the maintainer has them turned on, or when the maintainer starts one. Each comes from a commit on `main` whose build, tests and lints passed, with nothing changed but the version number and the workflow files, which are `main`'s newest. The same signing workflow signs it, after the same checks, and it is published as a pre-release only after the same test of its signed files.
+
 Pull requests are never signed, and a push to `main` signs nothing by itself. Changes to build scripts and the workflow are reviewed like any other source code, because they decide what gets signed.
 
 ## Privacy
 
-Rubylight streams to the devices you pair and announces itself on your local network so Moonlight can find it. Otherwise it transfers information to other networked systems only when the user or the person installing or operating it asks for it, with two exceptions that are on by default. When the host starts and then once an hour, or once a day at a set time if one is chosen, it asks GitHub whether a newer release exists; that request carries nothing about you or your PC beyond the IP address any connection reveals, and setting Updates to `off` turns it off. While the Steam library is on, the host fetches covers missing from Steam's local cache from Valve's image servers, which receive those games' Steam app IDs; turning the Steam library off stops it. The [privacy statement](privacy.md) lists every connection Rubylight makes, what each one sends, how to turn it off, and the privacy policies of the services involved.
+Rubylight streams to the devices you pair and announces itself on your local network so Moonlight can find it. Otherwise it transfers information to other networked systems only when the user or the person installing or operating it asks for it, with two exceptions that are on by default. When the host first starts and then once a day, or as often as you choose, it asks GitHub whether a newer release exists; that request carries nothing about you or your PC beyond the IP address any connection reveals, and setting Updates to `off` turns it off. While the Steam library is on, the host fetches covers missing from Steam's local cache from Valve's image servers, which receive those games' Steam app IDs; turning the Steam library off stops it. The [privacy statement](privacy.md) lists every connection Rubylight makes, what each one sends, how to turn it off, and the privacy policies of the services involved.
 
 ## Check a download
 

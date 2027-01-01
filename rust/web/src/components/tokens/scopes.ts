@@ -52,6 +52,7 @@ export function scopeLabel(path: string): string {
     '/api/clients/display-layout': 'A device’s display layout',
     '/api/clients/hdr-profiles': 'HDR colour profiles',
     '/api/usb': 'USB devices',
+    '/api/usb/setup': 'Set up USB devices',
     '/api/usb/doctor': 'Check USB devices',
     '/api/usb/doctor/repair': 'Repair USB devices',
     '/api/usb/detach': 'Detach a USB device',

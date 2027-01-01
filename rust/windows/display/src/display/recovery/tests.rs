@@ -1466,6 +1466,66 @@ fn manual_baselines_survive_layout_recall_without_a_rotation_lease() -> Result<(
 }
 
 #[test]
+fn a_layout_taken_after_the_lease_leaves_the_streams_hdr_and_scale_to_the_guard() -> Result<()> {
+    const LEASED: &str = "leased by a stream before its layout";
+    let mut settings = Settings {
+        users: 1,
+        color: Some((crate::display::monitor(LEASED, 1, true), false, true)),
+        scale: Some((100, 150)),
+        ..Default::default()
+    };
+    let mode = serde_json::json!({"w": 1920, "h": 1080, "num": 60, "den": 1});
+    let mut shown = Snapshot::decode(&serde_json::json!({
+        "topology": [[LEASED], ["other"]], "primary": LEASED,
+        "modes": {LEASED: mode, "other": mode},
+    }))?;
+    for id in [LEASED, "other"] {
+        shown.hdr.insert(id.into(), true);
+        shown.scale.insert(id.into(), 150);
+        shown.rotation.insert(id.into(), 1);
+    }
+    let taken = |settings: &Settings| {
+        let mut before = shown.clone();
+        crate::lock_unpoisoned(&SETTINGS).insert(LEASED.into(), settings.clone());
+        before.leave_leased_picture();
+        crate::lock_unpoisoned(&SETTINGS).remove(LEASED);
+        before
+    };
+    // The stream turned HDR on and scaled the display: putting this layout back must neither
+    // bring those back after the guard nor hide from it what the player set meanwhile.
+    let before = taken(&settings);
+    assert_eq!(before.hdr.keys().collect::<Vec<_>>(), ["other"]);
+    assert_eq!(before.scale.keys().collect::<Vec<_>>(), ["other"]);
+    assert_eq!(before.rotation, shown.rotation);
+    // A second stream's virtual display arrives beside it: the same, but its mode stays, as
+    // that layout can go back while the first stream still runs.
+    settings.held = Some((1920, 1080, 60000));
+    settings.mode = Some(((1280, 720, 60000), (1920, 1080, 60000)));
+    crate::lock_unpoisoned(&SETTINGS).insert(LEASED.into(), settings.clone());
+    let beside = crate::display_arrangement::first_baseline(
+        None,
+        Some(shown.clone()),
+        &shown,
+        "virtual",
+        &[],
+        true,
+    );
+    crate::lock_unpoisoned(&SETTINGS).remove(LEASED);
+    assert_eq!(beside.hdr.keys().collect::<Vec<_>>(), ["other"]);
+    assert_eq!(beside.scale.keys().collect::<Vec<_>>(), ["other"]);
+    assert_eq!(
+        beside.timing_in(LEASED, None),
+        shown.timing_in(LEASED, None)
+    );
+    // What the stream left alone is the player's, and stays part of the layout.
+    settings.color = None;
+    settings.scale = None;
+    let before = taken(&settings);
+    assert_eq!((before.hdr, before.scale), (shown.hdr, shown.scale));
+    Ok(())
+}
+
+#[test]
 fn virtual_join_remembers_the_manual_timing_before_driver_arrival() -> Result<()> {
     use std::cell::Cell;
     let desktop = (1920, 1080, 60000);

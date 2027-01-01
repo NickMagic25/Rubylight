@@ -3,11 +3,13 @@ import { showField, storeField } from '../../lib/stream-units';
 import type { Tristate } from '../TristateField.svelte';
 import { PERM, PERM_ALL, type Client } from '../../lib/api';
 import { joinsCoop, storedCoopJoin } from '../../lib/coop-view';
+import { VIRTUAL_DISPLAY_KEYS, layerValues } from '../library/earlier-overrides';
 import { grantsValue, readGrants, type FolderGrants } from '../../lib/shared-folders';
 import { SETTING as STREAM_PRESET, presets } from '../../lib/stream-presets';
 import { virtualDisplayLayouts, VIRTUAL_DISPLAY_MODES } from '../../lib/virtual-display';
-import { linuxHost } from '../../lib/platform';
+import { macHost, windowsHost } from '../../lib/platform';
 import { linuxGamepad } from '../../lib/schema/linux';
+import { macSettings } from '../../lib/schema/macos';
 import { settings as basicSettings } from '../../lib/schema/basics';
 import { settings as displaySettings } from '../../lib/schema/display';
 import { settings as extensionSettings } from '../../lib/schema/extensions';
@@ -80,6 +82,8 @@ export interface Draft {
   remembered_scale: string;
   background_stream: boolean;
   virtual_display_mode: string;
+  /** The mode as the device keeps it among its overrides, which counts while it has none of its own. */
+  nested_display?: { mode: string; stored: Record<string, unknown> };
   virtual_display_layout: string;
   /** The layout field was picked in the editor, so the host never learns over it. */
   virtual_display_layout_set_by_user: boolean;
@@ -111,7 +115,10 @@ export interface Draft {
   /** Lets the device restart and shut down the host while it is idle; off unless granted here. */
   allow_restart_shutdown: boolean;
   /** Lets the device attach its USB devices to the host; off unless granted here. */
-  allow_usb: boolean;
+  /** The owner's yes or no; null follows Keyboard and Mouse ({@link usesUsb}). */
+  allow_usb: boolean | null;
+  /** Not sent: whether the device follows them at all (`Client::is_own_device`). */
+  own_device: boolean;
   /** "Can join co-op games" as stored: null while it follows Launch apps (see joinsCoop). */
   coop_join: boolean | null;
   /** Read or write by shared folder id; a folder not named here is not shared with the device. */
@@ -172,10 +179,11 @@ function savedPreset(value: unknown): string {
 export const DISPLAY_OVERRIDES = ['dd_rotation_option', 'dd_manual_rotation', 'dd_virtual_display_scale'] as const;
 export type DisplayOverride = (typeof DISPLAY_OVERRIDES)[number];
 
+const hostSettings = [...displaySettings, ...extensionSettings];
 /** The choices each display override offers, as the host settings offer them. */
 export const DISPLAY_OVERRIDE_OPTIONS = Object.fromEntries(
   DISPLAY_OVERRIDES.map((key) => {
-    const control = [...displaySettings, ...extensionSettings].find((setting) => setting.key === key)?.control;
+    const control = [...(macHost ? macSettings(hostSettings) : []), ...hostSettings].find((setting) => setting.key === key)?.control;
     if (control?.kind !== 'select') throw new Error(`${key} is not a select setting`);
     return [key, control.options.map(({ value, label }) => ({ value, label }))];
   }),
@@ -273,7 +281,7 @@ function shownDisplay(value: unknown): string {
  */
 const gamepadSetting = basicSettings.find((setting) => setting.key === 'gamepad');
 if (gamepadSetting?.control.kind !== 'select') throw new Error('gamepad is not a select setting');
-export const GAMEPAD_OPTIONS = gamepadSetting.control.options.filter((option) => !linuxHost || linuxGamepad(option));
+export const GAMEPAD_OPTIONS = gamepadSetting.control.options.filter((option) => windowsHost || linuxGamepad(option));
 
 /** A stored controller type as the select shows it: another host's name as the type it means. */
 function shownGamepad(value: unknown): string {
@@ -301,7 +309,10 @@ function shownLtrFrames(value: unknown): string {
 
 export function deviceLayer(client: Client): Record<string, unknown> {
   const stored = client.config_overrides;
-  const values: Record<string, unknown> = stored && typeof stored === 'object' && !Array.isArray(stored) ? { ...stored } : {};
+  const values = layerValues(stored && typeof stored === 'object' && !Array.isArray(stored) ? (stored as Record<string, unknown>) : null);
+  // The host reads the device's own field first.
+  const mode = choice(client.virtual_display_mode, VIRTUAL_DISPLAY_MODES);
+  if (mode) values.virtual_display_mode = mode;
   if ((values.phase_lock == null || values.phase_lock === '') && client.phase_lock != null && client.phase_lock !== '') {
     values.phase_lock = client.phase_lock;
   }
@@ -321,6 +332,9 @@ export function toDraft(client: Client): Draft {
     if (other[key] != null) stored[key] = other[key];
     delete other[key];
   }
+  const mode = choice(other.virtual_display_mode, VIRTUAL_DISPLAY_MODES);
+  delete other.virtual_display_mode;
+  const nested = Object.entries((client.config_overrides as Record<string, unknown> | null | undefined) ?? {}).filter(([key]) => VIRTUAL_DISPLAY_KEYS.includes(key));
   return {
     name: client.name,
     enabled: flag(client.enabled) !== false,
@@ -332,7 +346,10 @@ export function toDraft(client: Client): Draft {
     remembered_resolution: text(client.remembered_resolution),
     remembered_scale: typeof client.remembered_scale === 'number' ? String(client.remembered_scale) : '',
     background_stream: flag(client.background_stream) === true,
-    virtual_display_mode: choice(client.virtual_display_mode, VIRTUAL_DISPLAY_MODES),
+    virtual_display_mode: mode,
+    ...(nested.length && !choice(client.virtual_display_mode, VIRTUAL_DISPLAY_MODES)
+      ? { nested_display: { mode, stored: Object.fromEntries(nested) } }
+      : {}),
     virtual_display_layout: choice(client.virtual_display_layout, VIRTUAL_DISPLAY_LAYOUTS),
     virtual_display_layout_set_by_user: flag(client.virtual_display_layout_set_by_user) === true,
     virtual_display_layout_learned_over: text(client.virtual_display_layout_learned_over),
@@ -359,8 +376,9 @@ export function toDraft(client: Client): Draft {
     allow_sleep: client.allow_sleep === true,
     // Only a JSON true counts (Client::allows_restart_shutdown); no role grants it.
     allow_restart_shutdown: client.allow_restart_shutdown === true,
-    // As the host reads it (Client::allows_usb): only a JSON true.
-    allow_usb: client.allow_usb === true,
+    // As the host reads it (Client::usb_answer): only a JSON true is a yes.
+    allow_usb: client.allow_usb == null ? null : client.allow_usb === true,
+    own_device: client.own_device === true,
     coop_join: storedCoopJoin(client.coop_join),
     shared_folders: readGrants(client.shared_folders),
     do: commandRows(client.do),
@@ -395,6 +413,8 @@ function commands(rows: CommandRow[]): Command[] {
   return rows.filter((row) => row.cmd.trim()).map((row) => ({ cmd: row.cmd.trim(), elevated: row.elevated }));
 }
 
+const keepsNestedDisplay = (draft: Draft) => draft.nested_display?.mode === draft.virtual_display_mode;
+
 /** Keep an untouched control's original value, even if its select cannot represent it. */
 function overrides(draft: Draft): Record<string, unknown> | null {
   const next = { ...draft.other_overrides };
@@ -426,6 +446,7 @@ function overrides(draft: Draft): Record<string, unknown> | null {
   put('gamepad', draft.gamepad, shownGamepad(stored.gamepad));
   put('amd_ltr_frames', draft.ltr_frames, shownLtrFrames(stored.amd_ltr_frames), Number(draft.ltr_frames));
   put(STREAM_PRESET, draft.stream_preset, savedPreset(stored[STREAM_PRESET]));
+  if (keepsNestedDisplay(draft)) Object.assign(next, draft.nested_display?.stored);
   return Object.keys(next).length > 0 ? next : null;
 }
 
@@ -442,7 +463,7 @@ function serialise(draft: Draft): Changes {
     // Turning it off forgets the kept resolution and scale.
     ...(draft.remember_display_mode ? {} : { remembered_resolution: null, remembered_scale: null }),
     background_stream: draft.background_stream,
-    virtual_display_mode: draft.virtual_display_mode || null,
+    virtual_display_mode: keepsNestedDisplay(draft) ? null : draft.virtual_display_mode || null,
     virtual_display_layout: draft.virtual_display_layout || null,
     // Only a layout the user picked is theirs; one the host learned from a stream is not.
     virtual_display_layout_set_by_user: draft.virtual_display_layout && draft.virtual_display_layout_set_by_user ? true : null,
@@ -455,7 +476,8 @@ function serialise(draft: Draft): Changes {
     pairing_approve: draft.pairing_approve ? true : null,
     allow_sleep: draft.allow_sleep ? true : null,
     allow_restart_shutdown: draft.allow_restart_shutdown ? true : null,
-    allow_usb: draft.allow_usb ? true : null,
+    // The owner's no is kept too: without an answer the device follows Keyboard and Mouse.
+    allow_usb: draft.allow_usb,
     // null follows Launch apps; false keeps a device that launches apps out.
     coop_join: draft.coop_join,
     // null removes every grant.
@@ -464,6 +486,13 @@ function serialise(draft: Draft): Changes {
     do: commands(draft.do),
     undo: commands(draft.undo),
   };
+}
+
+/** Whether the device may use USB devices on this PC, as the host decides (Client::allows_usb). */
+export function usesUsb(draft: Pick<Draft, 'perm' | 'allow_usb' | 'own_device'>): boolean {
+  const both = PERM.KEYBOARD | PERM.MOUSE;
+  const types = (draft.perm & both) === both;
+  return draft.own_device ? draft.allow_usb ?? types : draft.allow_usb === true && types;
 }
 
 /** Whether `after` takes a folder away or leaves only reading where `before` could write. */
@@ -482,7 +511,7 @@ export function savingEndsStream(connected: boolean, before: Draft, after: Draft
     connected &&
     ((before.enabled && !after.enabled) ||
       (before.perm & ~after.perm) !== 0 ||
-      (before.allow_usb && !after.allow_usb) ||
+      (usesUsb(before) && !usesUsb(after)) ||
       (joinsCoop(before.perm, before.coop_join) && !joinsCoop(after.perm, after.coop_join)) ||
       losesFolderAccess(before.shared_folders, after.shared_folders))
   );

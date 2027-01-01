@@ -53,10 +53,12 @@ public class NvHTTP implements AutoCloseable {
     private static final class ParsedSnapshotCache {
         final String xml;
         final Json.Obj snapshot;
+        final boolean strict;
 
-        ParsedSnapshotCache(String xml, Json.Obj snapshot) {
+        ParsedSnapshotCache(String xml, Json.Obj snapshot, boolean strict) {
             this.xml = xml;
             this.snapshot = snapshot;
+            this.strict = strict;
         }
     }
 
@@ -153,6 +155,15 @@ public class NvHTTP implements AutoCloseable {
         NightjarHttpJni.setSecondScreen(second);
     }
 
+    /** Signal only. A click must never wait for the other client's socket. */
+    public void cancelAutoRate() {
+        NightjarHttpJni.clientCancelAutoRate(handle);
+    }
+
+    public boolean checkAutoRate(HostCapabilities caps, Json.Obj plan) {
+        return NightjarHttpJni.clientCheckAutoRate(handle, caps.toJson(), plan.toString());
+    }
+
     public void cancelPendingRequests() {
         NightjarHttpJni.clientCancelPendingRequests(handle);
     }
@@ -196,7 +207,11 @@ public class NvHTTP implements AutoCloseable {
         try {
             Json.Obj info = fetchServerInfo(likelyOnline);
             verifyServerId(info.optString("unique_id"));
-            return info.getString("raw");
+            // The native fetch already parsed the full reply. Launch reads several fields
+            // and then requests full details from this same XML.
+            String xml = info.getString("raw");
+            parsedSnapshotCache = new ParsedSnapshotCache(xml, info, true);
+            return xml;
         } catch (Json.SyntaxException e) {
             throw new XmlPullParserException(e.getMessage());
         }
@@ -207,8 +222,7 @@ public class NvHTTP implements AutoCloseable {
     }
 
     public ComputerDetails getComputerDetails(String serverInfo) throws IOException, XmlPullParserException {
-        Json.Obj snap = unwrapOkObj(NightjarHttpJni.parseServerInfoXml(serverInfo, httpPort, true), true);
-        return detailsFromSnapshot(snap);
+        return detailsFromSnapshot(parseSnapshot(serverInfo, true));
     }
 
     public ComputerDetails probePairedComputer() throws IOException, XmlPullParserException {
@@ -247,13 +261,17 @@ public class NvHTTP implements AutoCloseable {
     }
 
     private Json.Obj parseSnapshot(String serverInfo) throws XmlPullParserException, IOException {
+        return parseSnapshot(serverInfo, false);
+    }
+
+    private Json.Obj parseSnapshot(String serverInfo, boolean strict) throws XmlPullParserException, IOException {
         ParsedSnapshotCache cached = parsedSnapshotCache;
-        if (cached != null && serverInfo != null && serverInfo.equals(cached.xml)) {
+        if (cached != null && (!strict || cached.strict) && serverInfo != null && serverInfo.equals(cached.xml)) {
             return cached.snapshot;
         }
-        Json.Obj snap = unwrapOkObj(snapshotParser.parse(serverInfo, httpPort, false), true);
+        Json.Obj snap = unwrapOkObj(snapshotParser.parse(serverInfo, httpPort, strict), true);
         if (serverInfo != null) {
-            parsedSnapshotCache = new ParsedSnapshotCache(serverInfo, snap);
+            parsedSnapshotCache = new ParsedSnapshotCache(serverInfo, snap, strict);
         }
         return snap;
     }
@@ -452,6 +470,7 @@ public class NvHTTP implements AutoCloseable {
         app.setAppUuid(o.optString("uuid", ""));
         if (!o.isNull("host_index")) app.setHostIndex(String.valueOf(o.getInt("host_index")));
         app.setArtVersion(o.optString("art_version", ""));
+        app.setDesktop(o.optBoolean("desktop", false));
         app.setMonitorResume(o.optBoolean("monitor_resume", false));
         return app;
     }
@@ -608,19 +627,22 @@ public class NvHTTP implements AutoCloseable {
         }
     }
 
-    public ClipboardBlobRef uploadClipboardBlob(String mime, File file) throws IOException {
+    /** {@code cancel} ends it at once, like the download. */
+    public ClipboardBlobRef uploadClipboardBlob(String mime, File file, TransferCancel cancel) throws IOException {
         try {
             Json.Obj reply = NvHttpJson.unwrapClipboard(
-                    NightjarHttpJni.uploadClipboardBlobFile(handle, mime, file.getAbsolutePath()), null);
+                    NightjarHttpJni.uploadClipboardBlobFile(
+                            handle, mime, file.getAbsolutePath(), cancel.handle()), null);
             Json.Obj ok = reply.getObject("ok");
             return new ClipboardBlobRef(ok.getString("id"), ok.getString("mime"), ok.getLong("size"));
         } catch (Json.SyntaxException e) { throw new IOException(e); }
     }
 
-    public String downloadClipboardBlob(String id, File dest) throws IOException {
+    public String downloadClipboardBlob(String id, File dest, TransferCancel cancel) throws IOException {
         try {
             Json.Obj reply = NvHttpJson.unwrapClipboard(
-                    NightjarHttpJni.downloadClipboardBlobToFile(handle, id, dest.getAbsolutePath()), null);
+                    NightjarHttpJni.downloadClipboardBlobToFile(
+                            handle, id, dest.getAbsolutePath(), cancel.handle()), null);
             return reply.getString("ok");
         } catch (Json.SyntaxException e) { throw new IOException(e); }
     }

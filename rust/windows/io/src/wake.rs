@@ -450,6 +450,27 @@ pub(crate) fn last_input_tick() -> Result<u32> {
     Ok(input.dwTime)
 }
 
+/// Whether somebody holds a mouse button at the PC, or used its mouse or keyboard in the last
+/// few seconds. A stream's own input is not theirs, but a button it holds counts as well.
+pub(crate) fn person_at_the_pc() -> bool {
+    use windows::Win32::{
+        System::SystemInformation::GetTickCount,
+        UI::Input::KeyboardAndMouse::{
+            GetAsyncKeyState, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON, VK_XBUTTON1, VK_XBUTTON2,
+        },
+    };
+    let held = [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2]
+        .iter()
+        // SAFETY: reads one key's state.
+        .any(|key| unsafe { GetAsyncKeyState(i32::from(key.0)) } < 0);
+    let last_input = last_input_tick().ok().and_then(|at| {
+        // SAFETY: only reads the clock.
+        let ago = unsafe { GetTickCount() }.wrapping_sub(at);
+        std::time::Instant::now().checked_sub(std::time::Duration::from_millis(ago.into()))
+    });
+    butterpollo_input_policy::local_use::recent(last_input) || held
+}
+
 /// Seconds since the last input in this session, for `--idle-seconds`:
 /// `GetTickCount() - LASTINPUTINFO.dwTime`, wrapping, capped at a week.
 pub fn idle_seconds() -> Result<u32> {
@@ -584,16 +605,20 @@ pub fn should_wake(idle_seconds: u32) -> bool {
 /// a relative +1 then -1, 10 ms apart, on the input desktop. A wrong desktop
 /// or a refused SendInput is logged.
 pub fn wake_console(reason: &str) -> Result<()> {
+    send_wake(reason, false)
+}
+
+fn send_wake(reason: &str, launch: bool) -> Result<()> {
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_MOVE, MOUSEINPUT, SendInput,
     };
     let idle = idle_seconds().ok();
-    let input = |dx: i32, dy: i32| INPUT {
+    let input = |delta: i32| INPUT {
         r#type: INPUT_MOUSE,
         Anonymous: INPUT_0 {
             mi: MOUSEINPUT {
-                dx,
-                dy,
+                dx: delta,
+                dy: delta,
                 mouseData: 0,
                 dwFlags: MOUSEEVENTF_MOVE,
                 time: 0,
@@ -601,11 +626,15 @@ pub fn wake_console(reason: &str) -> Result<()> {
             },
         },
     };
-    let send = |dx: i32, dy: i32| -> Result<()> {
-        let input = input(dx, dy);
-        // SAFETY: `input` is one initialized INPUT and is copied by SendInput.
-        let sent = unsafe { SendInput(&[input], std::mem::size_of::<INPUT>() as i32) };
-        anyhow::ensure!(sent == 1, "Windows refused the display wake input");
+    let send = |inputs: &[INPUT]| -> Result<()> {
+        // SAFETY: the initialized slice lives through SendInput.
+        let sent = unsafe { SendInput(inputs, std::mem::size_of::<INPUT>() as i32) };
+        anyhow::ensure!(
+            sent as usize == inputs.len(),
+            "Windows refused the display wake input"
+        );
+        // Not somebody at the PC.
+        butterpollo_input_policy::local_use::sent();
         Ok(())
     };
     // The first-frame retry runs on the video session thread, which may own a
@@ -613,9 +642,13 @@ pub fn wake_console(reason: &str) -> Result<()> {
     // stay there after unlock. `on_input_desktop` runs inline when the thread is
     // already there and otherwise on a fresh scoped thread.
     crate::input::on_input_desktop(|| -> Result<()> {
-        send(1, 1)?;
-        std::thread::sleep(Duration::from_millis(10));
-        send(-1, -1)
+        if launch {
+            send(&[input(1), input(-1)])
+        } else {
+            send(&[input(1)])?;
+            std::thread::sleep(Duration::from_millis(10));
+            send(&[input(-1)])
+        }
     })?;
     tracing::info!(
         reason,
@@ -637,7 +670,7 @@ pub fn wake_console_if_idle(reason: &str) -> bool {
         idle_seconds = idle,
         "the console display may be off; waking it before the stream"
     );
-    match wake_console(reason) {
+    match send_wake(reason, true) {
         Ok(()) => true,
         Err(error) => {
             tracing::warn!(reason, error = %format!("{error:#}"), "could not wake the console display");

@@ -1,6 +1,6 @@
 //! Out-of-process display recovery watchdog, named journal mutex, and process identity checks.
 
-use super::{Journal, recover};
+use super::{Journal, recover_crashed};
 use anyhow::{Context, Result, bail};
 use std::{
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
@@ -385,7 +385,7 @@ pub fn wait_and_recover(pid: u32, directory: &Path) -> Result<()> {
             return Ok(());
         }
     }
-    recover(&path)
+    recover_crashed(&path)
 }
 
 #[cfg(test)]

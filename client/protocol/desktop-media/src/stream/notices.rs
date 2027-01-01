@@ -297,7 +297,7 @@ impl Streaming {
                     }
                 }
                 Notice::Doctor(answer) => self.doctor_answer(answer),
-                Notice::ClientCommand(text) => self.show_toast(text),
+                Notice::ClientCommand(text) | Notice::UsbMissing(text) => self.show_toast(text),
                 Notice::HardwareMetrics { generation, result } => {
                     let answer = hardware_answer(&result);
                     match &result {
@@ -347,6 +347,11 @@ impl Streaming {
         let sc26_input = self
             .sends_controllers()
             .then(|| self.session.input_handle());
+        pads.note_sc26_away(sc26_away(
+            self.menu_visible && !self.split_pads_play(),
+            self.pads_focused(),
+            self.settings.background_controllers,
+        ));
         let sc26_send_live = self.sends_controllers()
             && sc26_live_forwarding_allowed(
                 (self.menu_visible && !self.split_pads_play()) || self.split_input_held(),
@@ -477,6 +482,9 @@ impl Streaming {
             self.controller_mouse_next_tick = pads.mouse_next_tick_in(now).map(|due| now + due);
         }
         let moved = pads.take_mouse_moves();
+        if self.controller_mouse_active && moved != (0, 0) {
+            self.remote_keys.pointer_moved = true;
+        }
         self.note_stick_moves(self.controller_mouse_active.then_some(moved));
     }
 
@@ -513,15 +521,8 @@ impl Streaming {
                         .rumble_mixer
                         .set_device_host_amplitude(dev_amp, now_ms);
                     #[cfg(any(target_os = "ios", target_os = "tvos"))]
-                    if super::mobile_runtime::device_rumbles(
-                        self.settings.device_haptics_fallback,
-                        pads.pads.iter().map(|pad| pad.rumble_supported()),
-                    ) {
-                        crate::ios_bridge::set_haptics_rumble(
-                            f32::from(low_frequency) / 65535.0,
-                            f32::from(high_frequency) / 65535.0,
-                        );
-                    }
+                    self.mobile
+                        .host_rumble(low_frequency, high_frequency, &self.settings, pads);
                 }
             }
             ControlEvent::RumbleTriggers {
@@ -600,7 +601,6 @@ impl Streaming {
                     self.overlay_visible,
                     self.settings.lower_bitrate.keeps(),
                     self.bitrate_kept(),
-                    self.settings.hide_connection_warnings,
                 ) {
                     self.link_lowered_told = true;
                     self.show_toast(toast);
@@ -619,6 +619,8 @@ impl Streaming {
             }
             ControlEvent::StreamDvrState(state) => self.dvr_state(state),
             ControlEvent::StreamDvrClip(clip) => self.dvr_clip(&clip),
+            ControlEvent::GuestsChanged => self.guests.reader.changed(),
+            ControlEvent::RunningGame(app) => self.running_game = Some(app),
             ControlEvent::LaunchCurtain(state) => self.curtain_heard(state),
             ControlEvent::PartyAudio(state) => self.party_audio_wire_sync(state),
             ControlEvent::ClockSync { reply, received } => {
@@ -685,7 +687,7 @@ impl Streaming {
                     self.text_field.notice_ios(
                         &notice,
                         crate::ios_bridge::known_foldable(),
-                        text_field::request(true, &self.plan.info.capabilities).field_rect,
+                        text_field::request(true, false, &self.plan.info.capabilities).field_rect,
                         playing,
                     );
                 }
@@ -716,7 +718,15 @@ impl Streaming {
                 }
             }
             ControlEvent::Usb(message) => match &self.usb {
-                Some(usb) => usb.on_message(message),
+                Some(usb) => {
+                    if let Some(waited) = usb.on_message(message) {
+                        // It worked here until now: a key held on it would stay down on the PC.
+                        self.raise_all_keys();
+                        if let Some(usb) = &self.usb {
+                            usb.open_again(waited);
+                        }
+                    }
+                }
                 None => eprintln!("nightjar: USB: ignored {message:?}: USB forwarding is off here"),
             },
             ControlEvent::FrameWarpModel(model) => {
@@ -842,16 +852,38 @@ fn apply_host_abr_notice(
 }
 
 fn launch_alert(code: &str, hidden: bool) -> bool {
-    use nightjar_core::http::launch_warning::{PAIR_CONTROLLERS, STEAM_ACCOUNT_KEPT};
-    code == STEAM_ACCOUNT_KEPT || (!hidden && code == PAIR_CONTROLLERS)
+    use nightjar_core::http::launch_warning::{
+        LAUNCH_MONITOR_NOT_ALLOWED, LAUNCH_MONITOR_UNAVAILABLE, PAIR_CONTROLLERS,
+        STEAM_ACCOUNT_KEPT,
+    };
+    // The stream shows another monitor than the one asked for: say so where it is looked for.
+    let says_why = matches!(
+        code,
+        PAIR_CONTROLLERS | LAUNCH_MONITOR_UNAVAILABLE | LAUNCH_MONITOR_NOT_ALLOWED
+    );
+    code == STEAM_ACCOUNT_KEPT || (!hidden && says_why)
 }
 
-/// Name the two controller settings as they appear in this app. For other
-/// warnings prefer the PC's cleaned text, then the local fallback if known.
+/// Name the two controller settings as they appear in this app, and say in the player's language
+/// why the stream does not show the monitor they picked. For other warnings prefer the PC's cleaned
+/// text, then the local fallback if known.
 fn launch_warning_text(warning: &nightjar_core::http::LaunchWarning) -> Option<String> {
     use nightjar_core::http::launch_warning::{
-        PAIR_CONTROLLERS, VIRTUAL_DISPLAY_DISABLED_BY_CLIENT, VIRTUAL_DISPLAY_UNAVAILABLE,
+        LAUNCH_MONITOR_NOT_ALLOWED, LAUNCH_MONITOR_UNAVAILABLE, PAIR_CONTROLLERS,
+        VIRTUAL_DISPLAY_DISABLED_BY_CLIENT, VIRTUAL_DISPLAY_UNAVAILABLE,
     };
+    if warning.code == LAUNCH_MONITOR_UNAVAILABLE {
+        return Some(
+            tr("The monitor you picked is not available, so this stream shows the PC’s own choice.")
+                .into(),
+        );
+    }
+    if warning.code == LAUNCH_MONITOR_NOT_ALLOWED {
+        return Some(
+            tr("The PC does not let this device pick a monitor, so this stream shows the PC’s own choice. To change that, allow Keyboard for this device in Rubylight on the PC.")
+                .into(),
+        );
+    }
     if warning.code == PAIR_CONTROLLERS {
         return Some(trf(
             "To use two controllers, choose {0} under {1}. Then select a different controller in each game.",
@@ -879,6 +911,37 @@ mod tests {
         assert!(!launch_alert("split_game_controllers", true));
         assert!(launch_alert("steam_account_kept", true));
         assert!(!launch_alert("other", false));
+        for monitor in ["launch_monitor_unavailable", "launch_monitor_not_allowed"] {
+            assert!(launch_alert(monitor, false));
+            assert!(!launch_alert(monitor, true));
+        }
+    }
+
+    #[test]
+    fn a_monitor_that_is_not_there_is_explained_in_the_players_language() {
+        use crate::strings::{Lang, with_lang};
+        // The PC's words are in the PC's language, and each reason asks for another remedy.
+        for (code, remedy) in [
+            ("launch_monitor_unavailable", "is not available"),
+            (
+                "launch_monitor_not_allowed",
+                "allow Keyboard for this device",
+            ),
+        ] {
+            let warning = nightjar_core::http::LaunchWarning {
+                code: code.into(),
+                message: Some("What the PC says.".into()),
+            };
+            let english = launch_warning_text(&warning).unwrap();
+            assert!(english.contains("the PC’s own choice"), "{english}");
+            assert!(english.contains(remedy), "{english}");
+            for lang in Lang::all() {
+                with_lang(lang, || {
+                    let text = launch_warning_text(&warning).unwrap();
+                    assert_eq!(text == english, lang == Lang::En, "{lang:?}: {text}");
+                });
+            }
+        }
     }
 
     #[test]

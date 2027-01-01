@@ -17,6 +17,7 @@
     onrecheck,
     onfixed,
     skip,
+    noted = [],
     compact = false,
   }: {
     metadata: Metadata | null;
@@ -29,6 +30,8 @@
     onfixed?: (power: PowerStatus | null) => void;
     /** A problem the page already shows with its fix (Home's top), left out here. */
     skip?: string;
+    /** What is good to know and no problem (`notes`). */
+    noted?: Check[];
     compact?: boolean;
   } = $props();
 
@@ -50,7 +53,7 @@
     <div class="body">
       <div class="head">
         <h3>{check.title}</h3>
-        <StatusPill status={PILLS[check.tone]} label={check.state} />
+        {#if check.state}<StatusPill status={PILLS[check.tone]} label={check.state} />{/if}
       </div>
       <p>{check.text}</p>
       {#if check.help}<p class="help">{check.help}</p>{/if}
@@ -78,13 +81,24 @@
   </li>
 {/snippet}
 
-<!-- Home's checks: only what needs a look, with the way to Help; a ready PC's checks on request. -->
-{#if compact && !error && found.length}
-  <section aria-label="Streaming checks">
-    <Panel title="Needs attention" flush>
-      {#snippet actions()}<Button size="sm" variant="ghost" icon="refresh" busy={checking} onclick={onrecheck}>Recheck</Button>{/snippet}
-      <ul>{#each found as check (check.id)}{@render row(check, false)}{/each}</ul>
+{#snippet goodToKnow()}
+  {#if noted.length}
+    <Panel title="Good to know" flush>
+      <ul>{#each noted as check (check.id)}{@render row(check, false)}{/each}</ul>
     </Panel>
+  {/if}
+{/snippet}
+
+<!-- Home's checks: only what needs a look, with the way to Help; a ready PC's checks on request. -->
+{#if compact && !error && (found.length || noted.length)}
+  <section aria-label="Streaming checks">
+    {#if found.length}
+      <Panel title="Needs attention" flush>
+        {#snippet actions()}<Button size="sm" variant="ghost" icon="refresh" busy={checking} onclick={onrecheck}>Recheck</Button>{/snippet}
+        <ul>{#each found as check (check.id)}{@render row(check, false)}{/each}</ul>
+      </Panel>
+    {/if}
+    {@render goodToKnow()}
   </section>
 {:else}
   <Panel title={found.length ? 'Needs attention' : 'Checks'} description={summary} flush>
@@ -113,9 +127,14 @@
       </ul>
     {/if}
   </Panel>
+  {#if !error}{@render goodToKnow()}{/if}
 {/if}
 
 <style>
+  section {
+    display: grid;
+    gap: inherit;
+  }
   ul {
     container-type: inline-size;
     margin: 0;

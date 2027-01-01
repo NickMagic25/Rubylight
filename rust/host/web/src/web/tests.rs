@@ -790,12 +790,12 @@ async fn a_browser_at_home_signs_in_under_the_pcs_router_and_tailnet_names() {
     };
     let pc = butterpollo_win_io::net::host_name().unwrap();
     let old = Some("request origin is not allowed".to_owned());
-    let (lan, vpn) = ("192.168.4.69:47990", "100.64.1.1:47990");
+    let (lan, vpn) = ("192.168.6.69:47990", "100.64.1.1:47990");
     let router_name = format!("{pc}.fritz.box:47990");
     let page = format!("https://{router_name}");
     let tailnet_name = format!("{pc}.tail1234.ts.net:47990");
     assert_eq!(
-        sign_in("192.168.4.20:5000", lan, &router_name, &page).await,
+        sign_in("192.168.6.20:5000", lan, &router_name, &page).await,
         None
     );
     assert_eq!(
@@ -826,16 +826,16 @@ async fn a_browser_at_home_signs_in_under_the_pcs_router_and_tailnet_names() {
     let evil = format!("https://{pc}.evil.example:47990");
     for origin in ["https://evil.example", "null", evil.as_str()] {
         assert_eq!(
-            sign_in("192.168.4.20:5000", lan, &router_name, origin).await,
+            sign_in("192.168.6.20:5000", lan, &router_name, origin).await,
             old,
             "{origin}"
         );
     }
     // The console opened under a name the PC does not know says where it answers.
-    let refused = sign_in("192.168.4.20:5000", lan, &evil["https://".len()..], &evil).await;
+    let refused = sign_in("192.168.6.20:5000", lan, &evil["https://".len()..], &evil).await;
     let refused = refused.unwrap();
     assert!(
-        refused.contains("Open https://192.168.4.69:47990 instead"),
+        refused.contains("Open https://192.168.6.69:47990 instead"),
         "{refused}"
     );
 }
@@ -976,6 +976,7 @@ async fn guard_rejects_malformed_and_duplicate_origin_headers() {
     assert_eq!(duplicate.status(), StatusCode::FORBIDDEN);
 }
 
+#[cfg(any(windows, target_os = "linux"))]
 mod background_start;
 mod graphics_check;
 mod regressions;

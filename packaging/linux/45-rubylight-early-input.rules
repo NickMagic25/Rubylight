@@ -1,0 +1,11 @@
+# Who may make controllers before anybody signs in at the PC: the group "rubylight-input", which the
+# package creates empty. Until an administrator puts a user into it, these lines do nothing and both
+# devices stay as the system has them. A member may make virtual input devices at any time,
+# keyboards included. Later files win, so a rule of yours or of another program that gives the two
+# to another group still counts.
+ACTION=="remove", GOTO="rubylight_early_input_end"
+SUBSYSTEM!="misc", GOTO="rubylight_early_input_end"
+KERNEL!="uinput|uhid", GOTO="rubylight_early_input_end"
+# No static_node here: udev gives such a line's group to the device without looking at its conditions.
+PROGRAM=="/usr/bin/getent group rubylight-input", RESULT=="rubylight-input:*:*:?*", GROUP="rubylight-input", MODE="0660"
+LABEL="rubylight_early_input_end"

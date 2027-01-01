@@ -28,13 +28,17 @@ const ABANDON_AFTER: Duration = Duration::from_secs(5);
 const URB_ZERO_PACKET: u32 = 0x40;
 const CONTROL_SETUP_BYTES: usize = 8;
 
+/// Something that lasts as long as the device is taken, and drops once its interfaces are let go.
+pub type Kept = Box<dyn std::any::Any + Send>;
+
 /// Opens `device` through libusb, claims its active configuration's interfaces, and wraps it as a
-/// [`UsbDevice`].
+/// [`UsbDevice`] that holds `kept` until it lets go of them.
 pub fn open_device(
     device: &rusb::Device<rusb::Context>,
     busid: &str,
     vid: u16,
     pid: u16,
+    kept: Option<Kept>,
 ) -> rusb::Result<Arc<dyn UsbDevice>> {
     let descriptor = device.device_descriptor()?;
     let handle = device.open()?;
@@ -50,6 +54,7 @@ pub fn open_device(
     let mut alt_configs = HashMap::new();
     for index in 0..descriptor.num_configurations() {
         match device.config_descriptor(index) {
+            Ok(c) if c.number() == configuration => continue,
             Ok(c) => {
                 let alt = AltConfig::from_descriptor(&c);
                 configs.insert(
@@ -58,22 +63,12 @@ pub fn open_device(
                 );
                 alt_configs.insert(c.number(), alt);
             }
-            Err(e) => eprintln!("nightjar: USB {busid}: configuration descriptor {index} could not be read, so the host can't set it: {e}"),
+            Err(e) => eprintln!("nightjar: USB {busid}: configuration descriptor {index} could not be read: {e}"),
         }
     }
-    alt_configs.entry(configuration).or_insert_with(|| active_alt.clone());
-    let state = DeviceState {
-        inner: State {
-            configuration,
-            active: configuration,
-            claimed: Vec::new(),
-            endpoints: active_alt.initial_endpoints(),
-            configs,
-            closed: false,
-        },
-        alt_configs,
-        active_alts: HashMap::new(),
-    };
+    let interfaces: Vec<u8> = config.interfaces().map(|i| i.number()).collect();
+    let mut state = DeviceState::new(configuration, &interfaces, active_alt, configs, alt_configs);
+    state.kept = kept;
     let class = match descriptor.class_code() {
         0 => config.interfaces().next().and_then(|i| i.descriptors().next()).map_or(0, |s| s.class_code()),
         class => class,
@@ -111,7 +106,6 @@ pub fn open_device(
             unlink_wake: Condvar::new(),
         }),
     };
-    let interfaces: Vec<u8> = config.interfaces().map(|i| i.number()).collect();
     claim(&opened.inner.handle, &mut opened.inner.state().inner, &interfaces)?;
     Ok(Arc::new(opened))
 }
@@ -247,6 +241,7 @@ pub trait Configure {
     fn claim_interface(&self, interface: u8) -> rusb::Result<()>;
     fn release_interface(&self, interface: u8) -> rusb::Result<()>;
     fn set_auto_detach_kernel_driver(&self, on: bool) -> rusb::Result<()>;
+    fn attach_kernel_driver(&self, interface: u8) -> rusb::Result<()>;
     fn set_active_configuration(&self, value: u8) -> rusb::Result<()>;
     fn reset(&self) -> rusb::Result<()>;
 }
@@ -260,6 +255,9 @@ impl Configure for rusb::DeviceHandle<rusb::Context> {
     }
     fn set_auto_detach_kernel_driver(&self, on: bool) -> rusb::Result<()> {
         rusb::DeviceHandle::set_auto_detach_kernel_driver(self, on)
+    }
+    fn attach_kernel_driver(&self, interface: u8) -> rusb::Result<()> {
+        rusb::DeviceHandle::attach_kernel_driver(self, interface)
     }
     fn set_active_configuration(&self, value: u8) -> rusb::Result<()> {
         rusb::DeviceHandle::set_active_configuration(self, value)
@@ -373,6 +371,35 @@ struct DeviceState {
     inner: State,
     alt_configs: HashMap<u8, AltConfig>,
     active_alts: HashMap<u8, u8>,
+    kept: Option<Kept>,
+}
+
+impl DeviceState {
+    fn new(
+        configuration: u8,
+        interfaces: &[u8],
+        active_alt: AltConfig,
+        mut configs: HashMap<u8, Config>,
+        mut alt_configs: HashMap<u8, AltConfig>,
+    ) -> Self {
+        // The active descriptor is already known even if a later indexed read failed.
+        let endpoints = active_alt.initial_endpoints();
+        configs.insert(configuration, Config { interfaces: interfaces.to_vec(), endpoints: endpoints.clone() });
+        alt_configs.insert(configuration, active_alt);
+        Self {
+            inner: State {
+                configuration,
+                active: configuration,
+                claimed: Vec::new(),
+                endpoints,
+                configs,
+                closed: false,
+            },
+            alt_configs,
+            active_alts: HashMap::new(),
+            kept: None,
+        }
+    }
 }
 
 /// Alternate-setting selection on a libusb handle (kept separate from [`Configure`] for test fakes).
@@ -401,9 +428,22 @@ fn set_interface(handle: &impl SetInterface, state: &mut DeviceState, interface:
 }
 
 /// Marks the device closed and releases all claimed interfaces once (idempotent across `close` and `Drop`).
+///
+/// On Linux the drivers come back only once every interface is free. libusb would put each one
+/// back as its interface is let go, but a driver that works with several (sound, a webcam, a
+/// serial port) fails on the first while the others are still claimed, and stays off.
 fn close_state(handle: &impl Configure, state: &mut State, busid: &str) {
     state.closed = true;
+    let taken = if cfg!(target_os = "linux") { state.claimed.clone() } else { Vec::new() };
+    if !taken.is_empty() { auto_detach(handle, false, busid); }
     release(handle, state, busid);
+    for interface in taken {
+        match handle.attach_kernel_driver(interface) {
+            // No driver wants it, or one that came back before has it already.
+            Ok(()) | Err(rusb::Error::NotFound | rusb::Error::Busy | rusb::Error::NoDevice) => {}
+            Err(e) => eprintln!("nightjar: USB {busid}: interface {interface} could not be given back to its driver: {e}"),
+        }
+    }
 }
 
 fn should_add_zero_packet(transfer_flags: u32, data_len: usize, max_packet: u16) -> bool {
@@ -697,8 +737,8 @@ impl Inner {
         self.iso_pools.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn take_iso_buffer(&self, direction: Direction, total: usize, out_data: &[u8]) -> Vec<u8> {
-        self.iso_pools().take_buffer(direction, total, out_data)
+    fn take_iso_buffer(&self, transfer: &Transfer, total: usize) -> Vec<u8> {
+        self.iso_pools().take_buffer(transfer.direction, total, &transfer.data, &transfer.iso)
     }
 
     fn put_iso_buffer(&self, buffer: Vec<u8>) {
@@ -1172,6 +1212,12 @@ impl Inner {
         }
     }
 
+    fn let_go(&self) {
+        let mut state = self.state();
+        close_state(&self.handle, &mut state.inner, &self.described.busid);
+        state.kept = None;
+    }
+
     fn close_inner(self: &Arc<Self>) {
         self.closed.store(true, Ordering::SeqCst);
         let (queued_ctrl, queued_lanes, active_transfers, event_thread, ctrl_thread, already_closed) = {
@@ -1225,8 +1271,7 @@ impl Inner {
             .collect();
 
         if threads.is_empty() && self.sched().in_flight == 0 && self.sched().ctrl_active.is_none() {
-            let mut state = self.state();
-            close_state(&self.handle, &mut state.inner, &self.described.busid);
+            self.let_go();
             return;
         }
 
@@ -1249,8 +1294,7 @@ impl Inner {
                 for thread in threads {
                     let _ = thread.join();
                 }
-                let mut state = waiter_inner.state();
-                close_state(&waiter_inner.handle, &mut state.inner, &waiter_inner.described.busid);
+                waiter_inner.let_go();
                 let (lock, cvar) = &*waiter_done;
                 *lock.lock().unwrap_or_else(PoisonError::into_inner) = true;
                 cvar.notify_all();
@@ -1277,8 +1321,7 @@ impl Inner {
             }
             Err(error) => {
                 eprintln!("nightjar: usb close could not start its waiter thread ({error})");
-                let mut state = self.state();
-                close_state(&self.handle, &mut state.inner, &self.described.busid);
+                self.let_go();
             }
         }
     }
@@ -1657,9 +1700,7 @@ impl UsbDevice for Libusb {
                 Ok(total) => total,
                 Err(status) => return done.complete(Reply::failed(status)),
             };
-            let buffer = self
-                .inner
-                .take_iso_buffer(transfer.direction, total, &transfer.data);
+            let buffer = self.inner.take_iso_buffer(&transfer, total);
             PendingAsync {
                 seqnum: transfer.seqnum,
                 lane: lane_key,
@@ -1859,12 +1900,13 @@ mod unit_tests {
     }
 
     #[derive(Default)]
-    struct ReleaseLog(std::cell::RefCell<Vec<u8>>);
+    struct ReleaseLog(std::cell::RefCell<Vec<u8>>, std::cell::RefCell<Vec<(u8, usize)>>);
 
     impl Configure for ReleaseLog {
         fn claim_interface(&self, _interface: u8) -> rusb::Result<()> { Ok(()) }
         fn release_interface(&self, interface: u8) -> rusb::Result<()> { self.0.borrow_mut().push(interface); Ok(()) }
         fn set_auto_detach_kernel_driver(&self, _on: bool) -> rusb::Result<()> { Ok(()) }
+        fn attach_kernel_driver(&self, interface: u8) -> rusb::Result<()> { self.1.borrow_mut().push((interface, self.0.borrow().len())); Err(rusb::Error::Busy) }
         fn set_active_configuration(&self, _value: u8) -> rusb::Result<()> { Ok(()) }
         fn reset(&self) -> rusb::Result<()> { Ok(()) }
     }
@@ -2029,6 +2071,7 @@ mod unit_tests {
             },
             alt_configs: HashMap::from([(1, alt)]),
             active_alts: HashMap::new(),
+            kept: None,
         };
 
         // Switch interface 0 to alt 1: EP 0x81 becomes Bulk(512) and EP 0x02 appears.
@@ -2056,6 +2099,23 @@ mod unit_tests {
     }
 
     #[test]
+    fn active_descriptor_survives_failed_indexed_read_on_reset_and_reconfigure() {
+        let mut alt = AltConfig::default();
+        alt.add_setting(2, 0, [(0x81, (TransferType::Interrupt, 64))]);
+        alt.add_setting(4, 0, []);
+        let mut state = DeviceState::new(1, &[2, 4], alt, HashMap::new(), HashMap::new()).inner;
+        let handle = ReleaseLog::default();
+        claim(&handle, &mut state, &[2, 4]).unwrap();
+        assert_eq!(reset_port(&handle, &mut state, "1-2").status, 0);
+        assert_eq!(state.claimed, [2, 4]);
+        assert_eq!(set_configuration(&handle, &mut state, 0, "1-2").status, 0);
+        assert_eq!(set_configuration(&handle, &mut state, 1, "1-2").status, 0);
+        assert_eq!(state.endpoints[&0x81], (TransferType::Interrupt, 64));
+        close_state(&handle, &mut state, "1-2");
+        assert_eq!(*handle.0.borrow(), [2, 4]);
+    }
+
+    #[test]
     fn close_state_releases_claimed_interfaces_once_for_close_and_drop() {
         let log = ReleaseLog::default();
         let mut state = State {
@@ -2073,6 +2133,9 @@ mod unit_tests {
         // Second call (e.g. Drop after close()) must be a no-op.
         close_state(&log, &mut state, "1-2");
         assert_eq!(*log.0.borrow(), [0, 1, 2]);
+        // A driver that works with several interfaces finds all three free.
+        #[cfg(target_os = "linux")]
+        assert_eq!(*log.1.borrow(), [(0, 3), (1, 3), (2, 3)]);
     }
 
     #[test]

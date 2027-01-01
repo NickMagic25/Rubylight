@@ -2,6 +2,8 @@ package com.limelight.binding.video;
 
 import android.os.Build;
 import android.os.Handler;
+import android.os.Looper;
+import android.view.Surface;
 import android.view.SurfaceControl;
 import android.view.SurfaceView;
 
@@ -26,6 +28,7 @@ import java.util.concurrent.atomic.AtomicInteger;
  * wait for the fence themselves.
  *
  * <p>The overlay's and the CSV's own times stay the decoder's; this one has a line of its own in Debug and in the log.
+ * Only a decode time that says nothing without it takes it in ({@link MediaCodecTelemetry#realDecodeMs}).
  */
 class WrittenTimes {
     /** {@code setprop debug.nightjar.written_times 0} leaves all of it out for a comparison. */
@@ -49,6 +52,8 @@ class WrittenTimes {
 
     /** Asks the system about one picture. */
     interface Probe {
+        /** Null for probes that can be asked directly on the latency thread. */
+        default Handler askHandler() { return null; }
         /** Sends the question along with the next picture; false when this screen can't be asked now. */
         boolean ask(int id);
         /** One answer into out: the id, when the picture was written (0 unknown, -1 before it came out), when it was taken. */
@@ -59,6 +64,7 @@ class WrittenTimes {
     interface Screen {
         long intervalNs();
         long deadlineNs();
+        default boolean usesWriteLead() { return true; }
     }
 
     // Counted over all streams: an answer that comes after its stream's end belongs to nobody.
@@ -71,11 +77,14 @@ class WrittenTimes {
     // Under the lock.
     private final long[] outputByIndex = new long[INDEXES];
     private Asked asked = Asked.NOTHING;
+    private volatile int generation;
     private long nextAskNs, lastReleaseNs, outputNs, releaseNs, displayNs;
     // Written by start and stop, read by the threads that release pictures.
     private volatile Probe probe;
     private volatile SurfaceView view;
     private volatile long lagNs;
+    // Unique across streams. Stop and restart invalidate both halves of a queued registration.
+    private volatile int registeringId;
     // Latency thread.
     private final long[] lags = new long[KEPT];
     private final long[] answer = new long[3];
@@ -84,6 +93,7 @@ class WrittenTimes {
     private Screen screen;
     private volatile int takenOpen, cameLater, answered;
     private boolean logged;
+    private boolean forceProbe;
 
     /** The view the pictures go to; null when there is none to ask (TextureView). */
     void setView(SurfaceView view) {
@@ -91,31 +101,39 @@ class WrittenTimes {
     }
 
     /** A stream starts. {@code benchmarkLagNs}: what the decoder test found for this decoder, 0 for nothing. */
-    void start(long benchmarkLagNs, Screen screen) {
+    void start(long benchmarkLagNs, Screen screen, boolean eligible) {
         SurfaceView target = view;
-        boolean on = target != null && MediaCodecHelper.debugSwitch(SWITCH, true);
+        String setting = MediaCodecHelper.debugProperty(SWITCH);
+        forceProbe = "1".equals(setting);
+        boolean on = target != null && (forceProbe || (eligible && !"0".equals(setting)));
         start(on ? benchmarkLagNs : 0, on && Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE &&
                 WindowDataspace.load() ? new SurfaceProbe(target) : null, screen);
     }
 
     void start(long benchmarkLagNs, Probe probe, Screen screen) {
-        this.screen = screen;
         synchronized (lock) {
+            generation++;
+            registeringId = 0;
+            this.screen = screen;
             asked = Asked.NOTHING;
             nextAskNs = lastReleaseNs = 0;
             Arrays.fill(outputByIndex, 0);
+            answers = answered = takenOpen = cameLater = askedId = 0;
+            logged = false;
+            lagNs = benchmarkLagNs;
+            this.probe = probe;
         }
-        answers = answered = takenOpen = cameLater = askedId = 0;
-        logged = false;
-        lagNs = benchmarkLagNs;
-        this.probe = probe;
         if (benchmarkLagNs >= LEAST_LAG_NS) LimeLog.info(describe());
     }
 
     /** The stream ended. Latency thread. */
     void stop() {
-        probe = null;
-        view = null;
+        synchronized (lock) {
+            generation++;
+            registeringId = 0;
+            probe = null;
+            view = null;
+        }
         if (answered >= ENOUGH) LimeLog.info(describe());
     }
 
@@ -133,7 +151,9 @@ class WrittenTimes {
      */
     void handedOver(int index, long nowNs, long displayAtNs, Handler handler) {
         if (probe == null || index < 0 || index >= INDEXES) return;
+        int stream;
         synchronized (lock) {
+            stream = generation;
             lastReleaseNs = nowNs;
             if (asked == Asked.ASKING) {
                 asked = Asked.UNSURE;
@@ -146,14 +166,8 @@ class WrittenTimes {
             if (nowNs < nextAskNs || handler == null) return;
             nextAskNs = nowNs + (answered < QUICK_ANSWERS ? QUICK_NS : SLOW_NS);
         }
-        handler.postDelayed(ask, 2);
+        handler.postDelayed(() -> tick(nowNs(), handler, stream), 2);
     }
-
-    private final Runnable ask = new Runnable() {
-        @Override public void run() {
-            tick(nowNs());
-        }
-    };
 
     /** The clock of the times this class is given; a test has its own. */
     long nowNs() {
@@ -162,27 +176,50 @@ class WrittenTimes {
 
     /** Takes the last question's answer and asks the next one. Latency thread. */
     void tick(long nowNs) {
+        tick(nowNs, new Handler(Looper.myLooper()), generation);
+    }
+
+    private void tick(long nowNs, Handler latency, int stream) {
         Probe current = probe;
-        if (current == null) return;
+        if (current == null || registeringId != 0 || stream != generation) return;
         while (current.poll(answer)) {
             if (askedId != 0 && answer[0] == askedId) {
                 askedId = 0;
                 take(answer[1], answer[2]);
             }
         }
+        // Display timing arrives after start and can change during playback.
+        if (!forceProbe && !screen.usesWriteLead()) return;
         if (askedId != 0 && nowNs - askedNs < FORGET_NS) return;
         askedId = 0;
+        int id;
         synchronized (lock) {
-            if (nowNs - lastReleaseNs < UNSURE_NS) return;
+            if (stream != generation || nowNs - lastReleaseNs < UNSURE_NS) return;
             asked = Asked.ASKING;
+            registeringId = id = ids.incrementAndGet() & Integer.MAX_VALUE;
         }
-        int id = ids.incrementAndGet() & Integer.MAX_VALUE;
-        boolean sent = current.ask(id);
+        Handler ui = current.askHandler();
+        if (ui == null) {
+            registered(id, nowNs, current.ask(id));
+        } else if (!ui.post(() -> {
+            // SurfaceView replaces its BLAST queue on the UI thread. Never hold the handoff lock here.
+            if (registeringId != id) return;
+            boolean sent = current.ask(id);
+            latency.post(() -> registered(id, nowNs, sent));
+        })) {
+            registered(id, nowNs, false);
+        }
+    }
+
+    private void registered(int id, long nowNs, boolean sent) {
         synchronized (lock) {
-            if (!sent) asked = Asked.NOTHING;
-            else if (asked == Asked.ASKING) asked = Asked.WAITS;
-        }
-        if (sent) {
+            if (registeringId != id) return;
+            registeringId = 0;
+            if (!sent) {
+                asked = Asked.NOTHING;
+                return;
+            }
+            if (asked == Asked.ASKING) asked = Asked.WAITS;
             askedId = id;
             askedNs = nowNs;
         }
@@ -219,6 +256,11 @@ class WrittenTimes {
         }
     }
 
+    /** As {@link #lagNs}, from this stream's own pictures only; -1 while too few were asked about. */
+    long measuredLagNs() {
+        return answered >= ENOUGH ? lagNs() : -1;
+    }
+
     /** How long after the decoder gave a picture out it is written; 0 for at once or not known. */
     long lagNs() {
         return lagNs >= LEAST_LAG_NS ? lagNs : 0;
@@ -253,22 +295,39 @@ class WrittenTimes {
     }
 
     @RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
-    private static final class SurfaceProbe implements Probe {
+    static class SurfaceProbe implements Probe {
+        private final Handler ui = new Handler(Looper.getMainLooper());
         private final SurfaceView view;
 
         SurfaceProbe(SurfaceView view) {
             this.view = view;
         }
 
+        @Override public Handler askHandler() { return ui; }
+
+        boolean register(SurfaceControl.Transaction transaction, int id) {
+            return nativeAsk(transaction, id);
+        }
+
         @Override public boolean ask(int id) {
-            SurfaceControl.Transaction transaction = new SurfaceControl.Transaction();
-            if (!nativeAsk(transaction, id)) return false;
+            if (!view.isAttachedToWindow() || !view.isShown()) return false;
+            Surface surface = view.getHolder().getSurface();
+            if (surface == null || !surface.isValid()) return false;
+            return submit(new SurfaceControl.Transaction(), id);
+        }
+
+        boolean submit(SurfaceControl.Transaction transaction, int id) {
+            boolean transferred = false;
             try {
+                if (!register(transaction, id)) return false;
                 view.applyTransactionToFrame(transaction);
+                transferred = true;
                 return true;
-            } catch (IllegalStateException e) {
-                // The surface is gone, there is no next picture.
+            } catch (RuntimeException e) {
+                // The surface may have gone away before submission.
                 return false;
+            } finally {
+                if (!transferred) transaction.close();
             }
         }
 

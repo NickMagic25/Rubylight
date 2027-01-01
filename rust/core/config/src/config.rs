@@ -9,20 +9,22 @@ use std::{
 };
 
 mod catalog_gen;
+mod display_sizes;
 mod retired_gen;
 mod save;
 mod settings30;
 mod swap_chain;
 mod types;
 pub use catalog_gen::{HARDWARE_METRICS, RESTART_KEYS};
+pub use display_sizes::{DisplaySize, parse_display_sizes};
 pub use settings30::{DisplayAdjust, SETTINGS_30, TouchMode};
 pub use swap_chain::{DIRECT_CONVERSION, SwapChainChoice, VIRTUAL_DISPLAY_D3D12};
 pub use types::{
     AssistDuration, BitrateAdaptation, DSU_DEFAULT_PORT, FEC_MAX_PERCENTAGE, KeyboardLayoutSetting,
     MAX_STREAM_RESOLUTION, MAX_STREAM_RESOLUTION_NATIVE, MAX_STREAM_RESOLUTION_RANGE,
     MIC_PORT_OFFSET, PacketPacing, Ports, PrivacyCurtainMode, QuickSuspendMode,
-    RemoveRemoteMonitor, UpdatesMode, WEBRTC_MEDIA_PORT, WEBRTC_PORT, parse_klid,
-    parse_max_stream_resolution, parse_resolution,
+    RemoteTakeoverConfirm, RemoveRemoteMonitor, UpdatesMode, WEBRTC_MEDIA_PORT, WEBRTC_PORT,
+    parse_klid, parse_max_stream_resolution, parse_resolution,
 };
 
 mod folders;
@@ -35,21 +37,30 @@ pub use folders::{SharedFolderConfig, valid_folder_id, valid_folder_root};
 pub use overrides::override_allowed;
 use retired::retirement;
 pub use retired::{
-    AUTO_UPDATE, BACKGROUND_MODE_KEY, BITRATE_ADAPTATION, DD_DISCONNECT_BEHAVIOR,
-    DD_REVERT_ON_DISCONNECT, DEVICE_OVERRIDES_CONFIG, DEVICE_OVERRIDES_SETTING, FOLDED_KEYS,
-    HDR_OPTION, HDR_REQUEST, HOST_PACING, LIBRARY_SYNC_OPTIONS, LINK_RATE, PACING_RATE,
-    PACKET_PACING, REMOTE_CLIENT_DISCONNECT, REMOTE_STREAM_END, REMOVE_REMOTE_MONITOR,
-    REMOVED_APP_KEYS, REMOVED_KEYS, REMOVED_PREFIXES, RENAMED_APP_SWITCHES, RENAMED_KEYS,
-    RETIRED_SETTINGS, RETIRED_VALUES, Retired, RetiredSetting, UPDATE_CHECK_INTERVAL, UPDATES,
-    WIRELESS_PACING, current_name, fold_bitrate_adaptation, fold_bitrate_adaptation_decided,
-    fold_disconnect_behavior, fold_library_sync, fold_packet_pacing, fold_packet_pacing_decided,
-    fold_pyrowave_fec, fold_remove_remote_monitor, fold_remove_remote_monitor_decided,
-    fold_updates, folded_bitrate_adaptation, folded_bitrate_adaptation_below,
-    folded_disconnect_behavior, folded_hdr, folded_in_layer, folded_packet_pacing,
-    folded_packet_pacing_below, folded_remove_remote_monitor, folded_remove_remote_monitor_below,
-    folded_updates, holds_retired_settings, migrate_app, migrate_overrides,
-    predates_7_0_migrations, removed, replace_retired, replacement, retired_background_mode,
-    retired_encoder, retired_frame_generation, retired_name, retired_warning,
+    AUTO_DUALSENSE_FEATURES, AUTO_UPDATE, BACKGROUND_MODE_KEY, BITRATE_ADAPTATION,
+    DD_ACTIVATE_VIRTUAL_DISPLAY, DD_DISCONNECT_BEHAVIOR, DD_RESTORE_HOTKEY,
+    DD_RESTORE_HOTKEY_MODIFIERS, DD_REVERT_ON_DISCONNECT, DEVICE_OVERRIDES_CONFIG,
+    DEVICE_OVERRIDES_SETTING, FOLDED_KEYS, HDR_OPTION, HDR_REQUEST, HOST_PACING,
+    LIBRARY_SYNC_OPTIONS, LINK_RATE, MOTION_AS_DS4, NVENC_HIGH_REFRESH, NVENC_TWOPASS, PACING_RATE,
+    PACKET_PACING, REMOTE_CLIENT_DISCONNECT, REMOTE_CONFIRM_REPLACE, REMOTE_STREAM_END,
+    REMOTE_TAKEOVER_CONFIRM, REMOTE_TERMINATE_FIRST, REMOVE_REMOTE_MONITOR, REMOVED_APP_KEYS,
+    REMOVED_KEYS, REMOVED_PREFIXES, RENAMED_APP_SWITCHES, RENAMED_KEYS, RETIRED_SETTINGS,
+    RETIRED_VALUES, Retired, RetiredSetting, TOUCHPAD_AS_DS4, UPDATE_CHECK_INTERVAL, UPDATES,
+    VIRTUAL_DISPLAY_MODE, WIRELESS_PACING, current_name, fold_activate_virtual_display,
+    fold_activate_virtual_display_decided, fold_auto_dualsense, fold_auto_dualsense_decided,
+    fold_bitrate_adaptation, fold_bitrate_adaptation_decided, fold_disconnect_behavior,
+    fold_library_sync, fold_nvenc_twopass, fold_nvenc_twopass_decided, fold_packet_pacing,
+    fold_packet_pacing_decided, fold_remote_takeover_confirm, fold_remote_takeover_confirm_decided,
+    fold_remove_remote_monitor, fold_remove_remote_monitor_decided, fold_restore_hotkey,
+    fold_updates, folded_activate_virtual_display_below, folded_auto_dualsense,
+    folded_auto_dualsense_below, folded_bitrate_adaptation, folded_bitrate_adaptation_below,
+    folded_disconnect_behavior, folded_hdr, folded_in_layer, folded_nvenc_twopass,
+    folded_packet_pacing, folded_packet_pacing_below, folded_remote_takeover_confirm,
+    folded_remote_takeover_confirm_below, folded_remove_remote_monitor,
+    folded_remove_remote_monitor_below, folded_restore_hotkey, folded_updates,
+    holds_retired_settings, migrate_app, migrate_overrides, predates_7_0_migrations, removed,
+    replace_retired, replacement, retired_background_mode, retired_encoder,
+    retired_frame_generation, retired_name, retired_warning,
 };
 use text::{bracket_depth, decode, strip_comment};
 pub use values::{
@@ -358,14 +369,53 @@ impl Config {
             self.values
                 .insert(BITRATE_ADAPTATION.to_owned(), folded.to_owned());
         }
-        // A PyroWave share equal to the error correction share is that share.
-        if let Some(value) = self.values.get(retired::PYROWAVE_FEC)
-            && retired::pyrowave_fec_is_default(
-                Some(value),
-                self.values.get("fec_percentage").map(String::as_str),
-            )
+        // Force virtual display folds into virtual_display_mode when unset or disabled.
+        let activate_virtual = self.values.remove(DD_ACTIVATE_VIRTUAL_DISPLAY);
+        if let Some(folded) = folded_activate_virtual_display_below(
+            activate_virtual.as_deref(),
+            self.values.get(VIRTUAL_DISPLAY_MODE).map(String::as_str),
+            None,
+        ) {
+            self.values
+                .insert(VIRTUAL_DISPLAY_MODE.to_owned(), folded.to_owned());
+        }
+        // Display restore hotkey modifiers fold into the single hotkey chord string.
+        let restore_mods = self.values.remove(DD_RESTORE_HOTKEY_MODIFIERS);
+        if let Some(folded) = folded_restore_hotkey(
+            self.values.get(DD_RESTORE_HOTKEY).map(String::as_str),
+            restore_mods.as_deref(),
+        ) {
+            self.values.insert(DD_RESTORE_HOTKEY.to_owned(), folded);
+        }
+        // Motion and touchpad DualSense switches fold into auto_dualsense_features.
+        let motion = self.values.remove(MOTION_AS_DS4);
+        let touchpad = self.values.remove(TOUCHPAD_AS_DS4);
+        if let Some(folded) = folded_auto_dualsense(motion.as_deref(), touchpad.as_deref())
+            && !self.values.contains_key(AUTO_DUALSENSE_FEATURES)
         {
-            self.values.remove(retired::PYROWAVE_FEC);
+            self.values
+                .insert(AUTO_DUALSENSE_FEATURES.to_owned(), folded.to_string());
+        }
+        // NVENC high refresh mode folds into nvenc_twopass = below_120 unless
+        // nvenc_twopass or lowest_latency already decides two-pass mode.
+        let high_refresh = self.values.remove(NVENC_HIGH_REFRESH);
+        if let Some(folded) = folded_nvenc_twopass(
+            high_refresh.as_deref(),
+            self.values.get(NVENC_TWOPASS).map(String::as_str),
+            self.values.get("stream_preset").map(String::as_str),
+        ) {
+            self.values
+                .insert(NVENC_TWOPASS.to_owned(), folded.to_owned());
+        }
+        // Remote takeover confirmation switches fold into remote_takeover_confirm.
+        let terminate_first = self.values.remove(REMOTE_TERMINATE_FIRST);
+        let confirm_replace = self.values.remove(REMOTE_CONFIRM_REPLACE);
+        if let Some(folded) =
+            folded_remote_takeover_confirm(terminate_first.as_deref(), confirm_replace.as_deref())
+            && !self.values.contains_key(REMOTE_TAKEOVER_CONFIRM)
+        {
+            self.values
+                .insert(REMOTE_TAKEOVER_CONFIRM.to_owned(), folded.to_owned());
         }
         // The pacing rate and the two adaptive pacing switches fold into
         // Packet pacing; a value already saved under it wins.
@@ -530,8 +580,8 @@ impl Config {
     }
     /// Packet pacing: `auto` (the default: adaptive pacing for a client that
     /// reports a Wi-Fi or cellular route on H.264, HEVC and AV1), `always`
-    /// (every client and codec, PyroWave included), `off`, or a fixed rate
-    /// in kbps. An unreadable value is reported and reads as `auto`; a rate
+    /// (every client and codec, PyroWave included), `none`, `off` (slower on
+    /// Wi-Fi only, see [`PacketPacing::Off`]), or a fixed rate in kbps. An unreadable value is reported and reads as `auto`; a rate
     /// of 0 or below is no rate, as the earlier pacing limit read it.
     pub fn packet_pacing(&self) -> PacketPacing {
         let value = self.get(PACKET_PACING, "auto");
@@ -542,6 +592,8 @@ impl Config {
             PacketPacing::Always
         } else if s.eq_ignore_ascii_case("off") {
             PacketPacing::Off
+        } else if s.eq_ignore_ascii_case("none") {
+            PacketPacing::Unpaced
         } else {
             match parse_integer(value) {
                 Some(rate) if rate > 0 => PacketPacing::Fixed(rate),
@@ -565,12 +617,12 @@ impl Config {
     /// pacing: `always` for every client on every codec (codec 0-3, PyroWave
     /// included), `auto` for a client that reports a Wi-Fi or cellular route
     /// (`client_wireless`) on H.264, HEVC and AV1 (codec 0-2) while PyroWave
-    /// keeps its calibrated-pace policy, and never for `off` or a fixed rate.
+    /// keeps its calibrated-pace policy, and never for `off`, `none` or a fixed rate.
     pub fn adaptive_packet_pacing(&self, codec: u8, client_wireless: bool) -> bool {
         match self.packet_pacing() {
             PacketPacing::Always => codec <= 3,
             PacketPacing::Auto => client_wireless && codec <= 2,
-            PacketPacing::Off | PacketPacing::Fixed(_) => false,
+            PacketPacing::Off | PacketPacing::Unpaced | PacketPacing::Fixed(_) => false,
         }
     }
     /// The fixed packet pacing rate in kbps, `None` when Packet pacing is
@@ -583,11 +635,11 @@ impl Config {
         }
     }
     /// Pace like Wi-Fi after a lost keyframe or repeated frame loss. A
-    /// manual pacing rate keeps its own policy, an explicit `packet_pacing = off`
+    /// manual pacing rate keeps its own policy, an explicit `off` or `none`
     /// disables software pacing, and a stream owned by adaptive pacing uses that.
     pub fn keyframe_loss_pacing(&self, codec: u8, client_wireless: bool) -> bool {
         match self.packet_pacing() {
-            PacketPacing::Off | PacketPacing::Fixed(_) => false,
+            PacketPacing::Off | PacketPacing::Unpaced | PacketPacing::Fixed(_) => false,
             PacketPacing::Always => codec > 3,
             PacketPacing::Auto => !(client_wireless && codec <= 2),
         }
@@ -683,6 +735,11 @@ impl Config {
             .ok()
             .flatten()
     }
+    /// `virtual_display_sizes`: the player's own sizes for the virtual display. An entry the
+    /// console would refuse is reported and left out.
+    pub fn virtual_display_sizes(&self) -> Vec<DisplaySize> {
+        display_sizes::readable(&self.list("virtual_display_sizes"))
+    }
     pub fn log_level(&self) -> &'static str {
         let s = unquote(self.get("min_log_level", "info").trim()).trim();
         if s == "0" || s.eq_ignore_ascii_case("verbose") || s.eq_ignore_ascii_case("trace") {
@@ -717,23 +774,18 @@ impl Config {
     pub fn ports(&self) -> Result<Ports> {
         Ok(Ports::from_base(self.port()?))
     }
-    /// The PyroWave error-correction share, in percent: `fec_percentage`, as
-    /// for every codec, unless a PyroWave value that differed from it was
-    /// kept (`pyrowave_critical_fec_percentage`, [`retired::PYROWAVE_FEC`]).
+    /// The PyroWave error-correction share, in percent: follows `fec_percentage`,
+    /// as for every codec.
     pub fn pyrowave_fec_percentage(&self) -> i64 {
-        if self.values.contains_key(retired::PYROWAVE_FEC) {
-            self.integer(retired::PYROWAVE_FEC, 20)
-        } else {
-            self.integer("fec_percentage", 20)
-        }
+        self.integer("fec_percentage", 20)
     }
-    /// Seconds between automatic update checks (`update_check_interval`, an
-    /// hour unless set); 0 or less is no check, as is Updates `off`.
+    /// Seconds between automatic update checks (`update_check_interval`, a
+    /// day unless set); 0 or less is no check, as is Updates `off`.
     pub fn update_check_interval(&self) -> i64 {
         if self.updates() == UpdatesMode::Off {
             0
         } else {
-            self.integer(UPDATE_CHECK_INTERVAL, 3600)
+            self.integer(UPDATE_CHECK_INTERVAL, 86400)
         }
     }
     /// `update_check_time`: the time of day (`HH:MM` on this PC's clock) of

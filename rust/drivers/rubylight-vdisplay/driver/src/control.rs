@@ -8,12 +8,14 @@
 //! is scoped to the calling process, and every IOCTL counts as that process's heartbeat.
 
 use rubylight_vdisplay_proto::control::{
-    self, AddPairRequest, AddReply, AddRequest, CAP_ADD_PAIR, CAP_COMPUTE_COPY, CAP_COPY_PRIORITY,
-    CAP_D3D12_SWAP_CHAIN, CAP_DIRECT_RGB, CAP_FENCE_RING, CAP_FRAME_RING, CAP_HARDWARE_CURSOR,
-    CAP_HDR, CAP_SCOPED_CLEAR, CAP_UPDATE_MODES, ClearFrameRingRequest, ClearHardwareCursorRequest,
-    DirectRgb, INFO_MAGIC, InfoReply, RenderAdapterRequest, SessionRequest, SetDirectRingRequest,
-    SetFenceRingRequest, SetFrameRingRequest, SetHardwareCursorRequest, UpdateModesRequest,
+    self, AddPairRequest, AddReply, AddRequest, AddSizesRequest, CAP_ADD_PAIR, CAP_COMPUTE_COPY,
+    CAP_COPY_PRIORITY, CAP_D3D12_SWAP_CHAIN, CAP_DIRECT_RGB, CAP_FENCE_RING, CAP_FRAME_RING,
+    CAP_HARDWARE_CURSOR, CAP_HDR, CAP_LAST_PICTURE, CAP_OWN_SIZES, CAP_SCOPED_CLEAR,
+    CAP_UPDATE_MODES, ClearFrameRingRequest, ClearHardwareCursorRequest, DirectRgb, INFO_MAGIC,
+    InfoReply, RenderAdapterRequest, SessionRequest, SetDirectRingRequest, SetFenceRingRequest,
+    SetFrameRingRequest, SetHardwareCursorRequest, UpdateModesRequest,
 };
+use rubylight_vdisplay_proto::own_sizes::OwnSize;
 use rubylight_vdisplay_proto::{PROTOCOL_VERSION, modes, ring};
 use wdk_sys::{NTSTATUS, WDFREQUEST};
 
@@ -49,7 +51,8 @@ pub unsafe fn dispatch(request: WDFREQUEST, ioctl_code: u32) {
                 | CAP_SCOPED_CLEAR
                 | CAP_FENCE_RING
                 | CAP_HARDWARE_CURSOR
-                | CAP_ADD_PAIR;
+                | CAP_ADD_PAIR
+                | CAP_OWN_SIZES;
             if crate::direct_3d_device::offers_nvidia_priority() {
                 caps |= CAP_COPY_PRIORITY;
             }
@@ -61,7 +64,7 @@ pub unsafe fn dispatch(request: WDFREQUEST, ioctl_code: u32) {
             if crate::entry::d3d12_available() {
                 caps |= CAP_D3D12_SWAP_CHAIN;
                 if crate::copier::queue() == ring::CopyQueue::Compute {
-                    caps |= CAP_COMPUTE_COPY | CAP_DIRECT_RGB;
+                    caps |= CAP_COMPUTE_COPY | CAP_DIRECT_RGB | CAP_LAST_PICTURE;
                 }
             }
             let reply = InfoReply {
@@ -76,12 +79,18 @@ pub unsafe fn dispatch(request: WDFREQUEST, ioctl_code: u32) {
             reply_with(request, &reply.encode());
         }
         control::IOCTL_ADD => match read(&request, AddRequest::SIZE, AddRequest::decode) {
-            Ok(r) => add(owner, request, &r, None),
+            Ok(r) => add(owner, request, &r, None, &[]),
             Err(st) => request.complete(st),
         },
         control::IOCTL_ADD_PAIR => {
             match read(&request, AddPairRequest::SIZE, AddPairRequest::decode) {
-                Ok(r) => add(owner, request, &r.add, Some(r.other())),
+                Ok(r) => add(owner, request, &r.add, Some(r.other()), &[]),
+                Err(st) => request.complete(st),
+            }
+        }
+        control::IOCTL_ADD_SIZES => {
+            match read(&request, AddSizesRequest::SIZE, AddSizesRequest::decode) {
+                Ok(r) => add(owner, request, &r.add, r.other, r.sizes()),
                 Err(st) => request.complete(st),
             }
         }
@@ -288,9 +297,9 @@ fn reply_with(request: Request, bytes: &[u8]) {
     request.complete(st);
 }
 
-/// `IOCTL_ADD` and `IOCTL_ADD_PAIR` (with the `other` size): create the caller's monitor and
-/// reply with where it landed.
-fn add(owner: u32, request: Request, req: &AddRequest, other: Option<(u32, u32)>) {
+/// `IOCTL_ADD`, `IOCTL_ADD_PAIR` (with the `other` size) and `IOCTL_ADD_SIZES` (with the
+/// player's `own` ones): create the caller's monitor and reply with where it landed.
+fn add(owner: u32, request: Request, req: &AddRequest, other: Option<(u32, u32)>, own: &[OwnSize]) {
     // Reject an undersized reply buffer before creating and arriving a live OS monitor.
     if request.output_buffer_len() < AddReply::SIZE {
         request.complete(STATUS_BUFFER_TOO_SMALL);
@@ -301,7 +310,7 @@ fn add(owner: u32, request: Request, req: &AddRequest, other: Option<(u32, u32)>
     if crate::adapter::adapter().is_none() {
         crate::adapter::retry_init();
     }
-    match crate::monitor::create_monitor(owner, req, other) {
+    match crate::monitor::create_monitor(owner, req, other, own) {
         Ok((monitor_id, target_id, luid_low, luid_high)) => {
             let reply = AddReply {
                 adapter_luid_low: luid_low,

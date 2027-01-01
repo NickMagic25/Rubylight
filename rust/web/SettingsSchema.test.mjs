@@ -23,6 +23,12 @@ const settings = new Map(schema.settings.map(setting => [
 ]));
 const categoryOf = setting => schema.categories.find(category => category.id === setting.category);
 
+test('stream setup settings say when a change takes effect', () => {
+  for (const key of ['frame_pacing', 'bitrate_adaptation', 'packet_pacing']) {
+    assert.match(settings.get(key).details, /reconnect|next connection/i, key);
+  }
+});
+
 test('Linux keeps shared encoder IDs and window matching, with a private close default', async () => {
   const { linuxSettings } = await server.ssrLoadModule('/src/lib/schema/linux.ts');
   const linux = new Map(linuxSettings(parts).map(setting => [setting.key, setting]));
@@ -44,12 +50,21 @@ test('Linux keeps shared encoder IDs and window matching, with a private close d
   assert.equal(linux.has('capture_window_frame'), false);
 });
 
-test('Linux offers limits only for sources it can sync', async () => {
-  const { linuxSettings } = await server.ssrLoadModule('/src/lib/schema/linux.ts');
-  const limits = linuxSettings(parts).map(setting => setting.key).filter(key => key.startsWith('library_limit_'));
-  assert.deepEqual(limits.sort(), ['epic', 'gog', 'local', 'rom', 'steam', 'total'].map(source => 'library_limit_' + source));
-  for (const source of ['battlenet', 'ea', 'microsoft', 'playnite', 'ubisoft']) {
-    assert.ok(settings.has('library_limit_' + source), source);
+test('Linux alone offers its Gamescope and its GPU priority', async () => {
+  const { linuxSettings, linuxOnly } = await server.ssrLoadModule('/src/lib/schema/linux.ts');
+  const { macSettings } = await server.ssrLoadModule('/src/lib/schema/macos.ts');
+  const linux = new Map(linuxSettings(parts).map(setting => [setting.key, setting]));
+  const mac = new Set(macSettings(parts).map(setting => setting.key));
+  for (const [key, place, choices] of [
+    ['gamescope_provider', ['library', 'App behavior'], ['auto', 'system']],
+    ['stream_gpu_priority', ['encoders', 'Encoder'], ['auto', 'normal', 'high']],
+  ]) {
+    const setting = linux.get(key);
+    assert.deepEqual([setting.category, setting.group], place);
+    assert.deepEqual(setting.control.options.map(option => option.value), choices);
+    assert.equal(setting.default, 'auto');
+    assert.equal(setting.visibleWhen, undefined);
+    assert.ok(linuxOnly(key) && !settings.has(key) && !mac.has(key), key);
   }
 });
 
@@ -82,15 +97,11 @@ test('disconnect behavior defaults to restore and the paused timeout always show
 });
 
 test('one error correction percentage serves every codec', () => {
-  // The host's decay and the cap on a device's choice are retired; PyroWave follows Error correction.
+  // The host's decay, per-device cap, and separate PyroWave FEC are retired; PyroWave follows Error correction.
   assert.equal(settings.has('adaptive_fec'), false);
   assert.equal(settings.has('fec_max_percentage'), false);
+  assert.equal(settings.has('pyrowave_critical_fec_percentage'), false);
   assert.match(settings.get('fec_percentage').details, /PyroWave included/);
-  const pyrowave = settings.get('pyrowave_critical_fec_percentage');
-  assert.equal(pyrowave.visibleWhen({}), false);
-  assert.equal(pyrowave.visibleWhen({ pyrowave_critical_fec_percentage: 20 }), false);
-  assert.equal(pyrowave.visibleWhen({ fec_percentage: 30, pyrowave_critical_fec_percentage: 30 }), false);
-  assert.equal(pyrowave.visibleWhen({ pyrowave_critical_fec_percentage: 40 }), true);
 });
 
 test('HDR dynamic metadata defaults on and ships HDR Vivid as a normal feature', () => {
@@ -122,7 +133,7 @@ test('search finds words that moved behind More, and configuration keys', () => 
   assert.equal(find('fec percentage', 'fec_percentage'), true);
   assert.equal(find('amd quality', 'amd_quality'), true);
   assert.equal(find('nvenc preset', 'nvenc_preset'), true);
-  assert.equal(find('nvenc high refresh', 'nvenc_high_refresh'), true);
+  assert.equal(find('nvenc high refresh', 'nvenc_twopass'), true);
   assert.equal(find('amd quality', 'nvenc_preset'), false);
   assert.equal(find('amd quality', 'nvenc_min_qp_h264'), false);
 });
@@ -147,7 +158,12 @@ test('the default is shown only when the saved value would differ from it', () =
 test('spellings the host reads as an option show as that option', () => {
   const shown = (key, stored) => values.normalise(settings.get(key), stored);
   for (const [key, stored, option] of [
+    ['playnite_fullscreen_entry_enabled', true, 'true'],
+    ['playnite_fullscreen_entry_enabled', 'false', 'false'],
+    ['playnite_fullscreen_entry_enabled', 'off', 'false'],
     // encoder_policy.rs tristate; the fallback console writes true and false.
+    ['amd_enforce_hrd', true, 'enabled'],
+    ['amd_enforce_hrd', 'false', 'disabled'],
     ['amd_vbaq', true, 'enabled'],
     ['amd_vbaq', 'false', 'disabled'],
     ['amd_vbaq', ' ON ', 'enabled'],
@@ -201,8 +217,16 @@ test('spellings the host reads as an option show as that option', () => {
     ['virtual_display_layout', 'ensure_only_display', 'exclusive'],
     ['gamepad', 'ds5', 'vhf_ds5'],
     ['gamepad', 'x360', 'vhf_xbox_one'],
-    ['amd_coder', 'vlc', 'cavlc'],
-    ['amd_coder', 'ac', 'cabac'],
+    ['rtx_video_intensity', 0, '0'],
+    ['rtx_video_intensity', 1, '25'],
+    ['rtx_video_intensity', 25, '25'],
+    ['rtx_video_intensity', 26, '50'],
+    ['rtx_video_intensity', 40, '50'],
+    ['rtx_video_intensity', 50, '50'],
+    ['rtx_video_intensity', 51, '75'],
+    ['rtx_video_intensity', 75, '75'],
+    ['rtx_video_intensity', 76, '100'],
+    ['rtx_video_intensity', 100, '100'],
     ['locale', 'pt-br', 'pt_BR'],
     ['locale', 'DE', 'de'],
   ]) {
@@ -213,7 +237,6 @@ test('spellings the host reads as an option show as that option', () => {
     ['encoder', 'AMDVCE'],
     ['encoder', 'QUICKSYNC'],
     ['nvenc_split_encode', 'Forced'],
-    ['amd_coder', 'CABAC'],
     ['gamepad', 'DS5'],
     ['amd_vbaq', 'maybe'],
     ['min_log_level', '7'],
@@ -223,6 +246,9 @@ test('spellings the host reads as an option show as that option', () => {
     assert.equal(shown(key, stored), stored, `${key} = ${stored}`);
   }
   assert.equal(shown('amd_vbaq', ''), '');
+  const hrd = settings.get('amd_enforce_hrd');
+  assert.equal(hrd.default, 'auto');
+  assert.deepEqual(hrd.control.options.map(option => option.value), ['auto', 'enabled', 'disabled']);
 });
 
 test('every alias names one of its setting\'s options', () => {
@@ -362,11 +388,11 @@ test('the Intel conversion shows only where Quick Sync encodes on Windows, and i
   assert.ok(!linuxSettings(parts).some(setting => setting.key === beside.key));
 });
 
-test('the NVIDIA 10-bit 4:4:4 conversion shows only where NVENC encodes on Windows, and is off', async () => {
+test('the NVIDIA 10-bit 4:4:4 conversion shows only where NVENC encodes on Windows, and defaults on', async () => {
   const { NATIVE_ENCODERS } = types;
   const beside = settings.get('nvenc_cuda_444_compute');
   assert.equal(beside.group, 'NVIDIA NVENC');
-  assert.equal(beside.default, false);
+  assert.equal(beside.default, true);
   assert.equal(beside.advanced, true);
   assert.equal(beside.visibleWhen({ encoder: 'nvenc', [NATIVE_ENCODERS]: ['nvenc'] }), true);
   assert.equal(beside.visibleWhen({ encoder: 'auto', [NATIVE_ENCODERS]: ['nvenc'] }), true);
@@ -421,20 +447,21 @@ test('the NVENC group holds exactly the settings the NVENC encoder reads, with i
   const shown = [...settings.values()].filter(setting => setting.key.startsWith('nvenc_'));
   assert.deepEqual(shown.map(setting => setting.key).sort(), read);
   assert(shown.every(setting => setting.group === 'NVIDIA NVENC' && setting.category === 'encoders'));
-  const highRefresh = settings.get('nvenc_high_refresh');
-  assert.equal(highRefresh.default, false);
-  assert.equal(highRefresh.control.kind, 'toggle');
-  assert.equal(differsFromDefault(highRefresh, {}, { nvenc_high_refresh: true }), true);
+  assert.equal(settings.has('nvenc_high_refresh'), false);
+  assert.equal(settings.has('nvenc_h264_cavlc'), false);
+  const twopass = settings.get('nvenc_twopass');
+  assert.deepEqual(twopass.control.options.map(option => option.value), ['disabled', 'below_120', 'quarter_res', 'full_res']);
+  assert.equal(differsFromDefault(twopass, {}, { nvenc_twopass: 'below_120' }), true);
   const { OVERRIDE_ALLOWED } = await server.ssrLoadModule('/src/lib/schema/overrides.gen.ts');
-  assert(OVERRIDE_ALLOWED.includes(highRefresh.key));
+  assert(OVERRIDE_ALLOWED.includes(twopass.key));
   // nvenc.rs Tuning::new and nvenc_444.rs defaults.
   for (const [key, value] of [
     ['nvenc_preset', '1'], ['nvenc_twopass', 'quarter_res'], ['nvenc_rate_control', 'cbr'], ['nvenc_target_quality', 0], ['nvenc_peak_bitrate_ratio', '1.5'],
     ['nvenc_spatial_aq', true], ['nvenc_temporal_aq', false], ['nvenc_split_encode', 'auto'],
     ['nvenc_latency_over_power', true],
-    ['nvenc_vbv_increase', 0], ['nvenc_weighted_prediction', false], ['nvenc_h264_cavlc', false], ['nvenc_insert_filler_data', false],
+    ['nvenc_vbv_increase', 0], ['nvenc_weighted_prediction', false], ['nvenc_insert_filler_data', false],
     ['nvenc_min_qp_h264', 0], ['nvenc_min_qp_hevc', 0], ['nvenc_min_qp_av1', 0],
-    ['nvenc_cuda_444_compute', false],
+    ['nvenc_cuda_444_compute', true],
   ]) {
     assert.equal(settings.get(key).default, value, key);
   }
@@ -471,12 +498,11 @@ test('a fixed resolution must be WIDTHxHEIGHT within the host limits', () => {
   assert.equal(settings.get('dd_manual_refresh_rate').requiredWhen({ dd_refresh_rate_option: 'manual' }), true);
 });
 
-test('restore hotkey modifiers hide while the hotkey is off in any spelling the host accepts', () => {
-  const setting = settings.get('dd_snapshot_restore_hotkey_modifiers');
-  for (const off of ['', '0', 'none', 'OFF', ' disabled ']) {
-    assert.equal(setting.visibleWhen({ dd_snapshot_restore_hotkey: off }), false, off);
-  }
-  assert.equal(setting.visibleWhen({ dd_snapshot_restore_hotkey: 'F12' }), true);
+test('emergency restore hotkey uses a single chord setting and retires separate modifiers', () => {
+  assert.equal(settings.has('dd_snapshot_restore_hotkey_modifiers'), false);
+  const hotkey = settings.get('dd_snapshot_restore_hotkey');
+  assert.equal(hotkey.control.kind, 'text');
+  assert.match(hotkey.control.placeholder, /Ctrl\+Alt\+Shift\+F9/);
 });
 
 test('editing commands keeps fields the console does not show', () => {
@@ -504,8 +530,10 @@ test('an unset virtual display mode keeps the OS-dependent default without hidin
   assert.deepEqual(computeChanges(settings, { [key]: '' }, { [key]: 'disabled' }), { [key]: null });
 });
 
-test('settings for one client or capture quirk stay out of the basic view', () => {
-  assert.equal(settings.get('limit_framerate').advanced, true);
+test('retired dead keys stay out of the schema while essentials remain visible', () => {
+  for (const key of ['limit_framerate', 'amd_coder', 'nvenc_h264_cavlc', 'pyrowave_critical_fec_percentage', 'dd_activate_virtual_display']) {
+    assert.equal(settings.has(key), false, key);
+  }
   assert.equal(settings.get('stream_preset').advanced, false);
   assert.equal(settings.get('max_bitrate').advanced, false);
 });
@@ -541,40 +569,54 @@ test('bitrate and pacing controllers say which one wins', () => {
   }
 });
 
-test('the still-picture resend rate is not named like a floor on game frame rate', () => {
+test('constant frame rate follows the stream and custom rates still apply only to still pictures', () => {
   const setting = settings.get('minimum_fps_target');
-  assert.equal(setting.label, 'Static screen refresh rate');
+  assert.equal(setting.label, 'Constant frame rate');
+  assert.deepEqual(setting.control.presets, [{value: -1, label: 'Constant'}]);
+  assert.equal(numberError(setting, '-1'), '');
+  assert.notEqual(numberError(setting, '-0.5'), '');
   assert.equal(setting.default, '');
   assert.equal(setting.defaultText, 'Automatic');
-  assert.match(setting.description, /picture that has stopped changing/);
+  assert.match(setting.description, /bandwidth and power/);
   assert.match(setting.details, /VRR.*48 fps.*Desktop/);
-  assert.match(setting.details, /running game are not repeated/);
+  assert.match(setting.details, /Custom.*still pictures only/);
 });
 
-test('activating a virtual display is offered only where it changes the stream', () => {
-  // display_session.rs: a virtual display is configured when the mode is not "disabled" or this is on.
-  const activate = settings.get('dd_activate_virtual_display');
-  assert.equal(activate.visibleWhen({}), true, 'unset is off before Windows 11 23H2');
-  assert.equal(activate.visibleWhen({ virtual_display_mode: '' }), true);
-  assert.equal(activate.visibleWhen({ virtual_display_mode: 'disabled' }), true);
-  assert.equal(activate.visibleWhen({ virtual_display_mode: 'per_client' }), false);
-  assert.equal(activate.visibleWhen({ virtual_display_mode: 'shared' }), false);
-  // A device or app set to Off still gets a virtual display while this is on, so the row stays.
-  assert.equal(activate.visibleWhen({ virtual_display_mode: 'per_client', dd_activate_virtual_display: true }), true);
-  assert.equal(activate.visibleWhen({ virtual_display_mode: 'shared', dd_activate_virtual_display: 'true' }), true);
-  assert.equal(activate.visibleWhen({ virtual_display_mode: 'shared', dd_activate_virtual_display: false }), false);
-  assert.ok(activate.inactiveHint);
+test('RTX Video strength maps to Off + 4 discrete levels, preserves raw saved values, and warns on intensity 0', () => {
+  const intensity = settings.get('rtx_video_intensity');
+  assert.equal(intensity.control.kind, 'select');
+  assert.deepEqual(
+    intensity.control.options.map(option => [option.value, option.label]),
+    [
+      ['0', 'Off'],
+      ['25', 'Level 1 (Low)'],
+      ['50', 'Level 2 (Medium)'],
+      ['75', 'Level 3 (High)'],
+      ['100', 'Level 4 (Ultra)'],
+    ],
+  );
+  // Raw saved integer values map to their discrete tier without creating spurious dirty changes.
+  assert.equal(values.normalise(intensity, 40), '50');
+  assert.deepEqual(computeChanges(settings, { rtx_video_intensity: '50' }, { rtx_video_intensity: 40 }), {});
+  assert.deepEqual(computeChanges(settings, { rtx_video_intensity: '75' }, { rtx_video_intensity: 40 }), { rtx_video_intensity: '75' });
+  // rtx_video = true with intensity 0 raises a clear caution.
+  assert.match(intensity.cautionWhen({ rtx_video: true, rtx_video_intensity: '0' }) ?? '', /will not run/);
+  assert.equal(intensity.cautionWhen({ rtx_video: true, rtx_video_intensity: '50' }), undefined);
+  assert.equal(intensity.cautionWhen({ rtx_video: false, rtx_video_intensity: '0' }), undefined);
 });
 
-test('client list limits are optional whole numbers independent of recent imports', () => {
-  for (const source of ['total', 'steam', 'epic', 'battlenet', 'ea', 'ubisoft', 'gog', 'microsoft', 'local', 'rom', 'playnite']) {
-    const key = `library_limit_${source}`;
-    const setting = settings.get(key);
-    assert.equal(setting.group, 'Game list limits', key);
-    assert.equal(setting.default, 0, key);
-    for (const valid of ['0', '1', '10000']) assert.equal(numberError(setting, valid), '', key);
-    for (const invalid of ['-1', '1.5', '10001']) assert.ok(numberError(setting, invalid), key);
-  }
+test('DVR replay buffer estimate reports achievable duration and RAM usage', async () => {
+  const { dvrBufferEstimate, achievableSeconds, estimatedRamMiB } = await server.ssrLoadModule('/src/components/settings/dvr-estimate.ts');
+  assert.equal(estimatedRamMiB(60, 50), 358);
+  assert.equal(achievableSeconds(60, 512, 50), 60);
+  assert.equal(achievableSeconds(60, 512, 100), 42);
+  const defaultText = dvrBufferEstimate({ dvr_ring_seconds: '60', dvr_max_ram_mb: 512 });
+  assert.match(defaultText, /512 MiB fits the full 60 s up to ~71 Mbps/);
+  assert.match(defaultText, /~42 s at 100 Mbps/);
+  const cappedText = dvrBufferEstimate({ dvr_ring_seconds: '60', dvr_max_ram_mb: 512, max_bitrate: 100000 });
+  assert.match(cappedText, /At your 100 Mbps bitrate limit, 512 MiB holds about 42 s of your 60 s target/);
+  const fitsText = dvrBufferEstimate({ dvr_ring_seconds: '60', dvr_max_ram_mb: 512, max_bitrate: 40000 });
+  assert.match(fitsText, /At your 40 Mbps bitrate limit, 60 s uses up to ~287 MiB of your 512 MiB limit \(full 60 s fits\)/);
 });
 
 test('library counts and time limits reject fractions instead of saving values the host would ignore', () => {
@@ -689,13 +731,13 @@ test('file transfer is off by default, its options show once it is on, and the d
   assert.deepEqual(computeChanges(settings, { file_transfer: null }, sent), { file_transfer: null });
 });
 
-test('USB forwarding is live, unlabelled and off, and takes 1 to 16 devices once it is on', () => {
+test('USB devices are live, unlabelled and off, and take 1 to 16 devices once they are on', () => {
   const forwarding = settings.get('usb_forwarding');
   assert.deepEqual([forwarding.category, forwarding.group, forwarding.default, forwarding.advanced], ['input', 'USB devices', false, false]);
   assert.doesNotMatch(forwarding.label, /Experimental/);
   assert.equal(pending.some(setting => setting.key.startsWith('usb_')), false);
   const devices = settings.get('usb_max_devices');
-  assert.deepEqual([devices.category, devices.group, devices.default], ['input', 'USB devices', 4]);
+  assert.deepEqual([devices.category, devices.group, devices.default], ['input', 'USB devices', 8]);
   assert.equal(devices.visibleWhen({}), false);
   assert.equal(devices.visibleWhen({ usb_forwarding: 'enabled' }), true);
   // core/src/config.rs: 1 to 16.
@@ -1024,6 +1066,39 @@ test('the mouse input method and device touchpads sit with the mouse, on Automat
   }
 });
 
+test('key repeat and automatic controller features follow the input policy', () => {
+  const repeat = settings.get('key_repeat_frequency').visibleWhen;
+  assert.equal(repeat({}), true);
+  assert.equal(repeat({ keyboard: false, key_repeat_delay: 100 }), false);
+  for (const delay of [0, '0', ' 0 ']) assert.equal(repeat({ key_repeat_delay: delay }), false);
+  for (const delay of [-1, 1, 250]) assert.equal(repeat({ key_repeat_delay: delay }), true);
+  const dual = settings.get('auto_dualsense_features').visibleWhen;
+  const steam = settings.get('steam_stick_touch_threshold').visibleWhen;
+  for (const gamepad of [undefined, 'vhf', ...settings.get('gamepad').control.options.map(option => option.value)]) {
+    const auto = !gamepad || gamepad === 'auto' || gamepad === 'vhf';
+    assert.equal(dual({ gamepad }), auto, gamepad);
+    assert.equal(steam({ gamepad }), auto || gamepad === 'vhf_steam', gamepad);
+    assert.equal(dual({ gamepad, controller: false }), false, gamepad);
+    assert.equal(steam({ gamepad, controller: false }), false, gamepad);
+  }
+});
+
+test('virtual-only tuning follows physical, headless and forced display routes', async () => {
+  const { displayControl } = await server.ssrLoadModule('/src/components/settings/routing.ts');
+  const physical = { virtual_display_mode: 'disabled' };
+  const desk = { capture_status: { displays: [{ display_name: 'Desk' }] } };
+  for (const key of ['virtual_display_d3d12', 'virtual_display_refresh']) {
+    assert.equal(displayControl(key, physical, desk), false, key);
+    assert.equal(displayControl(key, physical, { capture_status: { displays: [] } }), true, key);
+    assert.equal(displayControl(key, { ...physical, output_name: 'sunshine:virtual_display' }, desk), true, key);
+    assert.equal(displayControl(key, { virtual_display_mode: 'per_client' }, desk), true, key);
+    assert.equal(displayControl(key, {}, desk), true, key);
+  }
+  for (const key of ['hdr_peak_brightness', 'vulkan_hdr_layer', 'virtual_display_hdr_calibration', 'nvidia_virtual_display_vsync']) {
+    assert.equal(displayControl(key, physical, desk), true, key);
+  }
+});
+
 test('RTX HDR and RTX Video settings show only where the host offers them, with their defaults', () => {
   const { NVIDIA_COMPONENT, NVIDIA_ENHANCEMENTS, NVIDIA_REASONS, componentGate } = types;
   const expected = [
@@ -1041,12 +1116,18 @@ test('RTX HDR and RTX Video settings show only where the host offers them, with 
     assert.equal(setting.default, fallback, key);
     assert.equal(setting.visibleWhen({}), false, key);
     assert.equal(setting.visibleWhen({ [NVIDIA_ENHANCEMENTS]: [] }), false, key);
-    assert.equal(setting.visibleWhen({ [NVIDIA_ENHANCEMENTS]: [name] }), true, key);
+    const supported = { [NVIDIA_ENHANCEMENTS]: [name], encoder: 'amf' };
+    assert.equal(setting.visibleWhen(supported), key === name, key);
+    assert.equal(setting.visibleWhen({ ...supported, [name]: true }), true, key);
+    assert.equal(setting.visibleWhen({ [name]: true, [NVIDIA_ENHANCEMENTS]: [] }), false, key);
+    if (name === 'rtx_video') {
+      assert.equal(setting.visibleWhen({ ...supported, rtx_video: true, rtx_video_intensity: '0' }), key !== 'rtx_video_scale', key);
+    }
     const other = name === 'rtx_hdr' ? 'rtx_video' : 'rtx_hdr';
     assert.equal(setting.visibleWhen({ [NVIDIA_ENHANCEMENTS]: [other] }), false, key);
     // Issue #103: found by search without what it needs, its switch was set and did
     // nothing: the tag names what is missing and the hint where to get it.
-    assert.match(setting.inactiveHint, /NVIDIA components \(Settings › Picture › Integrations\)/, key);
+    assert.match(settings.get(name).inactiveHint, /NVIDIA components \(Settings › Picture › Integrations\)/, key);
     assert.equal(setting.hostGated({}), 'Needs the NVIDIA components', key);
     for (const state of ['missing', 'download', 'remove', 'failed']) {
       assert.equal(setting.hostGated({ [NVIDIA_COMPONENT]: state }), 'Needs the NVIDIA components', key);
@@ -1136,9 +1217,9 @@ test('"Applies after a restart" marks exactly the settings the host answers a sa
   assert(restartKeys.includes('port'));
 });
 
-test('the configuration guide names every setting the console shows', async () => {
+test('the settings page names every setting the console shows', async () => {
   const { readFile } = await import('node:fs/promises');
-  const guide = await readFile(new URL('../../docs/configuration.md', import.meta.url), 'utf8');
+  const guide = await readFile(new URL('../../docs/settings.md', import.meta.url), 'utf8');
   assert.deepEqual(schema.settings.map(setting => setting.key).filter(key => !new RegExp(`\\b${key}\\b`).test(guide)), []);
 });
 
@@ -1261,7 +1342,7 @@ test('the generated web schema matches the declarative TOML catalog in rust/core
     restartKeys.sort(),
     'restart flags must match settings.toml',
   );
-  assert.equal(parts.length, 300);
+  assert.equal(parts.length, 288);
 });
 
 test('D3D12 for virtual displays has four choices, keeps what was saved and never calls direct conversion a custom value', () => {
@@ -1278,7 +1359,7 @@ test('D3D12 for virtual displays has four choices, keeps what was saved and neve
   assert.equal(setting.visibleWhen({ [VIRTUAL_DISPLAY_OS]: true }), true);
   assert.match(setting.description, /copy only first, then D3D11/);
   assert.doesNotMatch(`${setting.description} ${setting.details}`, /queue|CUDA|Experimental/i);
-  // Only the two words for it are direct conversion. What a switch saved is the copy.
+  // Only enable and direct force the direct mode. Automatic can also convert when supported.
   const words = {
     auto: ['auto', undefined],
     enable: ['enable', 'direct', 'Enable', 'DIRECT', ' direct '],
@@ -1312,6 +1393,7 @@ test('stream-scoped Steam Big Picture and physical monitor privacy curtain defau
   assert.deepEqual([sbp.category, sbp.group], ['library', 'App behavior']);
 
   const curtain = shipped.get('privacy_curtain_mode');
+  assert.equal(shipped.get("privacy_curtain_required").default, false);
   assert.ok(curtain);
   assert.equal(curtain.default, 'off');
   assert.deepEqual(curtain.control.options.map(option => option.value), ['off', 'blank', 'poster']);
@@ -1393,4 +1475,14 @@ test('Steam Controller stick touch is an overridable percentage', async () => {
   assert.deepEqual([setting.group, setting.default], ['Controllers', 10]);
   assert.deepEqual(setting.control, { kind: 'number', min: 0, max: 30, step: 1, unit: '%' });
   assert.equal(setting.visibleWhen({ controller: false }), false);
+});
+
+test('Windows offers automatic or explicit microphone routing only when forwarding is on', async () => {
+  const mic = settings.get('microphone_device');
+  assert.equal(mic.default, 'auto');
+  assert.deepEqual(mic.control.options.map(option => option.value), ['auto', 'steam', 'rubylight']);
+  assert.ok(mic.visibleWhen({}));
+  assert.equal(mic.visibleWhen({ stream_mic: 'false' }), false);
+  const { linuxSettings } = await server.ssrLoadModule('/src/lib/schema/linux.ts');
+  assert.equal(linuxSettings(parts).some(s => s.key === mic.key), false);
 });

@@ -127,7 +127,7 @@ fn defaults_stay_latency_first_with_spatial_aq_and_the_budget_guard_on() {
     assert_eq!(default.rate_control, RateControl::Cbr);
     assert!(default.spatial_aq);
     assert!(default.frame_budget_guard);
-    assert!(!default.temporal_aq && !default.cavlc && !default.filler);
+    assert!(!default.temporal_aq && !default.filler);
     assert_eq!(default.min_qp, None);
     let off = tuning("nvenc_spatial_aq = false\n", 1);
     assert!(!off.spatial_aq);
@@ -159,11 +159,12 @@ fn high_refresh_only_changes_pass_count_for_high_rate_hevc_and_av1() {
                 };
                 let original = read(false);
                 let enabled = read(true);
-                let lowest = preset == "lowest_latency";
-                assert_eq!(original.multipass == MULTI_PASS_DISABLED, lowest);
+                // AV1 never gets the quarter-resolution pass, whatever the rate.
+                let one_pass = preset == "lowest_latency" || codec == 2;
+                assert_eq!(original.multipass == MULTI_PASS_DISABLED, one_pass);
                 assert_eq!(
                     enabled.multipass == MULTI_PASS_DISABLED,
-                    lowest || (codec != 0 && qualifies),
+                    one_pass || (codec == 1 && qualifies),
                     "{preset}, codec {codec}, {fps} fps, {rate_millihz} mHz"
                 );
                 assert_eq!(enabled.spatial_aq, original.spatial_aq);
@@ -211,8 +212,61 @@ fn explicit_tuning_wins_over_lowest_latency_and_high_refresh_defaults() {
     let invalid = Config::parse("nvenc_high_refresh=true\nnvenc_twopass=unknown").unwrap();
     assert_eq!(
         Tuning::new(&invalid, &stream).unwrap().multipass,
+        MULTI_PASS_QUARTER_RES
+    );
+    let below_120 = Config::parse("nvenc_twopass=below_120").unwrap();
+    assert_eq!(
+        Tuning::new(&below_120, &stream).unwrap().multipass,
         MULTI_PASS_DISABLED
     );
+    let stream_60 = Negotiated {
+        codec: 1,
+        fps: 60,
+        ..Default::default()
+    };
+    assert_eq!(
+        Tuning::new(&below_120, &stream_60).unwrap().multipass,
+        MULTI_PASS_QUARTER_RES
+    );
+}
+#[test]
+fn av1_never_gets_the_quarter_resolution_pass_that_doubles_its_bitrate() {
+    for (setting, h264_and_hevc, av1) in [
+        ("", MULTI_PASS_QUARTER_RES, MULTI_PASS_DISABLED),
+        (
+            "nvenc_twopass=quarter_res",
+            MULTI_PASS_QUARTER_RES,
+            MULTI_PASS_DISABLED,
+        ),
+        (
+            "nvenc_twopass=below_120",
+            MULTI_PASS_QUARTER_RES,
+            MULTI_PASS_DISABLED,
+        ),
+        (
+            "nvenc_twopass=unknown",
+            MULTI_PASS_QUARTER_RES,
+            MULTI_PASS_DISABLED,
+        ),
+        (
+            "nvenc_twopass=full_res",
+            MULTI_PASS_FULL_RES,
+            MULTI_PASS_FULL_RES,
+        ),
+        (
+            "nvenc_twopass=disabled",
+            MULTI_PASS_DISABLED,
+            MULTI_PASS_DISABLED,
+        ),
+    ] {
+        for (codec, expected) in [(0, h264_and_hevc), (1, h264_and_hevc), (2, av1)] {
+            assert_eq!(
+                tuning(setting, codec).multipass,
+                expected,
+                "{setting} codec {codec}"
+            );
+        }
+    }
 }
 #[test]
 fn foundation_settings_parse_with_codec_bounds_and_fall_back_on_unknown_values() {
@@ -458,71 +512,6 @@ fn the_frame_budget_guard_lowers_slow_presets_only_when_they_miss_the_budget() {
     assert!(split_pixel_rate_exceeded(2560, 1440, 144_000));
     assert!(split_pixel_rate_exceeded(2560, 1440, 240_000));
     assert!(split_pixel_rate_exceeded(3840, 2160, 120_000));
-    // AV1 hardware 8->10-bit upconversion applies only to AV1 10-bit SDR on API 12.2+.
-    assert!(av1_hw_8_to_10_input(
-        2,
-        ApiVersion(13, 0),
-        true,
-        false,
-        false,
-        0
-    ));
-    assert!(av1_hw_8_to_10_input(
-        2,
-        ApiVersion(12, 2),
-        true,
-        false,
-        false,
-        0
-    ));
-    assert!(!av1_hw_8_to_10_input(
-        2,
-        ApiVersion(12, 1),
-        true,
-        false,
-        false,
-        0
-    ));
-    assert!(!av1_hw_8_to_10_input(
-        2,
-        ApiVersion(13, 0),
-        false,
-        false,
-        false,
-        0
-    ));
-    assert!(!av1_hw_8_to_10_input(
-        2,
-        ApiVersion(13, 0),
-        true,
-        true,
-        false,
-        0
-    ));
-    assert!(!av1_hw_8_to_10_input(
-        2,
-        ApiVersion(13, 0),
-        true,
-        false,
-        true,
-        0
-    ));
-    assert!(!av1_hw_8_to_10_input(
-        2,
-        ApiVersion(13, 0),
-        true,
-        false,
-        false,
-        1
-    ));
-    assert!(!av1_hw_8_to_10_input(
-        1,
-        ApiVersion(13, 0),
-        true,
-        false,
-        false,
-        0
-    ));
     // Implicit split at 4K applies only at P1-P4, so a driver-decides P5
     // keeps P4 with the driver's split, not falling to P1 on one engine.
     let implicit = frame_budget(

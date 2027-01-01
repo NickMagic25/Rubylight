@@ -766,7 +766,7 @@ def audit_contributor_credits(
 ASSISTANT_AUTHOR_RE = re.compile(
     r"@anthropic\.com>$|\[bot\]@users\.noreply\.github\.com>$"
     r"|^copilot\b.*[<+]copilot@users\.noreply\.github\.com>$"
-    r"|^gpt-6\.3 astra <noreply@openai\.com>$"
+    r"|^gpt-[\d.]+ \w+ <noreply@openai\.com>$"
     r"|^gpt-6\.3-astra <gpt-6\.3-astra@users\.noreply\.github\.com>$"
     r"|^deepseek v4\.1 flash <noreply@deepseek\.com>$"
     r"|^(?:openai )?codex\b.*@openai\.com>$|^cursor\b.*@cursor\.com>$"

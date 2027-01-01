@@ -31,6 +31,8 @@ pub struct Head {
     pub primary: bool,
     /// Whether HDR is on; `None` when the desktop does not offer it for the display.
     pub hdr: Option<bool>,
+    /// Whether SDR is shown in the display's own colours (GNOME 50's `sdr-native`).
+    pub native_sdr: bool,
 }
 impl Head {
     /// The size the display takes on the desktop.
@@ -58,6 +60,8 @@ pub struct Change {
     pub transform: Option<u32>,
     pub primary: Option<bool>,
     pub hdr: Option<bool>,
+    /// Without HDR, back to SDR in the display's own colours, where it still offers them.
+    pub native_sdr: bool,
 }
 impl Change {
     pub fn of(name: &str) -> Self {
@@ -88,6 +92,7 @@ impl Change {
                 && self.transform.is_none_or(|turn| turn == head.transform)
                 && self.primary.is_none_or(|primary| primary == head.primary)
                 && self.hdr.is_none_or(|hdr| head.hdr == Some(hdr))
+                && (!self.native_sdr || self.hdr == Some(true) || head.native_sdr)
     }
 }
 
@@ -112,22 +117,81 @@ fn backend() -> Backend {
         Backend::Watch
     }
 }
+/// Sample display management on one read-only worker. A stalled D-Bus
+/// call or registry must not keep a launch (or its undo stack) alive.
+static SAMPLE: crate::discovery::Discovery<Vec<Head>> = crate::discovery::Discovery::new();
+
+pub fn sample_until(deadline: std::time::Instant, stopped: impl Fn() -> bool) -> Result<Vec<Head>> {
+    let sample = SAMPLE.get_until(
+        deadline,
+        |_| false,
+        || managed_heads().map(std::sync::Arc::new),
+        stopped,
+    )?;
+    Ok((*sample).clone())
+}
+
+fn capture_heads() -> Result<Vec<Head>> {
+    Ok(crate::outputs()?.iter().map(from_output).collect())
+}
+
 /// Every connected display.
 pub fn heads() -> Result<Vec<Head>> {
+    // Don't immediately repeat a stalled launch query on the RTSP worker.
+    if SAMPLE.unavailable() {
+        return capture_heads();
+    }
+    managed_heads()
+}
+
+fn managed_heads() -> Result<Vec<Head>> {
     match backend() {
         Backend::Kde => crate::kde::heads(),
         Backend::Mutter => crate::mutter::heads(),
         Backend::Wlr => crate::wlr::heads(),
-        Backend::Watch => Ok(crate::outputs()?.iter().map(from_output).collect()),
+        Backend::Watch => capture_heads(),
     }
 }
 /// Makes every change at once. Changes already in force cost nothing.
 pub fn apply(changes: &[Change]) -> Result<()> {
+    apply_checked(changes, |_| Ok(()))
+}
+
+/// The backend calls this on the state it will submit, including on retries.
+pub(crate) type Plan<'a> = dyn Fn(&[Head]) -> Result<Vec<Change>> + 'a;
+
+/// Check the identity on the snapshot used for each submission. The check must
+/// not query the desktop again: wlroots holds the output lock during planning.
+pub fn apply_checked(changes: &[Change], check: impl Fn(&[Head]) -> Result<()>) -> Result<()> {
     let backend = backend();
-    let current = heads()?;
+    let plan = |current: &[Head]| {
+        check(current)?;
+        pending(changes, current, matches!(backend, Backend::Kde))
+    };
+    let started = std::time::Instant::now();
+    match backend {
+        Backend::Kde => crate::kde::apply(&plan)?,
+        Backend::Mutter => crate::mutter::apply(&plan)?,
+        Backend::Wlr => crate::wlr::apply(&plan)?,
+        Backend::Watch => {
+            if !plan(&capture_heads()?)?.is_empty() {
+                bail!("this desktop does not let other programs arrange its displays");
+            }
+            return Ok(());
+        }
+    }
+    tracing::info!(
+        ?changes,
+        took_ms = started.elapsed().as_secs_f64() * 1000.,
+        "display layout applied"
+    );
+    Ok(())
+}
+
+fn pending(changes: &[Change], current: &[Head], kde: bool) -> Result<Vec<Change>> {
     let mut wanted = changes.to_vec();
-    if matches!(backend, Backend::Kde) {
-        no_negative_positions(&mut wanted, &current);
+    if kde {
+        no_negative_positions(&mut wanted, current);
     }
     let open: Vec<Change> = wanted
         .iter()
@@ -139,28 +203,13 @@ pub fn apply(changes: &[Change]) -> Result<()> {
         })
         .cloned()
         .collect();
-    if open.is_empty() {
-        return Ok(());
-    }
     if let Some(missing) = open
         .iter()
         .find(|change| !current.iter().any(|head| head.name == change.name))
     {
         bail!("the display {} is not connected", missing.name);
     }
-    let started = std::time::Instant::now();
-    match backend {
-        Backend::Kde => crate::kde::apply(&open)?,
-        Backend::Mutter => crate::mutter::apply(&open)?,
-        Backend::Wlr => crate::wlr::apply(&open)?,
-        Backend::Watch => bail!("this desktop does not let other programs arrange its displays"),
-    }
-    tracing::info!(
-        changes = ?open,
-        took_ms = started.elapsed().as_secs_f64() * 1000.,
-        "display layout applied"
-    );
-    Ok(())
+    Ok(open)
 }
 /// KWin refuses a display left of or above the origin, where a layout made around the primary
 /// display has them. Moves the whole layout so that it starts there; one that has no negative
@@ -231,6 +280,7 @@ fn from_output(output: &Output) -> Head {
         transform: output.transform,
         primary: output.primary,
         hdr: None,
+        native_sdr: false,
     }
 }
 /// A desktop without a primary display: the one at the origin, else the leftmost.

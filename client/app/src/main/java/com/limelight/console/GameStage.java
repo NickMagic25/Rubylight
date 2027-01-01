@@ -41,16 +41,17 @@ import java.util.List;
  * large type makes the stage taller instead of running into the bar.
  */
 public final class GameStage extends ViewGroup {
-    private static final int MAX_WORDS = 600, MAX_PAGE = 1760, BETWEEN = 48;
+    private static final int MAX_WORDS = 600, BETWEEN = 48;
     private static final float WORDS_SHARE = .40f;
     /** A low stage gives up this much of its height; its words have a line each and more of the width for it. */
     private static final int LOW = 34;
     private static final float LOW_WORDS_SHARE = .62f;
     /** A phone's words end this far below the art, and carry a scrim of their own from this far above the status line. */
     private static final int PHONE_BELOW_ART = 74, WORDS_SCRIM = 104;
-    private static final int PHONE_COVER = 148, PHONE_COVER_TOP = 12, COVER_UNDER_BAR = 8, STAGE_ACTION = 52;
+    private static final int PHONE_COVER = 148, PHONE_COVER_TOP = 12, COVER_UNDER_BAR = 8, STAGE_ACTION = 52, PANE_FOOT = 12;
     private static final float[] TITLE_STEPS = {1f, .85f, .7f, .6f};
 
+    final PluginStage plugin;
     private final PageMetrics metrics;
     /** Between two actions. */
     private final int actionGap;
@@ -70,7 +71,7 @@ public final class GameStage extends ViewGroup {
     private float titleSize;
     private int insetLeft, insetRight, windowTop, barFoot, over, follow;
     private int stageFoot, actionsFoot, scrimTop = -1;
-    private boolean coverShown, low;
+    private boolean coverShown, coverOver, low;
     /** Where the cover stands, or would, so one that glides in has a place over wide art too ({@link #coverSlot}). */
     private int slotHigh, slotLeft, slotTop;
     /** What a low stage has needed over its height, and for which width: it does not move with every game the keys pass. */
@@ -120,6 +121,7 @@ public final class GameStage extends ViewGroup {
         com.limelight.ui.AppTheme.Look look = com.limelight.ui.AppTheme.look(context);
         wordsStrength = look == com.limelight.ui.AppTheme.Look.HIGH_CONTRAST ? .94f : look == com.limelight.ui.AppTheme.Look.DAY ? .84f : .74f;
         follow = metrics.phone() ? 20 : -4;
+        plugin = PluginStage.create(this, com.limelight.ui.PluginContext.of(context));
     }
 
     /** The size a stage's title starts from in each form; a page without games has its PC's name in it. */
@@ -163,7 +165,7 @@ public final class GameStage extends ViewGroup {
         button.setTag(R.id.stage_actions, word);
         ((LinearLayout.LayoutParams) button.getLayoutParams()).setMarginStart(actionGap);
         actions.addView(button);
-        word(button, metrics.phone() ? null : word);
+        word(button, metrics.phone() || plugin != null && plugin.center ? null : word);
         return button;
     }
 
@@ -188,7 +190,7 @@ public final class GameStage extends ViewGroup {
         button.setTag(R.id.stage_actions, word);
         button.setContentDescription(description);
         // A phone's has its word only where the row under Play gave it one.
-        if (!metrics.phone() || button.length() > 0) word(button, word);
+        if ((plugin == null || !plugin.center) && (!metrics.phone() || button.length() > 0)) word(button, word);
         requestLayout();
     }
 
@@ -198,11 +200,18 @@ public final class GameStage extends ViewGroup {
     }
 
     public void setFacts(CharSequence text, int dot) {
+        if (plugin != null && plugin.facts(text)) text = null;
         line(factsLine, facts, factsDot, text, dot);
+        if (plugin == null || !plugin.turns() || factsLine.getVisibility() != GONE) return;
+        // A game without facts leaves their line empty, so what stands under it keeps its place while the stage turns.
+        facts.setText(" ");
+        factsDot.setVisibility(GONE);
+        factsLine.setVisibility(INVISIBLE);
     }
 
     public void setTitle(CharSequence text) {
-        if (!text.toString().contentEquals(title.getText())) title.setText(text);
+        if (plugin != null) plugin.title(text);
+        else if (!text.toString().contentEquals(title.getText())) title.setText(text);
     }
 
     private static void line(View line, TextView view, View dot, CharSequence text, int color) {
@@ -220,6 +229,7 @@ public final class GameStage extends ViewGroup {
 
     /** The sharp cover beside the words: for a game without wide art. */
     void showCover(boolean show) {
+        if (plugin != null && plugin.center) show = false;
         if (coverShown == show) return;
         coverShown = show;
         cover.setVisibility(show ? VISIBLE : GONE);
@@ -241,9 +251,25 @@ public final class GameStage extends ViewGroup {
         requestLayout();
     }
 
+    /** The page's height between its bars, in pixels, and whether the stage has it to itself. */
+    private int roomHeight, paneFoot, overLine;
+
+    /**
+     * How high the page is between the bar and what stands at its foot. {@code paneFoot} is where the stage's half of a folded screen
+     * ends, from the window's top: the stage fills it; 0 for a flat page.
+     */
+    void setRoom(int height, int paneFoot) {
+        int line = HomeHints.overLine(metrics);
+        if (roomHeight == height && this.paneFoot == paneFoot && overLine == line) return;
+        roomHeight = height;
+        overLine = line;
+        this.paneFoot = paneFoot;
+        requestLayout();
+    }
+
     /** A TV's Home with large covers: the shelves under the stage need more of the screen. The art behind keeps its size. */
     void setLow(boolean low) {
-        if (this.low == low) return;
+        if (plugin != null || this.low == low) return;
         this.low = low;
         grown = 0;
         title.setMaxLines(low ? 1 : 2);
@@ -260,8 +286,7 @@ public final class GameStage extends ViewGroup {
 
     /** The page's margin inside a window this wide: a very wide one centres the page. */
     int side(int width) {
-        int inner = width - insetLeft - insetRight;
-        return Math.max(metrics.marginPx(), (inner - metrics.px(MAX_PAGE)) / 2 + metrics.marginPx());
+        return metrics.marginPx() + metrics.centring(width - insetLeft - insetRight);
     }
 
     private static int below(View view) {
@@ -271,13 +296,22 @@ public final class GameStage extends ViewGroup {
     @Override
     protected void onMeasure(int widthSpec, int heightSpec) {
         int width = MeasureSpec.getSize(widthSpec);
+        if (plugin != null) {
+            int room = roomHeight > 0 ? roomHeight : PluginPlace.windowHeight(getContext()) - barFoot;
+            stageFoot = plugin.measure(width, insetLeft, insetRight, barFoot + over, paneFoot > 0 ? paneFoot - barFoot - over : room - over, overLine, paneFoot > 0);
+            setMeasuredDimension(width, stageFoot);
+            return;
+        }
         int content = Math.max(1, width - insetLeft - insetRight - 2 * side(width));
         boolean phone = metrics.phone();
         int gap = metrics.px(metrics.actionsTop);
+        // A half that is higher than wide, as of a screen held like a book, has the cover over the words. Beside them it would lie on them.
+        coverOver = paneFoot - barFoot > content && !phone;
         // The actions first: what they need is fixed, the words take what is left.
-        fitActions(phone ? content : content - (coverShown ? metrics.px(BETWEEN + PHONE_COVER) : 0), phone);
+        fitActions(phone ? content : content - (coverShown && !coverOver ? metrics.px(BETWEEN + PHONE_COVER) : 0), phone);
         int wordsRoom = phone ? content : Math.round(Math.min(metrics.px(MAX_WORDS), content * (low ? LOW_WORDS_SHARE : WORDS_SHARE)));
         stageFoot = windowTop + metrics.px(low ? metrics.stage - LOW : metrics.stage);
+        if (paneFoot > 0) stageFoot = paneFoot - metrics.px(phone ? PHONE_BELOW_ART + PANE_FOOT : PANE_FOOT);
         actionsFoot = phone ? stageFoot + metrics.px(PHONE_BELOW_ART) : stageFoot - metrics.px(metrics.underActions);
         int least = barFoot + over + metrics.px(phone ? 24 : 4);
         int room = actionsFoot - least - gap - actions.getMeasuredHeight();
@@ -293,15 +327,17 @@ public final class GameStage extends ViewGroup {
             actionsFoot += missing;
         }
         {
-            int top = phone ? barFoot + metrics.px(PHONE_COVER_TOP) : barFoot + metrics.px(COVER_UNDER_BAR);
+            slotTop = barFoot + (coverOver ? over : 0) + metrics.px(phone ? PHONE_COVER_TOP : COVER_UNDER_BAR);
             int wordsTop = actionsFoot - actions.getMeasuredHeight() - gap - words.getMeasuredHeight();
-            int high = phone ? Math.min(metrics.px(PHONE_COVER) * 3 / 2, wordsTop - metrics.px(PHONE_COVER_TOP) - top) : actionsFoot - top;
+            int high = phone ? Math.min(metrics.px(PHONE_COVER) * 3 / 2, wordsTop - metrics.px(PHONE_COVER_TOP) - slotTop) : actionsFoot - slotTop;
+            if (coverOver) high = Math.min(content * 3 / 2, wordsTop - metrics.px(BETWEEN / 2) - slotTop);
+            else if (paneFoot > 0 && !phone) high = Math.min(high, (content - Math.max(words.getMeasuredWidth(), actions.getMeasuredWidth()) - metrics.px(BETWEEN)) * 3 / 2);
             slotHigh = high = Math.max(0, high);
             if (coverShown) cover.measure(MeasureSpec.makeMeasureSpec(high * 2 / 3, MeasureSpec.EXACTLY), MeasureSpec.makeMeasureSpec(high, MeasureSpec.EXACTLY));
         }
         int artHeight = stageFoot + (phone ? 0 : metrics.px(low ? StageArt.BELOW_DP + LOW : StageArt.BELOW_DP));
         art.measure(MeasureSpec.makeMeasureSpec(width, MeasureSpec.EXACTLY), MeasureSpec.makeMeasureSpec(artHeight, MeasureSpec.EXACTLY));
-        setMeasuredDimension(width, (phone ? actionsFoot : stageFoot) + metrics.px(follow));
+        setMeasuredDimension(width, paneFoot > 0 ? Math.max(paneFoot, phone ? actionsFoot : stageFoot) : (phone ? actionsFoot : stageFoot) + metrics.px(follow));
     }
 
     /**
@@ -309,7 +345,7 @@ public final class GameStage extends ViewGroup {
      * Where even their icons leave Play too little, they stand under it. Decided from the words themselves and not by trying them on: a
      * view that changes while it is measured would be measured for ever.
      */
-    private void fitActions(int room, boolean phone) {
+    void fitActions(int room, boolean phone) {
         int free = MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED);
         List<GlassButton> quiet = new ArrayList<>();
         for (int i = 1; i < actions.getChildCount(); i++) {
@@ -335,6 +371,8 @@ public final class GameStage extends ViewGroup {
                 word(button, spare >= 0 ? wordOf(button) : null);
             }
         }
+        // Play was just measured bare. At an unchanged width the row would answer from memory and leave it that small.
+        actions.forceLayout();
         actions.measure(MeasureSpec.makeMeasureSpec(room, phone ? MeasureSpec.EXACTLY : MeasureSpec.AT_MOST), free);
     }
 
@@ -390,6 +428,10 @@ public final class GameStage extends ViewGroup {
     @Override
     protected void onLayout(boolean changed, int l, int t, int r, int b) {
         int width = r - l;
+        if (plugin != null) {
+            plugin.layout(width);
+            return;
+        }
         art.layout(0, 0, width, art.getMeasuredHeight());
         int start = side(width) + (getLayoutDirection() == LAYOUT_DIRECTION_RTL ? insetRight : insetLeft);
         int end = side(width) + (getLayoutDirection() == LAYOUT_DIRECTION_RTL ? insetLeft : insetRight);
@@ -398,9 +440,9 @@ public final class GameStage extends ViewGroup {
         int wordsTop = actionsTop - metrics.px(metrics.actionsTop) - below(words);
         put(words, start, wordsTop, width);
         int slotWide = slotHigh * 2 / 3;
-        slotTop = barFoot + metrics.px(metrics.phone() ? PHONE_COVER_TOP : COVER_UNDER_BAR);
-        slotLeft = getLayoutDirection() == LAYOUT_DIRECTION_RTL ? end : width - end - slotWide;
-        if (coverShown) put(cover, width - end - slotWide, slotTop, width);
+        int slotStart = coverOver ? start : width - end - slotWide;
+        slotLeft = getLayoutDirection() == LAYOUT_DIRECTION_RTL ? width - slotStart - slotWide : slotStart;
+        if (coverShown) put(cover, slotStart, slotTop, width);
         if (metrics.phone() && scrimTop != wordsTop - metrics.px(WORDS_SCRIM)) {
             scrimTop = wordsTop - metrics.px(WORDS_SCRIM);
             float height = Math.max(1, metrics.px(100));
@@ -424,7 +466,12 @@ public final class GameStage extends ViewGroup {
         return coverShown;
     }
 
-    private void put(View view, int start, int top, int width) {
+    @Override protected void dispatchDraw(Canvas canvas) {
+        if (plugin != null) plugin.draw(canvas);
+        super.dispatchDraw(canvas);
+    }
+
+    void put(View view, int start, int top, int width) {
         int w = view.getMeasuredWidth();
         int left = getLayoutDirection() == LAYOUT_DIRECTION_RTL ? width - start - w : start;
         view.layout(left, top, left + w, top + view.getMeasuredHeight());
@@ -437,7 +484,7 @@ public final class GameStage extends ViewGroup {
     /** On a phone the words bring their own scrim, so a title that wraps grows up over the art and stays readable. */
     @Override
     protected boolean drawChild(Canvas canvas, View child, long drawingTime) {
-        if (child == words && metrics.phone()) {
+        if (plugin == null && child == words && metrics.phone()) {
             canvas.drawRect(0, scrimTop, getWidth(), actionsFoot, scrim);
         }
         return super.drawChild(canvas, child, drawingTime);

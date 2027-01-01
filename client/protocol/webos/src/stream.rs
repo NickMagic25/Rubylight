@@ -15,7 +15,7 @@ use nightjar_core::connect::launch::{
     LaunchOutcome, LaunchTarget, execute_launch_or_resume, is_retryable_http_error,
     name_new_player, resume_moved_to,
 };
-use nightjar_core::control::{ConnectionStatus, ControlEvent};
+use nightjar_core::control::{ClientMessage, ConnectionStatus, ControlEvent};
 use nightjar_core::http::native_api::session::GameTarget;
 use nightjar_core::http::{Error as HttpError, HostClient, LaunchRequest, StreamMove};
 use nightjar_core::route::{
@@ -154,6 +154,13 @@ pub fn wait_for_stops(timeout: Duration) -> bool {
     connects_idle && stops_idle
 }
 
+/// Whether no stream starts or stops, so that the decoder is free for the calibration page.
+pub fn decoder_free() -> bool {
+    [connect_gate(), stop_gate()]
+        .iter()
+        .all(|gate| *gate.pending.lock().unwrap_or_else(|p| p.into_inner()) == 0)
+}
+
 /// How this launch should treat a session already running on the PC.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct LaunchIntent {
@@ -172,6 +179,13 @@ pub struct LaunchIntent {
     pub control_tile: bool,
 }
 
+impl LaunchIntent {
+    fn fresh_game(self) -> bool {
+        !self.join_running && !self.resume_only && !self.confirm_replace && !self.continue_here
+            && !self.control_tile
+    }
+}
+
 /// What a stream needs to start.
 pub struct Request {
     pub session_id: u64,
@@ -180,6 +194,8 @@ pub struct Request {
     pub http_port: u16,
     pub app: App,
     pub options: StreamOptions,
+    /// Calibrated HDR luminance volume for this TV, sent on `/launch`/`/resume` and `DisplayCaps`.
+    pub hdr_calibration: Option<nightjar_policy::hdr_calibration::HdrCalibrationVolume>,
     /// A conventional stream using the automatic target and permitting adjustments.
     pub auto_rate: bool,
     /// Settings directory and stable PC id, only for a fresh start with saved measurements enabled.
@@ -216,6 +232,8 @@ pub struct Running {
     /// The PC's answer for this exact launch. A guest has no target on a supporting host.
     game_target: Option<GameTarget>,
     targeted_quit: bool,
+    /// The stream shows the PC's desktop: there is no game to quit.
+    pub desktop: bool,
     pub session: Session,
     pub uuid: String,
     pub app_name: String,
@@ -248,6 +266,8 @@ pub struct Running {
     pub recovery: Option<Backoff>,
     /// The game runs in another Steam account than this TV's, in the PC's words.
     pub steam_account_kept: Option<String>,
+    /// What Nightjar Root does with the TV while this stream runs.
+    pub rooted: crate::rooted::Stream,
 }
 
 /// The session's clock, which the retry budget outlives streams on.
@@ -298,6 +318,67 @@ fn launch_flow_options(intent: LaunchIntent, hdr: bool) -> LaunchFlowOptions {
         never_replace: !intent.confirm_replace,
         hdr,
     }
+}
+
+/// Ask for standard coupled 5.1 Opus (`4` streams / `2` coupled) when NDL will decode surround in
+/// hardware, so packets pass straight through without software decode+re-encode on the TV CPU.
+fn webos_standard_surround_opus(audio: AudioConfiguration) -> bool {
+    audio.channel_count == 6
+        && matches!(
+            crate::ndl::Ndl::preferred_audio_mode(audio.channel_count),
+            crate::ndl::AudioMode::Opus { channels: 6 }
+        )
+}
+
+/// Video decoder capabilities advertised during RTSP ANNOUNCE on webOS.
+///
+/// On webOS 5+ (NDL v2), `NDL_DirectVideoPlay` pushes straight into a non-blocking GStreamer
+/// appsrc queue, so `CAPABILITY_DIRECT_SUBMIT` removes the extra queue/wakeup hop per frame and
+/// lets `receive_decode_priority` raise `VideoRecv` to the decode nice level (-8). Legacy NDL v1
+/// (`legacy == true`) blocks in `play_video` while full and keeps its dedicated `VideoDec` thread
+/// so `VideoRecv` stays free to drain small socket buffers.
+///
+/// A single HEVC reference reduces the number of pictures NDL holds at high frame rates.
+/// H.264 and HEVC need a key frame after loss. Only AV1 can invalidate references.
+fn webos_video_capabilities(legacy: bool) -> u32 {
+    let direct = if legacy { 0 } else { CAPABILITY_DIRECT_SUBMIT };
+    direct | CAPABILITY_REFERENCE_FRAME_INVALIDATION_AV1
+}
+
+/// Audio renderer capabilities on webOS: NDL v2 (`!legacy`) submits directly from `AudioRecv`;
+/// legacy webOS 4 SDL audio keeps its queued `AudioDec` thread.
+fn webos_audio_capabilities(legacy: bool) -> u32 {
+    if legacy { 0 } else { CAPABILITY_DIRECT_SUBMIT }
+}
+
+fn wired_speed_log(mbps: i32) -> String {
+    if mbps > 0 {
+        format!("link {mbps} Mbps")
+    } else {
+        "wired speed unknown".into()
+    }
+}
+
+/// Host pacing hints (`pyrowaveLinkMbps` and `clientWireless`) derived from the TV's active
+/// network interface and the host's capabilities.
+fn webos_link_hints(
+    network: &nightjar_desktop_ui::network_types::Network,
+    supports_wireless_hint: bool,
+) -> (i32, bool) {
+    let client_wireless = nightjar_core::connect::preflight::tells_host_wireless(
+        true,
+        supports_wireless_hint,
+        network.wireless(),
+    );
+    let link_mbps = network.wired_link_mbps() as i32;
+    (link_mbps, client_wireless)
+}
+
+/// Opt into GF(2^16) Leopard-RS video FEC on webOS 5+ (NDL v2) when the host offers it, so large
+/// 4K/120 Hz keyframes stay in a single erasure-coding block instead of splitting across multiple
+/// GF(2^8) blocks. Legacy NDL v1 (webOS 4) stays capped at 1080p60 and keeps GF(2^8).
+fn webos_fec_gf16(legacy: bool) -> bool {
+    !legacy
 }
 
 enum ConnectError {
@@ -385,11 +466,19 @@ fn transient_start(stage: Stage, code: i32) -> bool {
             || code == nightjar_core::session::error::UNUSABLE_ANSWER)
 }
 
+/// Whether a stream without a picture never started, for the player: not one that brings a lost
+/// stream back, and Remote Input shows none.
+pub fn waits_for_first_picture(role: AppRole, reconnects: bool) -> bool {
+    role != AppRole::InputOnly && !reconnects
+}
+
 struct EventListener {
     session_id: u64,
     /// The PC's HTTP port, which its stream's ports are counted from.
     http_port: u16,
-    /// Asks the PC why it ended the stream.
+    /// Whether the PC keeps why a stream failed; none where no first picture is waited for.
+    keeps_why: Option<bool>,
+    /// Asks the PC why the stream ended.
     client: HostClient,
     /// What it answered [`Listener::host_failure`].
     said: Mutex<Option<String>>,
@@ -403,6 +492,10 @@ const REASON_WAIT: Duration = Duration::from_secs(5);
 /// How long a start waits to hear who plays, as the desktop's `SELECT_READ_WAIT`; without an
 /// answer it goes on.
 const WHO_PLAYS_WAIT: Duration = Duration::from_millis(1500);
+
+/// A large recovery frame can fill NDL's buffer again. Space retries from both packet loss
+/// and decoder refusals so the TV has time to drain it.
+const WEBOS_IDR_REQUEST_INTERVAL: Duration = Duration::from_millis(1500);
 
 /// Reads what `ask` answers within `wait`; it ends on its own when it takes longer.
 fn answer_within<T: Send + 'static>(
@@ -436,6 +529,13 @@ impl Listener for EventListener {
             .control_messages
             .lock()
             .unwrap_or_else(|p| p.into_inner()) = messages.to_vec();
+        if messages.contains(&rubylight_protocol::phase_lock::REPORT_MESSAGE_TYPE) {
+            self.media.enable_host_phase_lock();
+        }
+    }
+
+    fn capture_timing(&self, enabled: bool) {
+        self.media.telemetry.capture_timing(enabled);
     }
 
     fn stage_failed(&self, stage: Stage, error: i32) {
@@ -453,48 +553,45 @@ impl Listener for EventListener {
 
     fn connection_terminated(&self, error: i32) {
         logf!("the stream ended with code {error}");
-        let (events, session_id) = (self.events.clone(), self.session_id);
-        let ended = move |reason| {
+        let shown = self.media.frames.load(Ordering::Relaxed) > 0;
+        let no_picture_yet = self.keeps_why.filter(|_| !shown);
+        let (events, session_id, http_port) =
+            (self.events.clone(), self.session_id, self.http_port);
+        let ended = move |said: Option<String>| {
+            if let Some(said) = said.as_deref().filter(|said| !said.is_empty()) {
+                logf!("the PC reported: {said}");
+            }
             send_event(
                 &events,
                 Event::StreamEnded {
                     session_id,
                     code: error,
-                    reason,
+                    reason: end_text(error, http_port, no_picture_yet, said.as_deref()),
                 },
             );
         };
-        let text = termination_text(error, self.http_port);
-        // A stream the PC failed: it may say why, or that it was a guest's and the player ended it.
-        if let Some(text) = &text
-            && nightjar_policy::launch::host_ended_stream(error)
-        {
+        // The PC may say why it ended the stream or sent no picture, or that this was a guest's
+        // stream and the player ended it.
+        if nightjar_policy::launch::host_may_say_why(error, no_picture_yet == Some(true)) {
             // After a silence the session has asked already.
             let said = self.said.lock().unwrap_or_else(|p| p.into_inner()).take();
-            if let Some(said) = said {
-                logf!("the PC reported: {said}");
-                return ended(Some(failure_text::with_host_reason(
-                    text.clone(),
-                    Some(&said),
-                )));
+            if said.is_some() {
+                return ended(said);
             }
-            let (text, client, ended) = (text.clone(), self.client.detached(), ended.clone());
+            let (client, ended) = (self.client.detached(), ended.clone());
             let told = std::thread::Builder::new()
                 .name("stream-ended".into())
                 .spawn(move || {
-                    let said = answer_within(REASON_WAIT, move || {
-                        client.server_info_https().ok()?.last_failure
-                    });
-                    if let Some(said) = &said {
-                        logf!("the PC reported: {said}");
-                    }
-                    ended(Some(failure_text::with_host_reason(text, said.as_deref())));
+                    ended(answer_within(REASON_WAIT, move || {
+                        let info = client.server_info_https().ok()?;
+                        Some(info.last_failure.unwrap_or_default())
+                    }));
                 });
             if told.is_ok() {
                 return;
             }
         }
-        ended(text);
+        ended(None);
     }
 
     fn control_event(&self, event: ControlEvent) {
@@ -563,6 +660,9 @@ impl Listener for EventListener {
                 logf!("host HDR mode: {enabled}");
                 self.media.set_hdr(enabled, metadata);
             }
+            ControlEvent::GuestsChanged => {
+                send_event(&self.events, Event::GuestsChanged { session_id: self.session_id });
+            }
             ControlEvent::LaunchCurtain(state) => {
                 send_event(
                     &self.events,
@@ -626,6 +726,22 @@ impl Listener for EventListener {
                     },
                 );
             }
+            ControlEvent::HostTiming(records) => {
+                self.media.telemetry.record_host_timing(&records);
+            }
+            ControlEvent::PipelineRates(report) => {
+                self.media.telemetry.set_pipeline_rates(report);
+            }
+            ControlEvent::ClockSync { reply, received } if self.media.telemetry.enabled() => {
+                let receive_us = nightjar_core::session::now_us()
+                    .saturating_sub(received.elapsed().as_micros() as u64);
+                self.media.telemetry.accept_clock_sync(&reply, receive_us);
+            }
+            ControlEvent::CaptureClock { reply, received } if self.media.telemetry.enabled() => {
+                let receive_us = nightjar_core::session::now_us()
+                    .saturating_sub(received.elapsed().as_micros() as u64);
+                self.media.telemetry.accept_capture_clock(&reply, receive_us);
+            }
             ControlEvent::ConnectionStatus(status) => {
                 send_event(
                     &self.events,
@@ -657,12 +773,18 @@ fn stage_words(stage: Stage) -> &'static str {
     }
 }
 
-/// Why a stream ended that nobody ended here; `None` when the PC ended it as asked.
-pub fn termination_text(code: i32, http_port: u16) -> Option<String> {
+/// Why a stream ended that nobody ended here ([`failure_text::end_text`]); `None` when the PC
+/// ended it as asked.
+fn end_text(
+    code: i32,
+    http_port: u16,
+    no_picture_yet: Option<bool>,
+    said: Option<&str>,
+) -> Option<String> {
     if code == nightjar_core::session::error::HOST_GONE {
         return Some(tr("The PC shut down, or its streaming app stopped.").into());
     }
-    failure_text::termination_text(code, http_port)
+    failure_text::end_text(code, http_port, no_picture_yet, said)
 }
 
 fn flow_error_text(e: LaunchFlowError) -> String {
@@ -795,8 +917,7 @@ pub fn start(
             match result {
                 Ok(running) => {
                     if interrupt.is_interrupted() {
-                        running.session.stop();
-                        running.media.unload();
+                        running.stop_media();
                     } else {
                         match events.send(Event::StreamStarted {
                             session_id,
@@ -807,8 +928,7 @@ pub fn start(
                                 running,
                                 ..
                             })) => {
-                                running.session.stop();
-                                running.media.unload();
+                                running.stop_media();
                             }
                             Err(_) => {}
                         }
@@ -990,6 +1110,18 @@ fn learn_route(request: &Request, running: &Running, by_player: bool) {
     stream_started(&request.address, request.http_port, https_port, by_player);
 }
 
+fn start_kbps(
+    kbps: u32,
+    auto_rate: bool,
+    network: &nightjar_desktop_ui::network_types::Network,
+) -> u32 {
+    if auto_rate {
+        nightjar_policy::bitrate::wired_start_kbps(kbps, network.wired_link_mbps())
+    } else {
+        kbps
+    }
+}
+
 fn connect(
     client: &Result<SelectedClient, String>,
     request: &Request,
@@ -1013,7 +1145,7 @@ fn connect(
     // A legacy TV (NDL v1, webOS 4 and earlier) decodes H.264 in stereo up to its own limit;
     // cap the negotiation itself so explicit settings above that still stream.
     let mut options = request.options.clone();
-    if let Some(legacy) = crate::ndl::legacy() {
+    let legacy_ndl = if let Some(legacy) = crate::ndl::legacy() {
         let limit = crate::decoder_limit::older_path(legacy.reports_pictures());
         options.limit_to_legacy(limit);
         logf!(
@@ -1023,7 +1155,10 @@ fn connect(
             options.fps,
             options.bitrate_kbps
         );
-    }
+        true
+    } else {
+        false
+    };
     let network = crate::network::current();
     if let Some((dir, server)) = &request.measured {
         options.bitrate_kbps = nightjar_desktop_config::config::Store::tips_in(dir).start_on(
@@ -1034,6 +1169,8 @@ fn connect(
             nightjar_desktop_config::tips::now(),
         );
     }
+    // Both the TV's decoder and stream tips may already have set a lower ceiling.
+    options.bitrate_kbps = start_kbps(options.bitrate_kbps, request.auto_rate, &network);
     let settings = &options;
     // Wait for any previous detached `stop()` to finish tearing down its session and unloading NDL
     // before launching/loading the new stream.
@@ -1110,7 +1247,29 @@ fn connect(
     } else {
         None
     };
+    let video_capabilities = webos_video_capabilities(legacy_ndl);
+    // webOS exposes the medium and speed, but no reliable data cost or connection
+    // identity. Never probe a page there. A fresh launch can still use the paired offer.
+    let auto_rate = (request.auto_rate
+        && info.capabilities.has(Feature::AutoRateCheck)
+        && request.intent.fresh_game()
+        && !automatic
+        && request.pause.is_none()
+        && info.current_game == 0
+        && info.current_game_uuid.as_deref().is_none_or(str::is_empty)
+        && request.app.control == nightjar_core::http::AppControl::None)
+        .then(|| nightjar_policy::rate_check::AutoRate {
+            wanted_kbps: settings.bitrate_kbps,
+            remote: request.address.parse().ok().is_none_or(|ip| {
+                nightjar_core::internet::is_tunnel(ip) || !nightjar_core::session::is_private(ip)
+            }),
+            link_mbps: network.wired_link_mbps(),
+            ..Default::default()
+        });
     let launch = LaunchRequest {
+        auto_rate,
+        // Without RFI the control stream never acknowledges long-term references.
+        acked_ltr: decoder_supports_rfi(offer.formats, video_capabilities),
         app_id: request.app.id,
         app_uuid: request.app.uuid.clone(),
         pause_and_play,
@@ -1137,6 +1296,11 @@ fn connect(
         launch_curtain: role == AppRole::Stream,
         // So the PC takes a changed bitrate as it takes the start's, and a reconnect keeps it.
         rate_change: true,
+        fec: Some(settings.error_correction.into()),
+        display_luminance: request
+            .hdr_calibration
+            .map(nightjar_policy::hdr_calibration::to_display_luminance),
+        hdr_calibration: request.hdr_calibration,
         ..Default::default()
     };
     let target = LaunchTarget {
@@ -1226,6 +1390,9 @@ fn connect(
     }
 
     let formats = offer.formats;
+    let (pyrowave_link_mbps, client_wireless) =
+        webos_link_hints(&network, info.capabilities.supports_client_wireless_hint());
+    let fec_gf16 = webos_fec_gf16(legacy_ndl);
     let mut iv = [0u8; 16];
     iv[..4].copy_from_slice(&ri_key_id.to_be_bytes());
     let stream = StreamConfig {
@@ -1249,13 +1416,24 @@ fn connect(
         encryption_flags: ENCFLG_AUDIO,
         remote_input_aes_key: ri_key,
         remote_input_aes_iv: iv,
-        // HEVC and AV1 recover a lost frame with reference frame invalidation, not a key frame
-        // (as Aurora does on the same NDL decoder); H.264 keeps key frames, as on the desktop.
-        video_capabilities: CAPABILITY_REFERENCE_FRAME_INVALIDATION_HEVC
-            | CAPABILITY_REFERENCE_FRAME_INVALIDATION_AV1,
-        audio_capabilities: 0,
+        pyrowave_link_mbps,
+        client_wireless,
+        // NDL v2 video and audio play calls push straight into non-blocking GStreamer appsrc
+        // queues, so submitting directly from the receive threads avoids the extra queue and
+        // wakeup hop per frame/packet and lets `receive_decode_priority` raise VideoRecv to the
+        // decode nice level (-8). Legacy NDL v1 keeps the queued threads because its play call
+        // blocks while full.
+        video_capabilities,
+        audio_capabilities: webos_audio_capabilities(legacy_ndl),
+        // webOS NDL hardware Opus accepts the standard 4-stream / 2-coupled 5.1 layout directly;
+        // asking for standard surround avoids the software Opus repacker (~40% of a TV core)
+        // while keeping 5 ms packets (unlike CAPABILITY_SLOW_OPUS_DECODER, which forces 10 ms).
+        standard_surround_opus: webos_standard_surround_opus(audio),
+        video_fec: settings.error_correction.into(),
+        fec_gf16,
         ..Default::default()
     };
+    let keeps_why = info.capabilities.keeps_failure_reason();
     let config = SessionConfig {
         stream,
         location: Location::Auto,
@@ -1265,9 +1443,19 @@ fn connect(
         receive_decode_priority: true,
         unbatched_input: true,
         decode_queue_bound: 2,
+        idr_request_interval: WEBOS_IDR_REQUEST_INTERVAL,
+        packet_path: Some(nightjar_core::session::PacketPath::new(
+            &crate::paths::data_dir(),
+            &request.uuid,
+            nightjar_desktop_config::tips::network_mark(&network, &request.address),
+            network.link_mbps,
+        )),
         timeline,
         input_only: role == AppRole::InputOnly,
         remote_monitor: role == AppRole::RemoteMonitor,
+        first_video_wait: Duration::from_millis(u64::from(
+            nightjar_policy::launch::first_video_wait_ms(keeps_why, request.recovery.is_some()),
+        )),
         ..Default::default()
     };
     let host = HostInfo {
@@ -1282,20 +1470,29 @@ fn connect(
         server_codec_mode_support: if scm != 0 { scm } else { SCM_H264 },
     };
     let shared = MediaShared::new(audio, hdr);
+    if !legacy_ndl && settings.phase_lock && role == AppRole::Stream {
+        shared.configure_phase_lock(crate::phase::PhaseConfig {
+            stream_fps: fps,
+            screen_rate_x100: settings.screen_rate_x100,
+        });
+    }
     let listener = Arc::new(EventListener {
         session_id,
         http_port: info.external_port,
+        keeps_why: waits_for_first_picture(role, request.recovery.is_some()).then_some(keeps_why),
         client: client.detached(),
         said: Mutex::new(None),
         events: events.clone(),
         media: shared.clone(),
     });
     logf!(
-        "starting {}x{}@{} at {} kbps, formats 0x{formats:x}, hdr {hdr}, scm 0x{scm:x}",
+        "starting {}x{}@{} at {} kbps, formats 0x{formats:x}, hdr {hdr}, scm 0x{scm:x}, {}, wireless {client_wireless}, fec {:?}, gf16 requested {fec_gf16}",
         width,
         height,
         fps,
-        settings.bitrate_kbps
+        settings.bitrate_kbps,
+        wired_speed_log(pyrowave_link_mbps),
+        settings.error_correction
     );
     let session = Session::start(
         &host,
@@ -1348,6 +1545,17 @@ fn connect(
     })?;
     let codec = shared.codec_name();
     let format = shared.format.load(Ordering::Relaxed);
+    if info.capabilities.receives_display_caps_in_stream()
+        && hdr
+        && role != AppRole::InputOnly
+        && let Some(calibrated) = request.hdr_calibration
+    {
+        let _ = session.send(ClientMessage::DisplayCaps(calibrated.to_display_caps()));
+        logf!(
+            "sent calibrated DisplayCaps ({})",
+            nightjar_policy::hdr_calibration::format_volume_summary(calibrated)
+        );
+    }
     if settings.sdr_10bit {
         logf!(
             "10-bit SDR: offered {:?}, the stream's format is 0x{format:x}",
@@ -1369,6 +1577,7 @@ fn connect(
         session_id,
         game_target: launched.game_target,
         targeted_quit: launched.targeted_quit,
+        desktop: launched.desktop,
         steam_account_kept: launched
             .warning
             .filter(|warning| {
@@ -1396,6 +1605,7 @@ fn connect(
         server_commands,
         one_byte_commands,
         recovery: None,
+        rooted: Default::default(),
     })
 }
 
@@ -1475,6 +1685,22 @@ fn stop_on_gate(
 }
 
 impl Running {
+    /// All exit paths release any accepted correction before stopping control.
+    fn stop_media(mut self) {
+        self.rooted.ending();
+        if self.media.stop_phase_lock() {
+            let _ = self
+                .session
+                .send(nightjar_core::control::ClientMessage::PhaseLockReport(
+                    rubylight_protocol::phase_lock::Report::RELEASE,
+                ));
+        }
+        self.session.stop();
+        self.rooted.before_unload();
+        self.media.unload();
+        self.rooted.unloaded();
+    }
+
     pub fn can_quit_game(&self, latest: Option<&ServerInfo>) -> bool {
         self.game_target.is_some()
             || !(self.targeted_quit || latest.is_some_and(|info| info.capabilities.targeted_quit()))
@@ -1498,10 +1724,7 @@ pub fn stop(running: Running, quit: Option<(HostClient, Sender<Event>, String)>)
     let target = running.quit_target();
     stop_on_gate(
         stop_gate(),
-        move || {
-            running.session.stop();
-            running.media.unload();
-        },
+        move || running.stop_media(),
         move || {
             if let Some((client, events, uuid)) = quit {
                 let result = target
@@ -1519,27 +1742,56 @@ mod tests {
     use nightjar_policy::http::AppControl;
 
     #[test]
-    fn the_end_of_a_stream_shows_what_the_pc_answered_without_asking_again() {
+    fn only_a_fresh_game_can_ask_for_an_auto_rate_check() {
+        let game = LaunchIntent { ask_first: true, ..Default::default() };
+        assert!(game.fresh_game());
+        assert!(LaunchIntent::default().fresh_game());
+        for excluded in [
+            LaunchIntent { join_running: true, ..game },
+            LaunchIntent { resume_only: true, ..game },
+            LaunchIntent { continue_here: true, ..game },
+            LaunchIntent { confirm_replace: true, ..game },
+            LaunchIntent { control_tile: true, ..game },
+        ] {
+            assert!(!excluded.fresh_game());
+        }
+    }
+
+    /// What the player reads of a stream without a picture that ends with `code` on a PC that keeps
+    /// why, and does not answer any more. `said`: what it told the session before.
+    fn told_at_the_end(code: i32, said: Option<&str>) -> String {
         let (events, received) = std::sync::mpsc::channel();
         let listener = EventListener {
             session_id: 7,
             http_port: 47989,
-            // Nothing listens here: a second question would have no answer to show.
+            keeps_why: Some(true),
+            // Nothing listens here.
             client: HostClient::new_unauthenticated("127.0.0.1", 1, "tv").unwrap(),
-            said: Mutex::new(Some("The player removed you from the game".to_owned())),
+            said: Mutex::new(said.map(str::to_owned)),
             events,
             media: MediaShared::new(AudioConfiguration::STEREO, false),
         };
-        listener.connection_terminated(0x8000_4005_u32 as i32);
-        let Ok(Event::StreamEnded { reason, .. }) = received.recv_timeout(Duration::from_secs(20))
-        else {
-            panic!("the end was not told");
-        };
-        let shown = reason.expect("a reason");
+        listener.connection_terminated(code);
+        match received.recv_timeout(Duration::from_secs(20)) {
+            Ok(Event::StreamEnded { reason, .. }) => reason.expect("a reason"),
+            _ => panic!("the end was not told"),
+        }
+    }
+
+    #[test]
+    fn the_end_of_a_stream_shows_what_the_pc_answered_without_asking_again() {
+        let removed = Some("The player removed you from the game");
+        let shown = told_at_the_end(0x8000_4005_u32 as i32, removed);
         assert!(
             shown.starts_with("The person playing removed you"),
             "{shown}"
         );
+    }
+
+    #[test]
+    fn a_pc_that_does_not_answer_is_not_said_to_report_no_error() {
+        let shown = told_at_the_end(nightjar_core::session::error::NO_VIDEO_TRAFFIC, None);
+        assert!(shown.starts_with("The PC did not answer"), "{shown}");
     }
     use nightjar_policy::http::MovedTo;
     use std::sync::atomic::AtomicBool;
@@ -1585,7 +1837,7 @@ mod tests {
         };
         assert_eq!(
             refused(503, "Encoder busy"),
-            "The PC could not start this stream.\n\nThe PC reported: Encoder busy (error 503)"
+            "The PC could not start this stream.\nThe PC reported: Encoder busy (error 503)"
         );
         assert!(refused(500, "").contains("(error 500)"));
         let unreachable = flow_error_text(LaunchFlowError::Http(HttpError::Io(
@@ -1601,9 +1853,9 @@ mod tests {
             assert_eq!(flow_error_text(gone), APP_GONE);
         }
         assert!(!flow_error_text(LaunchFlowError::InputOnlyOtherGame).contains("InputOnly"));
-        assert_eq!(termination_text(0, 47989), None);
+        assert_eq!(end_text(0, 47989, Some(true), None), None);
         for code in [-1, 104, 110, -100, -101, -102, -108, 0x8000_4005_u32 as i32] {
-            let text = termination_text(code, 47989).unwrap();
+            let text = end_text(code, 47989, None, None).unwrap();
             assert!(!text.contains("(1") && !text.contains("(-"), "{text}");
         }
     }
@@ -2072,5 +2324,101 @@ mod tests {
             .confirm_replace(false),
             ConfirmChoice::Confirmed
         );
+    }
+
+    #[test]
+    fn webos_requests_standard_surround_opus_only_for_51_ndl_opus() {
+        assert!(webos_standard_surround_opus(
+            AudioConfiguration::SURROUND_51
+        ));
+        assert!(!webos_standard_surround_opus(AudioConfiguration::STEREO));
+    }
+
+    #[test]
+    fn webos_capabilities_enable_direct_submit_only_on_ndl_v2() {
+        let v2_video = webos_video_capabilities(false);
+        assert_ne!(v2_video & CAPABILITY_DIRECT_SUBMIT, 0);
+        assert_ne!(
+            webos_audio_capabilities(false) & CAPABILITY_DIRECT_SUBMIT,
+            0
+        );
+
+        let legacy_video = webos_video_capabilities(true);
+        assert_eq!(legacy_video & CAPABILITY_DIRECT_SUBMIT, 0);
+        assert_eq!(webos_audio_capabilities(true) & CAPABILITY_DIRECT_SUBMIT, 0);
+    }
+
+    #[test]
+    fn only_av1_offers_reference_invalidation_and_ltr_acknowledgements() {
+        for legacy in [false, true] {
+            let caps = webos_video_capabilities(legacy);
+            assert_eq!(caps >> 24, 0); // One slice per frame.
+            for hdr in [false, true] {
+                for codec in [Codec::Auto, Codec::Hevc, Codec::H264] {
+                    assert!(!decoder_supports_rfi(offered_formats(codec, hdr), caps));
+                }
+                assert!(decoder_supports_rfi(offered_formats(Codec::Av1, hdr), caps));
+            }
+        }
+    }
+
+    #[test]
+    fn webos_throttles_idr_requests_to_1500_ms() {
+        assert_eq!(WEBOS_IDR_REQUEST_INTERVAL, Duration::from_millis(1500));
+        assert_eq!(
+            SessionConfig::default().idr_request_interval,
+            Duration::ZERO
+        );
+    }
+
+    #[test]
+    fn only_automatic_starts_fit_the_wired_port_after_decoder_and_learned_limits() {
+        use nightjar_desktop_ui::network_types::Network;
+        use nightjar_policy::bitrate::default_kbps;
+
+        let wired = |link_mbps| Network {
+            link_mbps,
+            ..Network::default()
+        };
+        let wifi = Network {
+            wifi: true,
+            ..Network::default()
+        };
+        for fps in [120, 90] {
+            let usual = default_kbps(3840, 2160, fps);
+            assert_eq!(start_kbps(usual, true, &wired(100)), 80_000);
+            assert_eq!(start_kbps(usual, false, &wired(100)), usual);
+            assert_eq!(start_kbps(usual, true, &wired(240)), usual);
+            assert_eq!(start_kbps(usual, true, &wifi), usual);
+            assert_eq!(start_kbps(usual, true, &Network::default()), usual);
+        }
+        assert_eq!(start_kbps(20_000, true, &wired(100)), 20_000);
+        assert_eq!(start_kbps(56_000, true, &wired(100)), 56_000);
+    }
+
+    #[test]
+    fn webos_link_hints_and_gf16_match_network_and_ndl_generation() {
+        assert_eq!(wired_speed_log(0), "wired speed unknown");
+        assert_eq!(wired_speed_log(100), "link 100 Mbps");
+        use nightjar_desktop_ui::network_types::Network;
+
+        let wired = Network {
+            link_mbps: 220,
+            ..Network::default()
+        };
+        assert_eq!(webos_link_hints(&wired, true), (220, false));
+        assert_eq!(webos_link_hints(&wired, false), (220, false));
+
+        let wifi = Network {
+            wifi: true,
+            link_mbps: 0,
+            ..Network::default()
+        };
+        assert_eq!(webos_link_hints(&wifi, true), (0, true));
+        assert_eq!(webos_link_hints(&wifi, false), (0, false));
+
+        assert_eq!(webos_link_hints(&Network::default(), true), (0, false));
+        assert!(webos_fec_gf16(false));
+        assert!(!webos_fec_gf16(true));
     }
 }

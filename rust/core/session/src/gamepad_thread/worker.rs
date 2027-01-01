@@ -227,6 +227,7 @@ pub(super) fn run<D: Driver, P: Pads<D::Source>>(
                 queue = wait(shared, queue, &mut handles, Some(poll_at - now));
             }
         };
+        let policy_taken = pending_policy.is_some();
         if let Some(policy) = pending_policy
             && let Some(pads_now) = &mut pads
         {
@@ -239,6 +240,14 @@ pub(super) fn run<D: Driver, P: Pads<D::Source>>(
             shared
                 .steam_pads
                 .store(pads_now.steam_pads(), Ordering::Release);
+        }
+        if policy_taken {
+            let queue = shared.queue.lock().unwrap();
+            // Another may have come meanwhile.
+            let waits = queue.policy.is_some();
+            shared.policy_waits.store(waits, Ordering::Release);
+            drop(queue);
+            shared.wake.notify_all();
         }
         let fresh_arrival = events
             .iter()
@@ -589,6 +598,9 @@ pub(super) fn run<D: Driver, P: Pads<D::Source>>(
                 .store(pads.steam_pads(), Ordering::Release);
             let feedback = pads.feedback();
             let drained = pads.feedback_drained();
+            if !shared.parked.load(Ordering::Acquire) {
+                pads.look_at_pads();
+            }
             // Anchor the next poll deadline after `refresh()` and `feedback()` finish so a
             // stalled driver call (e.g. WUDFHost under CPU load) cannot leave `poll_at`
             // already expired and trigger back-to-back blocking polls with no cooldown.

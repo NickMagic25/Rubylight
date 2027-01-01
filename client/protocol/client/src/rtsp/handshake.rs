@@ -132,6 +132,7 @@ impl Handshake {
         // faked as 0.0.0.0 unless high-quality audio is wanted.
         let high_quality_audio = config.bitrate_kbps >= sdp::HIGH_AUDIO_BITRATE_THRESHOLD
             && config.audio_capabilities & sdp::CAPABILITY_SLOW_OPUS_DECODER == 0
+            && !(channels > 2 && config.standard_surround_opus)
             && (config.location != sdp::StreamLocation::Remote || channels <= 2);
         let (url_address, target_url) = match (
             high_quality_audio,
@@ -187,6 +188,7 @@ impl Handshake {
                 host_control_messages: Vec::new(),
                 host_roaming: false,
                 host_direct_input: false,
+                progress_ping: false,
                 host_pen_barrel_roll: false,
                 ps_speaker_pcm: false,
                 microphone: mic,
@@ -697,6 +699,15 @@ impl Handshake {
             )
         };
         let pyrowave = format & sdp::VIDEO_FORMAT_MASK_PYROWAVE != 0;
+        // DESCRIBE can withdraw a PyroWave offer made in serverinfo.
+        if !pyrowave && config.supported_video_formats & sdp::VIDEO_FORMAT_MASK_PYROWAVE != 0 {
+            self.out.config.bitrate_kbps = nightjar_policy::bitrate::pyrowave_fallback_kbps(
+                config.bitrate_kbps.max(0) as u32,
+                config.width as u32,
+                config.height as u32,
+                config.fps as u32,
+            ) as i32;
+        }
         if config.experimental_packed_444 {
             self.out.config.packed444_version = info.packed_version(format);
         }
@@ -714,6 +725,11 @@ impl Handshake {
         self.out.host_control_messages = info.control_messages.clone();
         self.out.host_roaming = info.roaming;
         self.out.host_direct_input = info.direct_input;
+        self.out.progress_ping = config.client_wireless
+            && !pyrowave
+            && text
+                .lines()
+                .any(|line| line == rubylight_protocol::control::PROGRESS_OFFER);
         self.out.host_pen_barrel_roll = info.pen_barrel_roll;
         // V+'s VideoFecControlSupported: a Sunshine host that offers fecControlVersion 1, off
         // PyroWave (which keeps its own FEC). A host that takes Rubylight's FEC reports keeps them.

@@ -310,6 +310,7 @@ impl Sc26Manager {
                 attributes,
                 trackpads: TrackpadTracker::default(),
                 last_input: InputReport::default(),
+                last_report: InputReport::default(),
                 last_battery: None,
                 accel_rate_hz: 0,
                 gyro_rate_hz: 0,
@@ -321,7 +322,8 @@ impl Sc26Manager {
                 prev_local_axes: [0; 4],
                 local_pad_contacts: [None; 2],
                 prev_local_pad_clicks: 0,
-                suppressed_pad_clicks: 0,
+                suppressed_buttons: 0,
+                suppressed_triggers: Default::default(),
                 chord: Sc26ChordState::default(),
                 silence: StateSilence::new(now),
                 lizard_off: !is_puck,
@@ -487,8 +489,14 @@ impl Sc26Manager {
                             continue;
                         }
                     }
+                    #[cfg(target_os = "macos")]
+                    let is_puck = sc26_hid::is_sc26_puck(info.vid, info.pid);
                     let (index, sent_as, refused) = if linked {
                         let Some(index) = (0..MAX_PADS as u8).find(|slot| {
+                            #[cfg(target_os = "macos")]
+                            if !is_puck && self.puck_slots[usize::from(*slot)] {
+                                return false;
+                            }
                             !sdl_used_indices.contains(slot)
                                 && !self
                                     .controllers
@@ -522,6 +530,7 @@ impl Sc26Manager {
                         attributes,
                         trackpads: TrackpadTracker::default(),
                         last_input: InputReport::default(),
+                        last_report: InputReport::default(),
                         last_battery: if linked { initial_battery } else { None },
                         accel_rate_hz: 0,
                         gyro_rate_hz: 0,
@@ -533,7 +542,8 @@ impl Sc26Manager {
                         prev_local_axes: [0; 4],
                         local_pad_contacts: [None; 2],
                         prev_local_pad_clicks: 0,
-                        suppressed_pad_clicks: 0,
+                        suppressed_buttons: 0,
+                        suppressed_triggers: Default::default(),
                         chord: Sc26ChordState::default(),
                         silence: StateSilence::new(now),
                         lizard_off: false,

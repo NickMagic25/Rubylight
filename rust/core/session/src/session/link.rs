@@ -111,33 +111,125 @@ impl<P, A> Session<P, A> {
     pub fn configure_link_rate(&self, enabled: bool, maximum_kbps: u32) {
         self.rebuild_link_rate(&self.config, enabled, maximum_kbps);
     }
-    /// A controller for a stream whose mode changed (0x5532). A bitrate it had
-    /// lowered goes back to the requested one; what it learned about the link
-    /// is forgotten, and a client that took the bitrate over keeps it.
+    /// Apply a fresh measurement through the same congestion and restore
+    /// path as a live step. The initial setting is silent.
+    pub fn start_measured(&self, delivered_kbps: u32) {
+        if self.config.codec == 3 {
+            return;
+        }
+        let now = Instant::now();
+        let period = self.stream_mode().period();
+        self.link_rate.lock().unwrap().rate.start_measured(
+            now,
+            delivered_kbps,
+            self.fec_percent(),
+            period,
+        );
+        let _ = self.tick_link_rate(now, Duration::ZERO);
+    }
+    /// The stream's own bitrate: what it returns to once the network allows, while
+    /// [`Self::start_measured`] or a controller holds the encoder below it. A device
+    /// that asks for the bitrate hears both.
+    pub fn own_bitrate(&self) -> u32 {
+        // Under both locks, as no controller writes the bitrate without them.
+        let link = self.link_rate.lock().unwrap();
+        let congestion = self.congestion.lock().unwrap();
+        link.restore
+            .or(congestion.limited_from())
+            .unwrap_or_else(|| self.bitrate.load(Ordering::Acquire))
+    }
+    /// A new path starts at the requested rate. A client takeover still applies.
     pub fn rebuild_link_rate(&self, stream: &Negotiated, enabled: bool, maximum_kbps: u32) {
+        self.reset_link_rate(stream, enabled, maximum_kbps, false);
+    }
+
+    /// The mode changed on the same path. Apply the carried rate through the
+    /// normal congestion and restore path before encoding the first picture.
+    pub fn rebuild_mode_rates(
+        &self,
+        stream: &Negotiated,
+        enabled: bool,
+        maximum_kbps: u32,
+        (congestion, shadow): (bool, bool),
+    ) {
+        self.reset_link_rate(stream, enabled, maximum_kbps, true);
+        self.rebuild_congestion(stream, congestion, maximum_kbps, shadow);
+        self.tick_link_rate(Instant::now(), Duration::ZERO);
+    }
+
+    /// The host's limit moved during the stream. One above the bitrate in use
+    /// only moves the ceiling: what the controllers learned about the network
+    /// still holds, and a stream they hold lower goes on from there. False,
+    /// with nothing changed, for a lower limit or none, which start the
+    /// controllers again ([`Self::rebuild_link_rate`]).
+    pub fn move_bitrate_ceiling(&self, stream: &Negotiated, maximum_kbps: u32) -> bool {
         let mut link = self.link_rate.lock().unwrap();
+        let mut congestion = self.congestion.lock().unwrap();
+        if maximum_kbps <= self.bitrate.load(Ordering::Acquire) {
+            return false;
+        }
+        self.bitrate.set_maximum(maximum_kbps);
+        let full = self.bitrate.full();
+        link.rate
+            .move_ceiling(stream, maximum_kbps, self.fec_percent());
+        link.restore = link.restore.map(|_| full);
+        congestion.move_ceiling(stream, maximum_kbps, full);
+        if self.fec_split_full.load(Ordering::Acquire) != 0 {
+            self.fec_split_full.store(full, Ordering::Release);
+        }
+        if link.restore.is_none() && congestion.limited_from().is_none() {
+            self.link_notices.note_full(full);
+        }
+        true
+    }
+
+    fn reset_link_rate(
+        &self,
+        stream: &Negotiated,
+        enabled: bool,
+        maximum_kbps: u32,
+        same_path: bool,
+    ) {
+        let mut link = self.link_rate.lock().unwrap();
+        let moved_cap = self.bitrate.set_maximum(maximum_kbps);
         // Before the bitrate from before the cut: see `store_limited`.
         self.fec_split_full.store(0, Ordering::Release);
-        if let Some(kbps) = link.restore.take() {
-            self.bitrate.store(kbps, Ordering::Release);
-        }
+        let mut limited = link.restore.take().is_some();
         {
             // Congestion control's limit goes too; `rebuild_congestion` starts it again.
             let mut congestion = self.congestion.lock().unwrap();
-            if let Some(kbps) = congestion.take_restore() {
-                self.bitrate.store(kbps, Ordering::Release);
-            }
+            limited |= congestion.take_restore().is_some();
             congestion.link_wanted = None;
         }
+        // Not the bitrate from before the cut: under a cap that was the cap's.
+        if limited || moved_cap {
+            self.bitrate.lift_limit();
+        }
         self.rate_changes.forget_lowest();
-        let rate = link
+        // Mode changes and rollbacks can still carry the original ANNOUNCE hint.
+        let mut moved;
+        let stream = if stream.client_wireless && !self.client_wireless() {
+            moved = stream.clone();
+            moved.client_wireless = false;
+            &moved
+        } else {
+            stream
+        };
+        let mut rate = link
             .rate
             .rebuild(enabled, stream, maximum_kbps, self.fec_percent());
+        if same_path && stream.codec != 3 {
+            rate.resume_mode(&link.rate, self.fec_percent(), self.stream_mode().period());
+        }
+        let resumed = rate.state() == butterpollo_media_policy::link_rate::State::Limited;
         self.link_sent
             .set_live(rate.state() != butterpollo_media_policy::link_rate::State::Off);
         *link =
             butterpollo_media_policy::link_control::LinkControl::new(rate, self.link_sent.head());
         drop(link);
+        if resumed {
+            return;
+        }
         self.launch.warnings.clear(LINK_WARNING);
         self.link_notices
             .note_full(self.bitrate.load(Ordering::Acquire));
@@ -196,6 +288,7 @@ impl<P, A> Session<P, A> {
         &self,
         status: &rubylight_wire::fec_status::Status,
         network_loss: bool,
+        startup_loss: bool,
         keyframe: bool,
         now: Instant,
     ) {
@@ -205,8 +298,13 @@ impl<P, A> Session<P, A> {
         let mut link = self.link_rate.lock().unwrap();
         link.drain(&self.link_sent);
         link.rate.on_status(status, now);
-        if network_loss && (self.config.fec_gf16 || link.rate.frame_lost(status)) {
-            link.rate.on_unrecoverable(status.frame, keyframe, now);
+        if (network_loss || startup_loss) && (self.config.fec_gf16 || link.rate.frame_lost(status))
+        {
+            if startup_loss {
+                link.rate.on_startup_loss(status, now);
+            } else {
+                link.rate.on_unrecoverable(status.frame, keyframe, now);
+            }
         }
     }
     /// The link-rate state for the session API and the `stream timings` line.
@@ -270,32 +368,35 @@ impl<P, A> Session<P, A> {
             .rate
             .take_change()
             .map(|change| note_link_change(&mut link, now, change));
-        let notice = report.as_ref().map(|report| {
-            use butterpollo_media_policy::link_notice::{LinkNotice, LinkReason, LinkState};
-            use butterpollo_media_policy::link_rate::ChangeKind;
-            if report.change.kind == ChangeKind::Full && congestion_limited {
-                let kbps = applied.max(1);
-                congestion.set_noticed_kbps(Some(kbps));
-                LinkNotice {
-                    state: LinkState::Limited,
-                    reason: LinkReason::Network,
-                    ceiling_kbps: congestion_ceiling.max(kbps),
-                    current_kbps: kbps,
-                }
-            } else {
-                let mut notice = link_notice(report);
-                if report.change.kind == ChangeKind::Full {
-                    congestion.set_noticed_kbps(None);
-                } else {
-                    if congestion_limited {
-                        notice.current_kbps = applied.max(1);
-                        notice.ceiling_kbps = notice.ceiling_kbps.max(notice.current_kbps);
+        let notice = report
+            .as_ref()
+            .filter(|_| !link.rate.measured_start_only() || congestion_limited)
+            .map(|report| {
+                use butterpollo_media_policy::link_notice::{LinkNotice, LinkReason, LinkState};
+                use butterpollo_media_policy::link_rate::ChangeKind;
+                if report.change.kind == ChangeKind::Full && congestion_limited {
+                    let kbps = applied.max(1);
+                    congestion.set_noticed_kbps(Some(kbps));
+                    LinkNotice {
+                        state: LinkState::Limited,
+                        reason: LinkReason::Network,
+                        ceiling_kbps: congestion_ceiling.max(kbps),
+                        current_kbps: kbps,
                     }
-                    congestion.set_noticed_kbps(Some(notice.current_kbps));
+                } else {
+                    let mut notice = link_notice(report);
+                    if report.change.kind == ChangeKind::Full {
+                        congestion.set_noticed_kbps(None);
+                    } else {
+                        if congestion_limited {
+                            notice.current_kbps = applied.max(1);
+                            notice.ceiling_kbps = notice.ceiling_kbps.max(notice.current_kbps);
+                        }
+                        congestion.set_noticed_kbps(Some(notice.current_kbps));
+                    }
+                    notice
                 }
-                notice
-            }
-        });
+            });
         drop(congestion);
         self.store_limited(current, applied, full);
         drop(link);
@@ -320,6 +421,12 @@ impl<P, A> Session<P, A> {
             lowest_kbps,
             log_info,
         } = report;
+        if change.kind == ChangeKind::StepDown
+            && change.reason != "send_losses"
+            && self.started.elapsed() <= Duration::from_secs(3)
+        {
+            self.stats.early_link_cut.store(true, Ordering::Release);
+        }
         let e = change.evidence;
         let kind = match change.kind {
             ChangeKind::StepDown => "step_down",
@@ -329,6 +436,18 @@ impl<P, A> Session<P, A> {
             ChangeKind::EncoderFloor => "encoder_floor",
             ChangeKind::Full => "full",
         };
+        if change.reason == "rate_check" {
+            tracing::info!(
+                stream_id = %self.launch.id,
+                link_rate_change = kind,
+                reason = change.reason,
+                from_kbps = change.from_kbps,
+                to_kbps = change.to_kbps,
+                delivered_kbps = change.delivered_kbps,
+                "using the measured starting bitrate"
+            );
+            return;
+        }
         match change.kind {
             ChangeKind::StepDown | ChangeKind::Floor | ChangeKind::EncoderFloor => {
                 let message = match change.kind {

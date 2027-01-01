@@ -22,7 +22,7 @@ const DATA_MAX: usize = 4096;
 pub(super) const EVENT_MAX: usize = 4 + 128 + 64 + 64 + 2 + 2 + 4 * 4 + DATA_MAX;
 
 pub(super) fn open() -> Result<File> {
-    crate::process::require_kernel_input()?;
+    crate::process::require_controllers()?;
     OpenOptions::new()
         .read(true)
         .write(true)
@@ -30,7 +30,7 @@ pub(super) fn open() -> Result<File> {
         .open("/dev/uhid")
 }
 pub(super) fn available() -> bool {
-    if !crate::process::is_console_session_for_virtual_hid_quiet() {
+    if !crate::process::may_make_controllers() {
         return false;
     }
     use std::ffi::CStr;
@@ -90,7 +90,7 @@ fn creation(definition: &ProfileDefinition, slot: u32) -> Vec<u8> {
         event.resize(end, 0);
     };
     text(name, 128);
-    text(&format!("rubylight/input{slot}"), 64);
+    text(&crate::process::early_controllers::path(slot), 64);
     text(&unique, 64);
     event.extend_from_slice(&(definition.report_descriptor.len() as u16).to_ne_bytes());
     event.extend_from_slice(&bus.to_ne_bytes());
@@ -155,7 +155,7 @@ impl Device {
     }
     /// One input report, its id first.
     pub(super) fn input(&self, report: &[u8]) -> Result<()> {
-        crate::process::require_kernel_input()?;
+        crate::process::require_controllers()?;
         let mut event = [0u8; 6 + 128];
         let length = report.len();
         if length > event.len() - 6 {

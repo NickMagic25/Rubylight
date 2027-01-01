@@ -114,6 +114,9 @@ pub trait Driver: Pads<Self::Source> + Sized + 'static {
     }
     fn open(profile: u16, policy: Policy, warnings: Arc<Warnings>) -> Result<Self>;
     fn unavailable(error: &anyhow::Error) -> String;
+    fn open_warning(error: &anyhow::Error) -> (&'static str, String) {
+        ("input_gamepad", Self::unavailable(error))
+    }
     /// The worker owns retry timing. The native driver supplies actionable guidance.
     fn refusal(gone: &str, next: &str) -> String {
         format!("The virtual gamepad driver keeps refusing the host's connection{gone}. {next}.")
@@ -130,6 +133,9 @@ pub trait Pads<Source = ()> {
     }
     fn apply(&mut self, event: &Event) -> Result<()>;
     fn refresh(&mut self) -> Result<()>;
+    /// Looks whether games can see the pads. Called after [`Self::feedback`], which makes pads
+    /// again after a sleep, and never while nobody streams.
+    fn look_at_pads(&mut self) {}
     /// Controllers whose client should be asked for motion again, with their
     /// arrival capabilities.
     fn motion_requests(&mut self) -> Vec<(u8, u16)> {
@@ -278,6 +284,8 @@ struct Shared<D: Driver> {
     wake: Condvar,
     stop: AtomicBool,
     parked: AtomicBool,
+    /// A policy was set that the thread hasn't applied yet ([`GamepadThread::policy_applied`]).
+    policy_waits: AtomicBool,
     /// The client's Haptics setting, which Steam Controller rumble follows.
     haptics_on: AtomicBool,
     ready: AtomicU16,
@@ -397,6 +405,7 @@ impl<D: Driver> GamepadThread<D> {
             wake: Condvar::new(),
             stop: AtomicBool::new(false),
             parked: AtomicBool::new(false),
+            policy_waits: AtomicBool::new(false),
             haptics_on: AtomicBool::new(true),
             ready: AtomicU16::new(0),
             failed: AtomicU16::new(0),
@@ -452,8 +461,26 @@ impl<D: Driver> GamepadThread<D> {
         if let Some(open_policy) = &self.open_policy {
             *open_policy.lock().unwrap() = policy.clone();
         }
-        self.shared.queue.lock().unwrap().policy = Some(policy);
+        {
+            let mut queue = self.shared.queue.lock().unwrap();
+            queue.policy = Some(policy);
+            self.shared.policy_waits.store(true, Ordering::Release);
+        }
         self.shared.wake();
+    }
+    /// Waits until the pads follow the last [`Self::set_policy`]; false after `timeout`, or when
+    /// the thread ends. Not for the control loop.
+    pub fn policy_applied(&self, timeout: Duration) -> bool {
+        let end = Instant::now() + timeout;
+        let mut queue = self.shared.queue.lock().unwrap();
+        while self.shared.policy_waits.load(Ordering::Acquire) {
+            let now = Instant::now();
+            if now >= end || self.shared.stop.load(Ordering::Acquire) {
+                return false;
+            }
+            queue = self.shared.wake.wait_timeout(queue, end - now).unwrap().0;
+        }
+        true
     }
     /// Whether the worker thread has already exited.
     pub fn is_stopped(&self) -> bool {
@@ -663,8 +690,8 @@ impl<D: Driver> GamepadThread<D> {
             && !self.refused_for_good()
             && self.shared.failed.load(Ordering::Acquire) & mask == 0
     }
-    /// Whether the driver can't be opened for as long as this host runs, because it was started
-    /// without administrator rights.
+    /// Whether the driver can't be opened without the user's help: on Windows the host was started
+    /// without administrator rights, on a Mac the app that makes controllers is missing.
     pub fn refused_for_good(&self) -> bool {
         self.shared.refused.load(Ordering::Acquire)
     }

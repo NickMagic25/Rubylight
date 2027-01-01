@@ -27,6 +27,7 @@ mod encoder_tests;
 pub mod first_picture;
 pub(crate) mod frame_warp;
 mod frame_warp_prior;
+#[cfg_attr(target_os = "macos", path = "stream/game_audio/macos.rs")]
 mod game_audio;
 mod hdr;
 pub(crate) mod hdr_picture;
@@ -37,12 +38,14 @@ mod keyboard_layout;
 pub mod party_audio;
 mod qos;
 mod roaming;
+mod shared_display;
 pub(crate) mod slices;
 mod video;
 use audio_sink::{AudioPace, AudioSink, GameStreamAudio, WebRtcAudio};
 use butterpollo_media_policy::audio_passthrough::Codec;
 pub(crate) use config::{
     after_stream_overrides, check_speakers, console_sdl_gamepad, library_app, pair_display,
+    routes_pc_sound,
 };
 #[cfg(test)]
 use config::{apply_overrides, sets_peak};
@@ -123,10 +126,11 @@ enum ReopenOn {
 /// on or recreates it and publishes it, possibly under a new name. Capture
 /// waits for that and never quietly shows another desktop: only after
 /// `DISPLAY_RETURN_WAIT` does a foreground stream open the primary display.
-/// A background stream must never expose the local user's desktop.
+/// `only_there`: a background stream must never expose the local user's desktop, nor guests see
+/// another monitor than the one their player left them on.
 fn reopen_on(
     present: bool,
-    background: bool,
+    only_there: bool,
     missing_since: &mut Option<Instant>,
     now: Instant,
 ) -> ReopenOn {
@@ -135,7 +139,7 @@ fn reopen_on(
         return ReopenOn::Stream;
     }
     let since = *missing_since.get_or_insert(now);
-    if !background && now.duration_since(since) >= DISPLAY_RETURN_WAIT {
+    if !only_there && now.duration_since(since) >= DISPLAY_RETURN_WAIT {
         ReopenOn::Primary
     } else {
         ReopenOn::Wait
@@ -363,7 +367,7 @@ fn ping_session(
     peer: SocketAddr,
     is_audio: bool,
 ) -> Option<PingTarget> {
-    let ip = peer.ip().to_canonical();
+    let ip = crate::network::media_client(peer);
     let from_ip = |s: &&Arc<Session>| s.client_ip() == ip;
     let only_one_active = sessions.active.values().filter(from_ip).count() == 1;
     if let Some(s) = sessions.active.values().filter(from_ip).find(|s| {
@@ -649,7 +653,10 @@ impl ControlSeqMemory {
 /// the wired-LAN default was taken from a link hint that described the path
 /// just left, so it lapses back to the configured share on the new path.
 fn restart_on_new_path(s: &Session, c: &Config) {
-    s.new_network_path();
+    if !s.new_network_path() {
+        s.request_host_keyframe();
+        return;
+    }
     let scope = crate::video_send::link_watch::RouteScope::of(s.client_ip());
     let remote_unknown = scope.is_wan() && s.client_link_mbps() == 0;
     s.set_remote_unknown_link(remote_unknown);
@@ -687,7 +694,7 @@ pub(in crate::stream) fn restart_roamed_session(h: &Shared, s: &Session) {
         );
         h.config.read().unwrap().clone()
     });
-    restart_on_new_path(s, &config);
+    restart_on_new_path(s, &config::video_config(s, config));
 }
 /// Whether the link-aware FEC default applies to a stream: a measured wired
 /// hint from the client and a direct, physical Ethernet route on the host,
@@ -822,7 +829,7 @@ fn rebuild_congestion(
 /// (`rtsp::max_bitrate_kbps_for`: 2 Gbps for hardware codecs, 8 Gbps for PyroWave);
 /// AMF and NVENC clamp further to the GPU driver's own ceiling.
 fn max_bitrate_kbps(s: &Session, c: &Config) -> u32 {
-    config::max_bitrate_kbps(s.config.codec, c)
+    config::max_bitrate_kbps(&s.config, c)
 }
 /// The local address a client's datagrams arrived on, for logs.
 fn describe_local(local: Option<IpAddr>) -> String {
@@ -913,7 +920,10 @@ impl Media {
         let workers_stop = Arc::new(AtomicBool::new(false));
         // A microphone port taken by another program only costs the microphone.
         let mut mic_wake = None;
-        let mic = crate::network::udp((bind, ports.mic).into())
+        let mic = if cfg!(target_os = "macos") {
+            None
+        } else {
+            crate::network::udp((bind, ports.mic).into())
             .and_then(|socket| {
                 let (wake_tx, wake_rx) = wake_pair()?;
                 let counters = crate::mic::spawn_with_wake(
@@ -928,7 +938,8 @@ impl Media {
             .inspect_err(|error| {
                 tracing::warn!(port = ports.mic, error = %format!("{error:#}"), "client microphones unavailable")
             })
-            .ok();
+            .ok()
+        };
         let control_wake = Arc::new(control_wake);
         h.controller_sessions
             .set_wake(Arc::downgrade(&control_wake));
@@ -1000,6 +1011,9 @@ impl Media {
                             loop {
                                 match socket.receive(&mut b) {
                                     Ok((n, peer, local)) => {
+                                        if !is_audio && crate::auto_rate::receive(&ping_host, socket, &b[..n], peer, local) {
+                                            continue;
+                                        }
                                         if rubylight_protocol::wifi_keepawake::is_datagram(&b[..n])
                                         {
                                             continue;
@@ -1112,59 +1126,6 @@ impl Media {
             h.session_webhook("session.ended", &s);
         }
     }
-    pub(super) fn switch_scope(
-        h: &Shared,
-        s: &Session,
-        c: &Config,
-        prepared: &crate::display_session::Ready,
-    ) -> Option<String> {
-        (s.launch.role == Role::Stream
-            && s.launch.nucleus.is_none()
-            && !prepared.is_game_window()
-            && !crate::display_session::window_capture(c)
-            && !butterpollo_session::background::enabled(c))
-        .then(|| {
-            // Virtual displays are keyed by their lease identity so streams sharing one
-            // virtual display (shared mode, Stream here too on a running game, or guests)
-            // share one capture worker and direct driver frame push instead of colliding on
-            // the exclusive frame ring, while independent per-client displays stay isolated.
-            if let Some(identity) = prepared.display_identity() {
-                identity.to_owned()
-            } else if s.launch.guest().is_some() {
-                h.current_app
-                    .lock()
-                    .unwrap()
-                    .as_ref()
-                    .filter(|app| !app.background)
-                    .map(|app| butterpollo_session::state::device_uuid(&app.owner).to_owned())
-                    .filter(|uuid| !uuid.is_empty())
-                    .unwrap_or_else(|| s.launch.id.clone())
-            } else {
-                s.launch.client.uuid.clone()
-            }
-        })
-    }
-    /// Whether session `s` owns monitor-switching authority for its bound switch scope.
-    /// Non-joined streams (standalone, per-client Desktop, shared virtual displays) and a
-    /// returning owner reattaching to the live display of its own running app keep authority;
-    /// guests and non-owner joined streams follow the scope's override without steering it.
-    pub(super) fn is_monitor_switch_owner(
-        h: &Shared,
-        s: &Session,
-        prepared: &crate::display_session::Ready,
-    ) -> bool {
-        if s.launch.guest().is_some() {
-            return false;
-        }
-        if !prepared.is_joined() {
-            return true;
-        }
-        h.current_app.lock().unwrap().as_ref().is_some_and(|app| {
-            !app.background
-                && !app.owner.is_empty()
-                && butterpollo_session::state::device_uuid(&app.owner) == s.launch.client.uuid
-        })
-    }
     fn open_session_capture<'a>(
         &self,
         h: &Shared,
@@ -1175,7 +1136,10 @@ impl Media {
     ) -> Result<(&'a mut Arc<Source>, Arc<capture::Consumer>)> {
         let switch_scope = Self::switch_scope(h, s, c, prepared);
         let latest = latest.insert(self.capture(
+            #[cfg(not(target_os = "macos"))]
             s.config.hdr,
+            #[cfg(target_os = "macos")]
+            s,
             c,
             butterpollo_media_policy::framegen::Rate(s.config.fps_millihz()),
             &s.launch.id,
@@ -1196,7 +1160,8 @@ impl Media {
         encoder: &mut Option<Encoder>,
         rtx_hdr_peak: Option<u16>,
     ) -> Result<()> {
-        let stream = s.effective_config();
+        let mut stream = s.effective_config();
+        stream.bitrate_kbps = s.bitrate.load(Ordering::Acquire);
         let started = Instant::now();
         let created = wb::new_encoder_gpu(&stream, first, c, &s.launch.warnings, true)?;
         // Tells a slow first stream after a host start apart: the conversion's shaders, or the

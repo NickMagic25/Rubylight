@@ -33,7 +33,9 @@
           ? 'Rubylight checks the graphics driver once no stream runs. If the driver crashes again, Rubylight restarts and leaves this out again.'
           : fix.kind === 'driver'
             ? 'Rubylight’s setup sets up the virtual gamepad driver again from this installation. It takes up to a minute, and no stream may run.'
-            : `${fix.done} This changes the saved display setting for this PC.`,
+            : fix.kind === 'firewall'
+              ? 'Windows Firewall will let your devices reach Rubylight on every network this PC is on. Rules that block Rubylight completely are turned off. All other rules stay, also those for single ports or devices.'
+              : `${fix.done} This changes the saved display setting for this PC.`,
       confirm: wake ? 'Turn on wake' : fix.label,
     });
     if (!ok) return;

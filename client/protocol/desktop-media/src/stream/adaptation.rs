@@ -3,7 +3,76 @@
 use super::*;
 use nightjar_policy::stream_menu::{BitrateEditor, LiveBitrate};
 
+/// How long a changed display stays as it is before the stream asks for its size.
+const DISPLAY_SETTLE: Duration = Duration::from_millis(300);
+/// How long the on-screen controls stay back before the picture gets smaller for them again.
+const CONTROLS_BACK: Duration = Duration::from_secs(10);
+
+/// The automatic size of a stream that started above the on-screen controls: that room while they
+/// are there, the whole screen once a controller or the switch took them away.
+#[derive(Default)]
+pub(super) struct ControlsRoom {
+    started: bool,
+    gone: bool,
+    size: Option<(u32, u32)>,
+}
+
+impl ControlsRoom {
+    /// Whether the stream started above the controls.
+    pub(super) fn new(started: bool) -> Self {
+        Self {
+            started,
+            ..Self::default()
+        }
+    }
+
+    /// Whether the controls set the stream's size, whatever the display's.
+    fn keeps_size(&self) -> bool {
+        self.started && !self.gone
+    }
+
+    /// How long to wait before asking for another size; `None` when nothing changed.
+    fn follow(&mut self, there: bool) -> Option<Duration> {
+        if !self.started || there != self.gone {
+            return None;
+        }
+        self.gone = !there;
+        Some(if there { CONTROLS_BACK } else { DISPLAY_SETTLE })
+    }
+
+    /// The size to ask for by a stream that runs at `running` on a screen of `full`.
+    fn size(&mut self, running: (u32, u32), full: (u32, u32)) -> (u32, u32) {
+        if !self.started {
+            full
+        } else if self.gone {
+            self.size.get_or_insert(running);
+            full
+        } else {
+            self.size.take().unwrap_or(running)
+        }
+    }
+}
+
+/// A change waits until nothing changed for `wait`; a longer wait already running is kept.
+fn settle(due: &mut Option<Instant>, now: Instant, wait: Duration) {
+    let at = now + wait;
+    *due = Some(due.map_or(at, |due| due.max(at)));
+}
+
 impl Streaming {
+    /// The display changed: the stream asks for its size once that has settled.
+    pub(super) fn settle_display(&mut self) {
+        settle(&mut self.display_change, Instant::now(), DISPLAY_SETTLE);
+    }
+
+    /// Whether the on-screen controls have their place below the picture, on every pass. A
+    /// controller that drops out again and again changes the size once each way at most.
+    pub fn follow_controls(&mut self, there: bool) {
+        if let Some(wait) = self.controls_room.follow(there) {
+            settle(&mut self.display_change, Instant::now(), wait);
+        }
+    }
+
     pub fn quality_mode(&self) -> QualityMode {
         self.quality_policy
             .as_ref()
@@ -137,6 +206,10 @@ impl Streaming {
 
     /// A new rate from the host: whether the stream has refreshes to spare, and what the hold learned.
     pub(super) fn stream_rate_changed(&mut self, fps_millihz: u32) {
+        #[cfg(target_os = "windows")]
+        {
+            self.queued_flip = Default::default();
+        }
         self.pacer.set_fps_millihz(fps_millihz);
         if fps_millihz > 0
             && let Some(warp) = self.facts.frame_warp.as_ref()
@@ -224,10 +297,31 @@ impl Streaming {
         }
     }
 
+    /// The size a change to `display` asks the PC for.
+    /// Above the on-screen controls it asks for none: the size there is theirs.
+    fn display_request_size(&self, display: Display) -> (u32, u32) {
+        if self.controls_room.keeps_size() {
+            self.running_size()
+        } else {
+            display_request_size(&self.settings, display, self.running_size())
+        }
+    }
+
+    /// The size the stream was last asked to run at, before automatic quality lowers it.
+    fn running_size(&self) -> (u32, u32) {
+        (
+            u32::from(self.quality_ceiling.width),
+            u32::from(self.quality_ceiling.height),
+        )
+    }
+
     pub fn follow_display(&mut self, display: Display) {
         if display.refresh_hz != self.plan.display.refresh_hz {
             self.skipped.restart();
         }
+        let before = self.display_request_size(self.plan.display);
+        let asked = self.display_request_size(display);
+        settle_again(&mut self.display_change, before, asked, Instant::now());
         self.plan.display = display;
         let active = self.active_display();
         self.pacer
@@ -235,22 +329,14 @@ impl Streaming {
         if let Some(warp) = self.frame_warp.as_mut() {
             warp.set_refresh_hz(active.refresh_hz);
         }
-        if !self.facts.reconfigure
-            || !self
-                .display_change
-                .is_some_and(|at| at.elapsed() >= Duration::from_millis(300))
-        {
+        if !self.facts.reconfigure || self.display_change.is_none_or(|due| Instant::now() < due) {
             return;
         }
         self.display_change = None;
         let (width, height) = if self.settings.width == 0 || self.settings.height == 0 {
-            let (w, h, _, _) = crate::stream::negotiate::stream_mode(&self.settings, display);
-            ((w.clamp(256, 8192) + 1) & !1, (h.clamp(256, 8192) + 1) & !1)
+            self.controls_room.size(self.running_size(), asked)
         } else {
-            (
-                u32::from(self.quality_ceiling.width),
-                u32::from(self.quality_ceiling.height),
-            )
+            asked
         };
         let fps = if self.settings.fps == 0 {
             (display.refresh_hz * 1000.0).round() as u32
@@ -393,6 +479,9 @@ impl Streaming {
                 u32::from(mode.height),
                 fps_millihz.div_ceil(1000),
             );
+        }
+        if let Some(request) = answer.request {
+            self.send_rate_change(request);
         }
         if let Some(toast) = answer.toast {
             self.show_toast(toast);
@@ -922,11 +1011,235 @@ fn host_link_room_for_stream(
     }
 }
 
+/// The size a change to `display` asks the PC for: the display's own with Native at the chosen
+/// scale, else the size the stream runs at (`running`), whatever the display's.
+fn display_request_size(settings: &Settings, display: Display, running: (u32, u32)) -> (u32, u32) {
+    if settings.width == 0 || settings.height == 0 {
+        let (w, h, _, _) = crate::stream::negotiate::stream_mode(settings, display);
+        ((w.clamp(256, 8192) + 1) & !1, (h.clamp(256, 8192) + 1) & !1)
+    } else {
+        running
+    }
+}
+
+/// A waiting display change that asks for another size than before waits anew: an iPad that turns
+/// can report sizes on the way that no screen has, and nothing asks again once the right one is
+/// there. With no change waiting, a new size alone (Split View, Stage Manager) starts none. A
+/// window size that asks for the same stream leaves the wait as it is, so it holds up no new
+/// refresh rate.
+fn settle_again(due: &mut Option<Instant>, before: (u32, u32), asked: (u32, u32), now: Instant) {
+    if due.is_some() && before != asked {
+        settle(due, now, DISPLAY_SETTLE);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use nightjar_policy::choices::LowerBitrate;
     use rubylight_protocol::control::LinkReason;
+
+    const ABOVE: (u32, u32) = (1206, 1400);
+    const FULL: (u32, u32) = (2622, 1206);
+
+    /// Plays controls that are there or gone at each second and returns every size asked for, as
+    /// `follow_display` asks: once the change settled, and only for another size than the running one.
+    fn sizes_asked(started: bool, seconds: &[bool]) -> Vec<(usize, (u32, u32))> {
+        let mut room = ControlsRoom::new(started);
+        let (start, mut due) = (Instant::now(), None);
+        let mut running = if started { ABOVE } else { FULL };
+        let mut asked = Vec::new();
+        for (second, &there) in seconds.iter().enumerate() {
+            for tenth in 0..10 {
+                let now = start + Duration::from_millis(second as u64 * 1000 + tenth * 100);
+                if let Some(wait) = room.follow(there) {
+                    settle(&mut due, now, wait);
+                }
+                if due.is_none_or(|due| now < due) {
+                    continue;
+                }
+                due = None;
+                let size = room.size(running, FULL);
+                if size != running {
+                    running = size;
+                    asked.push((second, size));
+                }
+            }
+        }
+        asked
+    }
+
+    #[test]
+    fn the_stream_fills_the_screen_when_the_controls_leave_and_makes_room_once_they_stay() {
+        let mut seconds = [true; 60];
+        seconds[5..20].fill(false);
+        assert_eq!(sizes_asked(true, &seconds), [(5, FULL), (30, ABOVE)]);
+        // A stream that never made room, and one of a fixed size, asks for nothing.
+        assert_eq!(sizes_asked(false, &seconds), []);
+    }
+
+    #[test]
+    fn a_controller_that_drops_again_and_again_changes_the_size_once_each_way_at_most() {
+        let mut seconds = [true; 60];
+        for second in (5..15).step_by(2) {
+            seconds[second] = false;
+        }
+        assert_eq!(sizes_asked(true, &seconds), [(5, FULL), (24, ABOVE)]);
+        // Connected all along and out for a moment three times: the picture stays full.
+        let mut seconds = [false; 60];
+        for second in [20, 23, 26] {
+            seconds[second] = true;
+        }
+        assert_eq!(sizes_asked(true, &seconds), [(0, FULL)]);
+    }
+
+    #[test]
+    fn a_turn_keeps_the_longer_wait_and_the_room_above_the_controls() {
+        let now = Instant::now();
+        let mut due = None;
+        settle(&mut due, now, CONTROLS_BACK);
+        settle(&mut due, now, DISPLAY_SETTLE);
+        assert_eq!(due, Some(now + CONTROLS_BACK));
+        let mut room = ControlsRoom::new(true);
+        assert_eq!(room.size(ABOVE, FULL), ABOVE);
+    }
+
+    fn sized(width: u32, height: u32) -> Display {
+        Display {
+            width,
+            height,
+            refresh_hz: 120.0,
+            refresh_reported: true,
+        }
+    }
+
+    #[test]
+    fn a_waiting_display_change_goes_out_on_time_while_the_size_holds() {
+        let now = Instant::now();
+        let mut due = Some(now + DISPLAY_SETTLE);
+        let later = now + Duration::from_millis(100);
+        settle_again(&mut due, (2420, 1668), (2420, 1668), later);
+        assert_eq!(due, Some(now + DISPLAY_SETTLE));
+    }
+
+    #[test]
+    fn another_size_starts_the_wait_of_a_display_change_over() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let native = (2420, 1668);
+        for (label, other) in [
+            ("width", (2422, 1668)),
+            ("height", (2420, 1670)),
+            ("turned", (1668, 2420)),
+        ] {
+            let mut due = Some(at(300));
+            settle_again(&mut due, native, other, at(100));
+            assert_eq!(due, Some(at(400)), "{label}");
+        }
+        // A size on the way that is gone again: both changes count, the last one is waited on.
+        let passing = (2422, 1668);
+        let mut due = Some(at(300));
+        let mut before = native;
+        for (ms, asked, expected) in [
+            (100, passing, 400),
+            (250, passing, 400),
+            (290, native, 590),
+            (400, native, 590),
+        ] {
+            settle_again(&mut due, before, asked, at(ms));
+            before = asked;
+            assert_eq!(due, Some(at(expected)), "after {ms} ms");
+        }
+    }
+
+    #[test]
+    fn another_size_alone_waits_for_no_display_change() {
+        let mut due = None;
+        settle_again(&mut due, (2420, 1668), (1212, 1668), Instant::now());
+        assert_eq!(due, None);
+    }
+
+    /// The controls' longer wait stays, and above them a turn asks for no other size.
+    #[test]
+    fn another_size_keeps_the_wait_for_the_controls() {
+        let now = Instant::now();
+        let mut due = Some(now + CONTROLS_BACK);
+        settle_again(&mut due, (2420, 1668), (1668, 2420), now);
+        assert_eq!(due, Some(now + CONTROLS_BACK));
+        let mut room = ControlsRoom::new(true);
+        assert!(room.keeps_size());
+        room.follow(false);
+        assert!(!room.keeps_size());
+        room.follow(true);
+        assert!(room.keeps_size());
+        assert!(!ControlsRoom::new(false).keeps_size());
+    }
+
+    /// A window dragged to new sizes holds up a waiting refresh rate only where the stream takes
+    /// its size from the window.
+    #[test]
+    fn a_window_size_the_stream_does_not_take_keeps_the_wait() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let running = (1920, 1080);
+        let fixed = Settings {
+            width: 1920,
+            height: 1080,
+            fps: 0,
+            ..Default::default()
+        };
+        let native = Settings {
+            width: 0,
+            height: 0,
+            fps: 0,
+            ..Default::default()
+        };
+        let mut before = sized(2420, 1668);
+        let (mut fixed_due, mut native_due) = (Some(at(300)), Some(at(300)));
+        for (ms, width) in [(100, 2000), (200, 1600), (290, 1211)] {
+            let shown = Display {
+                refresh_hz: 60.0,
+                ..sized(width, 1668)
+            };
+            for (settings, due) in [(&fixed, &mut fixed_due), (&native, &mut native_due)] {
+                let was = display_request_size(settings, before, running);
+                let asked = display_request_size(settings, shown, running);
+                settle_again(due, was, asked, at(ms));
+            }
+            before = shown;
+            assert_eq!(fixed_due, Some(at(300)), "fixed size after {ms} ms");
+            assert_eq!(native_due, Some(at(ms + 300)), "Native after {ms} ms");
+        }
+    }
+
+    #[test]
+    fn a_display_change_asks_for_the_native_size_at_its_scale() {
+        let mut settings = Settings {
+            width: 0,
+            height: 0,
+            ..Default::default()
+        };
+        let asked = |settings: &Settings, width| {
+            display_request_size(settings, sized(width, 1668), (1920, 1080))
+        };
+        assert_eq!(asked(&settings, 2420), (2420, 1668));
+        assert_eq!(asked(&settings, 2421), (2422, 1668));
+        // Both widths make the same picture at 75 %, so one on the way holds nothing up there.
+        settings.native_scale = 75;
+        assert_eq!(asked(&settings, 2420), (1816, 1252));
+        assert_eq!(asked(&settings, 2421), (1816, 1252));
+    }
+
+    /// The size before is the plan's, which the same pass overwrites.
+    #[test]
+    fn the_wait_compares_with_the_display_before_it_is_replaced() {
+        let source = include_str!("adaptation.rs");
+        let body = &source[source.find("pub fn follow_display(").unwrap()..];
+        let compared = body.find("settle_again(&mut self.display_change").unwrap();
+        let replaced = body.find("self.plan.display = display;").unwrap();
+        let sent = body.find("self.display_change = None;").unwrap();
+        assert!(compared < replaced && replaced < sent);
+    }
 
     #[test]
     fn a_bitrate_set_while_the_pc_answers_goes_out_once_afterwards() {
@@ -1185,6 +1498,7 @@ mod tests {
                 fps_millihz: 60_000,
                 bitrate: Outcome::UNCHANGED,
                 fps: Outcome::UNCHANGED,
+                own_kbps: 0,
             },
             100,
         );
@@ -1203,6 +1517,7 @@ mod tests {
                     reason: Reason::None,
                 },
                 fps: Outcome::UNCHANGED,
+                own_kbps: 0,
             },
             1_100,
         );

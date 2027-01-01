@@ -1,6 +1,10 @@
 <script lang="ts">
   import { reveal } from '../../lib/design/reveal';
+  import { windowsHost } from '../../lib/platform';
+  import MicrophoneCheck from './MicrophoneCheck.svelte';
+  import CopyButton from '../CopyButton.svelte';
   import InfoTip from '../InfoTip.svelte';
+  import Badge from '../Badge.svelte';
   import DisplayLayoutPreview from './DisplayLayoutPreview.svelte';
   import SettingControl from './SettingControl.svelte';
   import type { ConfigValue } from '../../lib/api';
@@ -18,6 +22,7 @@
     differs,
     compact = false,
     place = '',
+    still = false,
     also,
     showKey = false,
     inactive = false,
@@ -52,11 +57,13 @@
     compact?: boolean;
     /** In a list of results: the section it is in, which tells apart settings of the same name. */
     place?: string;
+    /** In search results: the row comes and goes at once, without opening or closing. */
+    still?: boolean;
     /** The words people use that found it, where its own texts lack them. */
     also?: string;
     /** Show the configuration key (otherwise it is in the label's tooltip). */
     showKey?: boolean;
-    /** Normally hidden by the current choices, but shown in search or while edited. */
+    /** The row is reachable, but its editor has no effect with the current choices. */
     inactive?: boolean;
     /** Saved, but the host still runs with the value it started with. */
     awaitsRestart?: boolean;
@@ -82,6 +89,7 @@
       setting: Setting;
       value: ConfigValue;
       missing: boolean;
+      retained?: boolean;
       invalidText?: string;
       onchange: (value: ConfigValue) => void;
       oninvalid: (text: string | null) => void;
@@ -103,21 +111,29 @@
       kind === 'commands' ||
       kind === 'server-commands' ||
       kind === 'folders' ||
+      kind === 'display-sizes' ||
       kind === 'rom-profiles',
   );
   /** Wide controls (and paths with their folder browser) go under the text instead of in the control column. */
   const full = $derived(grouped || kind === 'json' || (setting.control.kind === 'text' && !!setting.control.browse));
-  const fixedShown = $derived(
+  const fixedActive = $derived(
     Boolean(fixed && setting.control.kind === 'select' && setting.control.fixed && String(value) === setting.control.fixed.value),
   );
+  const fixedShown = $derived(fixedActive || fixed?.retained);
   const rowInvalid = $derived(invalidText ?? (fixedShown ? fixed?.invalidText : undefined));
   /** An unsaved value or invalid draft. Either can be undone. */
   const marked = $derived(changed || rowInvalid !== undefined);
   const fallback = $derived(describeDefault(setting));
   /** Reset only when it does something Undo does not. */
   const canReset = $derived(differs && !resetting && (stored || !marked));
-  /** Undo and Reset go away with what they did: the focus moves to the value they changed. */
-  const toControl = () => row?.querySelector<HTMLElement>('.control :is(input, select, textarea, button):not(:disabled)');
+  /** Undo or Reset can leave the editor disabled and no other action on the row. */
+  function toControl() {
+    if (!row) return;
+    const target = row.querySelector<HTMLElement>('.control :is(input, select, textarea, button):enabled')
+      ?? row.querySelector<HTMLElement>('.meta button:enabled, button.reset:enabled');
+    if (!target) row.tabIndex = -1;
+    return target ?? row;
+  }
   const hasMeta = $derived(showKey || marked || resetting || (!compact && differs));
 </script>
 
@@ -130,7 +146,7 @@
   class:switch-row={kind === 'toggle'}
   data-setting={setting.key}
   bind:this={row}
-  transition:reveal
+  transition:reveal={{ still }}
 >
   <div class="layout" class:has-meta={hasMeta}>
     <div class="text">
@@ -145,13 +161,20 @@
         </span>
         {#if place && place !== setting.label}<span class="tag">{place}</span>{/if}
         {#if unavailable}<span class="tag" data-unavailable>{unavailable}</span>{/if}
-        {#if setting.restart}<span class="tag">Applies after a restart</span>{/if}
+        {#if setting.restart}<Badge tone="warn">Applies after a restart</Badge>{/if}
         {#if compact && canReset && !marked}
           <button type="button" class="reset" title="Reset to {fallback.text}"
             aria-label="Reset to default for {setting.label}" onclick={onreset} use:returnFocus={toControl}>Reset</button>
         {/if}
       </div>
       {#if description}<p class="description" id="{uid}-description">{description}</p>{/if}
+      {#if setting.paste && !unavailable && String(value) !== 'off'}
+        <div class="paste">
+          <p class="description">{setting.paste.text}</p>
+          <span class="paste-line"><code>{setting.paste.value}</code><CopyButton value={setting.paste.value} label="Copy the command" what="the command" /></span>
+        </div>
+      {/if}
+      {#if windowsHost && setting.key === 'stream_mic'}<MicrophoneCheck />{/if}
       {#if also}<p class="also">Also: {also}</p>{/if}
       {#if setting.restart && (marked || resetting)}
         <p class="restart" data-restart>Save it, then restart Rubylight: until then the old value stays in use.</p>
@@ -164,10 +187,12 @@
     </div>
 
     <!-- Not class={kind}: "select" would pick up the global form style. -->
-    <div
+    <!-- Disable every field of a compound editor together. Undo and Reset stay outside. -->
+    <fieldset
       class="control"
+      disabled={inactive}
       data-kind={kind}
-      role={grouped ? 'group' : undefined}
+      role={grouped ? 'group' : 'presentation'}
       aria-labelledby={grouped ? `${uid}-label` : undefined}
     >
       {#if !unavailable}
@@ -184,7 +209,7 @@
         />
       {/if}
       {#if fixedShown && fixed}
-        <div class="fixed" data-fixed={fixed.setting.key}>
+        <fieldset class="fixed" data-fixed={fixed.setting.key} disabled={!fixedActive} aria-label={fixed.setting.label}>
           <SettingControl
             setting={fixed.setting}
             id="{id}-fixed"
@@ -193,10 +218,12 @@
             invalidText={fixed.invalidText}
             oninvalid={fixed.oninvalid}
           />
-          {#if fixed.missing && fixed.invalidText === undefined}
+          {#if !fixedActive}
+            <p class="dependency">{fixed.setting.inactiveHint}</p>
+          {:else if fixed.missing && fixed.invalidText === undefined}
             <p class="required">Required: streams fail until this has a value.</p>
           {/if}
-        </div>
+        </fieldset>
       {/if}
       {#if missing && invalidText === undefined}
         <p class="required">Required: streams fail until this has a value.</p>
@@ -204,7 +231,7 @@
       {#if caution && invalidText === undefined}
         <p class="caution" data-caution>{caution}</p>
       {/if}
-    </div>
+    </fieldset>
 
     {#if setting.key === 'virtual_display_layout' && !unavailable}
       <div class="drawing"><DisplayLayoutPreview value={String(value ?? 'exclusive')} /></div>
@@ -240,6 +267,12 @@
 </div>
 
 <style>
+  fieldset {
+    margin: 0;
+    padding: 0;
+    border: 0;
+    min-width: 0;
+  }
   .fixed {
     margin-top: var(--space-2);
   }
@@ -345,6 +378,19 @@
     max-width: 68ch;
     text-wrap: pretty;
   }
+  .paste {
+    margin-top: var(--space-1-5);
+  }
+  .paste-line {
+    display: flex;
+    align-items: center;
+    gap: var(--space-1);
+  }
+  .paste-line code {
+    min-width: 0;
+    overflow-wrap: anywhere;
+    font-size: var(--text-sm);
+  }
   .restart {
     color: var(--ink);
     font-size: var(--text-sm);
@@ -408,6 +454,9 @@
     display: grid;
     gap: var(--space-1-5);
     min-width: 0;
+  }
+  .control:disabled {
+    opacity: 0.7;
   }
   .switch-row .control {
     justify-self: end;

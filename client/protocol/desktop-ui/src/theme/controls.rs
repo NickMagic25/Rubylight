@@ -242,8 +242,12 @@ pub(super) fn value_floats(dragged: bool, focused: bool, since_step: Option<f64>
 
 /// Where the value floats: centred over the thumb at `thumb`, clear of it, inside `screen`.
 pub(super) fn value_rect(thumb: egui::Pos2, label: egui::Vec2, screen: egui::Rect) -> egui::Rect {
-    let size = label + egui::vec2(2.0 * space::M, 2.0 * space::XS);
-    let bottom = thumb.y - t::SIZE_SLIDER_THUMB / 2.0 - space::S;
+    let size = label
+        + egui::vec2(
+            2.0 * crate::theme::plugin_metrics::gap(space::M),
+            2.0 * crate::theme::plugin_metrics::gap(space::XS),
+        );
+    let bottom = thumb.y - t::SIZE_SLIDER_THUMB / 2.0 - crate::theme::plugin_metrics::gap(space::S);
     let rect = egui::Rect::from_min_size(egui::pos2(thumb.x - size.x / 2.0, bottom - size.y), size);
     let shift = (screen.left() - rect.left()).max(0.0) + (screen.right() - rect.right()).min(0.0);
     rect.translate(egui::vec2(shift, (screen.top() - rect.top()).max(0.0)))
@@ -257,7 +261,11 @@ fn paint_value(ui: &egui::Ui, thumb: egui::Pos2, shown: String) {
     ));
     let galley = painter.layout_no_wrap(shown, FontId::proportional(text::LABEL), *SURFACE);
     let rect = value_rect(thumb, galley.size(), ui.ctx().content_rect());
-    painter.rect_filled(rect, egui::CornerRadius::same(radius::SMALL), *ON_SURFACE);
+    painter.rect_filled(
+        rect,
+        egui::CornerRadius::same(crate::theme::plugin_metrics::inset_u8(radius::SMALL)),
+        *ON_SURFACE,
+    );
     painter.galley(rect.center() - galley.size() / 2.0, galley, *SURFACE);
 }
 
@@ -513,6 +521,17 @@ pub fn logo_image(size: usize) -> egui::ColorImage {
     image
 }
 
+/// The folded bird as shapes that fit `rect`, sharp at every size and with no texture to keep: in
+/// its own colours, or all in `ink`.
+pub fn paint_logo(painter: &egui::Painter, rect: egui::Rect, ink: Option<Color32>) {
+    // The first face is the outline under the others, which cover it whole.
+    painter.extend(t::NIGHTJAR[1..].iter().map(|(colour, face)| {
+        let at = |&(x, y): &(f32, f32)| rect.min + rect.size() * egui::vec2(x, y) / 64.0;
+        let colour = ink.unwrap_or(*colour);
+        egui::Shape::convex_polygon(face.iter().map(at).collect(), colour, Stroke::NONE)
+    }));
+}
+
 #[test]
 fn folded_mark_keeps_the_wing_beak_and_tail_on_a_clear_canvas() {
     let mark = logo_image(128);
@@ -523,4 +542,15 @@ fn folded_mark_keeps_the_wing_beak_and_tail_on_a_clear_canvas() {
         assert_eq!(mark[(2 * x, 2 * y)], Color32::TRANSPARENT);
     }
     assert_ne!(mark[(68, 60)], mark[(92, 54)]);
+}
+
+/// [`paint_logo`] leaves out the outline below the faces.
+#[test]
+fn the_faces_of_the_folded_mark_cover_its_outline() {
+    let (_, outline) = t::NIGHTJAR[0];
+    for step in 0..128 * 128 {
+        let (x, y) = ((step % 128) as f32 / 2.0 + 0.2, (step / 128) as f32 / 2.0 + 0.3);
+        let covered = t::NIGHTJAR[1..].iter().any(|(_, face)| inside(face, x, y));
+        assert!(covered || !inside(outline, x, y), "{x} {y}");
+    }
 }

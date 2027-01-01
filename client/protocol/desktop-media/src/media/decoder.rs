@@ -170,6 +170,19 @@ impl SwDecoder {
     }
 }
 
+/// Whether this decoder takes an AV1 frame only as one `OBU_FRAME` (`av1_join`).
+fn joins_frames(codec: Codec, hardware: Hardware) -> bool {
+    #[cfg(target_vendor = "apple")]
+    {
+        codec == Codec::Av1 && hardware == Hardware::VideoToolbox
+    }
+    #[cfg(not(target_vendor = "apple"))]
+    {
+        let _ = (codec, hardware);
+        false
+    }
+}
+
 pub struct VideoDecoder {
     pub(super) context: *mut AVCodecContext,
     /// The codec `context` was opened for: kept to open a new context after a failure, on the
@@ -196,6 +209,9 @@ pub struct VideoDecoder {
     pub hardware: Hardware,
     /// HEVC access units go to FFmpeg without the last shard's zero padding (`access_unit`).
     pub(super) trims_padding: bool,
+    /// AV1 frames in two parts go to VideoToolbox joined (`av1_join`): what precedes the picture
+    /// data of the frame being sent. `None` for every other decoder.
+    pub(super) joined_head: Option<Vec<u8>>,
     /// VAAPI pictures go to the presenter as DMA-BUFs until the flag says the presenter cannot
     /// import them (`export_dmabuf`).
     // Linux and macOS (unix): DMA-BUF export opt-out flag.
@@ -359,8 +375,8 @@ fn open_default_device(context: &mut AVCodecContext, kind: AVHWDeviceType) -> Re
 }
 
 #[cfg(target_os = "linux")]
-pub(super) fn prime_candidate(codec: Codec, pictures: Pictures, hardware: Hardware, planes: bool) -> bool {
-    planes && hardware == Hardware::V4l2m2m && codec == Codec::Hevc
+pub(super) fn prime_candidate(codec: Codec, pictures: Pictures, hardware: Hardware, try_prime: bool) -> bool {
+    try_prime && hardware == Hardware::V4l2m2m && codec == Codec::Hevc
         && !pictures.ten_bit && !pictures.chroma444 && !pictures.packed
 }
 
@@ -388,26 +404,25 @@ impl VideoDecoder {
         Self::open_stream(codec, pictures, order, require_hardware, false, failed)
     }
 
-    /// The KMS stream and its decode probe can try Pi FFmpeg's request decoder at the
+    /// The stream and its decode probe can try Pi FFmpeg's request decoder at the
     /// V4L2 slot. A build or device without it keeps the normal M2M attempt in that slot.
     pub(crate) fn open_stream(
         codec: Codec,
         pictures: Pictures,
         order: Vec<Hardware>,
         require_hardware: bool,
-        kms_planes: bool,
+        try_prime: bool,
         failed: impl FnMut(Hardware, &str),
     ) -> Result<Self, String> {
         #[cfg(not(target_os = "linux"))]
-        let _ = kms_planes;
+        let _ = try_prime;
         first_opened(order, |backend| {
             #[cfg(target_os = "linux")]
             if backend == Hardware::Vaapi && super::picture_check::left_out(codec, pictures) {
                 return Err("it decoded the check into a wrong picture on this device".into());
             }
             #[cfg(target_os = "linux")]
-            if prime_candidate(codec, pictures, backend, kms_planes) && crate::kms::hevc_drm_prime()
-            {
+            if prime_candidate(codec, pictures, backend, try_prime) {
                 match Self::open_backend(codec, pictures, backend, 1, true, true) {
                     Ok(video) => return Ok(video),
                     Err(why) => eprintln!("nightjar: HEVC DRM PRIME unavailable ({why}), trying V4L2 M2M"),
@@ -513,6 +528,7 @@ impl VideoDecoder {
                 name: CStr::from_ptr((*found).name).to_string_lossy().into_owned(),
                 hardware,
                 trims_padding: codec == Codec::Hevc,
+                joined_head: joins_frames(codec, hardware).then(Vec::new),
                 // Linux and macOS (unix): platform DMA-BUF / Vulkan / CUDA mapper state.
                 #[cfg(unix)]
                 dmabuf: None,
@@ -565,6 +581,9 @@ impl VideoDecoder {
                 loop {
                     let config = avcodec_get_hw_config(found, index);
                     if config.is_null() {
+                        if prime {
+                            return Err("this FFmpeg lacks HEVC V4L2 request support through a DRM device".into());
+                        }
                         return Err(format!("{} has no {} support in this FFmpeg", video.name, hardware.label()));
                     }
                     if (*config).device_type == kind
@@ -816,6 +835,7 @@ impl VideoDecoder {
             name: name.into(),
             hardware: Hardware::None,
             trims_padding: false,
+            joined_head: None,
             // Linux and macOS (unix): dmabuf frame state exists only on unix targets.
             #[cfg(unix)]
             dmabuf: None,
@@ -881,6 +901,15 @@ impl VideoDecoder {
         }
         self.lent = None;
         self.spare = None;
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        if self.sw.is_none() {
+            // A late presenter may still map a picture of the previous stream.
+            if std::sync::Arc::strong_count(&self.frames) == 1 {
+                self.frames.finish_readbacks();
+            } else {
+                self.frames = std::sync::Arc::new(FramePool::new());
+            }
+        }
         self.refused = false;
         self.told = false;
         self._format.software.set(false);

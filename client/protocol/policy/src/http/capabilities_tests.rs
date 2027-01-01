@@ -3,6 +3,31 @@
 use super::*;
 
 #[test]
+fn virtual_display_default_requires_an_explicit_offer_and_working_display() {
+    for (offer, capable, ready, expected) in [
+        ("", true, true, false),
+        ("1", true, true, true),
+        ("true", true, true, true),
+        ("false", true, true, false),
+        ("true", false, true, false),
+        ("true", true, false, false),
+    ] {
+        let field = if offer.is_empty() {
+            String::new()
+        } else {
+            format!("<VirtualDisplayDefault>{offer}</VirtualDisplayDefault>")
+        };
+        let xml = format!(
+            "<root><VirtualDisplayCapable>{capable}</VirtualDisplayCapable><VirtualDisplayDriverReady>{ready}</VirtualDisplayDriverReady>{field}</root>"
+        );
+        let caps = HostCapabilities::from_server_info_xml(&xml).unwrap();
+        assert_eq!(caps.virtual_display_default(), expected);
+        let saved = caps.to_versioned_json().unwrap();
+        assert_eq!(HostCapabilities::from_versioned_json(&saved), caps);
+    }
+}
+
+#[test]
 fn rubylight_versions() {
     assert_eq!(
         parse_rubylight_version("2.2.21"),
@@ -380,6 +405,73 @@ fn reading_the_native_capabilities_again_drops_what_the_host_stopped_offering() 
         .push(serde_json::Value::String("neural.frame_generation".into()));
     let merged = caps.with_native(&serde_json::from_value(legacy_caps).unwrap());
     assert!(merged.has(Feature::FileUpload) && merged.has(Feature::FileDownload));
+}
+
+#[test]
+fn only_a_paired_pc_that_says_so_runs_its_desktop() {
+    let caps = |paired: u8, field: &str| {
+        let xml =
+            format!(r#"<root status_code="200"><PairStatus>{paired}</PairStatus>{field}</root>"#);
+        HostCapabilities::from_server_info_xml(&xml).unwrap()
+    };
+    assert!(!HostCapabilities::UNKNOWN.runs_desktop());
+    for field in ["", "<GameIsDesktop>0</GameIsDesktop>"] {
+        assert!(!caps(1, field).runs_desktop(), "{field:?}");
+    }
+    assert!(!caps(0, "<GameIsDesktop>1</GameIsDesktop>").runs_desktop());
+    let desktop = caps(1, "<GameIsDesktop>1</GameIsDesktop>");
+    assert!(desktop.runs_desktop());
+    let saved = desktop.to_versioned_json().unwrap();
+    assert_eq!(HostCapabilities::from_versioned_json(&saved), desktop);
+}
+
+#[test]
+fn the_host_says_itself_what_is_missing_for_usb_devices() {
+    use Availability::{Supported, Unsupported};
+    let native = |usb: &str, listed: bool, permission: bool| {
+        let features = if listed { r#""usb""# } else { "" };
+        serde_json::from_str(&format!(
+            r#"{{"api_version":1,"host":{{"name":"PC","version":"8.3.2","unique_id":"1"}},
+            "features":[{features}],"permissions":{{"list":true,"view":true,"launch":true,
+            "host_control":false,"usb":{permission}}}{usb}}}"#
+        ))
+        .unwrap()
+    };
+    let caps = HostCapabilities::from_server_info_xml(
+        r#"<root status_code="200"><PairStatus>1</PairStatus><RustHostVersion>8.3.2</RustHostVersion><NativeApiVersion>1</NativeApiVersion></root>"#,
+    )
+    .unwrap();
+    let setup = Unsupported(Some(Reason::UsbSetup));
+    let permission = Unsupported(Some(Reason::UsbPermission));
+    let state = |name: &str| format!(r#","usb":{{"version":2,"state":"{name}"}}"#);
+    for (usb, listed, permitted, expected) in [
+        (state("ready"), true, true, Supported),
+        (state("needs_setup"), false, true, setup),
+        (state("setting_up"), false, true, setup),
+        (state("needs_restart"), true, true, setup),
+        (state("needs_administrator"), false, true, setup),
+        (state("off"), false, true, setup),
+        (state("not_allowed"), true, false, permission),
+        // A newer host's state: what it lists decides, as with a host that tells none.
+        (state("next_year"), true, true, Supported),
+        (state("next_year"), false, true, Unsupported(None)),
+        (String::new(), true, true, Supported),
+        (String::new(), true, false, permission),
+        (String::new(), false, true, Unsupported(None)),
+    ] {
+        let read = caps.with_native(&native(&usb, listed, permitted));
+        assert_eq!(
+            read.availability(Feature::UsbForwarding),
+            expected,
+            "{usb} listed={listed}"
+        );
+        // Android keeps the evidence as JSON between its calls.
+        let evidence = read.evidence().unwrap();
+        assert_eq!(
+            Evidence::from_versioned_json(&evidence.to_versioned_json()).as_ref(),
+            Some(evidence)
+        );
+    }
 }
 
 #[test]
@@ -1318,6 +1410,25 @@ fn numbered_input_needs_its_serverinfo_version() {
 }
 
 #[test]
+fn guest_launch_requires_an_explicit_serverinfo_offer() {
+    let xml =
+        include_str!("../../../../app/src/test/resources/protocol/rubylight-30-serverinfo.xml");
+    for (field, offered) in [
+        ("", false),
+        ("<GuestLaunchVersion>0</GuestLaunchVersion>", false),
+        ("<GuestLaunchVersion>1</GuestLaunchVersion>", true),
+    ] {
+        let caps = HostCapabilities::from_server_info_xml(
+            &xml.replace("</root>", &format!("{field}</root>")),
+        )
+        .unwrap();
+        assert_eq!(caps.has(Feature::GuestLaunch), offered);
+        let saved = caps.to_versioned_json().unwrap();
+        assert_eq!(HostCapabilities::from_versioned_json(&saved), caps);
+    }
+}
+
+#[test]
 fn screen_change_needs_exactly_the_version_this_client_speaks() {
     let xml =
         include_str!("../../../../app/src/test/resources/protocol/rubylight-30-serverinfo.xml");
@@ -1358,6 +1469,40 @@ fn screen_change_needs_exactly_the_version_this_client_speaks() {
         HostCapabilities::UNKNOWN.availability(Feature::ScreenChange),
         Availability::Unknown
     );
+}
+
+#[test]
+fn picking_the_monitor_a_stream_starts_on_needs_the_pc_to_list_it_and_launch() {
+    let xml =
+        include_str!("../../../../app/src/test/resources/protocol/rubylight-30-serverinfo.xml");
+    let host = HostCapabilities::from_server_info_xml(xml).unwrap();
+    let native = |feature: &str, launch: bool| -> NativeCapabilities {
+        serde_json::from_str(&format!(
+            r#"{{"api_version":1,"host":{{"name":"RL","version":"8.0.0","unique_id":"rl"}},"features":["{feature}"],"permissions":{{"list":true,"view":true,"launch":{launch},"host_control":false}}}}"#
+        ))
+        .unwrap()
+    };
+    // Unknown until the PC's native capabilities answer: nothing is shown on a guess.
+    assert_eq!(
+        host.availability(Feature::LaunchMonitor),
+        Availability::Unknown
+    );
+    let offered = host.with_native(&native("session.launch_monitor", true));
+    assert!(offered.has(Feature::LaunchMonitor));
+    assert_eq!(
+        HostCapabilities::from_versioned_json(&offered.to_versioned_json().unwrap()),
+        offered
+    );
+    // Watching is not launching, and switching in a stream is another feature.
+    for caps in [
+        host.with_native(&native("session.launch_monitor", false)),
+        host.with_native(&native("session.monitor_switch", true)),
+    ] {
+        assert_eq!(
+            caps.availability(Feature::LaunchMonitor),
+            Availability::NEVER
+        );
+    }
 }
 
 #[test]

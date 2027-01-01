@@ -1,6 +1,8 @@
+/** Lays out Nightjar windows around system bars, cutouts and hinges. */
 package com.limelight.ui;
 
 import android.app.Activity;
+import android.content.pm.ActivityInfo;
 import android.content.res.Configuration;
 import android.graphics.Rect;
 import android.os.Build;
@@ -36,6 +38,9 @@ public final class AdaptiveLayout {
         void onSafeInsetsChanged(int left, int top, int right, int bottom);
     }
 
+    /** Nothing to press stands nearer to a crease than this. */
+    private static final int CREASE_CLEAR_DP = 24;
+
     private final Activity activity;
     private final View root;
     private final boolean streaming;
@@ -45,6 +50,10 @@ public final class AdaptiveLayout {
     private final Runnable deferredUpdate = this::update;
     private WindowInsetsCompat windowInsets = WindowInsetsCompat.CONSUMED;
     private FoldingFeature fold;
+    /** Of the folding screen through this window, flat or half open; null on every other one. */
+    private FoldingFeature crease;
+    private Runnable creaseObserver;
+    private final java.util.List<Runnable> foldMoved = new java.util.ArrayList<>();
     private Consumer<WindowInsetsCompat> insetsObserver;
 
     private AdaptiveLayout(Activity activity, View root, boolean handleSystemInsets) {
@@ -56,9 +65,12 @@ public final class AdaptiveLayout {
                 WindowInfoTracker.getOrCreate(activity));
         listener = info -> {
             fold = null;
+            FoldingFeature was = crease;
+            crease = null;
             for (DisplayFeature feature : info.getDisplayFeatures()) {
                 if (feature instanceof FoldingFeature) {
                     FoldingFeature candidate = (FoldingFeature) feature;
+                    crease = candidate;
                     // A flat panel is one screen for video: only a half-opened fold may move the stream
                     // to one side, so a fold reported as occluding while flat never splits or shrinks it.
                     if (streaming && candidate.getState() == FoldingFeature.State.FLAT) continue;
@@ -69,6 +81,8 @@ public final class AdaptiveLayout {
                 }
             }
             update();
+            if (creaseObserver != null && !java.util.Objects.equals(was, crease)) creaseObserver.run();
+            for (Runnable moved : new java.util.ArrayList<>(foldMoved)) moved.run();
         };
         if (activity instanceof LifecycleOwner) {
             Lifecycle lifecycle = ((LifecycleOwner) activity).getLifecycle();
@@ -142,6 +156,20 @@ public final class AdaptiveLayout {
         ViewCompat.requestApplyInsets(root);
     }
 
+    /** Hears that a crease has come, folded further or gone. A page stands on both sides of it, a question wholly on the last one. */
+    public void setCreaseObserver(Runnable observer) {
+        creaseObserver = observer;
+    }
+
+    /**
+     * What the crease leaves of {@code within}, which is in the window's pixels: the side read first in front, or all of it where no
+     * crease passes. {@code gutter} is what the content keeps free at its own left and right already.
+     */
+    public Rect[] besideCrease(Rect within, int gutter) {
+        return besideCrease(within, crease == null ? null : crease.getBounds(), Math.round(CREASE_CLEAR_DP * root.getResources().getDisplayMetrics().density), gutter,
+                ViewCompat.getLayoutDirection(root) == ViewCompat.LAYOUT_DIRECTION_RTL);
+    }
+
     public void start() {
         tracker.addWindowLayoutInfoListener(activity, ContextCompat.getMainExecutor(activity), listener);
     }
@@ -150,7 +178,53 @@ public final class AdaptiveLayout {
         tracker.removeWindowLayoutInfoListener(listener);
     }
 
+    private Rect streamHinge;
+
+    /** Keep controls clear of the gesture bar even when transient system bars are hidden. */
+    public boolean controlsBelow(int videoWidth, int videoHeight, float perMm, float[] out) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && activity.isInPictureInPictureMode()) return false;
+        // Held like a book the stream already has one side to itself, and the controls go below it there.
+        Rect hinge = streamHinge != null && streamHinge.width() > streamHinge.height() ? streamHinge : null;
+        Insets gestures = windowInsets.getInsets(WindowInsetsCompat.Type.mandatorySystemGestures());
+        Insets cutout = windowInsets.getInsets(WindowInsetsCompat.Type.displayCutout());
+        int top = Math.max(root.getPaddingTop(), cutout.top);
+        int bottom = Math.max(root.getPaddingBottom(), Math.max(cutout.bottom, gestures.bottom));
+        if (hinge != null) {
+            top = cutout.top;
+            bottom = Math.max(cutout.bottom, gestures.bottom);
+        }
+        return com.limelight.nvstream.jni.NightjarInputJni.controlsBelow(root.getWidth(), root.getHeight(),
+                Math.max(root.getPaddingLeft(), cutout.left), top, Math.max(root.getPaddingRight(), cutout.right), bottom,
+                hinge == null ? -1 : hinge.top, hinge == null ? -1 : hinge.bottom, videoWidth, videoHeight, perMm, out);
+    }
+
+    /** The size to ask the PC for at the start, before the window's first layout and before it turns for the stream. */
+    public boolean controlsBelowSize(float perMm, float pixels, int[] out) {
+        int width, height;
+        WindowInsetsCompat insets = windowInsets;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            android.view.WindowMetrics metrics = activity.getWindowManager().getCurrentWindowMetrics();
+            width = metrics.getBounds().width();
+            height = metrics.getBounds().height();
+            insets = WindowInsetsCompat.toWindowInsetsCompat(metrics.getWindowInsets());
+        } else {
+            width = root.getResources().getDisplayMetrics().widthPixels;
+            height = root.getResources().getDisplayMetrics().heightPixels;
+        }
+        int sideways = switch (activity.getRequestedOrientation()) {
+            case ActivityInfo.SCREEN_ORIENTATION_USER_LANDSCAPE, ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE,
+                 ActivityInfo.SCREEN_ORIENTATION_REVERSE_LANDSCAPE, ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE -> 1;
+            case ActivityInfo.SCREEN_ORIENTATION_USER_PORTRAIT -> 0;
+            default -> -1;
+        };
+        Insets cutout = insets.getInsets(WindowInsetsCompat.Type.displayCutout());
+        int bottom = Math.max(cutout.bottom, insets.getInsets(WindowInsetsCompat.Type.mandatorySystemGestures()).bottom);
+        return com.limelight.nvstream.jni.NightjarInputJni.controlsBelowSize(width, height,
+                cutout.left, cutout.top, cutout.right, bottom, sideways, perMm, pixels, out);
+    }
+
     private void update() {
+        streamHinge = null;
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && activity.isInPictureInPictureMode()) {
             setRootPadding(0, 0, 0, 0);
             return;
@@ -174,8 +248,15 @@ public final class AdaptiveLayout {
             types = ((StreamWindow) activity).usesFullDisplayForVideo() ? 0 : WindowInsetsCompat.Type.displayCutout();
         }
         Insets insets = windowInsets.getInsets(types);
-        if (types == WindowInsetsCompat.Type.displayCutout() && ((StreamWindow) activity).keepsCornersClear()) {
-            insets = safeFitArea(insets);
+        if (types == WindowInsetsCompat.Type.displayCutout()) {
+            StreamWindow stream = (StreamWindow) activity;
+            if (stream.keepsCornersClear()) {
+                insets = safeFitArea(insets);
+            } else if (fold == null && (insets.left > 0 || insets.right > 0) && fitsFullWidth(stream, insets)) {
+                // A widescreen picture on an unfolded phone already has room above and below.
+                // Reserving a strip beside the camera would shrink it and shift it off centre.
+                insets = Insets.of(0, insets.top, 0, insets.bottom);
+            }
         }
         if (!handleSystemInsets) {
             // Material accounts for system bars, but a landscape camera cutout may extend farther.
@@ -196,8 +277,10 @@ public final class AdaptiveLayout {
         // A screen with glass runs edge to edge: its host lays the chrome and lists out in the safe area.
         GlassHost glass = root instanceof android.view.ViewGroup && ((android.view.ViewGroup) root).getChildAt(0) instanceof GlassHost
                 ? (GlassHost) ((android.view.ViewGroup) root).getChildAt(0) : null;
-        if (glass != null && fold == null) {
+        if (glass != null) {
+            // The page paints both halves of a half-open screen and keeps what matters off the fold itself.
             root.setPadding(0, 0, 0, 0);
+            glass.setHinge(fold == null || width == 0 || height == 0 ? null : hingeIn(width, height));
             glass.setSafeArea(insets.left, insets.top, insets.right, insets.bottom);
             return;
         }
@@ -208,15 +291,59 @@ public final class AdaptiveLayout {
         }
         Rect available = new Rect(insets.left + margin, insets.top + margin,
                 width - insets.right - margin, height - insets.bottom - margin);
+        Rect hinge = hingeInRoot();
+        if (streaming) streamHinge = hinge;
+        Rect pane = usablePane(available, hinge, fold.getOrientation() == FoldingFeature.Orientation.VERTICAL,
+                ViewCompat.getLayoutDirection(root) == ViewCompat.LAYOUT_DIRECTION_RTL);
+        setRootPadding(pane.left, pane.top, width - pane.right, height - pane.bottom);
+    }
+
+    private Rect hingeInRoot() {
         int[] origin = new int[2];
         int[] windowOrigin = new int[2];
         root.getLocationOnScreen(origin);
         activity.getWindow().getDecorView().getLocationOnScreen(windowOrigin);
         Rect hinge = new Rect(fold.getBounds());
         hinge.offset(windowOrigin[0] - origin[0], windowOrigin[1] - origin[1]);
-        Rect pane = usablePane(available, hinge, fold.getOrientation() == FoldingFeature.Orientation.VERTICAL,
-                ViewCompat.getLayoutDirection(root) == ViewCompat.LAYOUT_DIRECTION_RTL);
-        setRootPadding(pane.left, pane.top, width - pane.right, height - pane.bottom);
+        return hinge;
+    }
+
+    /** The fold where it divides the page, or null where it only touches an edge: a window beside or over the fold is one page. */
+    private Rect hingeIn(int width, int height) {
+        Rect hinge = hingeInRoot();
+        boolean book = fold.getOrientation() == FoldingFeature.Orientation.VERTICAL;
+        int from = book ? hinge.left : hinge.top, to = book ? hinge.right : hinge.bottom, all = book ? width : height;
+        // A half too narrow for a page is no half.
+        int least = Math.round(HALF_LEAST_DP * root.getResources().getDisplayMetrics().density);
+        return from < least || all - to < least ? null : hinge;
+    }
+
+    private static final int HALF_LEAST_DP = 200;
+
+    /** The half of a half-open screen in which this page's dialogs and menus stand ({@link FoldHalf}); null on a flat one. */
+    Rect half() {
+        int width = root.getWidth(), height = root.getHeight();
+        Rect hinge = fold == null || width == 0 || height == 0 ? null : hingeIn(width, height);
+        return hinge == null ? null
+                : FoldHalf.of(hinge, width, height, ViewCompat.getLayoutDirection(root) == ViewCompat.LAYOUT_DIRECTION_RTL);
+    }
+
+    /** Runs {@code moved} whenever the screen folds or opens flat, until it is taken off again. */
+    void onFold(Runnable moved, boolean on) {
+        foldMoved.remove(moved);
+        if (on) foldMoved.add(moved);
+    }
+
+    private boolean fitsFullWidth(StreamWindow stream, Insets cutout) {
+        int width = root.getWidth(), height = root.getHeight();
+        if (width == 0 || height == 0) {
+            // The first inset dispatch precedes measurement. Size that very first frame correctly.
+            android.graphics.Point size = new android.graphics.Point();
+            activity.getWindowManager().getDefaultDisplay().getRealSize(size);
+            width = size.x;
+            height = size.y;
+        }
+        return stream.fitsFullWidth(width, height - cutout.top - cutout.bottom);
     }
 
     private void setRootPadding(int left, int top, int right, int bottom) {
@@ -312,6 +439,25 @@ public final class AdaptiveLayout {
     static Insets sheetSafeArea(Insets cutout, Insets bars, int materialTop) {
         return Insets.of(Math.max(0, cutout.left - bars.left), Math.max(0, cutout.top - Math.max(bars.top, materialTop)),
                 Math.max(0, cutout.right - bars.right), Math.max(0, cutout.bottom - bars.bottom));
+    }
+
+    static Rect[] besideCrease(Rect within, Rect crease, int clear, int gutter, boolean rtl) {
+        if (crease == null || !Rect.intersects(within, new Rect(crease.left - 1, crease.top - 1, crease.right + 1, crease.bottom + 1))) {
+            return new Rect[] {within};
+        }
+        boolean upright = crease.height() >= crease.width();
+        int off = upright ? clear - gutter : clear;
+        Rect first = new Rect(within), last = new Rect(within);
+        if (upright) {
+            (rtl ? last : first).right = crease.left - off;
+            (rtl ? first : last).left = crease.right + off;
+        } else {
+            first.bottom = crease.top - off;
+            last.top = crease.bottom + off;
+        }
+        // A page that stands on one side of a half-open fold already has nothing on the other.
+        if (first.isEmpty()) return new Rect[] {last};
+        return last.isEmpty() ? new Rect[] {first} : new Rect[] {first, last};
     }
 
     static Rect usablePane(Rect available, Rect hinge, boolean vertical, boolean rtl) {

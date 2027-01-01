@@ -84,6 +84,71 @@ fn a_mouse_wheel_turned_under_shift_on_macos_stays_vertical() {
 }
 
 #[test]
+fn trackpad_vertical_swipe_drops_sideways_drift_without_blocking_horizontal_or_diagonal() {
+    use std::time::{Duration, Instant};
+
+    let t0 = Instant::now();
+    let mut lock = ScrollAxisLock::default();
+
+    // A vertical Mac trackpad swipe with small sideways drift and stray horizontal tail ticks.
+    assert_eq!(lock.filter((0.03, -0.20), t0), (0.0, -0.20));
+    assert_eq!(
+        lock.filter((-0.04, -0.25), t0 + Duration::from_millis(8)),
+        (0.0, -0.25)
+    );
+    assert_eq!(
+        lock.filter((0.02, 0.0), t0 + Duration::from_millis(16)),
+        (0.0, 0.0),
+        "isolated horizontal drift inside a vertical swipe is dropped"
+    );
+    assert_eq!(
+        lock.filter((0.05, -0.18), t0 + Duration::from_millis(24)),
+        (0.0, -0.18)
+    );
+
+    // After a pause >= 150 ms, a horizontal swipe locks onto horizontal and drops vertical drift.
+    let t1 = t0 + Duration::from_millis(200);
+    assert_eq!(lock.filter((0.25, 0.04), t1), (0.25, 0.0));
+    assert_eq!(
+        lock.filter((0.18, -0.03), t1 + Duration::from_millis(8)),
+        (0.18, 0.0)
+    );
+    assert_eq!(
+        lock.filter((0.0, 0.02), t1 + Duration::from_millis(16)),
+        (0.0, 0.0)
+    );
+
+    // A deliberate 45-degree diagonal pan after a pause passes both axes freely.
+    let t2 = t1 + Duration::from_millis(200);
+    assert_eq!(lock.filter((0.20, -0.20), t2), (0.20, -0.20));
+    assert_eq!(
+        lock.filter((0.15, -0.02), t2 + Duration::from_millis(8)),
+        (0.15, -0.02)
+    );
+
+    // Sustained sideways movement mid-vertical-swipe (>= 0.5 notches) unlocks cleanly.
+    let t3 = t2 + Duration::from_millis(200);
+    assert_eq!(lock.filter((0.0, -0.25), t3), (0.0, -0.25));
+    assert_eq!(
+        lock.filter((0.25, 0.0), t3 + Duration::from_millis(8)),
+        (0.0, 0.0)
+    );
+    assert_eq!(
+        lock.filter((0.30, 0.0), t3 + Duration::from_millis(16)),
+        (0.30, 0.0),
+        "deliberate sideways turn breaks vertical lock"
+    );
+
+    // Discrete physical mouse wheel notches never lock out an immediate tilt click.
+    let t4 = t3 + Duration::from_millis(200);
+    assert_eq!(lock.filter((0.0, -1.0), t4), (0.0, -1.0));
+    assert_eq!(
+        lock.filter((1.0, 0.0), t4 + Duration::from_millis(20)),
+        (1.0, 0.0)
+    );
+}
+
+#[test]
 fn the_hdr10_swapchain_gets_the_hosts_metadata_capped_at_the_output_peak() {
     // BT.2020 primaries and D65 in 1/50000 units, a 1000-nit mastering display at 0.005 nits.
     let host = nightjar_core::control::HdrMetadata {
@@ -193,17 +258,184 @@ fn a_window_has_the_hdr_of_its_display_from_its_creation_on() {
     }
 }
 
+// iPhone Duo: the headroom written on the window never reached the renderer, which draws by its own.
+#[cfg(target_os = "linux")]
 #[test]
-fn on_windows_hdr_is_offered_only_where_a_stream_can_start() {
-    for (window_hdr, own, another, offered, case) in [
-        (false, false, false, false, "HDR off everywhere"),
-        (true, true, false, true, "HDR on here"),
-        (false, true, false, false, "HDR on here, no brighter than Windows' SDR white"),
-        (false, false, true, true, "HDR on another monitor: move the window"),
-        (false, true, true, true, "no headroom here, HDR on another monitor"),
-    ] {
-        assert_eq!(windows_display_hdr_for(window_hdr, (own, another)), offered, "{case}");
+fn the_renderer_reads_the_hdr_written_on_its_window() {
+    const MARK: i32 = 0x4844;
+    let _sdl = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: on one thread under the lock; the window and its renderer go before SDL does.
+    unsafe {
+        SDL_SetHint(SDL_HINT_VIDEO_DRIVER, c"dummy".as_ptr());
+        assert!(SDL_InitSubSystem(SDL_INIT_VIDEO), "{}", error());
+        let window = SDL_CreateWindow(c"HDR written".as_ptr(), 64, 64, SDL_WINDOW_HIDDEN);
+        let renderer = SDL_CreateRenderer(window, c"software".as_ptr());
+        assert!(!renderer.is_null(), "{}", error());
+        let props = SDL_GetRendererProperties(renderer);
+        // SDL writes this one over whenever it reads the window again; its SDR output has 1.
+        SDL_SetFloatProperty(props, SDL_PROP_RENDERER_HDR_HEADROOM_FLOAT, 9.0);
+        renderer::write_window_light(window, (1.0, 4.0));
+        let mut event: SDL_Event = std::mem::zeroed();
+        event.window.r#type = SDL_EVENT_WINDOW_HDR_STATE_CHANGED;
+        event.window.windowID = SDL_GetWindowID(window);
+        SDL_PushEvent(&mut event);
+        assert_eq!(SDL_GetFloatProperty(props, SDL_PROP_RENDERER_HDR_HEADROOM_FLOAT, 0.0), 9.0, "a pushed event is lost on it");
+        SDL_FlushEvent(SDL_EVENT_WINDOW_HDR_STATE_CHANGED.0);
+        window_hdr_written(window, MARK);
+        assert_eq!(SDL_GetFloatProperty(props, SDL_PROP_RENDERER_HDR_HEADROOM_FLOAT, 0.0), 1.0, "read again");
+        let kind = SDL_EVENT_WINDOW_HDR_STATE_CHANGED.0;
+        assert_eq!(SDL_PeepEvents(&mut event, 1, SDL_GETEVENT, kind, kind), 1, "and the event loop hears of it");
+        assert_eq!((event.window.data1, event.window.data2), (1, MARK));
+        SDL_DestroyRenderer(renderer);
+        SDL_DestroyWindow(window);
+        SDL_QuitSubSystem(SDL_INIT_VIDEO);
+        SDL_ResetHint(SDL_HINT_VIDEO_DRIVER);
     }
+}
+
+// nightjar#534: Windows switches a screen's HDR, and SDL is silent where its last report for the
+// window already said the same. Holds on a screen in HDR and on one in SDR.
+#[cfg(windows)]
+#[test]
+fn a_window_that_follows_its_screen_reads_it_again_with_each_change_and_ends_as_sdl_had_it() {
+    let _sdl = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: a hidden window made, used and destroyed on this thread.
+    unsafe {
+        assert!(SDL_InitSubSystem(SDL_INIT_VIDEO), "{}", error());
+        let window = SDL_CreateWindow(c"HDR follow".as_ptr(), 64, 64, SDL_WINDOW_HIDDEN);
+        assert!(!window.is_null(), "{}", error());
+        crate::stream::Streaming::watch_moves(window);
+        let made = window_light(window);
+        let stale = Some((3.0, 7.0));
+        renderer::set_window_hdr(window, stale);
+        reread_displays(window);
+        assert_eq!(window_light(window), (3.0, 7.0), "no HDR stream: nothing is read or written");
+        follow_screen_hdr(window);
+        let followed = window_light(window);
+        assert_ne!(followed, (3.0, 7.0), "the screen's own");
+        renderer::set_window_hdr(window, stale);
+        reread_displays(window);
+        assert_eq!(window_light(window), followed, "read again, and cleared where the screen is in SDR");
+        renderer::set_window_hdr(window, stale);
+        hdr::LAST_MONITOR.store(0, std::sync::atomic::Ordering::Relaxed);
+        assert!(SDL_SetWindowPosition(window, 40, 50) && SDL_SyncWindow(window), "{}", error());
+        assert_eq!(window_light(window), followed, "read again on another monitor");
+        unfollow_screen_hdr(window);
+        assert_eq!(window_light(window), made);
+        assert!(!renderer::window_hdr_set_by_nightjar(), "nothing of Nightjar's stays");
+        SDL_DestroyWindow(window);
+        SDL_QuitSubSystem(SDL_INIT_VIDEO);
+    }
+}
+
+// The renderer read the light of a screen in HDR, then HDR went off (or the screen's SDR white is
+// another), and SDL is silent: the menu stayed as bright as before until the stream ended.
+#[cfg(windows)]
+#[test]
+fn sdl_draws_at_the_white_the_window_has_now() {
+    let _sdl = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: a hidden window and its renderer made, used and destroyed on this thread.
+    unsafe {
+        assert!(SDL_InitSubSystem(SDL_INIT_VIDEO), "{}", error());
+        let window = SDL_CreateWindow(c"HDR white".as_ptr(), 64, 64, SDL_WINDOW_HIDDEN);
+        assert!(!window.is_null(), "{}", error());
+        crate::stream::Streaming::watch_moves(window);
+        renderer::set_window_hdr(window, Some((7.5, 5.0)));
+        let renderer = create_renderer_with(window, true, false);
+        assert!(!renderer.is_null() && renderer_linear(renderer), "{}", error());
+        let white = || {
+            assert!(SDL_SetRenderDrawColor(renderer, 255, 255, 255, 255) && SDL_RenderClear(renderer));
+            middle(renderer)
+        };
+        assert!((white() - 7.5).abs() < 0.01 && sdl_has_the_headroom(renderer), "as SDL read it: {}", white());
+        follow_screen_hdr(window);
+        let (now, headroom) = window_light(window);
+        assert_ne!(now, 7.5, "the screen's own");
+        assert!((white() - now).abs() < 0.01, "{} for {now}", white());
+        assert!((drawn_white(renderer) - now).abs() < 0.01);
+        assert!(!sdl_has_the_headroom(renderer));
+        assert_eq!(hdr_available(renderer), headroom > 1.0);
+        unfollow_screen_hdr(window);
+        assert!((white() - window_light(window).0).abs() < 0.01, "after the stream");
+        SDL_DestroyRenderer(renderer);
+        SDL_DestroyWindow(window);
+        SDL_QuitSubSystem(SDL_INIT_VIDEO);
+    }
+}
+
+/// What `draw` answers on a renderer that read a white of 600 nits and whose window is on a screen of
+/// 200 now, and on one made there.
+#[cfg(windows)]
+pub(crate) fn on_a_darker_screen<T>(mut draw: impl FnMut(*mut SDL_Renderer) -> T) -> (T, T) {
+    let _sdl = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut shown = |made: (f32, f32)| {
+        // SAFETY: a hidden window and its renderer made, used and destroyed on this thread.
+        unsafe {
+            assert!(SDL_InitSubSystem(SDL_INIT_VIDEO), "{}", error());
+            SDL_SetHint(SDL_HINT_RENDER_DIRECT3D_THREADSAFE, c"1".as_ptr());
+            let window = SDL_CreateWindow(c"Darker screen".as_ptr(), 64, 64, SDL_WINDOW_HIDDEN);
+            renderer::write_window_light(window, made);
+            let renderer = create_renderer_with(window, true, false);
+            assert!(!renderer.is_null() && renderer_linear(renderer), "{}", error());
+            renderer::write_window_light(window, (2.5, 4.0));
+            SDL_SetFloatProperty(SDL_GetRendererProperties(renderer), SDL_PROP_RENDERER_HDR_HEADROOM_FLOAT, 4.0);
+            draw_at_window_white(window);
+            let mut before = 0.0;
+            SDL_GetRenderColorScale(renderer, &mut before);
+            let answer = draw(renderer);
+            let mut after = 0.0;
+            SDL_GetRenderColorScale(renderer, &mut after);
+            assert_eq!((before, after), (2.5 / made.0, before), "the scale is back");
+            SDL_DestroyRenderer(renderer);
+            SDL_DestroyWindow(window);
+            SDL_QuitSubSystem(SDL_INIT_VIDEO);
+            answer
+        }
+    };
+    (shown((7.5, 5.0)), shown((2.5, 4.0)))
+}
+
+/// A grey 64x64 picture as a decoder gives it, which SDL has to convert before a pass can read it.
+#[cfg(windows)]
+pub(crate) fn grey_yuv(renderer: *mut SDL_Renderer) -> *mut SDL_Texture {
+    let (y, uv) = ([126_u8; 64 * 64], [128_u8; 32 * 32]);
+    // SAFETY: a live renderer; the planes are read before this returns.
+    unsafe {
+        let picture = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_IYUV, SDL_TEXTUREACCESS_STATIC, 64, 64);
+        assert!(SDL_UpdateYUVTexture(picture, std::ptr::null(), y.as_ptr(), 64, uv.as_ptr(), 32, uv.as_ptr(), 32), "{}", error());
+        picture
+    }
+}
+
+/// The red in the middle of the back buffer as it stands there, in units of 80 nits.
+#[cfg(windows)]
+pub(crate) fn middle(renderer: *mut SDL_Renderer) -> f32 {
+    // SAFETY: a live renderer; the surfaces are freed here.
+    unsafe {
+        let read = SDL_RenderReadPixels(renderer, std::ptr::null());
+        SDL_SetFloatProperty(SDL_GetSurfaceProperties(read), SDL_PROP_SURFACE_SDR_WHITE_POINT_FLOAT, 1.0);
+        SDL_SetStringProperty(SDL_GetSurfaceProperties(read), SDL_PROP_SURFACE_TONEMAP_OPERATOR_STRING, c"none".as_ptr());
+        let floats = SDL_ConvertSurface(read, SDL_PIXELFORMAT_RGBA128_FLOAT);
+        assert!(!floats.is_null(), "{}", error());
+        let row = (*floats).pixels.cast::<u8>().add((*floats).h as usize / 2 * (*floats).pitch as usize);
+        let red = *row.cast::<f32>().add((*floats).w as usize / 2 * 4);
+        SDL_DestroySurface(read);
+        SDL_DestroySurface(floats);
+        red
+    }
+}
+
+// SDL marks what it reads back with the white it read itself, so a screenshot came out too dark.
+#[cfg(windows)]
+#[test]
+fn a_screenshot_is_as_bright_as_the_screen_the_window_is_on_now() {
+    let (moved, made) = on_a_darker_screen(|renderer| {
+        // SAFETY: a live renderer.
+        unsafe { assert!(SDL_SetRenderDrawColor(renderer, 128, 128, 128, 255) && SDL_RenderClear(renderer)) };
+        capture_frame_rgba(renderer).unwrap().2[0]
+    });
+    assert!(made > 90, "{made}");
+    assert!(moved.abs_diff(made) <= 1, "{moved} for {made}");
 }
 
 // nightjar#132: SDL kept the screen awake from the first window until Nightjar quit.
@@ -931,4 +1163,22 @@ fn ios_audio_session_close_patch_is_wired_for_ios_and_tvos_only() {
     assert!(patch.contains("AVAudioSessionSetActiveOptionNotifyOthersOnDeactivation"));
     assert!(include_str!("../../ios-deps.sh").contains("ios-audio-session-close.patch"));
     assert!(!include_str!("../../macos-deps.sh").contains("ios-audio-session-close.patch"));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_trackpad_scrolls_a_mac_host_as_far_as_the_fingers_go() {
+    let start = std::time::Instant::now();
+    let at = |ms| start + std::time::Duration::from_millis(ms);
+    // Thirty points for a notch there, ten here: a third of a notch for the same way.
+    let mut lock = ScrollAxisLock::for_host(30);
+    let (_, y) = lock.filter((0.0, -0.3), at(0));
+    assert!((y + 0.1).abs() < 1e-6, "{y}");
+    // A whole ten points inside the swipe are a trackpad's too.
+    let (_, y) = lock.filter((0.0, -1.0), at(8));
+    assert!((y + 1.0 / 3.0).abs() < 1e-6, "{y}");
+    // A mouse wheel's notch stays one, and so does everything for a PC that says nothing.
+    assert_eq!(lock.filter((0.0, -1.0), at(400)), (0.0, -1.0));
+    let mut plain = ScrollAxisLock::for_host(-1);
+    assert_eq!(plain.filter((0.0, -0.3), at(0)), (0.0, -0.3));
 }

@@ -98,7 +98,7 @@ impl InlineSender {
                 header_bytes,
             )
         });
-        let (mut picture, link_time) = self.select_route_and_pace(
+        let (picture, link_time) = self.select_route_and_pace(
             ctx,
             peer,
             wire_frame,
@@ -112,6 +112,15 @@ impl InlineSender {
         // bitrates) costs that frame and a keyframe, not the
         // session.
         let packetize_started = Instant::now();
+        // The Mac's encoder hands a picture over later than the turn that submitted it; the time it
+        // worked on it counts too.
+        #[cfg(target_os = "macos")]
+        let processing_started = frame
+            .ready_at
+            .and_then(|ready| ready.checked_sub(encode))
+            .map_or(processing_started, |submitted| {
+                submitted.min(processing_started)
+            });
         let processing = micros(packetize_started.saturating_duration_since(processing_started));
         let options = ctx
             .s
@@ -127,7 +136,7 @@ impl InlineSender {
                 frame.idr,
                 frame.after_invalidation,
                 timestamp,
-                processing,
+                crate::video_send::moonlight_us(frame.presentation, packetize_started),
                 fec,
                 options,
             );
@@ -156,7 +165,7 @@ impl InlineSender {
                     frame.idr,
                     frame.after_invalidation,
                     timestamp,
-                    processing,
+                    crate::video_send::moonlight_us(frame.presentation, packetize_started),
                     &plan,
                     options,
                 );
@@ -295,14 +304,6 @@ impl InlineSender {
                     send_started,
                     finished,
                 );
-                picture.after_batch(
-                    &mut self.recv_burst,
-                    &self.network_pacer,
-                    stride,
-                    wire_overhead,
-                    count,
-                    sent_count,
-                );
                 first_sent.get_or_insert(finished);
                 send_time += finished.duration_since(send_started);
                 if self.trace_send {
@@ -428,7 +429,10 @@ impl InlineSender {
             if let Some(claim) = claim.filter(|_| !unrecoverable) {
                 let stamps =
                     claim.sent(polled, packetize_started, first_sent.unwrap_or(sent), sent);
-                performance.record_stages(&stamps, processing);
+                performance.record_stages(
+                    &stamps,
+                    crate::video_send::moonlight_us(Some(claim.key), packetize_started),
+                );
                 ctx.s
                     .record_sent(wire_frame, timestamp, &stamps, self.start);
             }

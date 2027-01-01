@@ -15,7 +15,7 @@ The console is Rubylight's web page on the PC, at **https://localhost:47990**. *
 | **Work** | Set up [Work](workstation-mode.md), a second Windows desktop for work, and choose which devices may use it. |
 | **Devices** | Pair a device, choose what it can do and set its stream preferences. |
 | **Settings** | Start with **Quick settings** for **Smoothness**, **Picture**, **Sound** and **Controls**. Search once across all settings or open **Expert** for the encoder, capture and codecs. |
-| **Help** | The PC's address for a device that doesn't find it, **Log analysis**, the **Graphics card check** and the **Support bundle**. |
+| **Help** | The PC's address for a device that doesn't find it, **Log analysis**, the **Graphics card check** and **Report a problem**, with the support bundle. |
 | **Advanced → Troubleshoot** | Restart or quit Rubylight, arrange the displays and bring back the saved layout, check the Windows session, the USB/IP driver and the co-op helper, and find crash reports and **Settings backup**. |
 | **Advanced → Sessions** | What streams now and the streams that ended, with why each ended. |
 | **Advanced → Clips** | Instant replays and recordings saved on this PC, with the live replay and recording controls while a device streams ([Stream DVR and clips](configuration.md#stream-dvr-and-clips)). |
@@ -37,7 +37,7 @@ On the PC running Rubylight, keep the suggested username `admin` or change it, t
 
 1. On **Home**, check the game and connected device. **Network round trip** measures how long a message takes to reach the device and return. Capture, encoding, decoding and display add time of their own. **Network jitter** shows how much the timing varies. If it says **Waiting for PC**, wait for the next update.
 2. Select the stream health row to open **Stream details**. Compare frame rate, bitrate and host frame time over the last two minutes. The timing breakdown shows where the PC spent time capturing, converting, encoding and sending frames.
-3. Choose **Copy diagnostics** there while the problem is happening, and paste it into your report. After the stream ends, **Advanced → Sessions** shows how it ran and **How it ended**. For ongoing issues, open **Help**. **Log analysis** explains known failures and **Download support bundle** makes the file for a bug report.
+3. Choose **Copy diagnostics** there while the problem is happening, and paste it into your report. After the stream ends, **Advanced → Sessions** shows how it ran and **How it ended**. For ongoing issues, open **Help**. **Log analysis** explains known failures, **Download support bundle** makes the file for a bug report, and **Open a report** opens the form for it.
 
 ### Stream tips
 
@@ -75,7 +75,7 @@ In Nightjar, open the **Control Center** for common actions. **More** opens the 
 | --- | --- |
 | **Leave** | Your stream stops. The game normally keeps running on the PC so you can return. **More → Power → Leave and restore PC** also gives the PC its screen and sound back on supported hosts. |
 | **Pause** | The PC pauses the game’s processes. Choose **Resume game** to carry on. |
-| **Quit game** | Closes the game on the PC. Save first. Your device needs [Host control](#devices-and-permissions) and **Launch apps**. |
+| **Quit game** | Closes the game on the PC. Save first. Your device needs [Host control](#devices-and-permissions) and **Launch apps**, and only the device that started the game or took it over can quit it. |
 
 **Switch apps on Android.** During a single-screen game you can switch apps for up to two minutes without picture-in-picture. Video still uses data. Audio, microphone, input and clipboard sync pause. Return from Recents or tap the stream notification. Locking the screen, using the app PIN, a second display or USB forwarding can end the connection sooner.
 
@@ -128,17 +128,17 @@ Work uses your signed-in Windows account. Grant access only to trusted devices. 
 
 ## Sharing with a device
 
-Each needs a permission you give the device on **Devices** (**Settings** beside the device), and those marked off by default also a switch in **Settings**:
+The clipboard, files and folders need a permission you give the device on **Devices** (**Settings** beside the device), and file transfer also a switch in **Settings**:
 
 - **Clipboard**: text and images copied on either side reach the other.
 - **File transfer** (off by default): send files to the PC and fetch them back ([File transfer](configuration.md#file-transfer)).
 - **Shared folders**: browse and download from folders you share, and upload with a write grant ([Shared folders](configuration.md#shared-folders)).
-- **USB devices** (off by default): a USB device plugged into the device appears on the PC during a stream ([USB forwarding](usb-forwarding.md)).
+- **USB devices** (off until you press **Set up** once under **Devices**): a wheel, a joystick or a drive plugged into the device works on the PC during a stream. Your own devices with **Keyboard** and **Mouse** may use it then ([USB devices](usb-forwarding.md)).
 
 [Privacy](privacy.md#your-own-devices) says what each permission lets a device read or change.
 
 ## Updates and backups
 
-Rubylight checks for a new release once an hour; the console and the tray menu then name the new version, and it installs only when you choose. **Settings → This PC → Updates** has **Check now**, **Install when idle** and **Install now**. **Install now** ends the running stream while Rubylight restarts; **Install when idle** waits for a quiet minute. **Automatic updates** is on **Notify only** by default; choose **Install automatically** if you would rather never think about updates and accept an update at a time you are not watching ([Updates](configuration.md#updates)).
+Rubylight checks for a new release once a day; the console and the tray menu then name the new version, and it installs only when you choose. **Settings → This PC → Updates** has **Check now**, **Install when idle** and **Install now**. **Install now** ends the running stream while Rubylight restarts; **Install when idle** waits for a quiet minute. **Automatic updates** is on **Notify only** by default; choose **Install automatically** if you would rather never think about updates and accept an update at a time you are not watching ([Updates](configuration.md#updates)).
 
 **Settings backup** (**Advanced → Troubleshoot**) puts the settings, apps, covers, device settings, game settings files and webhooks in one file, with **Download backup** or the tray's **Back up settings**; the pairing identity and sign-in go in only when you choose. **Restore from file** shows what changes, saves the current settings first and restarts the host ([Settings backup and restore](configuration.md#settings-backup-and-restore)).

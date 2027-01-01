@@ -19,7 +19,7 @@ param(
     # the Steam Streaming Speakers as a capture-only sink (device-stream-isolated-host).
     [string] $HostExe = 'C:\src\butterpollo-release\nj-e2e-host\butterpollo.exe',
     [string] $HostConfig = 'C:\tests\njrf',
-    [string] $Bind = '192.168.4.69',
+    [string] $Bind = '192.168.6.69',
     [int] $Port = 48463,
     # The work folder on the NUC.
     [string] $Work = '~/deck',

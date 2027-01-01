@@ -13,6 +13,9 @@ fn main() {
             .expect("libdrm development files are needed for GPU buffer synchronization");
         cc::Build::new()
             .file("csrc/cast.c")
+            // Only the tests take it out of the library.
+            .file("csrc/cast_test.c")
+            .file("csrc/copy.c")
             .file("csrc/early.c")
             .includes(&pipewire.include_paths)
             .includes(&drm.include_paths)

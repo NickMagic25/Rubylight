@@ -538,6 +538,40 @@ async fn console_pairing_decisions_apply_only_to_the_displayed_wait() {
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
 }
 
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn work_is_private_and_refuses_changes_on_macos() {
+    const ROUTE: &str = "/api/workstations";
+    let f = Fixture::new();
+    signed_up(&f);
+    let response = console_request(&f, "GET", ROUTE, &[], None).await;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    assert!(!token_catalog().iter().any(|scope| scope.path == ROUTE));
+    let login = log_in(&f).await;
+    let cookie = format!(
+        "__Host-apollo_session={}",
+        login["access_token"].as_str().unwrap()
+    );
+    let headers = [
+        ("Cookie", cookie.as_str()),
+        ("X-CSRF-Token", login["csrf_token"].as_str().unwrap()),
+    ];
+    let response = console_request(&f, "GET", ROUTE, &headers, None).await;
+    assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+    let status = value(response, StatusCode::OK).await;
+    assert_eq!(status["enabled"], false);
+    assert_eq!(status["setup_state"], "blocked");
+    assert_eq!(
+        status["setup_message"],
+        butterpollo_stream::workstation::MACOS_UNAVAILABLE
+    );
+    assert_eq!(status["background_start"]["open"], false);
+    let change = json!({"op":"profile","expected_revision":0,"profile":"protect_local_gaming"});
+    let response = console_request(&f, "POST", ROUTE, &headers, Some(change)).await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+}
+
+#[cfg(any(windows, target_os = "linux"))]
 #[tokio::test]
 async fn workstation_setup_is_private_and_writes_need_csrf_and_current_revision() {
     const ROUTE: &str = "/api/workstations";
@@ -809,5 +843,50 @@ fn direct_conversion_is_saved_as_one_word_at_every_level() {
             let config = butterpollo_stream::stream::effective_config(&f.host, &launch).unwrap();
             assert_eq!(Choice::of(&config), choice, "{sent} over {host}");
         }
+    }
+}
+
+#[tokio::test]
+async fn microphone_check_requires_local_session_and_csrf_before_opening_audio() {
+    const ROUTE: &str = "/api/config/test-microphone";
+    let f = Fixture::new();
+    signed_up(&f);
+    assert!(!token_catalog().iter().any(|scope| scope.path == ROUTE));
+    let login = log_in(&f).await;
+    let cookie = format!(
+        "__Host-apollo_session={}",
+        login["access_token"].as_str().unwrap()
+    );
+    let session = ("Cookie", cookie.as_str());
+    for (headers, status) in [
+        (vec![], StatusCode::UNAUTHORIZED),
+        (
+            vec![session, ("Forwarded", "for=192.0.2.1")],
+            StatusCode::FORBIDDEN,
+        ),
+        (vec![session], StatusCode::BAD_REQUEST),
+    ] {
+        let response = console_request(&f, "POST", ROUTE, &headers, Some(json!({}))).await;
+        assert_eq!(response.status(), status);
+    }
+}
+
+#[tokio::test]
+async fn startup_is_hidden_for_an_isolated_host_and_writes_need_csrf() {
+    let f = Fixture::new();
+    signed_up(&f);
+    let login = log_in(&f).await;
+    let cookie = format!(
+        "__Host-apollo_session={}",
+        login["access_token"].as_str().unwrap()
+    );
+    let headers = [("Cookie", cookie.as_str())];
+    for route in ["/api/autostart", "/api/before-sign-in"] {
+        let res = console_request(&f, "GET", route, &headers, None).await;
+        assert_eq!(value(res, StatusCode::OK).await["enabled"], Value::Null);
+        let body = json!({"enabled": false});
+        let res = console_request(&f, "POST", route, &headers, Some(body)).await;
+        let refused = value(res, StatusCode::BAD_REQUEST).await;
+        assert!(refused["error"].as_str().unwrap().contains("CSRF"));
     }
 }

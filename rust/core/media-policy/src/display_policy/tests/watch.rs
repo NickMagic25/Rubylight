@@ -1013,3 +1013,240 @@ fn a_display_connected_but_off_before_the_stream_stays_the_users_to_switch_on() 
             .is_empty()
     );
 }
+
+/// What a stream does with drops of its display in a second-by-second fake: the display's
+/// heartbeat looks once a second, and another program answers a layout by switching the display
+/// off a second later for as long as `answers` lasts.
+struct DropFake {
+    start: std::time::Instant,
+    drops: DropWatch,
+    wait: std::time::Duration,
+    off_since: Option<u64>,
+    answers: usize,
+    answer_at: Option<u64>,
+    /// How long after a layout the other program answers it.
+    answer_after: u64,
+    /// How many of the next layouts Windows refuses.
+    refuses: usize,
+    refused: Vec<u64>,
+    layouts: Vec<u64>,
+    switched_on: Vec<u64>,
+    longest_off: u64,
+}
+
+impl DropFake {
+    fn new(answers: usize) -> Self {
+        Self {
+            start: std::time::Instant::now(),
+            drops: DropWatch::default(),
+            wait: std::time::Duration::ZERO,
+            off_since: None,
+            answers,
+            answer_at: Some(1),
+            answer_after: 1,
+            refuses: 0,
+            refused: Vec::new(),
+            layouts: Vec::new(),
+            switched_on: Vec::new(),
+            longest_off: 0,
+        }
+    }
+
+    fn at(&self, s: u64) -> std::time::Instant {
+        self.start + std::time::Duration::from_secs(s)
+    }
+
+    fn lay_out(&mut self, s: u64) {
+        self.layouts.push(s);
+        self.answer_at = Some(s + self.answer_after);
+    }
+
+    fn run(&mut self, seconds: std::ops::Range<u64>) {
+        for s in seconds {
+            let now = self.at(s);
+            if self.answers > 0 && self.off_since.is_none() && self.answer_at == Some(s) {
+                self.answers -= 1;
+                self.off_since = Some(s);
+            }
+            if let Some(since) = self.off_since
+                && now.duration_since(self.at(since)) >= self.wait
+            {
+                self.off_since = None;
+                self.longest_off = self.longest_off.max(s - since);
+                self.switched_on.push(s);
+                if self.drops.dropped(now, false) == DropAction::LayOut {
+                    self.lay_out(s);
+                }
+            }
+            if let Some(wait) = self.drops.new_delay(now) {
+                self.wait = wait;
+            }
+            if self.drops.place_due(now, self.off_since.is_none()) {
+                if self.refuses > 0 {
+                    self.refuses -= 1;
+                    self.refused.push(s);
+                    self.drops.refused(now);
+                } else {
+                    self.lay_out(s);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_display_dropped_after_every_layout_is_not_laid_out_forever() {
+    let mut fake = DropFake::new(usize::MAX);
+    fake.run(0..3600);
+    // Two recoveries as ever, and the layout put back at most twice after that.
+    assert_eq!(fake.layouts.len(), DropWatch::FREE + DropWatch::PLACEMENTS);
+    assert_eq!(fake.switched_on.len(), 5);
+    assert!(fake.off_since.is_none(), "the display ends up on");
+    assert!(*fake.switched_on.last().unwrap() < 120);
+    // The capture shows the PC's main screen after 15 s without the display.
+    assert!(fake.longest_off <= 6);
+}
+
+#[test]
+fn a_program_that_always_answers_gets_a_handful_of_layouts_an_hour() {
+    for after in 1..=25 {
+        let mut fake = DropFake::new(usize::MAX);
+        fake.answer_after = after;
+        fake.run(0..3600);
+        let limit = DropWatch::FREE + DropWatch::PLACEMENTS;
+        assert!(fake.layouts.len() <= limit, "{after} s: {:?}", fake.layouts);
+        assert!(fake.off_since.is_none());
+    }
+}
+
+#[test]
+fn the_layout_returns_after_every_fight_of_a_long_stream() {
+    let mut fake = DropFake::new(0);
+    for fight in 0..5 {
+        let start = 1 + fight * 600;
+        fake.answers = 3;
+        fake.answer_at = Some(start);
+        fake.run(start..start + 600);
+        assert!(
+            fake.layouts.last() > fake.switched_on.last(),
+            "fight {fight}: {:?} after {:?}",
+            fake.layouts,
+            fake.switched_on
+        );
+        assert!(!fake.drops.holding());
+    }
+}
+
+#[test]
+fn a_refused_layout_is_tried_again_shortly_but_not_forever() {
+    // The third drop is at 5 s: 1, 2, and 3 with its wait of 2 s.
+    let mut fake = DropFake::new(3);
+    fake.refuses = 2;
+    fake.run(0..600);
+    assert_eq!(fake.switched_on, [1, 2, 5]);
+    assert_eq!(fake.refused, [20, 22]);
+    assert_eq!(fake.layouts, [1, 2, 24]);
+
+    let mut fake = DropFake::new(3);
+    fake.refuses = usize::MAX;
+    fake.run(0..3600);
+    assert_eq!(fake.refused, [20, 22, 24, 26]);
+    assert!(!fake.drops.placing());
+}
+
+#[test]
+fn a_reconnect_excuses_drops_only_briefly_while_the_monitors_are_left_alone() {
+    use std::time::Duration;
+    let start = std::time::Instant::now();
+    let at = |s: u64| start + Duration::from_secs(s);
+    let mut usual = DropWatch::default();
+    usual.excuse_return(at(0));
+    for s in 0..30 {
+        assert_eq!(usual.dropped(at(s), false), DropAction::LayOut);
+    }
+    let mut held = DropWatch::default();
+    for s in 0..3 {
+        held.dropped(at(s), false);
+    }
+    assert!(held.holding());
+    held.excuse_return(at(10));
+    assert_eq!(held.dropped(at(14), false), DropAction::LayOut);
+    assert_eq!(held.dropped(at(15), false), DropAction::LeaveAlone);
+    // Once all is calm, a return is as any other.
+    held.excuse_return(at(100));
+    assert_eq!(held.dropped(at(129), false), DropAction::LayOut);
+}
+
+#[test]
+fn a_display_dropped_twice_recovers_at_once_with_the_full_layout() {
+    let mut fake = DropFake::new(DropWatch::FREE);
+    fake.run(0..600);
+    assert_eq!(fake.switched_on, [1, 2]);
+    assert_eq!(fake.layouts, fake.switched_on);
+    assert!(!fake.drops.holding());
+    assert_eq!(fake.wait, std::time::Duration::ZERO);
+}
+
+#[test]
+fn once_the_display_stays_on_the_next_drop_is_the_first_again() {
+    let mut fake = DropFake::new(3);
+    fake.run(0..60);
+    assert_eq!(fake.layouts.len(), 3, "one layout came after the calm");
+    assert!(fake.drops.holding());
+    // It stays on for a minute: nothing is left of the rounds.
+    fake.run(60..200);
+    assert!(!fake.drops.holding());
+    assert_eq!(fake.wait, std::time::Duration::ZERO);
+    fake.answers = 2;
+    fake.answer_at = Some(200);
+    fake.run(200..400);
+    assert_eq!(fake.switched_on[3..], [200, 201]);
+    assert_eq!(fake.layouts[3..], [200, 201]);
+}
+
+#[test]
+fn a_display_that_keeps_dropping_stays_off_longer_up_to_a_limit() {
+    use std::time::Duration;
+    let start = std::time::Instant::now();
+    let mut watch = DropWatch::default();
+    let mut waits = Vec::new();
+    for i in 0..6 {
+        let now = start + Duration::from_secs(i * 8);
+        watch.dropped(now, false);
+        waits.extend(watch.new_delay(now).map(|wait| wait.as_secs()));
+    }
+    assert_eq!(waits, [2, 3, 5]);
+}
+
+#[test]
+fn a_drop_with_a_known_reason_does_not_count() {
+    use std::time::Duration;
+    let start = std::time::Instant::now();
+    let at = |s: u64| start + Duration::from_secs(s);
+    let mut watch = DropWatch::default();
+    // A monitor the user plugs in, however often.
+    for s in 0..5 {
+        assert_eq!(watch.dropped(at(s), true), DropAction::LayOut);
+    }
+    // The lock screen, a resume or the host's own change.
+    watch.excuse(at(5), DropWatch::OWN_CHANGE);
+    for s in 5..10 {
+        assert_eq!(watch.dropped(at(s), false), DropAction::LayOut);
+        assert_eq!(watch.new_delay(at(s)), None);
+    }
+    // The excuse is over: the usual two, then the display is only switched on.
+    assert_eq!(watch.dropped(at(10), false), DropAction::LayOut);
+    assert_eq!(watch.dropped(at(11), false), DropAction::LayOut);
+    assert_eq!(watch.dropped(at(12), false), DropAction::LeaveAlone);
+}
+
+#[test]
+fn monitors_left_on_at_once_stay_on() {
+    let start = std::time::Instant::now();
+    let monitor = vec!["monitor".to_string()];
+    let mut watch = LayoutWatch::default();
+    assert_eq!(watch.keep_on(&monitor), monitor);
+    assert!(watch.keep_on(&monitor).is_empty());
+    assert_eq!(watch.kept(), monitor);
+    assert_eq!(watch.observe(&monitor, start), LayoutAction::Wait);
+}

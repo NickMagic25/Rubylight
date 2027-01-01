@@ -728,3 +728,19 @@ round_trip!(
     |b| rate_change::RateChangeRequest::decode(b),
     |v| Some(v.encode().to_vec())
 );
+
+round_trip!(
+    running_game,
+    any::<Option<u32>>().prop_map(|app| crate::running_game::encode(app).to_vec()),
+    |b| crate::running_game::decode(b),
+    |v| Some(crate::running_game::encode(*v).to_vec())
+);
+
+proptest! {
+    #[test]
+    fn guests_changed_needs_version_one(bytes in vec(any::<u8>(), 0..64)) {
+        use crate::guests_changed::{NOTICE, decode};
+        prop_assert!(decode(&NOTICE));
+        prop_assert_eq!(decode(&bytes), bytes.first() == Some(&1));
+    }
+}

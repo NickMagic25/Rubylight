@@ -1,6 +1,8 @@
 //! Pure display session lifecycle state machine (launch -> pause -> roam -> second-screen ->
 //! crash-restore) without Windows or I/O dependencies.
-use crate::display_policy::{Arrangement, HostDisplay, LayoutWatch, PrimaryChange, PrimaryWatch};
+use crate::display_policy::{
+    Arrangement, DropAction, DropWatch, HostDisplay, LayoutWatch, PrimaryChange, PrimaryWatch,
+};
 use crate::framegen::Rate;
 use anyhow::Result;
 use std::time::{Duration, Instant};
@@ -416,6 +418,9 @@ pub struct RecoveryState {
     /// Only a live virtual display's first successful layout can hide monitor
     /// returns. Remember it across scale/layout retries, never across resume.
     pub live_layout: bool,
+    /// Something keeps switching the display off: this recovery changes no monitor, and neither
+    /// does one that follows without another drop.
+    pub leave_alone: bool,
     due: Instant,
     mode: bool,
 }
@@ -429,6 +434,7 @@ impl RecoveryState {
         Self {
             pending: false,
             live_layout: false,
+            leave_alone: false,
             due: now,
             mode: false,
         }
@@ -547,6 +553,10 @@ pub struct DisplaySessionMachine {
     pub phase: SessionPhase,
     pub recovery: RecoveryState,
     pub layout_watch: LayoutWatch,
+    /// Whether something keeps switching the stream's own display off.
+    pub display_drops: DropWatch,
+    /// How often the PC had resumed from sleep when this stream last looked.
+    pub resumes: Option<u64>,
     pub primary_watch: PrimaryWatch,
     /// Monotonic departure epoch when this stream last looked.
     pub departures: u64,
@@ -581,6 +591,8 @@ impl DisplaySessionMachine {
             phase: SessionPhase::Active { streams: 1 },
             recovery: RecoveryState::at(now),
             layout_watch: LayoutWatch::default(),
+            display_drops: DropWatch::default(),
+            resumes: None,
             primary_watch: PrimaryWatch::starting(now),
             departures,
             wake_layouts,
@@ -600,6 +612,8 @@ impl DisplaySessionMachine {
             phase: SessionPhase::Active { streams: 1 },
             recovery: RecoveryState::at(now),
             layout_watch: LayoutWatch::default(),
+            display_drops: DropWatch::default(),
+            resumes: None,
             primary_watch: PrimaryWatch::default(),
             departures: 0,
             wake_layouts: 0,
@@ -685,6 +699,22 @@ impl DisplaySessionMachine {
         }
     }
 
+    /// The stream's display is on again, or its HDR and mode came back late. `live`: a stream
+    /// shows it, so this is no resume. `drop`: something had switched it off since the last
+    /// recovery, then whether a monitor was plugged in. Without one, what the last drop decided
+    /// goes on for as long as the monitors are left alone.
+    pub fn begin_display_recovery(&mut self, live: bool, drop: Option<bool>, now: Instant) {
+        self.begin_recovery(now);
+        self.recovery.live_layout = live;
+        if !live {
+            self.display_drops.excuse_return(now);
+        }
+        self.recovery.leave_alone = match drop {
+            Some(arrived) => self.display_drops.dropped(now, arrived) == DropAction::LeaveAlone,
+            None => live && self.recovery.leave_alone && self.display_drops.holding(),
+        };
+    }
+
     /// Mark recovery complete once scale, layout, mode and HDR profile succeeded.
     /// Restores [`SessionPhase::Active`] with the preserved stream count when
     /// active streams are attached, or remains [`SessionPhase::Paused`] when none are.
@@ -711,6 +741,23 @@ impl DisplaySessionMachine {
     /// usual maintenance even if an unavailable HDR profile is still pending.
     pub fn layout_check_due(&mut self, now: Instant) -> bool {
         !self.recovery.layout_pending() && self.layout_watch.due(now)
+    }
+
+    /// The host itself just changed the mode or HDR of the stream's display.
+    pub fn own_display_change(&mut self, now: Instant) {
+        self.display_drops.excuse(now, DropWatch::OWN_CHANGE);
+    }
+
+    /// The PC resumed from sleep `resumes` times so far: a new one explains a drop of the
+    /// display for as long as the lock screen does.
+    pub fn notice_resume(&mut self, resumes: u64, now: Instant) {
+        if self
+            .resumes
+            .replace(resumes)
+            .is_some_and(|seen| seen != resumes)
+        {
+            self.display_drops.excuse(now, LayoutWatch::EXCUSE);
+        }
     }
 
     /// Observe whether another stream's display departed since last check.
@@ -750,8 +797,10 @@ impl DisplaySessionMachine {
         let returned_from_secure = std::mem::replace(&mut self.secure_desktop, secure) && !secure;
         if secure || returned_from_secure || session_changed {
             self.layout_watch.excuse(now);
+            self.display_drops.excuse(now, LayoutWatch::EXCUSE);
         }
         if departed || woke {
+            self.display_drops.excuse(now, DropWatch::OWN_CHANGE);
             Some(PrimaryChange::Display)
         } else if returned_from_secure {
             Some(PrimaryChange::Secure)

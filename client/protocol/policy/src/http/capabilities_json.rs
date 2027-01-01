@@ -42,6 +42,9 @@ impl Evidence {
         if let Some(target) = &self.game_quit_target {
             map.insert("gameQuitTarget".into(), Value::from(target.clone()));
         }
+        if self.game_is_desktop {
+            map.insert("gameIsDesktop".into(), Value::from(true));
+        }
         map.insert(
             "cursorShapeVersion".into(),
             Value::from(self.cursor_shape_version),
@@ -118,6 +121,10 @@ impl Evidence {
             Value::from(self.display_scale_version),
         );
         map.insert(
+            "scrollPointsPerNotch".into(),
+            Value::from(self.scroll_points_per_notch),
+        );
+        map.insert(
             "secondScreenVersion".into(),
             Value::from(self.second_screen_version),
         );
@@ -134,6 +141,7 @@ impl Evidence {
             "hdrDynamicControl".into(),
             Value::from(self.hdr_dynamic_control),
         );
+        map.insert("failureReason".into(), Value::from(self.failure_reason));
         map.insert(
             "internetPlayVersion".into(),
             Value::from(self.internet_play_version),
@@ -144,6 +152,12 @@ impl Evidence {
         );
         map.insert("usbOffered".into(), Value::from(self.usb_offered));
         map.insert("usbPermission".into(), Value::from(self.usb_permission));
+        if let Some(state) = self.usb_state {
+            map.insert(
+                "usbState".into(),
+                serde_json::to_value(state).unwrap_or_default(),
+            );
+        }
         map.insert(
             "imageClipboardOffered".into(),
             Value::from(self.image_clipboard_offered),
@@ -225,6 +239,14 @@ impl Evidence {
             Value::from(self.launch_curtain_offered),
         );
         map.insert(
+            "autoRateCheckVersion".into(),
+            Value::from(self.auto_rate_check_version),
+        );
+        map.insert(
+            "autoRateCheckOffered".into(),
+            Value::from(self.auto_rate_check_offered),
+        );
+        map.insert(
             "headphoneSurroundOffered".into(),
             Value::from(self.headphone_surround_offered),
         );
@@ -269,8 +291,16 @@ impl Evidence {
             Value::from(self.wifi_keepawake_version),
         );
         map.insert(
+            "guestLaunchVersion".into(),
+            Value::from(self.guest_launch_version),
+        );
+        map.insert(
             "screenChangeVersion".into(),
             Value::from(self.screen_change_version),
+        );
+        map.insert(
+            "guestsChangedVersion".into(),
+            Value::from(self.guests_changed_version),
         );
         map.insert(
             "privacyCurtainOffered".into(),
@@ -279,6 +309,10 @@ impl Evidence {
         map.insert(
             "monitorSwitchOffered".into(),
             Value::from(self.monitor_switch_offered),
+        );
+        map.insert(
+            "launchMonitorOffered".into(),
+            Value::from(self.launch_monitor_offered),
         );
         map.insert(
             "frameGenerationOffered".into(),
@@ -304,6 +338,9 @@ impl Evidence {
         }
         if let Some(v) = self.virtual_display_capable {
             map.insert("virtualDisplayCapable".into(), Value::from(v));
+        }
+        if let Some(v) = self.virtual_display_default {
+            map.insert("virtualDisplayDefault".into(), Value::from(v));
         }
         if let Some(v) = self.virtual_display_driver_ready {
             map.insert("virtualDisplayDriverReady".into(), Value::from(v));
@@ -378,6 +415,7 @@ impl Evidence {
             permission,
             server_commands,
             virtual_display_capable: opt_tri("virtualDisplayCapable")?,
+            virtual_display_default: opt_tri("virtualDisplayDefault")?,
             virtual_display_driver_ready: opt_tri("virtualDisplayDriverReady")?,
             virtual_display_hdr_capable: opt_tri("virtualDisplayHdrCapable")?,
             frame_limiter: opt_tri("frameLimiter")?,
@@ -393,6 +431,7 @@ impl Evidence {
                 .get("gameQuitTarget")
                 .and_then(Value::as_str)
                 .map(str::to_owned),
+            game_is_desktop: opt_bool("gameIsDesktop")?,
             cursor_shape_version: opt_i32("cursorShapeVersion", -1)?,
             frame_warp_version: opt_i32("frameWarpVersion", -1)?,
             frame_warp_protocol: opt_i32("frameWarpProtocol", -1)?,
@@ -417,6 +456,7 @@ impl Evidence {
             controller_identity_version: opt_i32("controllerIdentityVersion", -1)?,
             pipeline_rates_version: opt_i32("pipelineRatesVersion", -1)?,
             display_scale_version: opt_i32("displayScaleVersion", -1)?,
+            scroll_points_per_notch: opt_i32("scrollPointsPerNotch", -1)?,
             second_screen_version: opt_i32("secondScreenVersion", -1)?,
             stream_dvr_version: opt_i32("streamDvrVersion", -1)?,
             nvidia_enhancements,
@@ -424,10 +464,15 @@ impl Evidence {
                 .get("hdrDynamicControl")
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
+            failure_reason: opt_bool("failureReason")?,
             internet_play_version: opt_i32("internetPlayVersion", -1)?,
             away_wake_relay_version: opt_i32("awayWakeRelayVersion", -1)?,
             usb_offered: opt_bool("usbOffered")?,
             usb_permission: opt_bool("usbPermission")?,
+            usb_state: match obj.get("usbState") {
+                None => None,
+                Some(state) => Some(serde_json::from_value(state.clone()).ok()?),
+            },
             image_clipboard_offered: opt_bool("imageClipboardOffered")?,
             folders_offered: opt_bool("foldersOffered")?,
             folder_permission: opt_bool("folderPermission")?,
@@ -454,6 +499,8 @@ impl Evidence {
             stream_doctor_offered: opt_bool("streamDoctorOffered")?,
             launch_curtain_version: opt_i32("launchCurtainVersion", -1)?,
             launch_curtain_offered: opt_bool("launchCurtainOffered")?,
+            auto_rate_check_version: opt_i32("autoRateCheckVersion", -1)?,
+            auto_rate_check_offered: opt_bool("autoRateCheckOffered")?,
             headphone_surround_offered: opt_bool("headphoneSurroundOffered")?,
             hub_sync_offered: opt_bool("hubSyncOffered")?,
             party_audio_version: opt_i32("partyAudioVersion", -1)?,
@@ -472,9 +519,12 @@ impl Evidence {
             workstation_workspaces_offered: false,
             workstation_control_offered: false,
             wifi_keepawake_version: opt_i32("wifiKeepAwakeVersion", -1)?,
+            guest_launch_version: opt_i32("guestLaunchVersion", -1)?,
             screen_change_version: opt_i32("screenChangeVersion", -1)?,
+            guests_changed_version: opt_i32("guestsChangedVersion", -1)?,
             privacy_curtain_offered: opt_bool("privacyCurtainOffered")?,
             monitor_switch_offered: opt_bool("monitorSwitchOffered")?,
+            launch_monitor_offered: opt_bool("launchMonitorOffered")?,
             frame_generation_offered: opt_bool("frameGenerationOffered")?,
             dvr_download_offered: opt_bool("dvrDownloadOffered")?,
             workstation_agent_offered: opt_bool("workstationAgentOffered")?,

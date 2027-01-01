@@ -104,6 +104,11 @@ public final class HostFeed {
         this.listener = listener;
     }
 
+    /** The PCs as the page before this one had them, until the manager reports. */
+    void start(java.util.List<ComputerDetails> known) {
+        for (ComputerDetails pc : known) hosts.put(pc.uuid, pc);
+    }
+
     void bind() {
         bound = activity.bindService(new Intent(activity, ComputerManagerService.class), connection,
                 Service.BIND_AUTO_CREATE);
@@ -384,7 +389,13 @@ public final class HostFeed {
 
     /** The paired hosts, in the order they were first seen. */
     List<ComputerDetails> hosts() {
-        return new ArrayList<>(hosts.values());
+        List<ComputerDetails> visible = new ArrayList<>(hosts.values());
+        java.util.Set<String> hidden = com.limelight.computers.HiddenDevices.keys(activity);
+        if (!hidden.isEmpty()) {
+            visible.removeIf(pc -> hidden.contains(pc.uuid)
+                    && !(pc.state == ComputerDetails.State.ONLINE && pc.hasRunningGame()));
+        }
+        return visible;
     }
 
     ComputerDetails host(String uuid) {

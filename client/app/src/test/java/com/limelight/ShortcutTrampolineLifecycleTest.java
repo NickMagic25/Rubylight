@@ -94,6 +94,22 @@ public class ShortcutTrampolineLifecycleTest {
     }
 
     @Test
+    @Config(qualifiers = "notnight")
+    public void shortcutProgressUsesReadableTextOnADarkPanelInDayMode() {
+        android.preference.PreferenceManager.getDefaultSharedPreferences(RuntimeEnvironment.getApplication())
+                .edit().putString(com.limelight.ui.AppTheme.THEME, com.limelight.ui.AppTheme.THEME_DARK).commit();
+        ActivityController<Trampoline> controller = Robolectric.buildActivity(Trampoline.class, intent()).create();
+        try {
+            TextView message = ShadowDialog.getLatestDialog().findViewById(android.R.id.message);
+            assertTrue(androidx.core.graphics.ColorUtils.calculateContrast(message.getCurrentTextColor(),
+                    controller.get().getColor(R.color.night_surface)) >= 4.5);
+        } finally {
+            controller.get().finish();
+            controller.destroy();
+        }
+    }
+
+    @Test
     public void uuidShortcutDoesNotOpenAnUnusedDatabase() {
         ActivityController<Trampoline> controller = Robolectric.buildActivity(Trampoline.class, intent()).create();
         assertEquals(0, controller.get().databaseOpens);
@@ -218,7 +234,7 @@ public class ShortcutTrampolineLifecycleTest {
             activity = controller.get();
             computer.uuid = "5d16bcc0-992e-4b09-a76c-9a94243015f8";
             computer.name = "PC";
-            computer.macAddress = "02:7c:16:b4:13:4f";
+            computer.macAddress = "02:3c:5a:b7:2d:6e";
             computer.state = ComputerDetails.State.OFFLINE;
             computer.pairState = PairingManager.PairState.PAIRED;
             ComputerManagerService service = new ComputerManagerService();

@@ -22,7 +22,10 @@ fn active() -> MutexGuard<'static, Option<Arc<str>>> {
 }
 
 fn video_driver() -> Option<&'static str> {
-    if env::var_os("WAYLAND_DISPLAY").is_some_and(|s| !s.is_empty()) {
+    if crate::process::boot::private_only() {
+        None
+    } else if !rubylight_linux_desktop::game_mode::active() && rubylight_linux_desktop::is_wayland()
+    {
         Some("wayland")
     } else if env::var("DISPLAY").is_ok_and(|s| s.starts_with(':') || s.starts_with("unix:")) {
         Some("x11")
@@ -200,7 +203,6 @@ fn helper_command(child: UnixDatagram) -> Result<Command> {
                 "LANG",
                 "DISPLAY",
                 "XAUTHORITY",
-                "WAYLAND_DISPLAY",
                 "LIBGL_ALWAYS_SOFTWARE",
             ]
             .into_iter()
@@ -209,6 +211,11 @@ fn helper_command(child: UnixDatagram) -> Result<Command> {
         .env("SDL_VIDEO_DRIVER", video)
         .env("SDL_TOUCH_MOUSE_EVENTS", "0")
         .env("SDL_VIDEO_ALLOW_SCREENSAVER", "1");
+    // Not the one this host was started with: the compositor may have been started again since.
+    if video == "wayland" {
+        let socket = rubylight_linux_desktop::display().context("no compositor is running")?;
+        command.env("WAYLAND_DISPLAY", socket);
+    }
     // Use the native X11 framebuffer. Wayland has no SDL window framebuffer
     // and needs the compositor-compatible renderer selected by SDL.
     if video == "x11" {
@@ -281,6 +288,40 @@ fn helper() -> Result<()> {
         PopupOutcome::Cancelled => b"cancel",
     })?;
     Ok(())
+}
+
+#[test]
+fn questions_go_to_the_compositor_that_was_started_again() {
+    use std::os::unix::net::UnixListener;
+    const CHILD: &str = "RUBYLIGHT_TEST_NEXT_COMPOSITOR";
+    if let Some(next) = env::var_os(CHILD) {
+        assert_eq!(video_driver(), Some("wayland"));
+        let command = helper_command(UnixDatagram::pair().unwrap().1).unwrap();
+        let given = command
+            .get_envs()
+            .find(|(key, _)| *key == "WAYLAND_DISPLAY");
+        assert_eq!(given.unwrap().1.unwrap(), next);
+        return;
+    }
+    let runtime = tempfile::tempdir().unwrap();
+    let next = runtime.path().join("wayland-1");
+    let _next = UnixListener::bind(&next).unwrap();
+    // The first one died, or the host was started before there was one.
+    drop(UnixListener::bind(runtime.path().join("wayland-0")).unwrap());
+    for inherited in [Some("wayland-0"), None] {
+        let mut child = Command::new(env::current_exe().unwrap());
+        child
+            .arg("questions_go_to_the_compositor_that_was_started_again")
+            .env(CHILD, &next)
+            .env("XDG_RUNTIME_DIR", runtime.path())
+            .env("XDG_SESSION_TYPE", "wayland")
+            .env("XDG_CURRENT_DESKTOP", "sway")
+            .env_remove("WAYLAND_DISPLAY");
+        if let Some(inherited) = inherited {
+            child.env("WAYLAND_DISPLAY", inherited);
+        }
+        assert!(child.status().unwrap().success());
+    }
 }
 
 #[test]

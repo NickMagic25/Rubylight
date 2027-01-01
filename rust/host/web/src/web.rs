@@ -3,7 +3,9 @@ mod advice;
 mod apps;
 mod assistant;
 mod auth;
+mod autostart;
 mod backup;
+mod before_sign_in;
 mod clients;
 mod coop;
 #[cfg(any(test, feature = "test-support"))]
@@ -13,6 +15,8 @@ pub use clients::pairing_qr;
 mod config;
 mod displays;
 pub(crate) mod dvr;
+#[cfg(windows)]
+mod firewall;
 mod folder_status;
 mod gamepad_driver;
 mod graphics_check;
@@ -25,6 +29,7 @@ mod radeon;
 mod session;
 mod session_guests;
 mod tokens;
+mod usb;
 mod webhooks;
 mod webrtc_routes;
 #[path = "work_browser.rs"]
@@ -52,6 +57,7 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 #[cfg(test)]
 use std::time::{Duration, Instant};
+pub(crate) use usb::turn_usb_on;
 pub use webrtc_routes::GUEST_POLICY;
 #[cfg(test)]
 use webrtc_routes::{APP_POLICY, app_file};
@@ -195,7 +201,10 @@ async fn guard(State(h): State<Shared>, request: Request, next: Next) -> Respons
     }
     let fresh_password = path == "/api/password" && h.credentials.read().unwrap().is_none();
     let api_token = token_authenticated(&h, request.headers(), path, method.as_str());
-    if path == "/api/private-networks" {
+    if matches!(
+        path,
+        "/api/private-networks" | "/api/config/test-microphone"
+    ) {
         if api_token
             || !request.extensions().get::<Connection>().is_some_and(|c| {
                 butterpollo_stream::network::browser_on_this_pc(c.peer, c.local, request.headers())
@@ -203,7 +212,11 @@ async fn guard(State(h): State<Shared>, request: Request, next: Next) -> Respons
         {
             return error(
                 StatusCode::FORBIDDEN,
-                "Manage networks in the console on this PC",
+                if path == "/api/config/test-microphone" {
+                    "Open the console on this PC to test the microphone."
+                } else {
+                    "Manage networks in the console on this PC"
+                },
             );
         }
         // Enrollment exposes sign-in links. Require a session for authenticated()
@@ -393,6 +406,23 @@ pub(crate) async fn api(
     body: Bytes,
 ) -> Response {
     let path = uri.path();
+    #[cfg(windows)]
+    if method == Method::POST && path == "/api/config/test-microphone" {
+        let choice = h
+            .config
+            .read()
+            .unwrap()
+            .get("microphone_device", "auto")
+            .to_owned();
+        return match tokio::task::spawn_blocking(move || {
+            butterpollo_win_io::audio_route::mic_check::run(&choice)
+        })
+        .await
+        {
+            Ok(report) => Json(report).into_response(),
+            Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "Microphone test failed."),
+        };
+    }
     let close_target = if method == Method::POST && path == "/api/apps/close" {
         butterpollo_stream::nvhttp::QuitTarget::capture(&h)
     } else {
@@ -465,6 +495,10 @@ pub(crate) async fn api(
     }
     if path == "/api/gamepad-driver" || path == "/api/gamepad-driver/repair" {
         return gamepad_driver::handle(&h, &method, path).await;
+    }
+    #[cfg(windows)]
+    if method == Method::POST && path == "/api/firewall/allow" {
+        return firewall::allow(&h).await;
     }
     // The app editor's game settings files: which devices have a saved copy. Console-only.
     if method == Method::GET && path == "/api/game-settings" {
@@ -633,6 +667,12 @@ pub(crate) async fn api(
             | ("PUT", "/api/clients/display-layout") => {
                 displays::handle(&h, method.as_str(), &uri, &data)?
             }
+            ("GET" | "POST", "/api/autostart") => {
+                autostart::handle(&h, (method == Method::POST).then_some(&data))?
+            }
+            ("GET" | "POST", "/api/before-sign-in") => {
+                before_sign_in::handle(&h, (method == Method::POST).then_some(&data))?
+            }
             ("GET" | "POST", "/api/private-networks") => {
                 butterpollo_stream::internet_play::networks(
                     &h,
@@ -700,19 +740,11 @@ pub(crate) async fn api(
             ("GET", "/api/rtsp/sessions") | ("GET", "/api/session/status") => {
                 session::handle(&h, method.as_str(), path)?
             }
-            ("GET", "/api/usb") => json!({"status":true,"devices":h.usb.list()}),
+            ("GET", "/api/usb") => usb::list(&h),
+            ("POST", "/api/usb/setup") => usb::set_up(&h)?,
             ("GET", "/api/usb/doctor") => butterpollo_stream::usb_doctor::status_json(&h)?,
             ("POST", "/api/usb/doctor/repair") => butterpollo_stream::usb_doctor::repair(&h)?,
-            ("POST", "/api/usb/detach") => {
-                let Some(id) = data.get("id").and_then(Value::as_u64) else {
-                    anyhow::bail!("id is missing");
-                };
-                // A device the driver kept is detached again here; its error is the answer.
-                if !h.usb.detach(id)? {
-                    anyhow::bail!("no forwarded USB device {id}");
-                }
-                json!({"status":true})
-            }
+            ("POST", "/api/usb/detach") => usb::detach(&h, &data)?,
             ("GET" | "POST", "/api/session/console") => {
                 session::console(&h, method.as_str(), &data)?
             }

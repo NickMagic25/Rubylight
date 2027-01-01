@@ -119,7 +119,7 @@ pub(in crate::input) fn recorded(
     asked: Arc<Mutex<Vec<Option<u32>>>>,
 ) -> Client {
     Client {
-        plug: Arc::new(move |_, session, _: &AtomicBool| {
+        plug: Arc::new(move |_, session, _, _: &AtomicBool| {
             asked.lock().unwrap().push(session);
             Ok(Box::new(Recorded(sent.clone())))
         }),
@@ -132,7 +132,7 @@ pub(in crate::input) fn client(
     plug: impl Fn(u8, &AtomicBool) -> Result<Box<dyn Device>> + Send + Sync + 'static,
 ) -> Client {
     Client {
-        plug: Arc::new(move |player, _, cancelled: &AtomicBool| plug(player, cancelled)),
+        plug: Arc::new(move |player, _, _, cancelled: &AtomicBool| plug(player, cancelled)),
         ..Client::open(None)
     }
 }
@@ -146,6 +146,80 @@ fn ready(client: &mut Client, slot: u32) {
         matches!(client.pads.get(&slot), Some(Place::Ready(_))).then_some(())
     });
     assert!(running.is_some(), "slot {slot} did not start");
+}
+
+#[test]
+fn duplicates_skip_only_successful_recent_writes_on_this_pad() {
+    let _alone = players_alone();
+    let sent = Arc::default();
+    let mut client = recorded(None, Arc::clone(&sent), Arc::default());
+    client.plug(0).unwrap();
+    ready(&mut client, 0);
+    for _ in 0..512 {
+        client.submit(0, 0, 0, 0, &[0; 4]).unwrap();
+    }
+    for percent in [50, 50] {
+        client.battery(0, 2, percent).unwrap();
+    }
+    for buttons in [1, 0, 1, 0] {
+        client.submit(0, buttons, 0, 0, &[0; 4]).unwrap();
+    }
+    let Some(Place::Ready(pad)) = client.pads.get_mut(&0) else {
+        panic!()
+    };
+    pad.submitted = Some(Instant::now() - RESUBMIT_AFTER);
+    client.submit(0, 0, 0, 0, &[0; 4]).unwrap();
+    client.unplug(0);
+    client.plug(0).unwrap();
+    ready(&mut client, 0);
+    let writes = sent.lock().unwrap();
+    assert_eq!(writes[0], Submit::default());
+    assert_eq!(writes[7], Submit::default());
+    assert_eq!(writes.len(), 8);
+    for (report, buttons) in writes[1..7].iter().zip([0, 1, 0, 1, 0, 0]) {
+        assert_eq!(report.battery, battery(2, 50));
+        assert_eq!(report.state.buttons, buttons);
+    }
+}
+
+#[test]
+fn failed_changes_and_liveness_probes_are_retried() {
+    struct Intermittent(Arc<Mutex<Vec<Submit>>>);
+    impl Device for Intermittent {
+        fn submit(&self, next: Submit) -> Result<()> {
+            let mut attempts = self.0.lock().unwrap();
+            attempts.push(next);
+            if attempts.len() % 2 == 1 {
+                return Err(anyhow!("write failed"));
+            }
+            Ok(())
+        }
+        fn feedback(&self) -> Result<Feedback> {
+            Ok(Feedback::default())
+        }
+    }
+    let _alone = players_alone();
+    let attempts = Arc::default();
+    let mut pad = Pad {
+        device: Box::new(Intermittent(Arc::clone(&attempts))),
+        _player: Player::reserve().unwrap(),
+        last: Submit::default(),
+        submitted: None,
+        rumble: 0,
+    };
+    let changed = Submit {
+        battery: battery(2, 50),
+        ..Default::default()
+    };
+    for next in [Submit::default(), changed, changed] {
+        pad.submitted = pad.submitted.map(|_| Instant::now() - RESUBMIT_AFTER);
+        let last = pad.last;
+        assert!(pad.submit(next).is_err());
+        assert_eq!(pad.last, last);
+        pad.submit(next).unwrap();
+        pad.submit(next).unwrap();
+    }
+    assert_eq!(attempts.lock().unwrap().len(), 6);
 }
 
 #[test]
@@ -483,6 +557,65 @@ fn devices_of_different_pads_never_share_a_name() {
         names
             .iter()
             .all(|name| name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+    );
+}
+
+#[test]
+fn a_streams_pads_stay_with_its_own_session_only_while_the_host_asks() {
+    // A PC that runs no background game: every session reads the pad, as it always did.
+    assert_eq!(stream_session(false, || panic!("nobody asks")), None);
+    assert_eq!(stream_session(true, || Some(3)), Some(3));
+    // The driver takes neither the services' session nor an unknown one. Such a host's pads
+    // stay with everybody, and a background game stays closed beside them.
+    for unfit in [None, Some(0), Some(u32::MAX)] {
+        assert_eq!(stream_session(true, || unfit), None, "{unfit:?}");
+    }
+}
+
+/// The session and the kind each pad of `client` is asked for, in the order of the slots.
+fn asked_for(mut client: Client, slots: u32) -> Vec<(Option<u32>, bool)> {
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let (noted, sent) = (asked.clone(), Arc::default());
+    client.plug = Arc::new(move |_, session, private, _: &AtomicBool| {
+        noted.lock().unwrap().push((session, private));
+        Ok(Box::new(Recorded(Arc::clone(&sent))))
+    });
+    for slot in 0..slots {
+        client.plug(slot).unwrap();
+        ready(&mut client, slot);
+    }
+    asked.lock().unwrap().clone()
+}
+
+#[test]
+fn each_pad_is_asked_for_whom_its_client_is_for_when_it_is_plugged_in() {
+    let _alone = players_alone();
+    // A background game's pad is its session's and nobody at the PC plugged it in.
+    assert_eq!(asked_for(Client::of_game(7), 1), [(Some(7), true)]);
+    assert_eq!(asked_for(Client::open(Some(7)), 1), [(Some(7), false)]);
+    assert_eq!(asked_for(Client::open(None), 1), [(None, false)]);
+
+    // A stream that was there before the host could run a background game: the controller
+    // that connects afterwards is for this session alone, and the next one after the host
+    // stopped is for everybody again.
+    let own = crate::process::current_session().ok();
+    let own = own.filter(|session| !matches!(*session, 0 | u32::MAX));
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let (noted, sent) = (asked.clone(), Arc::default());
+    let mut client = Client::of_stream();
+    client.plug = Arc::new(move |_, session, private, _: &AtomicBool| {
+        noted.lock().unwrap().push((session, private));
+        Ok(Box::new(Recorded(Arc::clone(&sent))))
+    });
+    for (slot, keep) in [(0, false), (1, true), (2, false)] {
+        keep_stream_pads_to_this_session(keep);
+        client.plug(slot).unwrap();
+        ready(&mut client, slot);
+    }
+    keep_stream_pads_to_this_session(false);
+    assert_eq!(
+        *asked.lock().unwrap(),
+        [(None, false), (own, false), (None, false)]
     );
 }
 

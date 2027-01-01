@@ -8,7 +8,7 @@ const power = await server.ssrLoadModule('/src/lib/power.ts');
 const { checkName, checkPowerStatus, checkState, idleSleep, readiness, systemNotes } = power;
 
 const wired = {
-  mac: 'aa:bb:cc:dd:ee:01', kind: 'ethernet', connected: true, route: true, broadcasts: ['192.168.4.255'], state: 'ready',
+  mac: 'aa:bb:cc:dd:ee:01', kind: 'ethernet', connected: true, route: true, broadcasts: ['192.168.6.255'], state: 'ready',
   checks: [{ id: 'wake_enabled', state: 'ok' }, { id: 'magic_packet', state: 'ok' }, { id: 'magic_packet_only', state: 'warning' }],
 };
 const wifi = { mac: 'aa:bb:cc:dd:ee:02', kind: 'wifi', connected: false, route: false, broadcasts: [], state: 'experimental', checks: [] };

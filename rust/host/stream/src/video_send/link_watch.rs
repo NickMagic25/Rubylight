@@ -692,7 +692,7 @@ mod tests {
     #[test]
     fn hot_path_reads_the_published_route_without_a_lookup() {
         let (watch, fake) = watch(Duration::from_secs(3600));
-        let client = peer("192.168.4.20:47998");
+        let client = peer("192.168.6.20:47998");
         assert_eq!(watch.get(client).bps, 1_000_000_000);
         assert_eq!(fake.lookups.load(Ordering::SeqCst), 1);
         fake.bps.store(100_000_000, Ordering::SeqCst);
@@ -700,7 +700,7 @@ mod tests {
             assert_eq!(watch.get(client).bps, 1_000_000_000);
         }
         // Another port on the same address takes the same route.
-        watch.get(peer("192.168.4.20:50000"));
+        watch.get(peer("192.168.6.20:50000"));
         assert_eq!(fake.lookups.load(Ordering::SeqCst), 1);
     }
 
@@ -709,7 +709,7 @@ mod tests {
     #[test]
     fn a_synchronous_route_leaves_its_mtu_to_the_watcher() {
         let (watch, fake) = watch(Duration::from_secs(3600));
-        let client = peer("192.168.4.20:47998");
+        let client = peer("192.168.6.20:47998");
         assert_eq!(watch.mtu(client), None);
         watch.get(client);
         for _ in 0..1000 {
@@ -722,7 +722,7 @@ mod tests {
     #[test]
     fn the_watcher_publishes_a_changed_link() {
         let (watch, fake) = watch(Duration::from_millis(10));
-        let client = peer("192.168.4.20:47998");
+        let client = peer("192.168.6.20:47998");
         watch.get(client);
         assert!(eventually(|| watch.mtu(client) == Some(9000)));
         fake.bps.store(100_000_000, Ordering::SeqCst);
@@ -736,7 +736,7 @@ mod tests {
     #[test]
     fn a_roamed_client_is_routed_at_once() {
         let (watch, fake) = watch(Duration::from_secs(3600));
-        watch.get(peer("192.168.4.20:47998"));
+        watch.get(peer("192.168.6.20:47998"));
         fake.bps.store(300_000_000, Ordering::SeqCst);
         let roamed = peer("[2001:db8::7]:47998");
         assert_eq!(watch.get(roamed).bps, 300_000_000);
@@ -1037,9 +1037,9 @@ mod tests {
     #[test]
     fn a_lookup_for_an_address_the_stream_left_is_dropped() {
         let mut state = State::default();
-        let old = peer("192.168.4.20:47998");
-        let new = peer("192.168.4.21:47998");
-        let newer = peer("192.168.4.22:47998");
+        let old = peer("192.168.6.20:47998");
+        let new = peer("192.168.6.21:47998");
+        let newer = peer("192.168.6.22:47998");
         let now = Instant::now();
         let now1 = now + Duration::from_millis(1);
         let now2 = now + Duration::from_millis(2);
@@ -1099,7 +1099,7 @@ mod tests {
     #[test]
     fn a_roaming_client_s_old_and_new_address_both_stay_routed() {
         let (watch, fake) = watch(Duration::from_secs(3600));
-        let old = peer("192.168.4.20:47998");
+        let old = peer("192.168.6.20:47998");
         let new = peer("10.0.0.7:47998");
         watch.get(old);
         watch.get(new);
@@ -1115,7 +1115,7 @@ mod tests {
     #[test]
     fn without_a_watcher_the_route_ages_out_after_the_interval() {
         let mut state = State::default();
-        let client = peer("192.168.4.20:47998");
+        let client = peer("192.168.6.20:47998");
         let now = Instant::now();
         state.insert(
             client,
@@ -1146,7 +1146,7 @@ mod tests {
     #[test]
     fn a_stale_route_is_reported_once_until_a_lookup_answers() {
         let mut state = State::default();
-        let client = peer("192.168.4.20:47998");
+        let client = peer("192.168.6.20:47998");
         let now = Instant::now();
         state.insert(
             client,
@@ -1173,7 +1173,7 @@ mod tests {
     #[test]
     fn dropping_the_watch_stops_its_thread() {
         let (watch, fake) = watch(Duration::from_millis(5));
-        watch.get(peer("192.168.4.20:47998"));
+        watch.get(peer("192.168.6.20:47998"));
         assert!(eventually(|| fake.lookups.load(Ordering::SeqCst) >= 2));
         drop(watch);
         // A lookup already under way may still finish.
@@ -1202,7 +1202,7 @@ mod tests {
             Box::new(NoOuter),
             Duration::from_millis(5),
         );
-        watch.get(peer("192.168.4.20:47998"));
+        watch.get(peer("192.168.6.20:47998"));
         assert!(eventually(|| calls.load(Ordering::SeqCst) >= 2));
         let started = Instant::now();
         drop(watch);
@@ -1222,7 +1222,7 @@ mod tests {
             Box::new(NoOuter),
             Duration::from_secs(3600),
         );
-        watch.get(peer("192.168.4.20:47998"));
+        watch.get(peer("192.168.6.20:47998"));
         assert!(watch.take_slowest() >= Duration::from_millis(3));
         assert_eq!(watch.take_slowest(), Duration::ZERO);
     }

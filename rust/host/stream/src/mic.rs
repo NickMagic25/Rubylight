@@ -1,7 +1,7 @@
 //! Client microphones (`butterpollo_session::mic` has the wire format). One
 //! receiver serves every session on the microphone port. The client
-//! speaking is decoded as its packets arrive and played into Steam
-//! Streaming Microphone by a render thread that runs only while it speaks;
+//! speaking is decoded as its packets arrive and sent to a virtual
+//! microphone by a render thread that runs only while it speaks;
 //! a second client is heard once the first has been quiet for a second.
 use crate::state::{Session, Shared};
 use anyhow::{Context, Result};
@@ -51,7 +51,7 @@ pub fn busy_for(h: &Shared, client: &str) -> bool {
                 .any(|w| w.code == MIC_BUSY_WARNING)
     })
 }
-/// Wait before opening Steam Streaming Microphone again after a failure.
+/// Wait before opening the microphone again after a failure.
 const RETRY: Duration = Duration::from_secs(5);
 const WARNING: &str = "microphone";
 const ROUTING_WARNING: &str = "microphone_default";
@@ -230,7 +230,7 @@ impl Receiver {
                 match butterpollo_win_io::net::receive_datagram(socket, &mut datagram) {
                     Ok((n, peer)) => {
                         failures = 0;
-                        self.receive(&datagram[..n], peer.ip().to_canonical());
+                        self.receive_from(&datagram[..n], peer);
                     }
                     Err(e)
                         if matches!(
@@ -483,6 +483,10 @@ impl Receiver {
         None
     }
 
+    fn receive_from(&mut self, datagram: &[u8], from: std::net::SocketAddr) {
+        self.receive(datagram, crate::network::media_client(from));
+    }
+
     fn receive(&mut self, datagram: &[u8], peer: std::net::IpAddr) {
         let (session, sequence) = if datagram.first().is_some_and(|&f| f & MIC_FLAG_AEAD != 0) {
             let Some((session, seq)) = self.resolve_aead(datagram, peer) else {
@@ -690,7 +694,7 @@ struct Output {
     /// A stopped render thread still installing or opening the device. The
     /// next one starts once it has gone, so they never share the device.
     stopping: Option<thread::JoinHandle<Result<()>>>,
-    /// Set by the render thread once Steam Streaming Microphone is open.
+    /// Set by the render thread once the virtual microphone is open.
     opened: Arc<AtomicBool>,
     retry: Option<Instant>,
 }
@@ -815,17 +819,36 @@ impl Drop for Output {
     }
 }
 
+#[cfg(windows)]
+mod usb;
+
 fn render(
     config: &Config,
     directory: &std::path::Path,
-    decoder: &Mutex<Option<OpusDecoder>>,
-    playout: &Mutex<Playout>,
-    stop: &AtomicBool,
+    decoder: &Arc<Mutex<Option<OpusDecoder>>>,
+    playout: &Arc<Mutex<Playout>>,
+    stop: &Arc<AtomicBool>,
     opened: &AtomicBool,
     warnings: &butterpollo_session::session::Warnings,
 ) -> Result<()> {
     let _com = ComGuard::new()?;
     let _priority = Priority::input();
+    #[cfg(windows)]
+    let _exclusive = audio_route::mic_check::forwarding();
+    #[cfg(windows)]
+    let Some(endpoint) = usb::steam_endpoint(
+        config.get("microphone_device", "auto"),
+        || endpoint(config),
+        audio_route::mic_check::steam_available,
+    )?
+    else {
+        if stop.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        return usb::play(directory, decoder, playout, stop, opened, warnings)
+            .context("Install USB audio and haptics support in Rubylight Setup or enable Steam Streaming Microphone.");
+    };
+    #[cfg(not(windows))]
     let endpoint = endpoint(config)?;
     // Stopped while installing: neither open the device nor move the defaults.
     if stop.load(Ordering::Acquire) {
@@ -866,6 +889,8 @@ fn render(
             None
         }
     };
+    #[cfg(windows)]
+    let _note = usb::Selection::new(warnings, "Steam Streaming Microphone");
     opened.store(true, Ordering::Release);
     // The level checks are calls into Windows' audio service, which can
     // stall: they run beside the render loop, never in it.

@@ -53,10 +53,14 @@ const LINGER: Duration = Duration::from_secs(60);
 /// How many feedback reports a slot keeps for its stream, which takes them
 /// every few milliseconds; rumble is a state, so the newest matter.
 pub const FEEDBACK_KEPT: usize = 16;
-/// How long a co-op launch waits for its player's game window: Nucleus
-/// Co-op's own start allows a minute from its last step, and Moonlight
-/// waits two for a launch.
+/// How long a launch waits for its player's game window to come back once
+/// the session runs.
 pub const WINDOW_WAIT: Duration = Duration::from_secs(90);
+/// How long after its request a launch is answered while Nucleus Co-op still
+/// starts the games: Moonlight and Nightjar wait 120 s, and show the
+/// host's reason only before that. The session's own start ends sooner when
+/// Nucleus hangs (`session::START_TIMEOUT`, from its last step).
+pub const START_WAIT: Duration = Duration::from_secs(110);
 /// How often a co-op stream looks at its session.
 const WATCH: Duration = Duration::from_millis(100);
 /// How long the Nucleus Co-op window the console opened gets to close.
@@ -382,8 +386,8 @@ mod stream;
 #[cfg(any(test, feature = "test-support"))]
 pub use apps::steam_arguments;
 pub use apps::{
-    CoopApp, configured, entries_of, entry_name, executable, file_name, names_executable,
-    starts_exe, starts_launcher,
+    CoopApp, configured, entries_of, entry_name, executable, file_name, install_dirs,
+    names_executable, starts_exe, starts_launcher,
 };
 pub(crate) use registry::PlayerLaunch;
 pub use registry::Registry;

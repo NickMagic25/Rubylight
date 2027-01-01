@@ -35,8 +35,12 @@ pub(in crate::stream) struct ControlPeer {
     pub(super) legacy: butterpollo_media_policy::packet::LegacyInput,
     pub(super) seen: Instant,
     pub(super) input_released: bool,
+    /// This earlier peripheral session yielded its input to the guest stream.
+    pub(super) guest_blocked: bool,
     pub(super) session: Option<Arc<Session>>,
     pub(super) inputs: Vec<input::Input>,
+    /// Which controllers the client has, so an overtaken packet unplugs none.
+    pub(super) joined_pads: super::joined_pads::JoinedPads,
     /// Only guests can lose their pads to a change of permission. Continue Here
     /// stops the old streams and gives each returning device a new launch.
     pub(super) announcements: Option<Box<Announcements>>,
@@ -61,6 +65,8 @@ pub(in crate::stream) struct ControlPeer {
     pub(super) roaming: bool,
     /// Whether the session is in the control socket's direct-UDP input table.
     pub(super) direct_input: bool,
+    /// Whether the USB devices its client brought before the launch were handed to the session.
+    pub(super) usb_joined: bool,
     /// Numbered input, for a stream whose launch asked, and what keeps a press that came
     /// together with its release long enough for a game to see.
     pub(super) repeat: Option<Box<super::input_repeat::PeerRepeat>>,
@@ -82,6 +88,9 @@ pub(in crate::stream) struct ControlPeer {
     pub(super) quick_suspend: super::quick_suspend::PeerSuspend,
     /// The launch curtain's state (0x5548), for a stream whose launch asked.
     pub(super) launch_curtain: super::launch_curtain::PeerCurtain,
+    pub(super) guest_revision: Option<((u64, u64), u64)>,
+    /// The Steam game the stream shows (0x555D), for a stream whose launch asked.
+    pub(super) running_game: super::running_game::PeerGame,
     /// The session's settings for control packets that read them.
     pub(super) config: PeerConfig,
     /// The display scale a client-drawn cursor's shapes are sized for, read off this thread.
@@ -137,8 +146,10 @@ impl ControlPeer {
             legacy: butterpollo_media_policy::packet::LegacyInput::new(launch.key_id),
             seen: Instant::now(),
             input_released: false,
+            guest_blocked: false,
             session,
             inputs: vec![],
+            joined_pads: Default::default(),
             announcements: launch
                 .guest()
                 .map(|_| Box::new(Announcements::new(h.device_guests.controller_epoch(launch)))),
@@ -155,6 +166,7 @@ impl ControlPeer {
             command_at: None,
             roaming: false,
             direct_input: false,
+            usb_joined: false,
             repeat: None,
             pad_taps: None,
             couch: Default::default(),
@@ -165,6 +177,9 @@ impl ControlPeer {
             clipboard_sync: Default::default(),
             quick_suspend: Default::default(),
             launch_curtain: Default::default(),
+            guest_revision: crate::extensions::guests_changed_stream(launch)
+                .then(|| super::guests::revision(h)),
+            running_game: Default::default(),
             config: Default::default(),
             cursor_scale: Default::default(),
             pre_active_packets: std::collections::VecDeque::new(),

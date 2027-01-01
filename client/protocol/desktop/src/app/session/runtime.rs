@@ -37,11 +37,61 @@ impl Drop for TimerResolution {
 /// How long the message of a stream the PC failed waits for the PC's reason.
 pub(super) const REASON_WAIT: Duration = Duration::from_secs(5);
 
+/// What ended a stream that nobody ended here.
+pub(crate) enum StreamEnd {
+    /// The engine's code, or the PC's. The words for it wait until the PC was asked.
+    Code {
+        code: i32,
+        http_port: u16,
+        /// [`Streaming::no_picture_yet`]: the stream never came up.
+        no_picture_yet: Option<bool>,
+        jumbo_untested: bool,
+    },
+    /// This device's own failure, in words already.
+    Words(String),
+}
+
+impl StreamEnd {
+    /// What the player reads, with the PC's own `reason` where it gave one ([`stream::end_text`]).
+    pub(super) fn text(self, reason: Option<&str>) -> Option<String> {
+        match self {
+            Self::Words(words) => Some(stream::doctor::with_host_reason(words, reason)),
+            Self::Code {
+                code,
+                http_port,
+                no_picture_yet,
+                jumbo_untested,
+            } => {
+                let text = stream::end_text(code, http_port, no_picture_yet, reason)?;
+                let test = jumbo_untested
+                    && reason.is_none_or(str::is_empty)
+                    && code == nightjar_core::session::error::NO_VIDEO_TRAFFIC;
+                Some(if test {
+                    format!("{text}\n\n{}", stream::jumbo_untested_text())
+                } else {
+                    text
+                })
+            }
+        }
+    }
+
+    /// How the page names it: a stream without a single picture never started, for the player.
+    pub(super) fn failure(&self) -> ui::Failure {
+        match self {
+            Self::Code {
+                no_picture_yet: Some(_),
+                ..
+            } => ui::Failure::Start,
+            _ => ui::Failure::Stream,
+        }
+    }
+}
+
 /// The end of a stream the PC failed, shown once the poll `seq` of PC `host` answered.
 pub(crate) struct PendingEnd {
     pub(crate) host: u64,
     pub(crate) seq: u64,
-    pub(super) ended: Option<String>,
+    pub(super) ended: Option<StreamEnd>,
     pub(crate) health: Option<String>,
     pub(super) again: Option<StreamAgain>,
     pub(crate) until: Instant,
@@ -125,10 +175,11 @@ impl App {
         if let Err(e) = self.store.save_recents(&self.launcher.recents) {
             eprintln!("nightjar: could not save recent games: {e}");
         }
+        self.tell_top_shelf();
     }
 
     /// Shows the message of a stream the PC failed once the poll after it answered, with the
-    /// PC's reason, or after `REASON_WAIT` without it.
+    /// PC's reason, or after `REASON_WAIT` as that of a PC that does not answer.
     pub(crate) fn show_pending_end(&mut self) {
         let Some(pending) = &self.pending_end else {
             return;
@@ -153,16 +204,21 @@ impl App {
     /// start, whose buttons reconnect, open the stream's settings and test the network.
     pub(super) fn show_stream_end(
         &mut self,
-        ended: Option<String>,
+        ended: Option<StreamEnd>,
         health: Option<String>,
         reason: Option<&str>,
         again: Option<StreamAgain>,
     ) {
+        let failure = ended.as_ref().map(StreamEnd::failure);
+        let ended = ended.and_then(|ended| ended.text(reason));
         let failed = ended.is_some();
         let Some((title, body)) = stream::doctor::after_stream(ended, health) else {
             return;
         };
-        let body = stream::doctor::with_host_reason(body, reason);
+        let title = match failure {
+            Some(ui::Failure::Start) => tr("The stream could not start"),
+            _ => title,
+        };
         // The card's button starts what `failed_launch` holds: never beside another start or
         // under another prompt, whose answer may start something else.
         let alone = matches!(self.launcher.dialog, Dialog::None) && !self.start_waits();
@@ -174,7 +230,7 @@ impl App {
                     Some(again.app),
                     None,
                     body,
-                    ui::Failure::Stream,
+                    failure.unwrap_or(ui::Failure::Stream),
                 );
             }
             // "Now playing on" may have come first; this stream's report waits for it.
@@ -301,7 +357,7 @@ impl App {
             repeat,
             streaming.shortcut_sheet.is_some(),
             self.overlay.session_page.is_some(),
-            page || self.overlay.menu.more,
+            self.overlay.menu.is_nested(),
         ) {
             MenuStep::Pass => {}
             MenuStep::Swallow => return true,
@@ -332,7 +388,6 @@ impl App {
             }
             MenuStep::ClosePage => {
                 self.overlay
-                    .menu
                     .back_from_page(&self.gui.ctx, &mut streaming.pending_command);
                 streaming.needs_redraw = true;
                 return true;
@@ -344,7 +399,7 @@ impl App {
                 return true;
             }
         }
-        // Y, X, LB and RB run their assigned tiles (LT and RT step the 4-pill tab bar).
+        // Y, X, LB and RB run their assigned tiles (LT and RT step from group to group).
         if kind == SDL_EVENT_GAMEPAD_BUTTON_DOWN
             && !page
             && self.overlay.session_page.is_none()
@@ -359,7 +414,7 @@ impl App {
                 return true;
             }
         }
-        // LT and RT step along the Control Center's rail, one module for each pull; on a page a
+        // LT and RT step through the Control Center's groups, one for each pull; on a page a
         // card opened, on the Session page and on the sheet they do nothing.
         if kind == SDL_EVENT_GAMEPAD_AXIS_MOTION {
             // SAFETY: union member read by event type.
@@ -429,8 +484,10 @@ impl App {
                 | SDL_EVENT_RENDER_DEVICE_RESET
                 | SDL_EVENT_RENDER_DEVICE_LOST
         ) {
-            self.gui.handle(event, Scale::of(self.window));
-            streaming.needs_redraw = true;
+            if !gui::beside_the_screen(event) {
+                self.gui.handle(event, Scale::of(self.window));
+                streaming.needs_redraw = true;
+            }
             return true;
         }
         false
@@ -438,7 +495,12 @@ impl App {
 
     /// Routes synthetic SC26 gamepad transitions into Control Center navigation or Launch Curtain
     /// dismissal/chords while cleaning up stick/repeat state on SC26 unplug.
-    pub(crate) fn dispatch_sc26_stream_events(&mut self, events: &[SDL_Event], route_local: bool) {
+    pub(crate) fn dispatch_sc26_stream_events(
+        &mut self,
+        events: &[SDL_Event],
+        route_local: bool,
+        wheel_armed: bool,
+    ) {
         if !route_local {
             self.stick_nav.clear();
             self.nav_repeat.clear();
@@ -450,7 +512,20 @@ impl App {
                 let pad_id = unsafe { event.gdevice.which.0 };
                 self.stick_nav.remove_pad(pad_id);
                 self.nav_repeat.remove_pad(pad_id);
+                self.remove_radial_pad(pad_id);
                 self.cancel_sc26_stream_pointer_buttons();
+                continue;
+            }
+            // Physical button edges are emitted even while HID reports go straight to the PC.
+            // Always consume an owner's release, including after the window lost focus.
+            if matches!(
+                kind,
+                SDL_EVENT_GAMEPAD_BUTTON_DOWN | SDL_EVENT_GAMEPAD_BUTTON_UP
+            ) && (self.overlay.radial_wheel.phase()
+                != nightjar_policy::radial_wheel::Phase::Idle
+                || (wheel_armed && kind == SDL_EVENT_GAMEPAD_BUTTON_DOWN))
+                && self.dispatch_radial_wheel_event(event, kind, false)
+            {
                 continue;
             }
             if !route_local {
@@ -500,10 +575,27 @@ pub(super) fn save_stream_settings(
         settings.overlay_size = size;
         discrete_changed = true;
     }
+    if let Some(metrics) = streaming.take_compact_metrics_change() {
+        settings.compact_overlay_metrics = metrics;
+        discrete_changed = true;
+    }
     discrete_changed |= streaming.keep_menu_changes(settings);
+    if streaming.menu_visible
+        && settings.control_center_favorites != streaming.settings.control_center_favorites
+    {
+        settings
+            .control_center_favorites
+            .clone_from(&streaming.settings.control_center_favorites);
+        discrete_changed = true;
+    }
     // Opened once, by whatever way: the connecting screen stops saying how.
     if streaming.menu_visible && !settings.control_center_opened {
         settings.control_center_opened = true;
+        discrete_changed = true;
+    }
+    let ready = streaming.toast.is_none() && streaming.has_picture();
+    if let Some(hint) = overlay.say_menu_hint(settings, streaming.menu_visible, ready) {
+        streaming.show_toast(hint);
         discrete_changed = true;
     }
     if overlay.offer_native_note(settings, &streaming.settings, split_active, || {
@@ -597,6 +689,7 @@ impl PendingSave {
 
 type OscLayouts = (
     Store,
+    Option<config::GamePads>,
     nightjar_policy::onscreen_pad::PadLayout,
     nightjar_policy::onscreen_pad::PadLayout,
 );
@@ -605,12 +698,13 @@ type OscLayouts = (
 struct DiskWorkerQueue {
     settings: Option<(Store, Box<config::Settings>)>,
     osc: Option<OscLayouts>,
+    below: Option<(Store, [nightjar_policy::onscreen_pad::PadLayout; 2])>,
     stop: bool,
 }
 
 impl DiskWorkerQueue {
     fn is_empty(&self) -> bool {
-        self.settings.is_none() && self.osc.is_none()
+        self.settings.is_none() && self.osc.is_none() && self.below.is_none()
     }
 }
 
@@ -634,7 +728,7 @@ impl DiskIoWorker {
             .spawn(move || {
                 let (lock, cvar) = &*worker_shared;
                 loop {
-                    let (settings_job, osc_job) = {
+                    let (settings_job, osc_job, below_job) = {
                         let mut queue = lock.lock().unwrap_or_else(|e| e.into_inner());
                         while queue.is_empty() && !queue.stop {
                             queue = cvar.wait(queue).unwrap_or_else(|e| e.into_inner());
@@ -642,7 +736,7 @@ impl DiskIoWorker {
                         if queue.is_empty() {
                             return;
                         }
-                        (queue.settings.take(), queue.osc.take())
+                        (queue.settings.take(), queue.osc.take(), queue.below.take())
                     };
                     if let Some((store, settings)) = settings_job
                         && let Err(e) = store.save_settings(&settings)
@@ -650,8 +744,17 @@ impl DiskIoWorker {
                         let _ = error_tx.send(e.to_string());
                         waker();
                     }
-                    if let Some((store, landscape, portrait)) = osc_job
-                        && let Err(e) = store.save_osc_layouts(&landscape, &portrait)
+                    if let Some((store, layout)) = below_job
+                        && let Err(e) = store.save_osc_below(&layout)
+                    {
+                        let _ = error_tx.send(e.to_string());
+                        waker();
+                    }
+                    if let Some((store, game, landscape, portrait)) = osc_job
+                        && let Err(e) = match game {
+                            Some(pads) => store.save_game_pads(pads, landscape, portrait),
+                            None => store.save_osc_layouts(&landscape, &portrait),
+                        }
                     {
                         let _ = error_tx.send(e.to_string());
                         waker();
@@ -672,15 +775,23 @@ impl DiskIoWorker {
         cvar.notify_one();
     }
 
+    fn enqueue_below(&self, store: Store, layout: [nightjar_policy::onscreen_pad::PadLayout; 2]) {
+        let (lock, cvar) = &*self.shared;
+        let mut queue = lock.lock().unwrap_or_else(|e| e.into_inner());
+        queue.below = Some((store, layout));
+        cvar.notify_one();
+    }
+
     fn enqueue_osc(
         &self,
         store: Store,
+        game: Option<config::GamePads>,
         landscape: nightjar_policy::onscreen_pad::PadLayout,
         portrait: nightjar_policy::onscreen_pad::PadLayout,
     ) {
         let (lock, cvar) = &*self.shared;
         let mut queue = lock.lock().unwrap_or_else(|e| e.into_inner());
-        queue.osc = Some((store, landscape, portrait));
+        queue.osc = Some((store, game, landscape, portrait));
         cvar.notify_one();
     }
 
@@ -711,6 +822,9 @@ pub(crate) struct StreamDiskIo {
     problem_report_err: Option<String>,
     settings_pending: Option<PendingSave>,
     osc_pending: Option<PendingSave>,
+    // A turn can change the active layout while a drag is waiting to be saved.
+    overlay_changed: bool,
+    below_changed: bool,
     worker: Option<DiskIoWorker>,
     error_tx: Option<std::sync::mpsc::Sender<String>>,
     error_rx: Option<std::sync::mpsc::Receiver<String>>,
@@ -774,7 +888,15 @@ impl StreamDiskIo {
         ));
     }
 
-    pub(crate) fn schedule_osc(&mut self, now: Instant, immediate: bool, pointer_dragging: bool) {
+    pub(crate) fn schedule_osc(
+        &mut self,
+        now: Instant,
+        immediate: bool,
+        pointer_dragging: bool,
+        below: bool,
+    ) {
+        self.overlay_changed |= !below;
+        self.below_changed |= below;
         self.osc_pending = Some(PendingSave::schedule(
             self.osc_pending,
             now,
@@ -813,6 +935,28 @@ impl StreamDiskIo {
                 }
             })
             .min()
+    }
+
+    fn save_layouts(&mut self, store: &Store, streaming: &Streaming, waker: &hosts::Waker) {
+        let below = std::mem::take(&mut self.below_changed);
+        let overlay = std::mem::take(&mut self.overlay_changed);
+        let mobile = &streaming.mobile;
+        match self.ensure_worker(waker) {
+            Ok(worker) => {
+                if below {
+                    worker.enqueue_below(store.clone(), mobile.pad_layout_below.clone());
+                }
+                if overlay {
+                    worker.enqueue_osc(
+                        store.clone(),
+                        mobile.game_pads.clone(),
+                        mobile.pad_layout_landscape.clone(),
+                        mobile.pad_layout_portrait.clone(),
+                    );
+                }
+            }
+            Err(e) => self.pending_errors.push_back(e),
+        }
     }
 
     fn ensure_worker(&mut self, waker: &hosts::Waker) -> Result<&DiskIoWorker, String> {
@@ -855,14 +999,7 @@ impl StreamDiskIo {
         {
             self.osc_pending = None;
             if !store.is_read_only() {
-                match self.ensure_worker(waker) {
-                    Ok(worker) => worker.enqueue_osc(
-                        store.clone(),
-                        streaming.mobile.pad_layout_landscape.clone(),
-                        streaming.mobile.pad_layout_portrait.clone(),
-                    ),
-                    Err(e) => self.pending_errors.push_back(e),
-                }
+                self.save_layouts(store, streaming, waker);
             }
         }
     }
@@ -893,14 +1030,7 @@ impl StreamDiskIo {
             if self.osc_pending.take().is_some()
                 && let Some(streaming) = streaming
             {
-                match self.ensure_worker(waker) {
-                    Ok(worker) => worker.enqueue_osc(
-                        store.clone(),
-                        streaming.mobile.pad_layout_landscape.clone(),
-                        streaming.mobile.pad_layout_portrait.clone(),
-                    ),
-                    Err(e) => self.pending_errors.push_back(e),
-                }
+                self.save_layouts(store, streaming, waker);
             }
         } else {
             self.settings_pending = None;
@@ -949,7 +1079,7 @@ mod disk_io_tests {
         io.schedule_settings(now, false, false);
         assert!(io.has_pending_saves());
         io.settings_pending = None;
-        io.schedule_osc(now, false, true);
+        io.schedule_osc(now, false, true, false);
         assert!(io.has_pending_saves());
         assert_eq!(io.next_flush_in(now, true), None);
         assert_eq!(io.next_flush_in(now, false), Some(Duration::ZERO));
@@ -978,7 +1108,11 @@ mod disk_io_tests {
         let mut land = PadLayout::default_landscape();
         land.controls.values_mut().for_each(|c| c.scale = 1.25);
         let port = PadLayout::default_portrait();
-        worker.enqueue_osc(store.clone(), land.clone(), port.clone());
+        worker.enqueue_osc(store.clone(), None, land.clone(), port.clone());
+        let mut below = PadLayout::default_below();
+        below.controls.values_mut().for_each(|c| c.scale = 0.9);
+        let below = [below, PadLayout::default_below()];
+        worker.enqueue_below(store.clone(), below.clone());
 
         io.flush_and_join(&settings, &store, None, &waker);
         assert!(io.take_settings_error().is_none());
@@ -993,6 +1127,7 @@ mod disk_io_tests {
             serde_json::from_slice(&std::fs::read(dir.join("osc_layout_portrait.json")).unwrap())
                 .unwrap();
         assert_eq!(saved_port, port);
+        assert_eq!(store.osc_below(), below);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1029,7 +1164,7 @@ mod disk_io_tests {
         let waker: hosts::Waker = std::sync::Arc::new(|| {});
         let mut io = StreamDiskIo::default();
         let worker = io.ensure_worker(&waker).unwrap();
-        worker.enqueue_osc(store.clone(), moved, port);
+        worker.enqueue_osc(store.clone(), None, moved, port);
         io.flush_and_join(&store.settings(), &store, None, &waker);
         allow(0o700);
 

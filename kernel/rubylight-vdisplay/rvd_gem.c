@@ -115,13 +115,29 @@ static const struct drm_gem_object_funcs import_funcs = {
 	.mmap = import_mmap,
 };
 
+/* Whether a DMA-BUF is one of our own buffers coming back */
+static bool is_own_export(struct drm_device *dev, struct dma_buf *dma_buf)
+{
+#ifdef RVD_HAVE_IS_PRIME_EXPORTED
+	return drm_gem_is_prime_exported_dma_buf(dev, dma_buf);
+#else
+	/*
+	 * DRM names the driver as the owner of what it exports for it, and
+	 * import_export() hands out the original exporter's. So with this owner,
+	 * priv is a GEM object.
+	 */
+	return dma_buf->owner == THIS_MODULE &&
+	       ((struct drm_gem_object *)dma_buf->priv)->dev == dev;
+#endif
+}
+
 struct drm_gem_object *rvd_gem_prime_import(struct drm_device *dev,
 					    struct dma_buf *dma_buf)
 {
 	struct rvd_import *import;
 	struct drm_gem_object *obj;
 
-	if (drm_gem_is_prime_exported_dma_buf(dev, dma_buf)) {
+	if (is_own_export(dev, dma_buf)) {
 		obj = dma_buf->priv;
 		drm_gem_object_get(obj);
 		return obj;
@@ -210,7 +226,11 @@ struct drm_framebuffer *rvd_fb_create(struct drm_device *dev, struct drm_file *f
 	mutex_init(&fb->export_lock);
 	fb->id = atomic64_inc_return(&to_rvd(dev)->next_fb);
 
+#ifdef RVD_HAVE_FB_INFO
 	ret = drm_gem_fb_init_with_funcs(dev, &fb->base, file, info, cmd, &fb_funcs);
+#else
+	ret = drm_gem_fb_init_with_funcs(dev, &fb->base, file, cmd, &fb_funcs);
+#endif
 	if (ret) {
 		mutex_destroy(&fb->export_lock);
 		kfree(fb);

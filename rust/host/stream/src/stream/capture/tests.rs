@@ -37,6 +37,7 @@ fn pending_idr_is_served_within_the_short_poll_instead_of_a_stream_period() -> R
             host_audio: false,
             requested_rate: 0,
             options: Default::default(),
+            curtain: Default::default(),
             audio_preparation: Default::default(),
             preparing: Default::default(),
             transport: Default::default(),
@@ -435,28 +436,45 @@ fn recovery_waits_for_all_owners_and_departing_consumers_release_their_lease() -
 }
 
 #[test]
+fn normal_capture_and_output_leave_recovery_idle() -> Result<()> {
+    let latest = Latest::new();
+    let warnings = butterpollo_session::session::Warnings::default();
+    for picture in 1..=3u8 {
+        latest.publish_captured(Arc::new(picture), Instant::now())?;
+        assert_eq!(latest.current()?.as_deref(), Some(&picture));
+        latest.device_recovered(&warnings);
+        assert!(!latest.recovering());
+        assert!(!latest.state.lock().unwrap().recovery.active());
+        assert!(!latest.take_device_restart()?);
+    }
+    assert!(warnings.snapshot().is_empty());
+    Ok(())
+}
+
+#[test]
 fn a_stream_nobody_watches_ends_a_gpu_recovery_with_its_new_capture() -> Result<()> {
     let latest = Arc::new(Latest::new());
     let warnings = Arc::new(butterpollo_session::session::Warnings::default());
-    let recovering = || latest.state.lock().unwrap().recovery.active();
     let parked = latest.subscribe(Weak::new())?;
     latest.publish_captured(Arc::new(1u8), Instant::now())?;
     latest.device_lost(DeviceLost(0x887a0005_u32 as i32), &warnings, Instant::now())?;
     latest.device_recovered_unwatched(&warnings);
-    assert!(recovering(), "the capture has not restarted");
+    assert!(latest.recovering(), "the capture has not restarted");
     assert!(latest.take_device_restart()?);
     latest.begin_recovery()?;
+    assert!(!latest.consumers_released());
     latest.release_generation(&parked);
+    assert!(latest.consumers_released());
     latest.device_recovered_unwatched(&warnings);
-    assert!(recovering(), "the new capture has no picture yet");
+    assert!(latest.recovering(), "the new capture has no picture yet");
     // Another stream on this capture still encodes: its output decides.
     let watched = latest.subscribe(Weak::new())?;
     latest.publish_captured(Arc::new(2), Instant::now())?;
     latest.device_recovered_unwatched(&warnings);
-    assert!(recovering());
+    assert!(latest.recovering());
     drop(watched);
     latest.device_recovered_unwatched(&warnings);
-    assert!(!recovering());
+    assert!(!latest.recovering());
     assert!(warnings.snapshot().iter().all(|w| w.code != "gpu_recovery"));
     Ok(())
 }
@@ -473,14 +491,35 @@ fn a_late_report_of_the_old_devices_loss_does_not_reopen_the_new_capture() -> Re
     assert!(latest.take_device_restart()?);
     latest.begin_recovery()?;
     latest.device_lost(loss, &warnings, Instant::now())?;
+    assert!(!latest.consumers_released());
     latest.release_generation(&encoder);
+    assert!(latest.consumers_released());
     latest.reopened();
     assert!(!latest.take_device_restart()?);
+    assert!(!latest.publish(Arc::new(2), Instant::now(), None, true, |_| false)?);
+    latest.device_recovered(&warnings);
+    assert!(
+        latest.recovering(),
+        "a rejected picture cannot resume output"
+    );
     latest.publish_captured(Arc::new(2), Instant::now())?;
     assert!(latest.current()?.is_some(), "the first new picture is kept");
     // The new device lost before its first encoded picture still restarts the capture.
     latest.device_lost(loss, &warnings, Instant::now())?;
+    latest.publish_captured(Arc::new(3), Instant::now())?;
+    assert!(latest.current()?.is_none());
     assert!(latest.take_device_restart()?);
+    latest.begin_recovery()?;
+    latest.release_generation(&encoder);
+    latest.reopened();
+    latest.device_recovered(&warnings);
+    assert!(latest.recovering());
+    assert!(warnings.snapshot().iter().any(|w| w.code == "gpu_recovery"));
+    latest.publish_captured(Arc::new(4), Instant::now())?;
+    latest.device_recovered(&warnings);
+    assert!(!latest.recovering());
+    assert!(warnings.snapshot().iter().all(|w| w.code != "gpu_recovery"));
+    assert!(warnings.snapshot().iter().any(|w| w.code == "gpu_reset"));
     Ok(())
 }
 
@@ -543,5 +582,19 @@ fn high_refresh_captures_still_advance_picture_counts_while_preserving_wgc_pairi
     }
     let (_, pictures, captures) = paired.frame_counts();
     assert_eq!((pictures, captures), (30, 60));
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_wake_message_clears_as_soon_as_video_returns() -> Result<()> {
+    let latest = Arc::new(Latest::new());
+    let warnings = Arc::new(butterpollo_session::session::Warnings::default());
+    latest.device_lost(DeviceLost::SLEEP, &warnings, Instant::now())?;
+    assert!(warnings.snapshot().iter().any(|w| w.code == "gpu_recovery"));
+    latest.reopened();
+    latest.publish_captured(Arc::new(1u8), Instant::now())?;
+    latest.device_recovered(&warnings);
+    assert!(warnings.snapshot().is_empty());
     Ok(())
 }

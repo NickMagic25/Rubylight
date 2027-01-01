@@ -739,6 +739,9 @@ fn the_closing_control_center_keeps_the_menus_pace_and_out_of_screenshots() {
     let overlay = include_str!("../app/overlay.rs");
     let draw = &overlay[overlay.find("fn draw_overlay(").expect("draw_overlay")..];
     assert!(!draw.contains("needs_redraw |= leaving"));
+    // Asked in every frame: a picture or a pause may end the fade between two, and what it kept
+    // would show up later.
+    assert!(draw.contains("let leaving = ui::transition::leaving(&gui.ctx, s.menu_leaves());"));
     let tile = include_str!("../app/control_center/pages.rs");
     let tile = &tile[tile.find("SCREENSHOT => {").expect("the tile")..];
     let gone = tile.find("s.menu_turn.is_gone();").expect("clean");
@@ -1303,5 +1306,18 @@ fn the_windows_real_size_decides_on_the_large_interface_sizes() {
         }
         SDL_QuitSubSystem(SDL_INIT_VIDEO);
         SDL_ResetHint(SDL_HINT_VIDEO_DRIVER);
+    }
+}
+
+/// A swipe on the Siri Remote pressed keys of the open PC keyboard, or closed it.
+#[test]
+fn a_finger_on_a_trackpad_or_the_remote_is_none_on_the_screen() {
+    for os in ["macos", "tvos"] {
+        assert!(is_pad(os, SDL_TOUCH_DEVICE_INDIRECT_ABSOLUTE), "{os}");
+        assert!(is_pad(os, SDL_TOUCH_DEVICE_INDIRECT_RELATIVE), "{os}");
+        assert!(!is_pad(os, SDL_TOUCH_DEVICE_DIRECT), "{os}");
+    }
+    for os in ["ios", "windows", "linux"] {
+        assert!(!is_pad(os, SDL_TOUCH_DEVICE_INDIRECT_RELATIVE), "{os}");
     }
 }

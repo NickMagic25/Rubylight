@@ -21,6 +21,9 @@ pub const VALUE: &str = "ServiceName";
 pub const RESTART_KEY: &str = "SOFTWARE\\Rubylight\\RestartPending";
 /// The Rubylight version whose drivers asked for it.
 pub const RESTART_VALUE: &str = "Version";
+/// Beside it when the USB driver is among them, which the host notes too after installing it: the
+/// USB doctor goes by it.
+pub const RESTART_USB: &str = "Usb";
 /// The service of a normal installation.
 pub const DEFAULT: &str = "ApolloService";
 /// The service of a side-by-side installation.

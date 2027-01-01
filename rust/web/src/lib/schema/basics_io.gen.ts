@@ -1,6 +1,6 @@
 // Generated from rust/core/config/settings.toml by tools/generated_docs.py; do not edit by hand.
 import { type Setting } from '../settings-types';
-import { audioHapticsOn, controllerOn, couchMenuCorner, couchMenuOn, gripOptions, keyboardOn, mouseOn, on, rumbleOn, streamsAudio, systemAudio, text } from './rules.gen';
+import { audioHapticsOn, controllerOn, couchMenuController, couchMenuCorner, couchMenuKeyboard, couchMenuOn, gripOptions, keyboardOn, mouseOn, on, read, rumbleOn, streamsAudio, systemAudio, text } from './rules.gen';
 
 export const settings: Setting[] = [
   {
@@ -121,8 +121,8 @@ export const settings: Setting[] = [
   {
     key: 'hold_sink_while_paused',
     label: 'Keep virtual speakers while paused',
-    description: 'Keep virtual speakers active when you disconnect mid-game so audio does not burst out of your PC speakers and games keep sound on reconnect.',
-    details: 'Your original playback device is restored when the game closes or the session ends. After a disconnect from Desktop it is restored within a few seconds, unless a program is playing sound.',
+    description: 'If you disconnect during a game, the virtual speakers stay and your PC is silent. Its own speakers come back as soon as someone uses its keyboard, mouse or touchscreen.',
+    details: 'They also come back when the game closes or the session ends. After a disconnect from Desktop they come back within a few seconds, unless a program is playing sound.',
     category: 'audio',
     group: 'Virtual speakers',
     control: { kind: 'toggle' },
@@ -133,7 +133,7 @@ export const settings: Setting[] = [
   {
     key: 'install_steam_audio_drivers',
     label: 'Auto-install Steam audio drivers',
-    description: 'Automatically install Steam Streaming Speakers and Microphone when Steam is present and a stream needs them.',
+    description: 'With Steam installed, Rubylight adds Steam Streaming Speakers when it starts, so your first stream has sound. Steam Streaming Microphone follows once a device sends its microphone.',
     details: 'Provides silent PC streaming with 5.1/7.1 surround and microphone forwarding without extra setup.',
     category: 'audio',
     group: 'Virtual speakers',
@@ -146,11 +146,21 @@ export const settings: Setting[] = [
     key: 'stream_mic',
     label: 'Device microphone',
     description: 'Allow streaming devices to send their microphone to this PC. Devices only transmit audio when mic forwarding is turned on there.',
-    details: 'Sets Steam Streaming Microphone as the Windows default input while active and restores your previous mic afterward. Apps with a fixed input must select Default or Steam Streaming Microphone.',
+    details: 'Sets the virtual microphone as the Windows default while active and restores your previous microphone afterward. In voice apps, choose Default.',
     category: 'audio',
     group: 'Microphone',
     control: { kind: 'toggle' },
     default: true,
+  },
+  {
+    key: 'microphone_device',
+    label: 'Virtual microphone',
+    description: 'Automatic uses Steam Streaming Microphone when available. Rubylight needs USB audio support in Setup and works without Steam.',
+    category: 'audio',
+    group: 'Microphone',
+    control: { kind: 'select', options: [{ value: 'auto', label: 'Automatic' }, { value: 'steam', label: 'Steam Streaming Microphone' }, { value: 'rubylight', label: 'Rubylight Microphone' }] },
+    default: 'auto',
+    visibleWhen: (values) => on(values, 'stream_mic', true),
   },
   {
     key: 'keyboard',
@@ -230,8 +240,8 @@ export const settings: Setting[] = [
     group: 'Keyboard',
     control: { kind: 'number', min: 0, max: 1000, step: 0.1, unit: 'Hz' },
     default: 30.0,
-    inactiveHint: 'Enable Keyboard input to use this setting. Paired devices also need Keyboard permission.',
-    visibleWhen: keyboardOn,
+    inactiveHint: 'Set a key repeat delay above zero.',
+    visibleWhen: (values) => keyboardOn(values) && String(values.key_repeat_delay ?? '250').trim() !== '0',
   },
   {
     key: 'keybindings',
@@ -371,8 +381,8 @@ export const settings: Setting[] = [
     group: 'Controllers',
     control: { kind: 'number', min: 0, max: 30, step: 1, unit: '%' },
     default: 10,
-    inactiveHint: 'Enable Controller input to use this setting. Paired devices also need Controllers permission.',
-    visibleWhen: controllerOn,
+    inactiveHint: 'Choose Automatic or Steam Controller.',
+    visibleWhen: (values) => controllerOn(values) && ['auto', 'vhf', 'vhf_steam'].includes(read(values, 'gamepad', 'auto')),
   },
   {
     key: 'sdl_gamepad_compatibility',
@@ -387,28 +397,16 @@ export const settings: Setting[] = [
     visibleWhen: controllerOn,
   },
   {
-    key: 'motion_as_ds4',
-    label: 'Use DualSense for motion',
-    description: 'When Virtual controller type is Automatic, emulate a DualSense if the controller has a gyro so games receive motion input. Turn off for Xbox-only games.',
-    details: 'Applies to Xbox-style handhelds like Steam Deck; Nintendo controllers remain Switch Pro. A touchpad still selects DualSense if Use DualSense for touchpads is on.',
+    key: 'auto_dualsense_features',
+    label: 'Use DualSense for gyro and touchpads',
+    description: 'When Virtual controller type is Automatic, emulate a DualSense if the controller has motion sensors or a touchpad so games can use them. Turn off for Xbox-only games.',
+    details: "Applies to Xbox-style handhelds like Steam Deck; Nintendo controllers remain Switch Pro, and Nightjar's on-screen Steam Controller layout keeps its own mapping.",
     category: 'input',
     group: 'Controllers',
     control: { kind: 'toggle' },
     default: true,
-    inactiveHint: 'Enable Controller input to use this setting. Paired devices also need Controllers permission.',
-    visibleWhen: controllerOn,
-  },
-  {
-    key: 'touchpad_as_ds4',
-    label: 'Use DualSense for touchpads',
-    description: 'When Virtual controller type is Automatic, emulate a DualSense if the controller has a touchpad. Turn off for games that only support Xbox controllers.',
-    details: "Nintendo controllers stay Switch Pro, and Nightjar's on-screen Steam Controller layout keeps its own mapping. Motion sensors still select DualSense if Use DualSense for motion is on.",
-    category: 'input',
-    group: 'Controllers',
-    control: { kind: 'toggle' },
-    default: true,
-    inactiveHint: 'Enable Controller input to use this setting. Paired devices also need Controllers permission.',
-    visibleWhen: controllerOn,
+    inactiveHint: 'Choose Automatic for Virtual controller type.',
+    visibleWhen: (values) => controllerOn(values) && ['auto', 'vhf'].includes(read(values, 'gamepad', 'auto')),
   },
   {
     key: 'ds4_back_as_touchpad_click',
@@ -550,8 +548,8 @@ export const settings: Setting[] = [
     group: 'Couch menu',
     control: { kind: 'text', placeholder: 'l3+r3', mono: true },
     default: 'l3+r3',
-    inactiveHint: 'Enable Couch menu to use this setting.',
-    visibleWhen: couchMenuOn,
+    inactiveHint: 'Enable Controller shortcut under Couch menu triggers.',
+    visibleWhen: couchMenuController,
   },
   {
     key: 'couch_menu_hold_ms',
@@ -561,8 +559,8 @@ export const settings: Setting[] = [
     group: 'Couch menu',
     control: { kind: 'number', min: 300, max: 3000, step: 100, unit: 'ms' },
     default: 1000,
-    inactiveHint: 'Enable Couch menu to use this setting.',
-    visibleWhen: couchMenuOn,
+    inactiveHint: 'Enable Controller shortcut under Couch menu triggers.',
+    visibleWhen: couchMenuController,
   },
   {
     key: 'couch_menu_corner_hold_ms',
@@ -572,7 +570,7 @@ export const settings: Setting[] = [
     group: 'Couch menu',
     control: { kind: 'number', min: 500, max: 3000, step: 100, unit: 'ms' },
     default: 1500,
-    inactiveHint: 'Enable Top-left corner hold to use this setting.',
+    inactiveHint: 'Enable Top-left corner hold under Couch menu triggers.',
     visibleWhen: couchMenuCorner,
   },
   {
@@ -583,8 +581,8 @@ export const settings: Setting[] = [
     group: 'Couch menu',
     control: { kind: 'select', options: [{ value: 'ctrl+alt+backspace', label: 'Ctrl + Alt + Backspace' }, { value: 'ctrl+alt+home', label: 'Ctrl + Alt + Home' }, { value: 'ctrl+alt+end', label: 'Ctrl + Alt + End' }, { value: 'ctrl+alt+insert', label: 'Ctrl + Alt + Insert' }] },
     default: 'ctrl+alt+backspace',
-    inactiveHint: 'Enable Couch menu to use this setting.',
-    visibleWhen: couchMenuOn,
+    inactiveHint: 'Enable Keyboard shortcut under Couch menu triggers.',
+    visibleWhen: couchMenuKeyboard,
   },
   {
     key: 'couch_menu_text_scale',

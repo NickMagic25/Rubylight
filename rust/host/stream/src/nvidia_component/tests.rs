@@ -152,7 +152,7 @@ fn component_files() -> Vec<String> {
 /// A junction at `link` to `target`, as another account sharing a folder
 /// could plant one.
 fn junction(link: &Path, target: &Path) {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     std::os::unix::fs::symlink(target, link).unwrap();
     #[cfg(windows)]
     {
@@ -251,7 +251,7 @@ async fn a_file_that_fails_its_check_installs_nothing() {
     let server = serve(release_assets(b"MZ adapter"), wrong).await;
     use_server(h, &server);
     begin(h, "download").unwrap();
-    let outcome = finish(h, fetch(h).await).await;
+    let outcome = finish(h, fetch(h).await, true).await;
     end(h, outcome.err());
     let error = summary(h)["error"].as_str().unwrap().to_owned();
     assert!(error.contains("SHA-256 digest"), "{error}");
@@ -268,7 +268,7 @@ async fn a_file_that_fails_its_check_installs_nothing() {
     let server = serve(bad, BTreeMap::new()).await;
     use_server(h, &server);
     begin(h, "download").unwrap();
-    let outcome = finish(h, fetch(h).await).await;
+    let outcome = finish(h, fetch(h).await, true).await;
     end(h, outcome.err());
     let error = summary(h)["error"].as_str().unwrap().to_owned();
     assert!(error.contains("nvngx_vsr.dll"), "{error}");
@@ -316,6 +316,7 @@ fn only_this_releases_own_assets_are_taken() {
 }
 
 /// Removal forgets the component and leaves only NGX's data folder.
+#[cfg(any(windows, target_os = "linux"))]
 #[tokio::test(flavor = "multi_thread")]
 async fn removal_deletes_the_component_and_keeps_nothing_loadable() {
     let f = crate::state::test_support::Fixture::new();
@@ -376,6 +377,7 @@ fn a_component_behind_a_link_is_refused() {
 
 /// A component folder that is itself a link to elsewhere is never read,
 /// cleared or removed: nothing behind it is deleted.
+#[cfg(any(windows, target_os = "linux"))]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_component_folder_that_is_a_link_is_never_cleared() {
     let f = crate::state::test_support::Fixture::new();
@@ -412,7 +414,7 @@ async fn a_component_folder_that_is_a_link_is_never_cleared() {
     );
     #[cfg(windows)]
     std::fs::remove_dir(&root).unwrap();
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     std::fs::remove_file(&root).unwrap();
 }
 
@@ -493,7 +495,7 @@ fn a_link_above_the_data_root_is_refused() {
     assert!(format!("{error:#}").contains("is a link"), "{error:#}");
     #[cfg(windows)]
     std::fs::remove_dir(&linked).unwrap();
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     std::fs::remove_file(&linked).unwrap();
 }
 

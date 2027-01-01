@@ -159,6 +159,11 @@ public final class PageHead extends ViewGroup {
         if (tools != null) tools.measure(free, free);
         int needed = tools == null ? 0 : tools.getMeasuredWidth() - tools.getPaddingLeft() - tools.getPaddingRight();
         stacked = tools != null && needed > room * (metrics.phone() ? TOOLS_ON_PHONE : TOOLS);
+        // A look's wider letters need more than their share on an opened foldable, where both still fit one line.
+        if (stacked && metrics.phone() && heading != null && PluginContext.of(getContext()) != null) {
+            count.measure(free, free);
+            stacked = title.getPaint().measureText(heading.toString()) + gap() + count.getMeasuredWidth() + metrics.px(BETWEEN_DP) + needed > room;
+        }
         if (tools != null) {
             // The same padding again asks for no other layout: a view that changed on every pass would be measured for ever.
             tools.setPadding(stacked ? left : 0, 0, stacked ? right : 0, 0);
@@ -166,7 +171,10 @@ public final class PageHead extends ViewGroup {
         }
         int words = Math.max(1, room - (tools == null || stacked ? 0 : needed + metrics.px(BETWEEN_DP)));
         count.measure(free, free);
-        title.measure(MeasureSpec.makeMeasureSpec(Math.max(1, words - count.getMeasuredWidth() - gap()), MeasureSpec.AT_MOST), free);
+        int line = Math.max(1, words - count.getMeasuredWidth() - gap());
+        // The page's name is often a PC's: "Living-room PC". What is said of a game stands on one line.
+        if (title.getMaxLines() > 1) HyphenBreaks.fit(title, title.getTextSize(), line);
+        title.measure(MeasureSpec.makeMeasureSpec(line, MeasureSpec.AT_MOST), free);
         name.measure(MeasureSpec.makeMeasureSpec(words, MeasureSpec.AT_MOST), free);
         setMeasuredDimension(width, stacked ? wordsHeight() + metrics.px(UNDER_DP) + tools.getMeasuredHeight()
                 : Math.max(Math.max(wordsHeight(), leastWords), tools == null ? 0 : tools.getMeasuredHeight()));

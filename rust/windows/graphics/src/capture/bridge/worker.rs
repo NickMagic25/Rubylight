@@ -44,6 +44,17 @@ pub(super) fn next_native(capture: &mut Wgc) -> Result<Option<NativeFrame>> {
             },
         )
 }
+/// Before the first picture, a display that moved is captured anew here: the host takes a helper
+/// that ends then for one that cannot capture, and changes to Desktop Duplication.
+pub(super) fn unless_moved<T>(
+    arrived: Result<Option<T>>,
+    reopen: impl FnOnce() -> Result<()>,
+) -> Result<Option<T>> {
+    match arrived {
+        Err(error) if error.is::<super::super::wgc::DisplayMoved>() => reopen().map(|()| None),
+        arrived => arrived,
+    }
+}
 pub(super) fn helper_error(message: String, reason: Option<i32>) -> anyhow::Error {
     let error = anyhow::anyhow!("WGC helper: {message}");
     match reason {
@@ -54,11 +65,13 @@ pub(super) fn helper_error(message: String, reason: Option<i32>) -> anyhow::Erro
 /// Why the helper's textures did not open: its own error when it ended
 /// meanwhile. A game window resized or closed just after the first frame
 /// ends the helper and its handles with it, and only "Access is denied" or
-/// "The handle is invalid" was left to say so (#56).
+/// "The handle is invalid" was left to say so (#56). Otherwise with the
+/// graphics `cards` of the host and the helper, which must be the same.
 pub(super) fn startup_failure(
     error: anyhow::Error,
     pipe: &dyn HelperPipe,
     process: &dyn UserChild,
+    cards: (&str, &str),
 ) -> anyhow::Error {
     let mut replies = Vec::new();
     while replies.len() <= 2 * SLOTS {
@@ -68,12 +81,13 @@ pub(super) fn startup_failure(
         }
     }
     let exited = process.exit_code().ok().flatten().is_some();
-    helper_ended(error, replies, exited)
+    helper_ended(error, replies, exited, cards)
 }
 pub(super) fn helper_ended(
     error: anyhow::Error,
     replies: Vec<Reply>,
     exited: bool,
+    (host, helper): (&str, &str),
 ) -> anyhow::Error {
     let said = replies.into_iter().find_map(|reply| match reply {
         Reply::Error {
@@ -85,7 +99,9 @@ pub(super) fn helper_ended(
     match said {
         Some(said) => said,
         None if exited => error.context("WGC helper exited before its textures were opened"),
-        None => error.context("WGC helper textures did not open"),
+        None => error.context(format!(
+            "WGC helper textures did not open (the host is on {host}, the helper on {helper})"
+        )),
     }
 }
 pub(super) fn native_texture(frame: &NativeFrame) -> Result<ID3D11Texture2D> {
@@ -114,13 +130,13 @@ pub fn run_worker_with(pipe: &str, parent: u32, launcher: &dyn UserLauncher) -> 
     }
     result
 }
-fn worker(pipe: &dyn HelperPipe) -> Result<()> {
+pub(super) fn worker(pipe: &dyn HelperPipe) -> Result<()> {
     ensure!(
         !crate::process_info::is_system(),
         "WGC helper must run as the signed-in user"
     );
     let deadline = Instant::now() + START_TIMEOUT;
-    let (name, hdr, config, wake, window) = loop {
+    let (name, hdr, config, wake, window, refused_before, card_id) = loop {
         match pipe.receive_json::<Request>()? {
             Some(Request::Start {
                 version,
@@ -129,12 +145,22 @@ fn worker(pipe: &dyn HelperPipe) -> Result<()> {
                 config,
                 wake,
                 window,
+                refused_before,
+                gpu,
             }) => {
                 ensure!(version == VERSION, "unsupported WGC protocol version");
                 // The host duplicated it into this process; closed on exit.
                 let wake = owned(HANDLE(usize::try_from(wake)? as *mut _));
                 let window = window.map(usize::try_from).transpose()?;
-                break (name, hdr, capture_config(&config), wake, window);
+                break (
+                    name,
+                    hdr,
+                    capture_config(&config),
+                    wake,
+                    window,
+                    refused_before,
+                    gpu,
+                );
             }
             Some(Request::Stop) => return Ok(()),
             Some(_) => bail!("unexpected WGC startup command"),
@@ -146,6 +172,7 @@ fn worker(pipe: &dyn HelperPipe) -> Result<()> {
         );
         std::thread::sleep(Duration::from_millis(2));
     };
+    super::super::wgc::REFUSED_BEFORE.store(refused_before, Ordering::Relaxed);
     let _com = ComGuard::new()?;
     // Latency-critical: this thread copies and publishes every captured frame
     // on a 500 µs poll. `Priority::input` keeps the MMCSS boost (18) that
@@ -163,12 +190,9 @@ fn worker(pipe: &dyn HelperPipe) -> Result<()> {
         .boolean("wgc_helper_streaming_scope", false)
         .then(crate::timing::StreamingScope::enter);
     let timer = crate::timing::Timer::new()?;
-    let (adapter_name, pnp_id) = crate::capture::stream_adapter(
-        Some(name.as_str()),
-        config.get("adapter_name", ""),
-        config.get("adapter_pnp_id", ""),
-    );
-    let gpu = Device::for_display(&name, &adapter_name, &pnp_id)?;
+    // The host's card and no choice of this process's own, which can differ.
+    let gpu = Device::for_display_on(&name, card_id)
+        .context("the WGC helper could not open the host's graphics card")?;
     ensure!(
         gpu.display.display_name == name,
         "WGC output disappeared before helper startup"
@@ -180,25 +204,34 @@ fn worker(pipe: &dyn HelperPipe) -> Result<()> {
     } else {
         config.boolean("wgc_cursor_capture", true)
     };
-    let mut capture = Wgc::new_device(
-        gpu.clone(),
-        hdr,
-        config.boolean("wgc_high_rate_capture", false),
-        window,
-        cursor,
-        client,
-    )?;
-    capture.drain_to_newest = config.boolean("wgc_drain_to_newest", false);
-    if let Err(error) = capture.enable_notifications() {
-        tracing::debug!(%error, "WGC idle notifications unavailable; retaining capture polling");
-    }
+    let open = || -> Result<Wgc> {
+        let mut capture = Wgc::new_device(
+            gpu.clone(),
+            hdr,
+            config.boolean("wgc_high_rate_capture", false),
+            window,
+            cursor,
+            client,
+        )?;
+        capture.drain_to_newest = config.boolean("wgc_drain_to_newest", false);
+        if let Err(error) = capture.enable_notifications() {
+            tracing::debug!(%error, "WGC idle notifications unavailable; retaining capture polling");
+        }
+        Ok(capture)
+    };
+    let mut capture = open()?;
     // WGC delivers a frame when the desktop is composed, and a static desktop
     // may not be for seconds: the host then gave up on WGC for the whole
     // session (Desktop Duplication paces worse). A repaint of every window
     // composes one; nothing visible changes.
     let mut repaint = Instant::now() + Duration::from_millis(33);
     let mut first = loop {
-        if let Some(frame) = next_native(&mut capture)? {
+        let arrived = next_native(&mut capture);
+        if let Some(frame) = unless_moved(arrived, || {
+            capture = open()?;
+            repaint = Instant::now();
+            Ok(())
+        })? {
             break Some(frame);
         }
         if Instant::now() >= repaint {
@@ -293,6 +326,7 @@ fn worker(pipe: &dyn HelperPipe) -> Result<()> {
         height: desc.Height,
         format: desc.Format.0,
         compute: copy.is_some(),
+        gpu: card(&gpu),
     })?;
     for warning in compute_warnings.snapshot() {
         pipe.send_json(&Reply::ComputeFallback {

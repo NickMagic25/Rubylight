@@ -3,9 +3,10 @@
 use super::Prepared;
 use super::apply::{applied_mode, retry_refused_layout};
 use super::mode_report::ModeReport;
-use super::monitor_override::MonitorOverride;
+use super::monitor_override::{MonitorOverride, PreparedTarget};
 use super::policy::{
-    frame_policy, joined_report, profile_choice, resumed_profile, stream_mode, take_profile,
+    frame_policy, joined_hdr_request, joined_report, profile_choice, resumed_profile, stream_mode,
+    take_profile,
 };
 use super::scale::holds_layout_while_paused;
 use super::screen_change::{DisplayWorker, ScreenSlot};
@@ -71,11 +72,34 @@ impl StreamPreparation {
         prepared.virtual_mode || prepared.joined
     }
 
+    #[cfg(windows)]
+    pub(crate) fn wait_for_limit(&self) {
+        self._limiter.wait();
+    }
+
     pub fn report_limiter(
         &self,
         warnings: &butterpollo_session::session::Warnings,
         config: &butterpollo_config::config::Config,
     ) {
+        // The stream already published its policy. Refresh it from the
+        // live session once RTSS answers, without delaying Desktop's picture.
+        #[cfg(windows)]
+        if self._limiter.applying() {
+            let host = self.display._state.lock().unwrap().host.clone();
+            if std::thread::Builder::new()
+                .name("limiter-warning".into())
+                .spawn(move || {
+                    limiter::wait_for_apply();
+                    if let Some(host) = host.upgrade() {
+                        crate::runtime::refresh_limiter_warnings(&host);
+                    }
+                })
+                .is_ok()
+            {
+                return;
+            }
+        }
         let explicit = butterpollo_media_policy::framegen::limiter_mode(config)
             == butterpollo_media_policy::framegen::LimiterMode::Always;
         let framegen = self.display.framegen.lock().unwrap().clone();
@@ -119,6 +143,26 @@ impl Drop for StreamPreparation {
     }
 }
 
+/// The options of `launch` its display was made with, besides the mode, the choice of display
+/// and the monitor, which [`Ready`] keeps on their own.
+pub(super) fn display_options(launch: &Launch) -> crate::nvhttp::Args {
+    use butterpollo_media_policy::{display_policy, hdr_calibration, screen_change};
+    [
+        "scaleFactor",
+        display_policy::DISPLAY_SCALE_PARAMETER,
+        hdr_calibration::MIN_MILLINITS_PARAMETER,
+        hdr_calibration::PEAK_NITS_PARAMETER,
+        hdr_calibration::MAX_FALL_NITS_PARAMETER,
+        screen_change::LAUNCH_PARAMETER,
+        screen_change::OTHER_PARAMETER,
+        // The app's own display for each client.
+        "uniqueid",
+    ]
+    .into_iter()
+    .filter_map(|key| Some((key.to_owned(), launch.options.get(key)?.clone())))
+    .collect()
+}
+
 fn next_override_generation(current: u64) -> u64 {
     let next = current.wrapping_add(1);
     if next == 0 { 1 } else { next }
@@ -158,6 +202,8 @@ pub struct Ready {
     virtual_mode: bool,
     headless_fallback: bool,
     client_display: Option<HostDisplay>,
+    /// What else its launch asked of the display ([`display_options`]).
+    launch_options: crate::nvhttp::Args,
     virtual_layout: Option<String>,
     pub(super) exclusive_layout: bool,
     /// What the device or its app chose for the time after the stream
@@ -169,6 +215,8 @@ pub struct Ready {
     /// running game's it joined ([`super::record_game_display`]).
     pub(super) identity: Option<String>,
     pub(super) joined: bool,
+    /// The monitor its launch named ([`super::launch_monitor`]).
+    pub(super) launch_monitor: butterpollo_media_policy::launch_monitor::Prepared,
     /// One game window's stream (`Ready::window`): never kept for a
     /// reconnect, whose launch prepares and checks the window again.
     game_window: bool,
@@ -195,6 +243,7 @@ impl Ready {
         let virtual_mode = prepared.virtual_mode;
         let headless_fallback = prepared.headless_fallback;
         let client_display = prepared.client_display;
+        let launch_options = prepared.launch_options.clone();
         let virtual_layout = prepared.virtual_layout.clone();
         let exclusive_layout = prepared
             ._arrangement
@@ -205,6 +254,7 @@ impl Ready {
         let retained = prepared._retained.clone();
         let identity = prepared.identity.clone();
         let joined = prepared.joined;
+        let launch_monitor = prepared.launch_monitor.clone();
         let screens = Arc::new(ScreenSlot::new(prepared.screens));
         let host = prepared.host.clone();
         let state = Arc::new(Mutex::new(prepared));
@@ -240,14 +290,42 @@ impl Ready {
                     if needs_work {
                         butterpollo_win_io::input::keep_on_input_desktop();
                     }
-                    let mut prepared = worker_state.lock().unwrap();
-                    let result = if needs_work {
-                        prepared.feed(active)
+                    // Even a paused heartbeat may need a new driver handle.
+                    // Do the native wait outside both the session and display locks.
+                    #[cfg(windows)]
+                    let check = if needs_work {
+                        let run = worker_state
+                            .lock()
+                            .unwrap()
+                            .display
+                            .as_ref()
+                            .and_then(|guard| guard.lease_check(active, false));
+                        run.map(|run| run())
                     } else {
-                        Ok(())
+                        None
                     };
+                    let mut prepared = worker_state.lock().unwrap();
+                    let result =
+                        if needs_work && active == (worker_active.load(Ordering::Acquire) != 0) {
+                            #[cfg(windows)]
+                            let renewed = match (check, prepared.display.as_mut()) {
+                                (Some(answer), Some(guard)) => {
+                                    answer.and_then(|check| guard.finish_heartbeat(active, check))
+                                }
+                                _ => Ok(()),
+                            };
+                            #[cfg(not(windows))]
+                            let renewed: Result<()> = Ok(());
+                            renewed.and_then(|_| prepared.feed(active))
+                        } else {
+                            Ok(())
+                        };
                     if let Some(to) = taken {
                         let followed = prepared.follow_shape(to);
+                        if let Ok(Some(shown)) = followed {
+                            let (width, height, ..) = prepared.mode;
+                            screen_changes.slot.turned((width, height), shown);
+                        }
                         prepared.mode_report.followed(&followed);
                     }
                     let has_armed_work = prepared.needs_heartbeat(active);
@@ -302,12 +380,14 @@ impl Ready {
             virtual_mode,
             headless_fallback,
             client_display,
+            launch_options,
             virtual_layout,
             exclusive_layout,
             after_stream: Mutex::default(),
             loss: Default::default(),
             identity,
             joined,
+            launch_monitor,
             game_window: false,
             override_membership,
             framegen: Mutex::new(framegen),
@@ -414,12 +494,14 @@ impl Ready {
             virtual_mode: false,
             headless_fallback: false,
             client_display: None,
+            launch_options: Default::default(),
             virtual_layout: None,
             exclusive_layout: false,
             after_stream: Mutex::default(),
             loss: Default::default(),
             identity: None,
             joined: false,
+            launch_monitor: Default::default(),
             game_window: true,
             override_membership,
             framegen: Mutex::new(framegen),
@@ -445,13 +527,34 @@ impl Ready {
         warnings: Arc<Warnings>,
     ) -> Result<StreamPreparation> {
         let framegen = self.framegen.lock().unwrap().clone();
+        #[cfg(windows)]
+        let limiter = limiter::Lease::begin(directory, config, &framegen, None)?;
+        #[cfg(not(windows))]
         let limiter = limiter::Lease::acquire(directory, config, &framegen)?;
         self.screens.release();
         retry_refused_layout(|| {
             butterpollo_win_io::input::on_input_desktop(|| -> Result<()> {
+                #[cfg(windows)]
+                let checked = {
+                    let check = self
+                        .settled_state()
+                        .display
+                        .as_ref()
+                        .and_then(|guard| guard.lease_check(true, true));
+                    check.map(|run| run()).transpose()?
+                };
                 let mut prepared = self.settled_state();
                 let has_arrangement = prepared._arrangement.is_some();
-                let warm = prepared.try_warm_resume();
+                #[cfg(windows)]
+                let renewed = checked.as_ref().is_none_or(|check| {
+                    prepared
+                        .display
+                        .as_mut()
+                        .is_some_and(|guard| guard.warm_renewed(check))
+                });
+                #[cfg(not(windows))]
+                let renewed = true;
+                let warm = renewed.then(|| prepared.try_warm_resume()).flatten();
                 resume_or_fallback(
                     warm,
                     |applied| {
@@ -460,6 +563,12 @@ impl Ready {
                         }
                     },
                     || {
+                        #[cfg(windows)]
+                        let fed = prepared
+                            .display
+                            .as_mut()
+                            .map_or(Ok(false), |guard| guard.resume(checked));
+                        #[cfg(not(windows))]
                         let fed = prepared.display.as_mut().map_or(Ok(false), Guard::resume);
                         prepared.finish_feed_with(fed, false)?;
                         if prepared._arrangement.is_some() {
@@ -619,10 +728,40 @@ impl Ready {
             )
     }
 
-    /// The mode the display was prepared for, at the size a screen change left it.
+    /// The mode the display was prepared for, at the size a screen change or a turn left it.
     fn held_mode(&self) -> (u32, u32, u32, bool, bool) {
         let (width, height) = self.screens.size().unwrap_or((self.mode.0, self.mode.1));
         (width, height, self.mode.2, self.mode.3, self.mode.4)
+    }
+
+    /// Recreate an idle display if Pause and play fails after releasing it.
+    /// Keep only display choices, never the old session or its resources.
+    pub(crate) fn paused_request(&self) -> (Negotiated, crate::nvhttp::Args) {
+        let (width, height, _, hdr, vrr_low_latency) = self.held_mode();
+        let rate = Rate(self.effective_rate.load(Ordering::Acquire));
+        let stream = Negotiated {
+            width,
+            height,
+            hdr,
+            vrr_low_latency,
+            fps: rate.rounded(),
+            rate_millihz: rate.0,
+            ..Default::default()
+        };
+        let mut args = self.launch_options.clone();
+        if let Some(choice) = self.client_display {
+            args.insert(HostDisplay::PARAMETER.into(), choice.name().into());
+        }
+        if self.virtual_mode {
+            args.insert("virtualDisplay".into(), "1".into());
+        }
+        if let Some(name) = &self.launch_monitor.named {
+            args.insert(
+                rubylight_native_api::launch_monitor::LAUNCH_OPTION.into(),
+                name.clone(),
+            );
+        }
+        (stream, args)
     }
 
     /// The display's state between two screen changes. None starts while it is held.
@@ -714,6 +853,15 @@ impl Ready {
         self.target.current().0
     }
 
+    /// Resume may put a physical display back into its streaming mode.
+    pub(crate) fn resume_may_disconnect_audio(&self, config: &Config) -> bool {
+        self.exclusive_layout
+            || (!self.virtual_mode
+                && !self.joined
+                && !self.game_window
+                && config.get("dd_configuration_option", "verify_only") != "disabled")
+    }
+
     pub fn exclusive_layout(&self) -> bool {
         self.exclusive_layout
     }
@@ -778,8 +926,25 @@ impl Ready {
         self.target.display_target()
     }
 
+    /// The display of [`Self::display_target`] while no monitor switch is in force.
     pub fn prepared_display_target(&self) -> (String, u64) {
         self.target.prepared_display_target()
+    }
+
+    /// Whether it joined a game on the PC's own monitor.
+    pub(crate) fn follows_a_monitor(&self) -> bool {
+        self.joined && self.identity.is_none()
+    }
+
+    /// Whether it is a guest's whose player streamed here and is away.
+    pub(crate) fn waits_for_its_player(&self) -> bool {
+        self.target.waits_for_its_leader()
+    }
+
+    /// The PC's monitor this stream shows its guests. `None` on a virtual display, and for a
+    /// stream that joined another one's display.
+    pub(crate) fn own_monitor(&self) -> Option<PlayersMonitor> {
+        (self.identity.is_none() && !self.joined).then(|| PlayersMonitor(self.target.clone()))
     }
 
     pub fn set_monitor_override(&self, display: Option<String>) -> bool {
@@ -940,6 +1105,16 @@ impl Ready {
         is_owner: bool,
     ) -> Option<u64> {
         let mut membership = self.override_membership.lock().unwrap();
+        // Someone who joined a game on the PC's own monitor sees what its player sees. A stream
+        // that joined a virtual display leases that same one itself.
+        let part = if is_owner {
+            Part::Leads
+        } else if self.follows_a_monitor() {
+            Part::Follows
+        } else {
+            Part::Alone
+        };
+        self.target.bind_monitor_override(shared.clone(), part);
         if membership
             .attached
             .as_ref()
@@ -958,7 +1133,6 @@ impl Ready {
         if let Some(prev) = membership.attached.take() {
             prev.detach_owner();
         }
-        self.target.bind_monitor_override(shared.clone());
         membership.is_owner = is_owner;
         membership.generation = next_override_generation(membership.generation);
         if is_owner && self.active.load(Ordering::Acquire) > 0 {
@@ -1003,6 +1177,14 @@ impl Ready {
 
     pub fn live_retime_gen(&self) -> u64 {
         self.live_retime_gen.load(Ordering::Acquire)
+    }
+
+    /// The refresh the host last gave this stream's own virtual display, as Windows showed it
+    /// right after: also the one it kept where Windows refused another. A monitor's, or that of
+    /// a display the stream joined, is not its own. Waits for no display (#460).
+    pub fn given_refresh(&self) -> Option<Rate> {
+        let own = self.virtual_mode && !self.joined;
+        own.then(|| self.mode_report.given_refresh()).flatten()
     }
 
     /// Retime this stream's exclusively owned virtual display in place during a
@@ -1084,6 +1266,9 @@ impl Ready {
             (None, Some(retained)) => retained.switch_hdr(requested),
             (None, None) => Ok(false),
         };
+        prepared
+            .machine
+            .own_display_change(std::time::Instant::now());
         self.note_hdr_switch(
             requested,
             matches!(switched, Ok(true)),
@@ -1208,6 +1393,7 @@ impl Prepared {
         if !check.is_warm_noop() {
             return None;
         }
+        #[cfg(not(windows))]
         if let Err(error) = self.display.as_mut()?.renew_virtual() {
             tracing::debug!(
                 output = %self.output,
@@ -1364,10 +1550,40 @@ impl Ready {
 /// and restoration must finish before publishing a new capture identity.
 #[derive(Clone)]
 pub(super) struct CaptureTarget {
-    display: Arc<Mutex<(String, u64)>>,
+    display: PreparedTarget,
     window: Arc<Mutex<Option<String>>>,
-    monitor_override: Arc<Mutex<Arc<MonitorOverride>>>,
+    scope: Arc<Mutex<Scope>>,
     revision: Arc<AtomicU64>,
+}
+
+/// The PC's monitor the player of a game streams, wherever it switches, and the one it streamed last
+/// once it left: also after its display was given back.
+#[derive(Clone)]
+pub struct PlayersMonitor(CaptureTarget);
+
+impl PlayersMonitor {
+    /// Its name. `None` for the primary one, where the stream's settings named none.
+    pub(super) fn output(&self) -> Option<String> {
+        Some(self.0.shown_to_guests().0).filter(|output| !output.is_empty())
+    }
+}
+
+/// The switch scope of a target, and what the target is in it.
+#[derive(Clone, Default)]
+struct Scope {
+    shared: Arc<MonitorOverride>,
+    part: Part,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum Part {
+    /// It shows its own display.
+    #[default]
+    Alone,
+    /// It shows its own display, and guests show it too.
+    Leads,
+    /// A guest's: it shows the leader's.
+    Follows,
 }
 
 impl CaptureTarget {
@@ -1375,18 +1591,26 @@ impl CaptureTarget {
         Self {
             display: Arc::new(Mutex::new(target)),
             window: Arc::new(Mutex::new(None)),
-            monitor_override: Arc::new(Mutex::new(Arc::new(MonitorOverride::default()))),
+            scope: Arc::default(),
             revision: Arc::new(AtomicU64::new(1)),
         }
     }
     fn override_state(&self) -> Arc<MonitorOverride> {
-        self.monitor_override.lock().unwrap().clone()
+        self.scope.lock().unwrap().shared.clone()
     }
-    pub(super) fn bind_monitor_override(&self, shared: Arc<MonitorOverride>) {
-        let mut slot = self.monitor_override.lock().unwrap();
-        if !Arc::ptr_eq(&slot, &shared) {
-            *slot = shared;
-            self.revision.fetch_add(1, Ordering::AcqRel);
+    pub(super) fn bind_monitor_override(&self, shared: Arc<MonitorOverride>, part: Part) {
+        {
+            let mut scope = self.scope.lock().unwrap();
+            if !Arc::ptr_eq(&scope.shared, &shared) || scope.part != part {
+                *scope = Scope {
+                    shared: shared.clone(),
+                    part,
+                };
+                self.revision.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+        if part == Part::Leads {
+            shared.lead(&self.display);
         }
     }
     pub(super) fn current(&self) -> (String, u64) {
@@ -1396,9 +1620,10 @@ impl CaptureTarget {
         if let Some(overridden) = self.override_state().current() {
             return (overridden, true);
         }
-        let target = match &*self.window.lock().unwrap() {
-            Some(window) => (window.clone(), 0),
-            None => self.display.lock().unwrap().clone(),
+        let window = self.window.lock().unwrap().clone();
+        let target = match window {
+            Some(window) => (window, 0),
+            None => self.prepared_display_target(),
         };
         (target, false)
     }
@@ -1406,16 +1631,41 @@ impl CaptureTarget {
         if let Some(overridden) = self.override_state().current() {
             return overridden;
         }
-        self.display.lock().unwrap().clone()
+        self.prepared_display_target()
     }
+    /// The display this stream shows while no monitor switch is in force: its own, or for a guest
+    /// the one its owner's stream was prepared on or left from.
     pub(super) fn prepared_display_target(&self) -> (String, u64) {
-        self.display.lock().unwrap().clone()
+        let scope = self.scope.lock().unwrap().clone();
+        (scope.part == Part::Follows)
+            .then(|| scope.shared.leader())
+            .flatten()
+            .unwrap_or_else(|| self.display.lock().unwrap().clone())
+    }
+    /// The display guests of this stream see.
+    fn shown_to_guests(&self) -> (String, u64) {
+        let shared = self.override_state();
+        shared
+            .current()
+            .or_else(|| shared.leader())
+            .unwrap_or_else(|| self.display.lock().unwrap().clone())
+    }
+    fn waits_for_its_leader(&self) -> bool {
+        let scope = self.scope.lock().unwrap().clone();
+        scope.part == Part::Follows && scope.shared.left_alone()
     }
     pub(super) fn publish(&self, target: (String, u64)) {
-        let mut display = self.display.lock().unwrap();
-        if *display != target {
+        {
+            let mut display = self.display.lock().unwrap();
+            if *display == target {
+                return;
+            }
             *display = target;
-            self.revision.fetch_add(1, Ordering::AcqRel);
+        }
+        self.revision.fetch_add(1, Ordering::AcqRel);
+        let scope = self.scope.lock().unwrap().clone();
+        if scope.part == Part::Leads {
+            scope.shared.leader_moved();
         }
     }
     pub(super) fn show_window(&self, window: Option<String>) -> bool {
@@ -1446,7 +1696,7 @@ impl CaptureTarget {
             .wrapping_add(self.override_state().revision())
     }
     pub(super) fn revision_watch(&self) -> (Arc<AtomicU64>, u64, std::sync::Weak<MonitorOverride>) {
-        let ov = self.monitor_override.lock().unwrap().clone();
+        let ov = self.override_state();
         let rev = self.revision.load(Ordering::Acquire);
         (self.revision.clone(), rev, Arc::downgrade(&ov))
     }
@@ -1583,7 +1833,8 @@ pub fn retime(
         };
         let (applied, requested) = if prepared.joined {
             let applied = applied_mode(&prepared.output).map_or(rate.0, |actual| actual.2);
-            (applied, joined_report(rate, request.hdr))
+            let hdr = joined_hdr_request(config, prepared.virtual_mode, stream.hdr, request.hdr);
+            (applied, joined_report(rate, hdr))
         } else {
             let Some(guard) = &prepared.display else {
                 return Ok(Raise::NotOwned);
@@ -1604,6 +1855,9 @@ pub fn retime(
             } else {
                 guard.raise_virtual_rate(rate)
             };
+            prepared
+                .machine
+                .own_display_change(std::time::Instant::now());
             let Some(applied) = result else {
                 prepared.mode_report.retime(
                     (

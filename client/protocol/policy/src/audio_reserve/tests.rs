@@ -2,6 +2,7 @@
 //! `cargo test -p nightjar-policy audio_reserve -- --nocapture` prints the table.
 
 use super::*;
+use crate::audio_memory::Settled;
 
 const PACKET: i64 = 5_000;
 /// The longest gap the desktop conceals.
@@ -296,13 +297,12 @@ impl Rule for Before {
     }
 }
 
-/// The learned reserve as the desktop's `Playout` drives it, or a TV's output without
-/// concealment.
+/// The learned reserve on desktop and on the TV before and after SDL pull playback.
 struct Learned {
     reserve: Reserve,
     device: i64,
     start: i64,
-    conceals: bool,
+    knows_phase: bool,
     run: i64,
     primed: bool,
     dry_since: Option<i64>,
@@ -329,12 +329,21 @@ impl Learned {
         )
     }
 
-    fn with(reserve: Reserve, device: i64, start: i64, conceals: bool) -> Self {
+    fn tv_pull(device: i64) -> Self {
+        Self::with(
+            Reserve::for_tv(PACKET as u32, device as u32, 22_000),
+            device,
+            35_000,
+            false,
+        )
+    }
+
+    fn with(reserve: Reserve, device: i64, start: i64, knows_phase: bool) -> Self {
         Self {
             reserve,
             device,
             start,
-            conceals,
+            knows_phase,
             run: 0,
             primed: false,
             dry_since: None,
@@ -355,23 +364,42 @@ impl Rule for Learned {
             self.reserve.passed();
             return 0;
         }
-        let lead = self.dry_since.take().map_or(0, |since| {
-            let level = i64::from(self.reserve.level_us(at)) - PACKET;
-            let lead = (level.max(self.device) - queued).max(0);
-            self.reserve.filled((now - since + lead) as u32);
-            lead
-        });
+        let lead =
+            if self.reserve.history == History::Tv && self.run > 0 && self.dry_since.is_none() {
+                // The callback delivered exactly the deficit. The rest of the
+                // whole Opus frames is in the FIFO in front of this packet.
+                let blocks = (self.run + i64::from(TV_RECOVERY_US) + PACKET - 1) / PACKET;
+                let made = (blocks * PACKET).min(CONCEAL);
+                self.reserve.filled(made as u32);
+                // Two consecutive loss notifications must not spend the
+                // same callback's cover twice.
+                made - std::mem::take(&mut self.run)
+            } else {
+                self.dry_since.take().map_or(0, |since| {
+                    let level = i64::from(self.reserve.level_us(at)) - PACKET;
+                    let lead = (level.max(self.device) - queued).max(0);
+                    self.reserve.filled((now - since + lead) as u32);
+                    lead
+                })
+            };
         let step = if lost {
             self.reserve.lost(at)
         } else {
             self.run = 0;
-            let since = (self.conceals && lead == 0).then_some(since_take as u64);
+            // Both TV rules budget the entire device period.
+            let since = (self.knows_phase && lead == 0).then_some(since_take as u64);
             self.reserve.arrived(at, (queued + lead) as u32, since)
         };
         if step == Step::Skip {
             self.faded += u32::from(!self.skipping && !lost);
             self.skipping |= !lost;
-            return 0;
+            // A TV callback has already queued the rest of the Opus frame
+            // even if the arriving loss it covers is skipped.
+            return if self.reserve.history == History::Tv {
+                lead
+            } else {
+                0
+            };
         }
         self.skipping = false;
         lead + PACKET
@@ -381,9 +409,17 @@ impl Rule for Learned {
         if !self.primed {
             return 0;
         }
+        if self.reserve.history == History::Tv {
+            let filled = lacks.min(CONCEAL - self.run);
+            self.run += filled;
+            if filled < lacks {
+                self.dry_since.get_or_insert(now);
+            }
+            return filled;
+        }
         let filled = (lacks as u64).div_ceil(PACKET as u64) as i64 * PACKET;
         let filled = filled.min((CONCEAL - self.run).max(0) / PACKET * PACKET);
-        if filled == 0 || !self.conceals {
+        if filled == 0 || self.reserve.history == History::Silent {
             self.dry_since.get_or_insert(now);
             return 0;
         }
@@ -447,6 +483,10 @@ struct Heard {
     fades: f64,
     /// Concealment and silence, in ms an hour.
     missing_ms: f64,
+    /// Extra time queued on recovery (silence or the rest of the replacement frames).
+    recovery_ms: f64,
+    /// Only the part the callback could not fill.
+    silent_ms: f64,
     /// From the host's send to the device's own buffer.
     delay_ms: f64,
 }
@@ -467,8 +507,8 @@ fn play(
     let mut random = Random(0x2545_f491_4f6c_dd1d);
     let period = device as f64 * (1.0 + ppm / 1e6);
     let (mut queued, mut taken, mut ideal, mut next) = (0, 0, 0.0, i64::MAX);
-    let (mut gaps, mut last_gap, mut missing) = (0, i64::MIN / 2, 0);
-    let (mut delay, mut played) = (0, 0i64);
+    let (mut gaps, mut last_gap, mut missing, mut silent) = (0, i64::MIN / 2, 0, 0);
+    let (mut delay, mut played, mut recovery) = (0, 0i64, 0);
     let mut before = None;
     for packet in packets {
         while next <= packet.at {
@@ -476,6 +516,7 @@ fn play(
                 let filled = rule.starve(device - queued, next);
                 queued += filled;
                 missing += filled + (device - queued).max(0);
+                silent += (device - queued).max(0);
                 gaps += i32::from(next - last_gap > 100_000);
                 last_gap = next;
             }
@@ -489,6 +530,7 @@ fn play(
         }
         let put = rule.packet(packet.lost, queued, packet.at, packet.at - taken);
         queued += put;
+        recovery += (put - PACKET).max(0);
         if put > 0 {
             if next == i64::MAX {
                 ideal = packet.at as f64 + random.next() * period;
@@ -500,7 +542,7 @@ fn play(
         }
         if before.is_none() && packet.sound >= from {
             before = Some(rule.left_out());
-            (gaps, missing, delay, played) = (0, 0, 0, 0);
+            (gaps, missing, silent, delay, played, recovery) = (0, 0, 0, 0, 0, 0);
         }
     }
     let hours = (packets.last().unwrap().sound - from) as f64 / 3.6e9;
@@ -511,6 +553,8 @@ fn play(
         jumps: f64::from(left_out.0 - jumps) / hours,
         fades: f64::from(left_out.1 - fades) / hours,
         missing_ms: missing as f64 / 1000.0 / hours,
+        recovery_ms: recovery as f64 / 1000.0 / hours,
+        silent_ms: silent as f64 / 1000.0 / hours,
         delay_ms: delay as f64 / 1000.0 / played.max(1) as f64,
     }
 }
@@ -524,6 +568,8 @@ fn heard(rule: impl Fn() -> Box<dyn Rule>, packets: &[Packet], device: i64) -> H
         jumps: mean(|h| h.jumps),
         fades: mean(|h| h.fades),
         missing_ms: mean(|h| h.missing_ms),
+        recovery_ms: mean(|h| h.recovery_ms),
+        silent_ms: mean(|h| h.silent_ms),
         delay_ms: mean(|h| h.delay_ms),
     }
 }
@@ -1007,9 +1053,47 @@ fn a_sudden_run_of_late_bursts_is_held_for_at_once() {
     }
 }
 
-/// A TV plays silence where the desktop conceals, so it may not run dry more often than with the
-/// old queue, which kept whatever a stall had left. On bad Wi-Fi that costs a few ms more than it
-/// did, on a wired network it is less.
+/// A quiet link sends two packets together. The varying phase of SDL's
+/// 512-frame pull must not turn one 50 ms delay into sustained jitter.
+#[test]
+fn one_tv_stall_with_paired_packets_is_over_after_forty_seconds() {
+    const DEVICE: i64 = 10_667;
+    let mut packets = stream(120, &Link::default());
+    for p in &mut packets {
+        if p.sound >= 60_000_000 {
+            p.at = p.at.max(60_050_000);
+        }
+    }
+    for ppm in [-35.0, 35.0] {
+        let baseline = play(
+            &mut Learned::tv_pull(DEVICE),
+            &packets[..12000],
+            DEVICE,
+            ppm,
+            SETTLE_US,
+            None,
+        );
+        let after = play(
+            &mut Learned::tv_pull(DEVICE),
+            &packets,
+            DEVICE,
+            ppm,
+            100_000_000,
+            None,
+        );
+        println!(
+            "TV, paired stall {ppm} ppm: {:.2} ms before, {:.2} ms after",
+            baseline.delay_ms, after.delay_ms
+        );
+        assert!(
+            after.delay_ms <= baseline.delay_ms + 5.0,
+            "{ppm} ppm: {baseline:?} -> {after:?}"
+        );
+    }
+}
+
+/// Compare the fixed queue, the longer memory without concealment, and the SDL callback with
+/// concealment. None may cost extra gaps or a visible lead on a TV outside Game Mode.
 #[test]
 fn a_tv_runs_dry_no_more_often_and_waits_less_on_a_wired_network() {
     const DEVICE: i64 = 10_667;
@@ -1020,20 +1104,32 @@ fn a_tv_runs_dry_no_more_often_and_waits_less_on_a_wired_network() {
         lost: 0,
     };
     let mut lan = None;
-    for (name, network, stall, later_ms) in [
-        ("TV, wired", &[][..], None, -4.0),
-        ("TV, Wi-Fi bursts", &wifi[..], None, 6.0),
-        ("TV, a game starts", &start[..], None, 6.0),
-        ("TV, 35 ms stalls", &[][..], Some(stall), 10.0),
+    for (name, network, stall, loss, later_ms) in [
+        ("TV, wired", &[][..], None, 0.0, -4.0),
+        ("TV, Wi-Fi bursts", &wifi[..], None, 0.0, 6.0),
+        ("TV, a game starts", &start[..], None, 0.0, 6.0),
+        ("TV, 35 ms stalls", &[][..], Some(stall), 0.0, 10.0),
+        ("TV, 1% loss + burst", &[][..], None, 0.01, 6.0),
     ] {
-        let packets = stream(
+        let mut packets = stream(
             420,
             &Link {
                 network,
                 stall,
+                loss,
                 ..Link::default()
             },
         );
+        if loss > 0.0 {
+            // Independent losses above go through 4+2 repair. Also lose one
+            // entire block, declared missing when the next block arrives.
+            let start = 180_000_000 / PACKET as usize;
+            let at = packets[start + 4].at;
+            for p in &mut packets[start..start + 4] {
+                p.lost = true;
+                p.at = at;
+            }
+        }
         let was = row(
             name,
             DEVICE,
@@ -1049,6 +1145,25 @@ fn a_tv_runs_dry_no_more_often_and_waits_less_on_a_wired_network() {
         assert!(is.gaps <= was.gaps && is.jumps == 0.0, "{was:?} {is:?}");
         assert!(is.missing_ms <= was.missing_ms / 2.0, "{was:?} {is:?}");
         assert!(is.delay_ms <= was.delay_ms + later_ms, "{was:?} {is:?}");
+        let pull = row(
+            name,
+            DEVICE,
+            "TV pull",
+            heard(|| Box::new(Learned::tv_pull(DEVICE)), &packets, DEVICE),
+        );
+        println!(
+            "{name}: {:.1} ms/h silent plus {:.1} ms/h recovery before, {:.1} silent plus {:.1} recovery after",
+            is.silent_ms, is.recovery_ms, pull.silent_ms, pull.recovery_ms
+        );
+        assert!(pull.silent_ms <= is.silent_ms, "{is:?} {pull:?}");
+        assert!(pull.gaps <= is.gaps && pull.jumps == 0.0, "{is:?} {pull:?}");
+        assert!(pull.missing_ms <= is.missing_ms, "{is:?} {pull:?}");
+        assert!(
+            pull.missing_ms + pull.recovery_ms <= is.missing_ms + is.recovery_ms,
+            "{is:?} {pull:?}"
+        );
+        assert!(pull.delay_ms <= was.delay_ms + later_ms, "{was:?} {pull:?}");
+        assert!(98.0 - (12.5 + pull.delay_ms + 10.7) <= 45.0, "{pull:?}");
         lan.get_or_insert(is);
     }
     // The sound may lead the picture by 45 ms before anyone notices; a TV out of Game Mode takes
@@ -1206,4 +1321,247 @@ fn a_splice_goes_from_the_first_packet_left_out_into_the_next_sound() {
     let mut pcm = [7i16];
     whole.join(&mut pcm, 1);
     assert_eq!(pcm, [7]);
+}
+
+#[test]
+fn repeating_pauses_stay_covered_when_the_previous_second_ages_out() {
+    // Three establish the pattern, then a slower cadence still inside LONG_WINDOW_US.
+    for pause in [60, 80] {
+        let mut pauses = vec![0; 140];
+        for second in [2, 6, 10, 25, 40, 55, 70, 85, 100, 115, 130] {
+            pauses[second] = pause;
+        }
+        for device in [5_000, 10_000] {
+            let (trace, heard) = noted(&pauses, device);
+            let least = trace
+                .lateness
+                .iter()
+                .filter(|(at, _)| *at >= 30_000_000)
+                .map(|&(_, us)| us)
+                .min()
+                .unwrap();
+            assert!(
+                least >= (pause as u32 * 1000) - 10_000,
+                "{pause} {device} {least} {heard:?}"
+            );
+            assert_eq!(heard.missing_ms, 0.0, "{pause} {device} {heard:?}");
+        }
+    }
+}
+
+#[test]
+fn two_seconds_of_jitter_release_the_queue_after_the_short_hold() {
+    let mut pauses = vec![0; 50];
+    pauses[10..12].fill(30);
+    for device in [5_000, 10_000] {
+        let (trace, heard) = noted(&pauses, device);
+        let skips: Vec<_> = trace
+            .skipped
+            .iter()
+            .copied()
+            .filter(|&at| at >= 12_000_000)
+            .collect();
+        assert!(
+            !skips.is_empty() && skips[0] < 19_000_000,
+            "{device} {skips:?}"
+        );
+        assert!(skips.windows(2).all(|pair| pair[1] - pair[0] >= 1_000_000));
+        assert!(
+            heard.delay_ms < 20.0 && heard.missing_ms == 0.0,
+            "{device} {heard:?}"
+        );
+    }
+}
+
+#[test]
+fn a_new_pause_after_an_outage_cannot_revive_an_expired_pattern() {
+    let mut reserve = Reserve::new(5_000, 10_000);
+    for second in [1, 4, 7, 40] {
+        reserve.margins = vec![70_000; MIN_PACKETS];
+        reserve.margins[0] = 10_000;
+        reserve.end_second(second * 1_000_000);
+        assert_eq!(reserve.long_repeats, second == 7);
+    }
+    reserve.restart();
+    assert!(reserve.long_gaps.is_empty());
+    assert_eq!(reserve.cover(0), COVER_US);
+}
+
+/// Long pauses about ten seconds apart, never regular: what an iPad's peer-to-peer Wi-Fi does.
+fn now_and_then(seconds: usize) -> Vec<i64> {
+    let mut random = Random(0x7a3d_11c4_90be_5f27);
+    let mut pauses = vec![0; seconds];
+    let mut at = 6;
+    while at < seconds {
+        pauses[at] = 60 + random.up_to(15);
+        at += 5 + random.up_to(11) as usize;
+    }
+    pauses
+}
+
+/// The stream of a PC whose streams settled on `known_us` before, from its first packet on: what
+/// was heard of it, and what it leaves to keep.
+fn stream_knowing(known_us: u32, packets: &[Packet], device: i64) -> (Noted, Heard, Vec<Settled>) {
+    struct Kept(Noted, Vec<Settled>);
+    impl Rule for Kept {
+        fn packet(&mut self, lost: bool, queued: i64, now: i64, since_take: i64) -> i64 {
+            let put = self.0.packet(lost, queued, now, since_take);
+            self.1.extend(self.0.learned.reserve.take_settled());
+            put
+        }
+        fn starve(&mut self, lacks: i64, now: i64) -> i64 {
+            self.0.starve(lacks, now)
+        }
+        fn left_out(&self) -> (u32, u32) {
+            self.0.left_out()
+        }
+    }
+    let mut learned = Learned::new(device);
+    learned.reserve.start_at(known_us);
+    if learned.reserve.starts_at_level() {
+        learned.start = i64::from(learned.reserve.level_us(0)) - PACKET;
+    }
+    let noted = Noted {
+        learned,
+        skipped: Vec::new(),
+        lateness: Vec::new(),
+    };
+    let mut kept = Kept(noted, Vec::new());
+    let heard = play(&mut kept, packets, device, 0.0, 0, None);
+    (kept.0, heard, kept.1)
+}
+
+/// nightjar#513: the next stream's first minute is as good as the rest of the last one.
+#[test]
+fn a_stream_that_knows_the_pauses_has_no_minute_of_learning_them() {
+    let pauses = now_and_then(300);
+    let whole = paused_stream(300, &pauses);
+    let first_minute = paused_stream(60, &pauses);
+    for device in [5_000, 10_000] {
+        let (_, _, settled) = stream_knowing(0, &whole, device);
+        let Some(Settled::Long(level)) = settled.last().copied() else {
+            panic!("{device}: nothing settled: {settled:?}");
+        };
+        let missing = |known| stream_knowing(known, &first_minute, device).1.missing_ms / 60.0;
+        let (cold, warm) = (missing(0), missing(level));
+        let learned = play(
+            &mut Learned::new(device),
+            &whole,
+            device,
+            0.0,
+            120_000_000,
+            None,
+        )
+        .missing_ms
+            / 60.0;
+        println!(
+            "{:.0} ms device, settled on {:.0} ms: {cold:.0} ms missing in the first minute, {warm:.0} when known, {learned:.0} a minute once learned",
+            device as f64 / 1000.0,
+            f64::from(level) / 1000.0,
+        );
+        assert!((50_000..=80_000).contains(&level), "{device}: {level}");
+        assert!(warm <= learned + 10.0, "{device}: {warm} {learned}");
+        assert!(cold > 3.0 * warm.max(20.0), "{device}: {cold} {warm}");
+        let (_, _, again) = stream_knowing(level, &whole, device);
+        assert!(
+            matches!(again.last(), Some(Settled::Long(us)) if us.abs_diff(level) < 10_000),
+            "{device}: {again:?}"
+        );
+    }
+}
+
+/// The network is fine today: the stream gives the extra back a packet at a time, is where any
+/// other stream is after a minute and a half, and the level is forgotten.
+#[test]
+fn a_level_nobody_needs_any_more_goes_and_is_forgotten() {
+    let packets = paused_stream(180, &[0]);
+    for device in [5_000, 10_000] {
+        let (noted, _, settled) = stream_knowing(80_000, &packets, device);
+        let (cold, _, _) = stream_knowing(0, &packets, device);
+        assert!(!settled.is_empty() && settled.iter().all(|s| *s == Settled::Usual));
+        assert!(
+            noted
+                .skipped
+                .windows(2)
+                .all(|pair| pair[1] - pair[0] >= 1_000_000),
+            "sound is cut in one go: {:?}",
+            noted.skipped
+        );
+        assert!(
+            noted.skipped.last().unwrap() < &90_000_000,
+            "{:?}",
+            noted.skipped
+        );
+        assert_eq!(
+            noted.lateness.last().unwrap().1,
+            cold.lateness.last().unwrap().1
+        );
+        let late = |from: i64| {
+            let mut learned = Learned::new(device);
+            learned.reserve.start_at(if from > 0 { 80_000 } else { 0 });
+            learned.start = if from > 0 { 80_000 } else { learned.start };
+            play(&mut learned, &packets, device, 0.0, 100_000_000, None).delay_ms
+        };
+        assert!(late(1) < late(0) + 6.0, "{} {}", late(1), late(0));
+    }
+}
+
+#[test]
+fn a_link_that_is_fine_leaves_nothing_to_keep() {
+    let wifi = wifi();
+    let one = one_stall(180, 60_000_000, 70_000);
+    let lone: Vec<i64> = (0..180)
+        .map(|second| if second % 45 == 20 { 70 } else { 0 })
+        .collect();
+    for (name, packets) in [
+        ("clean", stream(180, &Link::default())),
+        (
+            "wifi",
+            stream(
+                180,
+                &Link {
+                    network: &wifi,
+                    ..Link::default()
+                },
+            ),
+        ),
+        ("one stall", one),
+        ("a pause every 45 s", paused_stream(180, &lone)),
+    ] {
+        let (_, _, settled) = stream_knowing(0, &packets, 10_000);
+        assert!(
+            settled.iter().all(|s| *s == Settled::Usual),
+            "{name}: {settled:?}"
+        );
+    }
+}
+
+/// What a stream started with is not what the network taught it: shorter pauses settle lower.
+#[test]
+fn a_kept_level_never_keeps_itself() {
+    let packets = paused_stream(180, &[50]);
+    let (_, _, settled) = stream_knowing(80_000, &packets, 10_000);
+    let Some(Settled::Long(level)) = settled.last().copied() else {
+        panic!("{settled:?}");
+    };
+    assert!(level < 60_000, "{level}");
+}
+
+#[test]
+fn a_chosen_sound_buffer_neither_uses_nor_keeps_a_level() {
+    let mut learned = Learned::new(10_000);
+    learned
+        .reserve
+        .set_floor_us(SoundBuffer::Fixed20.floor_us());
+    learned.reserve.start_at(75_000);
+    assert_eq!(learned.reserve.lateness_us(), 20_000);
+    play(
+        &mut learned,
+        &paused_stream(120, &[70]),
+        10_000,
+        0.0,
+        0,
+        None,
+    );
+    assert_eq!(learned.reserve.take_settled(), None);
 }

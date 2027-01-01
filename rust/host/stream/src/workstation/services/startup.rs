@@ -31,6 +31,15 @@ use std::{
     time::Instant,
 };
 
+#[cfg(target_os = "macos")]
+const PARENT: &str = "Work needs a supported desktop.";
+#[cfg(target_os = "macos")]
+const CHECKING: &str = "Checking Work settings.";
+#[cfg(target_os = "macos")]
+const APPS_READY: &str = "Work applications are ready.";
+#[cfg(target_os = "macos")]
+const RECOVER: &str = "Work desktop recovery isn't available on macOS yet.";
+
 const DISABLED: &str = "Work is off. Choose approved applications and turn on Work in Setup.";
 const CONFIG: &str = "Review approved applications, local folder paths and the Work port in Setup.";
 const PORT_OVERLAP: &str = "The Work port overlaps a host service. Choose another port.";
@@ -40,8 +49,15 @@ const PORT_TAKEN: &str =
 const PARENT: &str = "Sign in to a graphical desktop on this PC and check Work again.";
 #[cfg(windows)]
 const PARENT: &str = "Enable Windows child sessions before signing in. Close any existing child session and sign in at the PC.";
-#[cfg(any(windows, test))]
+#[cfg(any(windows, all(test, target_os = "linux")))]
 const LISTENER: &str = "Windows Remote Desktop must own the loopback RDP listener.";
+#[cfg(windows)]
+const REPLACED: &str = "Another program is configured to handle Remote Desktop. Work needs the built-in Windows service.";
+#[cfg(any(windows, all(test, target_os = "linux")))]
+const RDP_SOCKET: &str = "Work could not connect to Remote Desktop on this PC (516).";
+#[cfg(any(windows, all(test, target_os = "linux")))]
+const RDP_LOGON: &str =
+    "Windows could not sign you in to Work (2055). Check the Remote Desktop logs in Event Viewer.";
 const ACL: &str = "Work can't use its settings: there is a link on the way to Rubylight's settings folder. Put a normal folder there, then check again.";
 pub const STALE_SETUP: &str = "Work settings changed or are being saved. Refresh Setup and review the current settings before saving again.";
 #[cfg(target_os = "linux")]
@@ -64,7 +80,7 @@ const CLIPBOARD_ROAMING: &str = RefusalReason::ClipboardRoaming.text();
 const CLIPBOARD_PRIVACY: &str = RefusalReason::ClipboardPrivacy.text();
 #[cfg(any(windows, test, feature = "test-support"))]
 const OWNER_SIGN_IN: &str = RefusalReason::OwnerSignIn.text();
-#[cfg(any(windows, test))]
+#[cfg(any(windows, all(test, target_os = "linux")))]
 const CREDENTIAL_GUARD: &str = "Windows could not sign in to the child session because Credential Guard is running on this PC. Credential Guard doesn't let Windows pass your sign-in on to Work, so signing in again with your password doesn't help. Work can't start while Credential Guard is on. If someone else manages this PC, ask them before you change it.";
 const OWNER_IDENTITY: &str = RefusalReason::OwnerIdentity.text();
 const OWNER_REDIRECTION: &str = RefusalReason::OwnerRedirection.text();
@@ -122,20 +138,35 @@ pub fn blocker(path: &Path) -> Option<StartupBlocker> {
     }
 }
 
+/// `SEC_E_NO_CREDENTIALS`.
+#[cfg(any(windows, all(test, target_os = "linux")))]
+const NO_CREDENTIALS: i32 = 0x8009_030E_u32.cast_signed();
+
 /// Credential Guard is asked for only once Windows has refused the sign-in, so it is never blamed
 /// for a listener that did not answer, nor on a PC where Work starts.
-#[cfg(any(windows, test))]
+#[cfg(any(windows, all(test, target_os = "linux")))]
 fn sign_in_reason(
     error: &butterpollo_session::workstation::provider::ProviderError,
     guarded: impl FnOnce() -> Option<bool>,
 ) -> &'static str {
-    let refused = matches!(
-        butterpollo_session::workstation::supervisor::Refusal::from_error(error)
-            .and_then(|refusal| refusal.step),
-        Some(RefusalStep::Disconnected | RefusalStep::ExtendedDisconnect)
-    );
-    if refused && guarded() == Some(true) {
+    let Some(refusal) = butterpollo_session::workstation::supervisor::Refusal::from_error(error)
+    else {
+        return OWNER_SIGN_IN;
+    };
+    let logon = match (refusal.step, refusal.status) {
+        (Some(RefusalStep::Disconnected), Some(516)) => return RDP_SOCKET,
+        (Some(RefusalStep::Disconnected), Some(2055))
+        | (Some(RefusalStep::Disconnected2055), _) => true,
+        // Windows had nothing to pass on, as after a sign-in with a PIN. Then only a new
+        // sign-in helps. Any other answer leaves the cause open.
+        (Some(RefusalStep::Disconnected2055Credentials), Some(status)) => status != NO_CREDENTIALS,
+        (Some(RefusalStep::Disconnected | RefusalStep::ExtendedDisconnect), _) => false,
+        _ => return OWNER_SIGN_IN,
+    };
+    if guarded() == Some(true) {
         CREDENTIAL_GUARD
+    } else if logon {
+        RDP_LOGON
     } else {
         OWNER_SIGN_IN
     }
@@ -146,10 +177,14 @@ fn measurement_reason(
 ) -> &'static str {
     match RefusalReason::from_error(error) {
         #[cfg(windows)]
-        Some(RefusalReason::OwnerSignIn) => sign_in_reason(
-            error,
-            butterpollo_win_io::workstation::credential_guard::running,
-        ),
+        Some(RefusalReason::OwnerSignIn) => {
+            // Fixed words and yes or no. 2055 alone names no cause.
+            tracing::warn!(
+                facts = ?workstation::sign_in::facts(),
+                "How this PC is signed in to, for the refused Work sign-in"
+            );
+            sign_in_reason(error, workstation::credential_guard::running)
+        }
         Some(reason) => reason.text(),
         None => MEASURE,
     }
@@ -162,6 +197,9 @@ fn report(path: &Path, message: &'static str) {
         .insert(path.into(), message);
 }
 pub fn readiness(path: &Path) -> &'static str {
+    if cfg!(target_os = "macos") {
+        return crate::workstation::MACOS_UNAVAILABLE;
+    }
     STATUS
         .lock()
         .ok()
@@ -346,7 +384,7 @@ pub fn pretend_sign_out(h: &Shared) {
     report(&h.directory, SIGN_OUT);
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_os = "macos")))]
 pub(crate) fn set_cleanup_pending_for_test(path: &Path, pending: bool) {
     report(path, if pending { RECOVER } else { DISABLED });
 }
@@ -367,7 +405,7 @@ pub fn setup_state(h: &Shared) -> (&'static str, String) {
     if state == "ready" && !names.is_empty() {
         return (
             state,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             format!(
                 "Work is ready, but can't open {names}. Check the paths and permissions of the approved programs in Setup."
             ),
@@ -441,6 +479,9 @@ fn validate(h: &Shared, policy: &WorkstationProvisioning) -> std::result::Result
 }
 
 pub fn start(h: &Shared, bind: IpAddr, browser: Arc<dyn BrowserPeers>) {
+    if cfg!(target_os = "macos") {
+        return;
+    }
     if h.work_setup.transport.set((bind, browser)).is_ok() {
         let _ = configure(h, None, None, None);
     }
@@ -489,6 +530,9 @@ pub fn configure(
     expected_revision: Option<u64>,
 ) -> std::result::Result<(), &'static str> {
     use SetupRepairKind::*;
+    if cfg!(target_os = "macos") {
+        return Err(crate::workstation::MACOS_UNAVAILABLE);
+    }
     let setup = &h.work_setup;
     let (bind, browser) = setup
         .transport
@@ -925,7 +969,7 @@ fn provider(
             .upgrade()
             .map(|h| WorkerLink::in_profile(&h.directory))
             .unwrap_or_default(),
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         worker: WorkerLink::default(),
         host,
         playback,
@@ -1044,8 +1088,24 @@ fn install(
         .and_then(|i| i.check_child_parent())
         .map_err(|error| refused_check("child_parent_err", &error, PARENT))?;
     #[cfg(windows)]
-    workstation::rdp::check().map_err(|error| refused_check("rdp_err", &error, LISTENER))?;
+    if workstation::rdp::replacement_configured() {
+        tracing::warn!(
+            stage = "rdp_err",
+            reason = REPLACED,
+            "Work startup check failed"
+        );
+        return Err(REPLACED.into());
+    }
     #[cfg(windows)]
+    once_up(
+        workstation::rdp::check,
+        workstation::rdp::may_come_up,
+        || live(h),
+        RDP_PATIENCE,
+        Duration::from_millis(500),
+    )
+    .map_err(|error| refused_check("rdp_err", &error, LISTENER))?;
+    #[cfg(any(windows, target_os = "macos"))]
     let config = h.config.read().map_err(|_| CONFIG)?.clone();
     #[cfg(target_os = "linux")]
     let config = {
@@ -1076,7 +1136,7 @@ fn install(
     let until = patience_ends();
     for app in &policy.applications {
         // One that is gone must not take the others with it.
-        #[cfg(target_os = "linux")]
+        #[cfg(not(windows))]
         let program = app.path.as_path();
         #[cfg(windows)]
         let program = match installed_program(&app.path) {
@@ -1203,6 +1263,8 @@ fn install(
         { "Windows could not verify isolated full desktop capture. Check the child display, WGC and hardware encoder in Setup." }
         #[cfg(target_os="linux")]
         {            CHILD_DESKTOP }
+        #[cfg(target_os = "macos")]
+        { crate::workstation::MACOS_UNAVAILABLE }
     })?;
     if !live(h) || provisioning(h)? != policy {
         return Err(DISABLED.into());
@@ -1231,6 +1293,32 @@ fn install(
         |_| "Work registration failed. Check the TLS identity, local policy and recovery journal.",
     )?;
     Ok(())
+}
+
+/// After a restart this host can be there before Windows' Remote Desktop service. Nobody asked
+/// again then, and Work stayed off until somebody pressed "Check again".
+#[cfg(windows)]
+const RDP_PATIENCE: Duration = Duration::from_secs(20);
+
+/// Repeats `check` for as long as only something that is still starting is missing. Everything
+/// else is an answer at once.
+#[cfg(any(windows, all(test, target_os = "linux")))]
+fn once_up(
+    check: impl Fn() -> anyhow::Result<()>,
+    may_come_up: impl Fn(&anyhow::Error) -> bool,
+    live: impl Fn() -> bool,
+    patience: Duration,
+    look: Duration,
+) -> anyhow::Result<()> {
+    let started = Instant::now();
+    loop {
+        match check() {
+            Err(error) if may_come_up(&error) && live() && started.elapsed() < patience => {
+                std::thread::sleep(look);
+            }
+            result => return result,
+        }
+    }
 }
 
 /// Asked before the general check, which only says that some session is open.
@@ -1269,7 +1357,7 @@ fn refused_check(stage: &'static str, error: &anyhow::Error, reason: &'static st
 
 fn pin_application(
     #[cfg(windows)] program: &Found,
-    #[cfg(target_os = "linux")] program: &Path,
+    #[cfg(not(windows))] program: &Path,
     until: Instant,
 ) -> std::result::Result<ApprovedExecutable, &'static str> {
     patiently(program, until).map_err(|error| refused_check("application_err", &error, CONFIG))
@@ -1433,7 +1521,7 @@ fn measure(
     .map_err(|_| step("session_mismatch2"))?;
     Ok(next)
 }
-#[cfg(test)]
+#[cfg(all(test, any(windows, target_os = "linux")))]
 mod tests {
     use super::*;
     use butterpollo_session::workstation::store_app::Unsupported;
@@ -1555,6 +1643,63 @@ mod tests {
         });
         pin_application(&found, Instant::now() + Duration::from_secs(30)).unwrap();
         updater.join().unwrap();
+    }
+
+    #[test]
+    fn rdp_disconnect_distinguishes_connection_and_sign_in_failures() {
+        let failure = |step, status| {
+            let mut r = RefusalReason::OwnerSignIn.at(step);
+            r.status = Some(status);
+            r.into_error()
+        };
+        let socket = failure(RefusalStep::Disconnected, 516);
+        assert_eq!(
+            sign_in_reason(&socket, || panic!("no sign-in yet")),
+            RDP_SOCKET
+        );
+        for error in [
+            failure(RefusalStep::Disconnected, 2055),
+            failure(RefusalStep::Disconnected2055, 5),
+        ] {
+            assert_eq!(sign_in_reason(&error, || None), RDP_LOGON);
+            assert_eq!(sign_in_reason(&error, || Some(true)), CREDENTIAL_GUARD);
+        }
+        // With nothing to pass on, the message says how to sign in again.
+        for (status, says) in [(NO_CREDENTIALS, OWNER_SIGN_IN), (0x0009_0312, RDP_LOGON)] {
+            let error = failure(RefusalStep::Disconnected2055Credentials, status);
+            assert_eq!(sign_in_reason(&error, || None), says);
+            assert_eq!(sign_in_reason(&error, || Some(true)), CREDENTIAL_GUARD);
+        }
+    }
+
+    #[test]
+    fn a_remote_desktop_service_that_is_still_starting_is_waited_for() {
+        let looks = std::cell::Cell::new(0);
+        let run = |ready_at: u32, starting: bool, live_until: u32, patience| {
+            looks.set(0);
+            once_up(
+                || {
+                    looks.set(looks.get() + 1);
+                    if looks.get() >= ready_at {
+                        Ok(())
+                    } else {
+                        Err(anyhow::anyhow!("not up"))
+                    }
+                },
+                |_| starting,
+                || looks.get() < live_until,
+                patience,
+                Duration::ZERO,
+            )
+            .is_ok()
+        };
+        let long = Duration::from_secs(60);
+        assert_eq!((run(4, true, 99, long), looks.get()), (true, 4));
+        // Remote Desktop off or somebody else on its port: no wait changes that.
+        assert_eq!((run(4, false, 99, long), looks.get()), (false, 1));
+        // The host ends, or the service never comes.
+        assert_eq!((run(4, true, 2, long), looks.get()), (false, 2));
+        assert_eq!((run(4, true, 99, Duration::ZERO), looks.get()), (false, 1));
     }
 
     #[test]

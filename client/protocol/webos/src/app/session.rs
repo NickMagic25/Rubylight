@@ -4,11 +4,15 @@
 use std::time::Instant;
 
 use nightjar_core::control::ClientMessage;
+use nightjar_core::input::{InputError, shortcuts::Playback};
+use nightjar_policy::shortcuts::Shortcut;
 use nightjar_desktop_config::strings::{tr, trf};
+use nightjar_desktop_ui::input_source::InputSource;
 use nightjar_desktop_ui::session_page::HostExit;
 use nightjar_desktop_ui::stream_menu::{self, Chosen, Leave};
 use nightjar_desktop_ui::ui::{ConnectingView, Dialog, Failure, settings_line};
 use nightjar_policy::http::{AppRole, Feature};
+use nightjar_policy::launch::Leaving;
 use rubylight_native_api::session::ActionId;
 
 use crate::logf;
@@ -44,6 +48,7 @@ impl<'a> App<'a> {
     /// The curtain's Cancel: the start ends, the game keeps what the PC made of it.
     pub(super) fn curtain_cancel(&mut self) {
         self.overlay.curtain = None;
+        self.cancel_start();
         self.end_stream(false, None);
     }
 
@@ -56,6 +61,7 @@ impl<'a> App<'a> {
         self.release_stream_inputs();
         self.close_stream_keyboard();
         self.overlay.open = true;
+        self.pads.keep_rumbling(self.sdl, Instant::now(), true);
         if !self.launcher.settings.control_center_opened {
             self.launcher.settings.control_center_opened = true;
             let _ = self.store.save_settings(&self.launcher.settings);
@@ -159,17 +165,17 @@ impl<'a> App<'a> {
         if !self.overlay.guests.start_read(Instant::now()) {
             return;
         }
-        let client = match self.hosts.client(&uuid) {
-            Ok(client) => client,
-            Err(_) => return self.overlay.guests.read_failed(),
-        };
-        let offered = self.overlay.guests.offered();
         let tx = self.tx.clone();
-        std::thread::spawn(move || {
-            crate::guests::read(&client, offered, |answer| {
+        let guests = &mut self.overlay.guests;
+        if !guests.reader.request(
+            guests.offered().is_none(),
+            || self.hosts.client(&uuid).ok().map(std::sync::Arc::new),
+            move |answer| {
                 send_event(&tx, Event::Guests { session_id, answer });
-            });
-        });
+            },
+        ) {
+            guests.read_failed();
+        }
     }
 
     /// Whether this stream's PC tells what it knows of the stream (`GET /stream/doctor`).
@@ -309,11 +315,10 @@ impl<'a> App<'a> {
     }
 
     pub(super) fn close_menu(&mut self) {
-        self.overlay.open = false;
+        if let Some(kbps) = self.overlay.close(&self.egui) {
+            self.set_bitrate(kbps);
+        }
         self.pads.forget_buttons();
-        self.overlay.center.closed();
-        self.overlay.page = MenuPage::Grid;
-        self.overlay.menu_focus = None;
         self.sync_stream_input_mode();
         self.dirty = true;
     }
@@ -333,13 +338,22 @@ impl<'a> App<'a> {
                 })
     }
 
+    /// What the Control Center calls Leave for this stream.
+    pub(super) fn leaving(&self) -> Leaving {
+        let desktop = self.running.as_ref().is_some_and(|running| {
+            running.role == AppRole::Stream && running.desktop
+        });
+        Leaving::of(desktop, self.disconnect_quits())
+    }
+
     /// The player leaves the stream, with Disconnect in the Control Center or with the quit combo:
     /// Nightjar asks first when that would also quit the game. `answer` is the player's to that
     /// question. All of them come through here, so none can skip it.
     pub(super) fn menu_disconnect(&mut self, answer: Option<bool>) {
         let quits = self.disconnect_quits();
-        match disconnect_step(quits, self.overlay.open, answer) {
-            DisconnectStep::Leave => self.end_stream(quits, None),
+        let asks = self.leaving() == Leaving::QuitsGame;
+        match disconnect_step(asks, self.overlay.open, answer) {
+            DisconnectStep::Leave => self.leave_stream(quits),
             DisconnectStep::Show { page, open_menu } => {
                 if open_menu {
                     self.open_menu();
@@ -351,14 +365,16 @@ impl<'a> App<'a> {
     }
 
     pub(super) fn menu_back(&mut self) {
-        match self.overlay.page.back() {
-            None => self.close_menu(),
-            Some(page) => {
-                self.overlay.page = page;
-                self.overlay.focus_first = true;
-            }
+        if !self.overlay.back(&self.egui) {
+            self.close_menu();
         }
         self.dirty = true;
+    }
+
+    /// A player who leaves immediately still had a successful start.
+    pub(super) fn leave_stream(&mut self, quit: bool) {
+        self.cancel_start();
+        self.end_stream(quit, None);
     }
 
     /// Ends the stream; `quit` also closes the game. `message` explains why, if it wasn't asked.
@@ -367,9 +383,14 @@ impl<'a> App<'a> {
             return;
         }
         self.release_stream_inputs();
+        self.pads.stop_rumble(self.sdl);
         let Some(running) = self.running.take() else {
             return;
         };
+        if let Some(mut display) = self.overlay.telemetry.take() {
+            display.sample(&running.media.telemetry, true);
+            self.overlay.stats.clear();
+        }
         self.close_stream_keyboard();
         self.keep_tip_stream(&running);
         // A stream that failed has its own card, which says what to do.
@@ -378,6 +399,8 @@ impl<'a> App<'a> {
         self.guide_check_until = None;
         self.close_menu();
         self.sync_stream_input_mode();
+        self.usb_keyboards = Default::default();
+        self.overlay.guests = Default::default();
         self.overlay.sample = None;
         self.overlay.poor = false;
         self.pads.stream_ended(self.sdl);
@@ -407,9 +430,14 @@ impl<'a> App<'a> {
             None
         };
         let quitting = quit.is_some();
+        let pictures = running
+            .media
+            .frames
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let failure = end_failure(pictures, running.role, running.recovery.is_some());
         stream::stop(running, quit);
         if let Some(message) = message {
-            self.show_stream_end(app_name, mode, message);
+            self.show_stream_end(app_name, mode, message, failure);
         }
         // When quitting, the app list is refreshed by the `Event::Quit` answer once the
         // PC has actually closed the game; refreshing here would read the list while the
@@ -422,7 +450,7 @@ impl<'a> App<'a> {
     }
 
     /// A stream nobody ended: the card of a failed start says why and leads back into the game.
-    fn show_stream_end(&mut self, app: String, mode: String, message: String) {
+    fn show_stream_end(&mut self, app: String, mode: String, message: String, failure: Failure) {
         // The card's button starts what `failed` holds, so it never comes up under another prompt.
         match self.running_launch.map(LaunchSpec::again) {
             Some(spec) if matches!(self.launcher.dialog, Dialog::None) => {
@@ -437,7 +465,7 @@ impl<'a> App<'a> {
                     hint: None,
                 };
                 self.launcher
-                    .connection_failed(view, message, Some(mode), Failure::Stream);
+                    .connection_failed(view, message, Some(mode), failure);
             }
             _ => self.launcher.ask_after(Dialog::Message {
                 title: tr("The stream ended").into(),
@@ -446,9 +474,17 @@ impl<'a> App<'a> {
         }
     }
 
+    /// Ends the stream for one that brings the same game back at once.
+    fn end_to_reconnect(&mut self) {
+        if let Some(running) = &self.running {
+            running.rooted.reconnects();
+        }
+        self.end_stream(false, None);
+    }
+
     pub(super) fn reconnect(&mut self) {
         let launch = self.running_launch.map(LaunchSpec::again);
-        self.end_stream(false, None);
+        self.end_to_reconnect();
         if let Some(spec) = launch {
             self.launch(spec.host, spec.app, spec.intent);
         }
@@ -561,7 +597,7 @@ impl<'a> App<'a> {
         };
         if self.running.is_some() {
             self.overlay.tips = Default::default();
-            self.end_stream(false, None);
+            self.end_to_reconnect();
         }
         self.launch_with(spec.host, spec.app, spec.intent, Some(recovery), None);
         self.connecting.is_some()
@@ -592,7 +628,7 @@ impl<'a> App<'a> {
             return;
         };
         logf!("the connection was lost: reconnecting");
-        self.end_stream(false, None);
+        self.end_to_reconnect();
         self.launch_with(spec.host, spec.app, spec.intent, Some(recovery), None);
         if self.connecting.is_none()
             && let Some(body) = reason
@@ -607,6 +643,7 @@ impl<'a> App<'a> {
 
     pub(super) fn went_to_background(&mut self) {
         self.launcher.end_controller_test();
+        self.hdr_cal.close();
         if self.running.is_some() {
             logf!("went to the background: stopping the stream, the game keeps running");
             self.end_stream(
@@ -630,6 +667,7 @@ impl<'a> App<'a> {
             Chosen::Tile("keyboard") => self.open_stream_keyboard(),
             Chosen::Tile("overlay") => {
                 self.stream_shows.overlay = !self.stream_shows.overlay;
+                self.sync_telemetry();
                 self.launcher.settings.overlay = self.stream_shows.overlay;
                 self.save_settings();
             }
@@ -688,9 +726,9 @@ impl<'a> App<'a> {
                 }
             }
             Chosen::Shortcut(index) => {
-                if let Some(keys) = self.launcher.shortcuts.data.get(index).map(|s| s.keys.clone()) {
+                if let Some(shortcut) = self.launcher.shortcuts.data.get(index).cloned() {
                     self.close_menu();
-                    self.send_shortcut(&keys);
+                    self.send_shortcut(&shortcut);
                 }
             }
             Chosen::Add => {
@@ -721,7 +759,7 @@ impl<'a> App<'a> {
         match exit {
             HostExit::End => self.session_action(ActionId::End),
             HostExit::CloseGame => self.session_action(ActionId::CloseGame),
-            HostExit::QuitApp => self.end_stream(true, None),
+            HostExit::QuitApp => self.leave_stream(true),
         }
     }
 
@@ -781,40 +819,34 @@ impl<'a> App<'a> {
         });
     }
 
-    /// Presses a saved shortcut's keys on the PC; they are let go of a moment later (`pump`).
-    pub(super) fn send_shortcut(&mut self, names: &[String]) {
-        let Some(codes) = names
-            .iter()
-            .map(|name| nightjar_policy::shortcuts::key_code(name))
-            .collect::<Option<Vec<u16>>>()
-        else {
-            self.toast(tr("This shortcut has a key a TV can’t send.").to_owned());
+    pub(super) fn send_shortcut(&mut self, shortcut: &Shortcut) {
+        self.release_shortcut();
+        if self.overlay.shortcut_held.is_some() {
             return;
-        };
-        let mut codes = codes;
-        // Modifiers first, as a hand presses them.
-        codes.sort_by_key(|code| key_modifier(*code) == 0);
-        let mut held = 0u8;
-        self.with_input(|q| {
-            for code in &codes {
-                held |= key_modifier(*code);
-                let _ = q.send_keyboard(0x8000 | code, true, held, 0);
+        }
+        let now = Instant::now();
+        match Playback::new(shortcut, now) {
+            Ok(playback) => {
+                self.overlay.shortcut_held = Some(playback);
+                self.advance_shortcut(now, false);
             }
-        });
-        self.overlay.shortcut_held = Some((codes, Instant::now()));
+            Err(_) => self.toast(tr("This shortcut has a key a TV can’t send.").to_owned()),
+        }
     }
 
     pub(super) fn release_shortcut(&mut self) {
-        let Some((codes, _)) = self.overlay.shortcut_held.take() else {
-            return;
-        };
-        self.with_input(|q| {
-            let mut held = codes.iter().fold(0, |m, c| m | key_modifier(*c));
-            for code in codes.iter().rev() {
-                held &= !key_modifier(*code);
-                let _ = q.send_keyboard(0x8000 | code, false, held, 0);
-            }
-        });
+        if self.overlay.shortcut_held.is_some() {
+            self.advance_shortcut(Instant::now(), true);
+        }
+    }
+
+    pub(super) fn advance_shortcut(&mut self, now: Instant, cancel: bool) {
+        let Some(mut playback) = self.overlay.shortcut_held.take() else { return };
+        let Some(running) = &self.running else { return };
+        let result = running.session.input(|q| playback.advance(now, cancel, &self.held_keys, q));
+        if matches!(result, Ok(()) | Err(InputError::QueueFull)) && !playback.finished() {
+            self.overlay.shortcut_held = Some(playback);
+        }
     }
 
     /// The ways out that end the PC's session or game: a native host's End session and Close
@@ -831,7 +863,7 @@ impl<'a> App<'a> {
             return Vec::new();
         }
         let target = running.quit_target();
-        match host {
+        let mut exits = match host {
             Some(h) if h.native_api() => nightjar_desktop_ui::session_page::stream_exits(
                 h.native.session_hints(h.info.as_ref()),
                 h.native.session.as_ref(),
@@ -839,7 +871,10 @@ impl<'a> App<'a> {
             ),
             _ if HostExit::QuitApp.applies_to(&target) => vec![HostExit::QuitApp],
             _ => Vec::new(),
-        }
+        };
+        let leaving = self.leaving();
+        exits.retain(|exit| exit.offered(leaving));
+        exits
     }
 
     /// A native session action (End session, Close game) on a worker, registered under
@@ -886,7 +921,7 @@ impl<'a> App<'a> {
             }
             send_event(&tx, Event::RefreshHost { uuid });
         });
-        self.end_stream(false, None);
+        self.leave_stream(false);
     }
 
     /// A control message to the PC, with a line on screen when it could not go.
@@ -963,32 +998,29 @@ pub(super) fn leaving_quits(
         )
 }
 
-/// Onboarding toast text when a stream starts, naming the real Control Center chord
-/// (`Start + Back`, matching `shortcuts::stream_controls_mask()`) rather than the Quit chord.
-pub(super) fn stream_controls_hint(pad_count: usize, capture_system_keys: bool) -> &'static str {
-    match (pad_count > 0, capture_system_keys) {
-        (false, true) => {
-            tr("Hold BACK on the remote, or Ctrl+Alt+Shift+Tab, opens the Control Center.")
-        }
-        (true, true) => tr(
-            "Hold BACK on the remote, or Start + Back on the controller, opens the Control Center.",
-        ),
-        (false, false) => tr("BACK on the remote opens the Control Center."),
-        (true, false) => tr(
-            "BACK on the remote, or Start + Back on the controller, opens the Control Center.",
-        ),
+/// How the page names a stream's end: without a single picture the player saw a start that failed.
+pub(super) fn end_failure(pictures: u64, role: AppRole, reconnects: bool) -> Failure {
+    if pictures == 0 && stream::waits_for_first_picture(role, reconnects) {
+        Failure::Start
+    } else {
+        Failure::Stream
     }
 }
 
-/// The modifier mask a Windows virtual key holds down (`modifier::*`), 0 for any other key.
-fn key_modifier(code: u16) -> u8 {
-    use nightjar_core::input::packets::modifier;
-    match code {
-        0x10 | 0xA0 | 0xA1 => modifier::SHIFT,
-        0x11 | 0xA2 | 0xA3 => modifier::CTRL,
-        0x12 | 0xA4 | 0xA5 => modifier::ALT,
-        0x5B | 0x5C => modifier::META,
-        _ => 0,
+/// How to get to the Control Center and out, with what is in the `hand`: a controller's real chord
+/// (`Start+Back`, matching `shortcuts::stream_controls_mask()`) rather than the Quit chord, else
+/// the remote, which every TV has.
+pub(super) fn stream_controls_hint(
+    hand: InputSource,
+    pad_count: usize,
+    capture_system_keys: bool,
+) -> String {
+    if matches!(hand, InputSource::Pad(_)) && pad_count > 0 {
+        trf("Press {} for the menu or to leave", &[&"Start+Back"])
+    } else if capture_system_keys {
+        tr("Hold BACK on the remote for the menu or to leave").to_owned()
+    } else {
+        tr("Press BACK on the remote for the menu or to leave").to_owned()
     }
 }
 

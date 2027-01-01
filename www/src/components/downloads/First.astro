@@ -53,10 +53,16 @@ const answers = heres.flatMap((one) => {
         <p><a href="#pc-linux">{pc.more}</a></p>
       </div>
     </Own>
-    <Own who={[...hands, ...others]}>
+    <Own who={['mac']}>
+      <div class="answer">
+        <p>{downloadText[lang].rubylight.mac.needs}</p>
+        <Button href="#pc-mac" kind="primary" size="large" lang={lang}>{downloadText[lang].rubylight.mac.get}</Button>
+      </div>
+    </Own>
+    <Own who={[...hands, ...others].filter((who) => who !== 'mac')}>
       <div class="answer">
         <Own who={['windows-arm']}><p>{pc.arm}</p></Own>
-        <Own who={[...hands, ...others].filter((who) => who !== 'windows-arm')}><p>{pc.elsewhere}</p></Own>
+        <Own who={[...hands, ...others].filter((who) => who !== 'windows-arm' && who !== 'mac')}><p>{pc.elsewhere}</p></Own>
         <p><a class="address" href={steps}>rubylight.de/pc</a></p>
       </div>
     </Own>
@@ -105,6 +111,11 @@ const answers = heres.flatMap((one) => {
     min-inline-size: 0;
   }
 
+  /* a line to copy is as wide as its half */
+  .half:first-child {
+    padding-inline-end: var(--between);
+  }
+
   h2 {
     font-size: var(--text-lg);
   }
@@ -145,6 +156,10 @@ const answers = heres.flatMap((one) => {
 
     .half {
       min-block-size: 0;
+    }
+
+    .half:first-child {
+      padding: 0;
     }
 
     :global(html:is([data-visitor='android'], [data-visitor='iphone'], [data-visitor='ipad'], [data-visitor$='tv'])) .play {

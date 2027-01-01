@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { macHost } from '../lib/platform';
   import Button from '../components/Button.svelte';
   import Icon from '../components/Icon.svelte';
   import PageHeader from '../components/PageHeader.svelte';
@@ -9,16 +10,16 @@
   import { session } from '../lib/session.svelte';
 </script>
 
-<!-- Help (/help; /maintenance before): connecting, what the log says went wrong, and the support bundle.
+<!-- Help (/help; /maintenance before): connecting, what the log says went wrong, and reporting a problem.
      Restart, displays, the Windows session, co-op and crash reports are on Troubleshoot, under Advanced. -->
 <div class="page">
-  <PageHeader title="Help" subtitle="Connection, log findings and the support bundle.">
+  <PageHeader title="Help" subtitle="Connection, log findings and how to report a problem.">
     {#snippet actions()}<Button href="/troubleshoot" icon="maintenance">Troubleshoot</Button>{/snippet}
   </PageHeader>
   <ConnectionHelp metadata={session.metadata} />
   <LogAnalysisPanel />
-  <GraphicsCheckPanel />
-  <SupportBundlePanel />
+  {#if !macHost}<GraphicsCheckPanel />{/if}
+  <SupportBundlePanel metadata={session.metadata} />
   <footer class="about-footer">
     <span>Rubylight{#if session.metadata?.version}{' '}<span class="num">{session.metadata.version}</span>{/if} · GPL-3.0</span>
     <span class="about-links">

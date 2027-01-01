@@ -215,7 +215,7 @@ sha=$(git rev-parse HEAD)
 python3 tools/dev.py batch fixes --expect-head "$sha"
 ```
 
-This checks that each builder's clean handoff commit is included and runs the combined local check with reuse. A squash or rebase needs fresh handoffs on the integrated commits. On Linux, resume with `--windows ../windows-summary.json` after the [matching Windows check](#pick-up-a-check-run). The latest local check must still cover this candidate and base. Once the approved push to `wip/fixes` is complete, adding `--dispatch-macs` to that resume command starts missing Apple checks and watches the whole batch. No command here pushes, merges or publishes.
+This checks that each builder's clean handoff commit is included and runs the combined local check with reuse. A squash or rebase needs fresh handoffs on the integrated commits. On Linux, resume with `--windows ../windows-summary.json` after the [matching Windows check](#pick-up-a-check-run), and add `--macos ../macos-summary.json` when Apple paths changed and a local Mac ran the macOS/iOS/tvOS checks. The latest local check must still cover this candidate and base. When no local Mac is available (or when you want GitHub-hosted Apple validation on a pushed `wip/fixes` branch), pass `--dispatch-macs` to that resume command instead of `--macos` to start missing Apple checks and watch the whole batch. No command here pushes, merges or publishes.
 
 #### Validate a fixed commit
 
@@ -258,6 +258,8 @@ or `batch BATCH --expect-head SHA --windows rust.json rest.json`. Both commands
 verify that every planned check passed on its assigned worker.
 
 Use a trusted worker. The command reconstructs both check lists and rejects mismatched, focused or incomplete runs. It cannot authenticate the file. The report keeps the original Linux results and lists the skips covered by Windows under `windows.covered`. Both files stay unchanged.
+
+When a local Mac checks the same clean commit and base for Apple-relevant paths (matching `nightjar-macos.yml` and `nightjar-ios.yml`), pass one or more trusted macOS summaries with `--macos ../macos-summary.json` to `handoff` or `batch` (alone when Linux has no Windows-only skips, or alongside `--windows`). Each summary must have `platform: "darwin"`, match the clean commit, merge base and changed paths, and cover every required Apple check (`macos-desktop`, `macos-universal`, and `ios-device`, `ios-simulator`, `tvos` when iOS/tvOS inputs changed). The report records verified Apple coverage under `macos.covered`.
 
 For the workflow's own Python tests, install the test dependencies
 once with `python -m pip install -r tools/requirements-test.txt`. The
@@ -357,8 +359,11 @@ changes and verify the combined commit before pushing main.
 Pushes to `wip/**` branches run the host, Nightjar, tools and website checks
 selected by the changed paths. Markdown goes through the website checks.
 Only main mirrors `client/` and saves the compiled-dependency caches.
-Start the Mac checks once per finished batch with `-Dispatch macos,ios`.
-Main reuses Nightjar workflows that passed on the same commit. For the host, tests, Clippy, console and Linux checks must all pass in one run. Release candidates and releases require the `checks` job. It links the evidence and rejects skipped, partial or mismatched results. Main always builds its own host package and reruns the tests on Mondays.
+When validating locally with a Mac (`--macos`), batches do not need to wait on
+GitHub's scarce Apple runners; use `-Dispatch macos,ios` (or `--dispatch-macs`)
+when no local Mac is available or when you need GitHub's native Intel Mac check
+(`macos-15-intel`). Signed Windows releases always build on GitHub-hosted runners.
+Main reuses Nightjar workflows that passed on the same commit. For the host, tests, Clippy, console and Linux checks must all pass in one run. Releases require the `checks` job. It links the evidence and rejects skipped, partial or mismatched results. Main always builds its own host package and reruns the tests on Mondays.
 
 `tools\dev.ps1 ci wip/<topic>` watches the remote branch until the first failure. Use `python3 tools/ci.py --keep-going` to wait for all jobs. If the last push skipped a workflow you need, use `-Dispatch` with names from `host,android,macos,ios,webos,windows,windows-arm64,tools,www`. A dispatch watches only those workflows. Check the branch separately.
 
@@ -371,6 +376,20 @@ python3 tools/ci.py wip/my-topic --resume --dispatch macos,ios --expect-head <sh
 The PowerShell equivalent is `tools\dev.ps1 ci wip/my-topic -Resume -Dispatch 'macos,ios' -ExpectHead <sha>`. This attaches to existing Mac dispatches on that branch and commit, requires the Intel test, starts missing workflows and leaves failed attempts for investigation. For other workflows, a matching push also counts. Use the same command after interruption. Without `--dispatch`, `--resume` only observes the regular batch and starts no jobs. Keep one owner across machines. Wait for the final verdict and verify the SHA, exit code and `ready` before proceeding.
 
 For a snapshot run `python3 tools/ci.py wip/my-topic --json --no-wait`. Check `sha` and `ready` before advancing. Polling can exit zero while jobs run. Inspect `readiness`, `missing_jobs` and `reused_from` for the reason. Allow log reads to verify reuse. Resolve failures under `optional` too, as they affect `status`. Device checks and release approval remain separate.
+
+#### What a pull request runs
+
+GitHub gives the whole account a fixed number of runners, few of them Macs, and serves whoever asks first. So a push to a pull request starts only Linux jobs, picked by the changed paths: the host's Linux build and tests, the check of its Windows code, the console, Nightjar's tests for Android and of all its Rust crates, its Linux and webOS builds, the tools and the website. A new push stops the run before it. The long jobs of all pull requests take turns on a few runners (`concurrency` groups named `pull-request-…`), which a release or a beta never shares.
+
+The Windows and Mac jobs and Nightjar's Android build start with the label `full checks`, which only people with triage rights can set:
+
+```sh
+gh pr edit <number> --add-label "full checks"
+```
+
+The label counts once, for the commit the pull request has then. A later push stops those jobs and starts only the Linux ones. To check the new commit, remove the label and add it again. Read the diff first. Such a run has a read-only token and no secrets, like every run of a pull request.
+
+Local checks before a merge stay as they are ([validate a fixed commit](#validate-a-fixed-commit)), and `main` still runs everything.
 
 #### Wait for changes
 
@@ -393,6 +412,27 @@ python3 tools/dev.py watch play 8.1.3 461 --track beta --timeout 86400 --json
 Run `python3 tools/repo_references.py` to inventory tracked references in both projects without editing files. Use `--group workflows` for mirror and dispatch targets, `--group delivery` for packages and updates or `--json` for locations. Preserve credits, published notes and application IDs. Check live permissions, GitHub App settings, Pages and Homebrew separately.
 
 Run `python3 tools/test_repo_references.py` for the inventory and `python3 tools/test_ci.py ForkWorkflows` for offline fork, mirror, signing and publication triggers.
+
+#### The triage bot
+
+[triage.yml](../.github/workflows/triage.yml) takes a first look at every new Rubylight and Nightjar issue. It replies when that saves the author a wait: a newer version has the fix, an earlier issue has the answer, the apps already do it, the log shows a cause on their side, or one file is missing. Otherwise it stays silent and leaves what it found, without quotes from logs, in the run's summary. A wish only gets the label `wish`. It never looks at pull requests and stays out once a maintainer has answered.
+
+[wishes.yml](../.github/workflows/wishes.yml) closes a wish filed as an issue, in both repositories: one titled `[Feature request]` when it is opened, and any other once it has the label `wish`. Its one comment links to a new post in [Ideas](https://github.com/RamazanKara/Rubylight/discussions/categories/ideas), already filled in. It leaves maintainers' issues and those labelled `bug` alone, and an issue reopened after its comment stays open. Test with `python3 tools/test_wishes.py`.
+
+[wish-list.yml](../.github/workflows/wish-list.yml) writes all open ideas with their votes into the pinned issues [#555](https://github.com/RamazanKara/Rubylight/issues/555) and [nightjar#547](https://github.com/RamazanKara/nightjar/issues/547), every hour and when an idea changes. An idea appears there once it has the label of its group, such as `While you play`, and leaves when it is closed.
+
+[tools/triage.py](../tools/triage.py) prepares a folder with the report, the whole logs, both apps' source, every earlier issue and the release notes. A model searches it with the read-only tools in [tools/triage_tools.py](../tools/triage_tools.py). Each claim needs a line quoted word for word from that folder, and a second run tries to refute the draft before it may be posted. The model never holds the right to write, and the job that posts runs no model.
+
+The instructions are in [.github/triage/](../.github/triage/). Try a change on past issues first. `--at-opening` takes the report as it was first written, the code of that day, and nothing posted later, so you can compare the result with how the issue really ended. Edits made later to other issues and to release notes stay visible:
+
+```sh
+python3 tools/triage.py gather /path/to/new-folder 'nightjar#465' --at-opening --cache /path/to/cache
+python3 tools/triage.py look /path/to/new-folder
+```
+
+This needs `gh` and [opencode](https://opencode.ai) signed in to OpenCode Go. `gather` empties a folder it made before and refuses any other. Test with `python3 tools/test_triage.py`.
+
+In each repository the bot needs the secrets `OPENCODE_API_KEY` and `PRETRIAGE_APP_KEY` and the variable `PRETRIAGE_CLIENT_ID`. It posts only while the variable `TRIAGE_POST` is `true`; without it, runs only write their summary. Its picture is [logo.svg](../.github/triage/logo.svg), uploaded as a PNG in the GitHub App's settings.
 
 #### Build caches
 

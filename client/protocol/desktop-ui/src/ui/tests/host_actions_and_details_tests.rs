@@ -1039,6 +1039,93 @@ fn update_the_pcs_host_is_offered_with_host_control_and_confirmed_with_cancel_fo
 }
 
 #[test]
+fn a_pc_that_takes_usb_devices_lists_them_and_its_one_step() {
+    let frames = |state| {
+        let mut f = every_state()
+            .into_iter()
+            .find(|s| s.name == "usb setup")
+            .unwrap()
+            .frames();
+        f.hosts.list[0].native.capabilities = Some(usb_native(state));
+        f
+    };
+    let row = |f: &Frames| {
+        f.l.menu_options(HostMenuPage::Main(None), &f.hosts.list[0])
+            .contains(&HostOption::UsbDevices)
+    };
+    use UsbHostState::*;
+    // The page says what the PC waits for, or why it takes none.
+    for state in [
+        Ready,
+        NeedsSetup,
+        SettingUp,
+        NeedsRestart,
+        NeedsAdministrator,
+        Off,
+        NotAllowed,
+    ] {
+        assert!(row(&frames(state)), "{state:?}");
+    }
+    // A PC from before it says nothing; one that is off cannot be asked.
+    let mut old = frames(NeedsSetup);
+    let native = old.hosts.list[0].native.capabilities.as_mut().unwrap();
+    native.capabilities.usb = None;
+    assert!(!row(&old));
+    let mut off = frames(NeedsSetup);
+    off.hosts.list[0].reach = Reach::Offline;
+    assert!(!row(&off));
+    // A TV app hands over no USB devices.
+    let mut tv = frames(NeedsSetup);
+    tv.l.tv = true;
+    assert!(!row(&tv));
+
+    let mut f = frames(NeedsSetup);
+    let id = f.hosts.list[0].id;
+    let ask = || Dialog::ConfirmUsbSetup {
+        host: id,
+        name: "PC".into(),
+    };
+    f.l.dialog = ask();
+    f.l.focus_dialog = true;
+    f.settle();
+    let commands = f.press(Key::Enter);
+    assert!(
+        !commands
+            .iter()
+            .any(|c| matches!(c, Command::SetUpUsb { .. }))
+            && f.no_dialog(),
+        "Enter on the focused Cancel"
+    );
+    f.l.dialog = ask();
+    f.settle();
+    let button = f
+        .placed
+        .iter()
+        .find(|(t, ..)| t == "Set up")
+        .map(|p| p.1)
+        .expect("Set up");
+    let commands = f.click_at(button.center(), egui::PointerButton::Primary);
+    assert!(
+        commands
+            .iter()
+            .any(|c| matches!(c, Command::SetUpUsb { host } if *host == id))
+    );
+    // Under way and ready are notices; a restart or a failure stays until it is read.
+    for state in [SettingUp, Ready] {
+        f.l.usb_setup_answered(id, "PC", Ok(state));
+        assert!(f.no_dialog() && f.l.toast.is_some());
+    }
+    for result in [
+        Ok(NeedsRestart),
+        Err("The driver did not start.".to_owned()),
+    ] {
+        f.l.dialog = Dialog::None;
+        f.l.usb_setup_answered(id, "PC", result);
+        assert!(matches!(f.l.dialog, Dialog::Message { .. }));
+    }
+}
+
+#[test]
 fn pc_card_update_pill_opens_confirmation_directly_and_hides_without_permission() {
     let mut f = every_state()
         .into_iter()
@@ -1703,6 +1790,110 @@ fn removing_a_pc_asks_first() {
 }
 
 #[test]
+fn hidden_library_does_not_open_home_but_a_live_game_can_resume() {
+    let mut f = home_with_games(2);
+    f.hosts.list[0].info = Some(files::tests::native_answer());
+    assert!(console::opens_on_home(true, &f.l.library_sources(&f.hosts)));
+    f.l.hidden_devices.insert("Desk".into());
+    assert!(!console::opens_on_home(
+        true,
+        &f.l.library_sources(&f.hosts)
+    ));
+    let native = &mut f.hosts.list[0].native;
+    native.library_live = true;
+    Arc::make_mut(native.library.as_mut().unwrap()).games[0].running = true;
+    let sources = f.l.library_sources(&f.hosts);
+    assert_eq!(console::continue_playing(&sources).len(), 1);
+    assert!(console::merge_library(&sources).is_empty());
+}
+
+#[test]
+fn hidden_device_with_only_a_running_uuid_still_supplies_resume() {
+    let mut info = answer(true, 0);
+    info.current_game_uuid = Some("game".into());
+    let mut f = Frames::with(record("PC", true, false), Reach::Online, Some(info), vec![]);
+    f.l.hidden_devices.insert("PC".into());
+    let sources = f.l.library_sources(&f.hosts);
+    assert_eq!(sources.len(), 1);
+    assert!(sources[0].resume_only);
+}
+
+#[test]
+fn hide_device_preserves_discovery_when_hidden_and_revealed() {
+    let mut f = Frames::new(record("Desk", false, false), Reach::Online);
+    f.size = vec2(1920.0, 1080.0);
+    f.l.identity_ready = true;
+    f.hosts.discovering = true;
+    f.hosts.list[0].record.manual = false;
+    for (offset, name) in [(1, "Office"), (2, "Laptop")] {
+        let mut pc = Host::new(f.hosts.list[0].id + offset, record(name, false, false));
+        pc.record.address = format!("192.0.2.{offset}");
+        pc.record.manual = false;
+        pc.reach = Reach::Online;
+        f.hosts.list.push(pc);
+    }
+    f.settle();
+    f.l.saved_device_visibility(["Laptop".into()].into());
+    for reveal in [false, true, false] {
+        f.settle();
+        let sees = |text: &str| f.drawn.iter().any(|s| s.contains(text));
+        assert!(sees("Choose your PC") && sees("192.0.2.7"), "{:?}", f.drawn);
+        assert!(sees("Office") && sees("192.0.2.1"));
+        assert_eq!(sees("Laptop"), reveal);
+        assert_eq!(sees("192.0.2.2"), reveal);
+        assert_eq!(sees("Hidden ·"), reveal);
+        assert!(sees(if reveal { "Show fewer" } else { "Show hidden" }));
+        f.press(Key::Enter);
+    }
+}
+
+#[test]
+fn hide_device_keeps_the_last_pc_reachable_and_follows_its_key() {
+    for paired in [true, false] {
+        let mut pc = record("Laptop", paired, false);
+        pc.manual = paired;
+        let mut f = Frames::new(pc, Reach::Online);
+        f.press(Key::F2);
+        f.select_pc_option(HostOption::Manage);
+        let commands = f.select_pc_option(HostOption::HideDevice);
+        assert!(
+            commands.iter().any(
+                |c| matches!(c, Command::SetDeviceHidden {key, hidden: true} if key == "Laptop")
+            )
+        );
+        f.l.saved_device_visibility(["Laptop".into()].into());
+        f.hosts.list[0].record.name = "Renamed".into();
+        f.hosts.list[0].record.address = "192.0.2.21".into();
+        f.settle();
+        assert_eq!(f.l.hidden_count(&f.hosts), 1);
+        assert!(f.l.library_sources(&f.hosts).is_empty());
+        assert!(!f.drawn.iter().any(|s| s.contains("Renamed")));
+        assert!(
+            f.drawn.iter().any(|s| s.contains("Show hidden")),
+            "{:?}",
+            f.drawn
+        );
+        f.press(Key::Enter);
+        f.settle();
+        assert!(f.l.show_hidden_devices, "{:?}", f.l.focused_key);
+        assert!(f.l.library_sources(&f.hosts).is_empty());
+        assert!(f.drawn.iter().any(|s| s.contains("Renamed")));
+        assert_eq!(f.hosts.list[0].record.server_certificate.is_some(), paired);
+        f.press(Key::ArrowDown);
+        f.press(Key::F2);
+        f.select_pc_option(HostOption::Manage);
+        let commands = f.select_pc_option(HostOption::UnhideDevice);
+        assert!(commands.iter().any(
+            |c| matches!(c, Command::SetDeviceHidden {key, hidden: false} if key == "Laptop")
+        ));
+        f.l.saved_device_visibility(Default::default());
+        f.settle();
+        assert_eq!(f.l.library_sources(&f.hosts).len(), 1);
+        assert!(!f.l.show_hidden_devices);
+    }
+}
+
+#[test]
 fn rename_keeps_the_name_on_this_device() {
     let mut f = Frames::new(record("Gaming PC", true, false), Reach::Online);
     f.press(Key::F2);
@@ -2066,7 +2257,7 @@ fn a_games_page_opens_that_games_controller_settings() {
         );
         assert_eq!(f.l.settings_view.section, "Controller");
         assert!(
-            shows(&f, "Button remapping"),
+            shows(&f, "Stick dead zone"),
             "{size:?}: its rows show: {:?}",
             f.drawn
         );

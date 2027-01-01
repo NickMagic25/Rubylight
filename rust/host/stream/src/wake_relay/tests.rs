@@ -11,8 +11,8 @@ use std::{
     sync::{Mutex, OnceLock},
 };
 
-/// The fake PC's Ethernet: 192.168.4.20/24, MAC 02:7C:16:B4:13:4F (`wake::fake`).
-const LAN_PEER: &str = "192.168.4.50";
+/// The fake PC's Ethernet: 192.168.6.20/24, MAC 02:3C:5A:B7:2D:6E (`wake::fake`).
+const LAN_PEER: &str = "192.168.6.50";
 
 fn host() -> Fixture {
     let f = Fixture::new();
@@ -140,7 +140,7 @@ fn only_a_device_with_host_control_on_the_pcs_own_subnet_enrolls() {
     }
     assert!(load(&f.host).unwrap().relays.is_empty());
     // IPv4-mapped IPv6 is the same address.
-    assert!(enroll_from(&relay, "::ffff:192.168.4.50").is_ok());
+    assert!(enroll_from(&relay, "::ffff:192.168.6.50").is_ok());
     assert_eq!(load(&f.host).unwrap().relays.len(), 1);
 }
 
@@ -176,9 +176,9 @@ fn a_relay_gets_only_the_pcs_physical_macs_its_own_network_and_the_devices_that_
     paired(&f, "off", PLAY_DEVICE_PERMISSION, false, false);
     let assignment = enroll_as(&f, &relay);
     // The connected Ethernet first, then the WLAN; never the virtual switch.
-    assert_eq!(assignment.macs, ["02:7C:16:B4:13:4F", "02:E0:4C:68:00:01"]);
-    assert_eq!(assignment.broadcasts, ["192.168.4.255"]);
-    assert_eq!(assignment.address.as_deref(), Some("192.168.4.20"));
+    assert_eq!(assignment.macs, ["02:3C:5A:B7:2D:6E", "02:E0:4C:68:00:01"]);
+    assert_eq!(assignment.broadcasts, ["192.168.6.255"]);
+    assert_eq!(assignment.address.as_deref(), Some("192.168.6.20"));
     assert_eq!(assignment.refresh_seconds, relay::REFRESH_SECONDS);
     assert_eq!(assignment.target_id, target_id(&f.host));
     assert!(assignment.devices.contains(&device_id(&player.cert)));
@@ -221,7 +221,7 @@ fn a_device_gets_keys_only_with_launch_and_they_match_what_the_relay_derives() {
         epoch: assignment.epoch,
         secret: parse_hex::<32>(&assignment.secret).unwrap(),
         macs: Vec::new(),
-        broadcasts: vec![Ipv4Addr::new(192, 168, 4, 255)],
+        broadcasts: vec![Ipv4Addr::new(192, 168, 6, 255)],
         address: None,
         http_port: assignment.http_port,
         devices: Vec::new(),
@@ -374,7 +374,7 @@ fn a_tunnelled_lan_peer_is_refused_for_enroll_and_refresh_but_may_revoke() {
     let relay = device(&f, "relay", PLAY_DEVICE_PERMISSION, true);
     // When bind_address is a LAN IPv4, a Traverse bridge arrives from that LAN IPv4
     // registered as a tunnelled peer. It must never enroll or refresh as a LAN relay.
-    let tunnel_peer: SocketAddr = "192.168.4.20:50941".parse().unwrap();
+    let tunnel_peer: SocketAddr = "192.168.6.20:50941".parse().unwrap();
     let _mark = rubylight_traverse::peers::register(tunnel_peer, "phone");
     assert_eq!(
         enroll(

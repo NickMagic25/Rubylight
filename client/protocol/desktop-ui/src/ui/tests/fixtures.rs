@@ -574,7 +574,7 @@ pub(super) fn latency_benchmark_frames(high: bool) -> Frames {
 
 pub(super) fn opened_link(name: &str) -> rubylight_protocol::pairing_uri::PairingUri {
     rubylight_protocol::pairing_uri::PairingUri {
-        host: "192.168.4.2".into(),
+        host: "192.168.6.2".into(),
         port: 47989,
         otp: "4821".into(),
         passphrase: "hunter2".into(),
@@ -765,4 +765,39 @@ pub(super) fn facts_key(f: &Frames, title: &str) -> String {
         .expect(title);
     let looked_up = crate::hosts::game_of(&game.title, game.game_id.as_deref(), None);
     nightjar_policy::game_info::names::key(&looked_up.name, looked_up.steam)
+}
+
+/// Lets the first PC say which of its monitors a stream may start on, under these names, as this
+/// app does once the PC answered.
+pub(super) fn offer_monitors(f: &mut Frames, names: &[&str]) {
+    use rubylight_native_api::launch_monitor::{LaunchDisplay, LaunchMonitor, LaunchMonitors};
+    f.l.launch_monitors = true;
+    let native = files::tests::native("\"session.launch_monitor\"", false, false);
+    let pc = &mut f.hosts.list[0];
+    let running = pc.info.as_ref().map_or(0, |info| info.current_game);
+    let mut info = files::tests::native_answer();
+    info.current_game = running;
+    crate::hosts::merge_native(&mut info, Some(&native));
+    pc.info = Some(info);
+    let monitors = names
+        .iter()
+        .zip(1u8..)
+        .map(|(name, index)| LaunchMonitor {
+            id: format!("monitor-{index}"),
+            index,
+            name: format!(r"\\.\DISPLAY{index}"),
+            friendly_name: (*name).into(),
+            width: if index == 1 { 3840 } else { 2560 },
+            height: if index == 1 { 2160 } else { 1440 },
+            refresh_millihz: if index == 1 { 120_000 } else { 59_951 },
+            primary: index == 1,
+        })
+        .collect();
+    let read = &mut pc.native.launch_monitors;
+    read.asked(std::time::Instant::now());
+    read.answered(Ok(LaunchMonitors {
+        monitors,
+        display: LaunchDisplay::Monitor,
+        apps: Vec::new(),
+    }));
 }

@@ -14,6 +14,13 @@ pub(super) fn virtual_display_scale(virtual_layout: bool, configured: i64) -> i6
     if virtual_layout { configured } else { 0 }
 }
 
+/// Who shows the display, for a device's notice.
+const SYSTEM: &str = if cfg!(target_os = "macos") {
+    "macOS"
+} else {
+    "Windows"
+};
+
 /// How a stream's display scale is set up ([`scale_setup`]).
 #[derive(Debug, PartialEq)]
 pub(super) struct ScaleSetup {
@@ -29,6 +36,25 @@ pub(super) struct ScaleSetup {
 }
 
 impl ScaleSetup {
+    /// macOS shows a virtual display of `size` at 100% or 200%, and nothing between. A device
+    /// that asked for another scale is told which one it got.
+    #[cfg(target_os = "macos")]
+    pub(super) fn on_a_mac(mut self, size: (u32, u32)) -> Result<Self> {
+        use butterpollo_win_display::display::{offered_scale, scale_percent};
+        if self.scale == 0 {
+            return Ok(self);
+        }
+        let shown = offered_scale(scale_percent(self.scale, size.0, size.1)?, size);
+        self.lowered = (self.requested && self.scale != i64::from(shown)).then(|| {
+            format!(
+                "The device asked for {}% display scaling. At this resolution the Mac's virtual display uses {shown}%.",
+                self.scale
+            )
+        });
+        self.scale = shown.into();
+        Ok(self)
+    }
+
     /// A custom desktop scale cannot be leased or learned as a per-display step.
     pub(super) fn finish(
         &self,
@@ -50,7 +76,7 @@ impl ScaleSetup {
     pub(super) fn warning(&self, in_force: i64) -> Option<String> {
         if self.requested && in_force == 0 {
             return Some(format!(
-                "Windows did not take the {}% display scaling the device asked for, so the virtual display keeps the scale Windows shows. Choose another PC display scaling on the device.",
+                "{SYSTEM} did not take the {}% display scaling the device asked for, so the virtual display keeps the scale {SYSTEM} shows. Choose another PC display scaling on the device.",
                 self.scale
             ));
         }
@@ -350,4 +376,26 @@ pub(super) fn virtual_display_size(
         size,
         stream,
     )
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn a_mac_shows_100_or_200_percent_and_says_so_only_when_a_device_asked_for_another() {
+    let setup = |config: &Config, asked: Option<&str>| {
+        let options = asked.map(|asked| ("rlDisplayScale".to_owned(), asked.to_owned()));
+        scale_setup(config, &options.into_iter().collect(), true, false, || {
+            Ok(500)
+        })
+        .and_then(|setup| setup.on_a_mac((2752, 2064)))
+        .unwrap()
+    };
+    let config = Config::default();
+    for (asked, scale, told) in [("100", 100, false), ("200", 200, false), ("150", 200, true)] {
+        let got = setup(&config, Some(asked));
+        assert_eq!((got.scale, got.lowered.is_some()), (scale, told), "{asked}");
+    }
+    assert_eq!(setup(&config, None).scale, 0);
+    let config = Config::parse("dd_virtual_display_scale=300").unwrap();
+    let got = setup(&config, None);
+    assert_eq!((got.scale, got.lowered), (200, None));
 }

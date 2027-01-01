@@ -579,11 +579,11 @@ mod tests {
     #[test]
     fn addresses_names_paths_and_secrets_leave_and_diagnostics_stay() {
         let r = redactor();
-        let line = r#"2026-10-10T12:00:47.149150Z  INFO butterpollo::nvhttp: launch client="Alice's Galaxy Fold" peer=192.168.4.20:50123 app="Cyberpunk 2077" from fd00:1:2:3::9 via 203.0.113.9 mac=AA:BB:CC:DD:EE:FF adapter=aa-bb-cc-dd-ee-01 dir=C:\Users\alice\AppData\Local\Rubylight user=ALICE pc=gaming-pc pin=1234 token="abcdef123456" Authorization: Bearer abcdefghijklmnop mail=alice@example.com"#;
+        let line = r#"2026-10-10T12:00:47.149150Z  INFO butterpollo::nvhttp: launch client="Alice's Galaxy Fold" peer=192.168.6.20:50123 app="Cyberpunk 2077" from fd00:1:2:3::9 via 203.0.113.9 mac=AA:BB:CC:DD:EE:FF adapter=aa-bb-cc-dd-ee-01 dir=C:\Users\alice\AppData\Local\Rubylight user=ALICE pc=gaming-pc pin=1234 token="abcdef123456" Authorization: Bearer abcdefghijklmnop mail=alice@example.com"#;
         let out = r.line(line);
         for leaked in [
             "Galaxy",
-            "192.168.4.20",
+            "192.168.6.20",
             "Cyberpunk",
             "fd00:1:2:3::9",
             "203.0.113.9",

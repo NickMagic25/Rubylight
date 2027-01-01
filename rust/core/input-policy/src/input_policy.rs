@@ -280,8 +280,7 @@ pub struct Policy {
     pub always_send_scancodes: bool,
     pub high_resolution_scrolling: bool,
     pub forward_rumble: bool,
-    pub motion_as_ds4: bool,
-    pub touchpad_as_ds4: bool,
+    pub auto_dualsense_features: bool,
     /// Percent of axis travel that simulates stick touch on a Steam Controller.
     pub steam_stick_touch_threshold: u8,
     /// `ds4_back_as_touchpad_click`: Back also clicks the touchpad of a
@@ -313,6 +312,9 @@ pub struct Policy {
     /// ([`crate::xinput_players`]): not when the type was chosen for this device or game
     /// ([`GAMEPAD_CHOSEN_KEY`]), and never in a co-op session, whose game reads only XInput.
     pub stand_in_past_xinput: bool,
+    /// Whether this stream's player asked for the XInput pad in place of an Xbox One or Series pad
+    /// that games can't see ([`crate::unseen_pads`]). [`Policy::resolve`] leaves it off.
+    pub xinput_instead: bool,
     /// Whether the stream's app starts through Steam (`steam::launched_through_steam`),
     /// whose games read a virtual Steam Controller through Steam Input. The host sets it from
     /// the launch; [`Policy::resolve`] leaves it off.
@@ -374,8 +376,7 @@ impl Policy {
             always_send_scancodes: config.boolean("always_send_scancodes", true),
             high_resolution_scrolling: config.boolean("high_resolution_scrolling", true),
             forward_rumble: config.boolean("forward_rumble", true),
-            motion_as_ds4: config.boolean("motion_as_ds4", true),
-            touchpad_as_ds4: config.boolean("touchpad_as_ds4", true),
+            auto_dualsense_features: config.auto_dualsense_features(),
             steam_stick_touch_threshold: config.steam_stick_touch_threshold(),
             ds4_back_as_touchpad_click: config.boolean("ds4_back_as_touchpad_click", true),
             // As in Vibepollo: 0 turns host key repeat off and a negative
@@ -401,6 +402,7 @@ impl Policy {
             keybindings,
             guide_button_hotkey: crate::guide_hotkey::GuideHotkey::resolve(config),
             stand_in_past_xinput: !config.boolean(GAMEPAD_CHOSEN_KEY, false),
+            xinput_instead: false,
             steam_app: false,
             mice_left_out: false,
         })
@@ -547,8 +549,8 @@ impl Policy {
             // virtual Steam Controller has no Xbox path of its own, so any non-Steam
             // program would get Steam's desktop layout and no pad.
             VHF_STEAM_CONTROLLER
-        } else if (self.motion_as_ds4 && capabilities & 0x30 != 0)
-            || (self.touchpad_as_ds4 && capabilities & 8 != 0 && !carries_steam_controls)
+        } else if self.auto_dualsense_features
+            && (capabilities & 0x30 != 0 || (capabilities & 8 != 0 && !carries_steam_controls))
         {
             // As in Vibepollo, a controller of any other type with motion
             // sensors or a touchpad becomes a DualSense, an Xbox-type one too

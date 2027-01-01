@@ -26,15 +26,15 @@ fn this_pcs_realtek_is_ready_in_any_language() {
     let adapters = this_pc();
     for language in ["de", "en"] {
         let report = report(language);
-        let local = Some("192.168.4.20".parse().unwrap());
+        let local = Some("192.168.6.20".parse().unwrap());
         let (primary, targets) = targets(&adapters, Ok(&report), false, local);
-        assert_eq!(primary.as_deref(), Some("02:7C:16:B4:13:4F"), "{language}");
+        assert_eq!(primary.as_deref(), Some("02:3C:5A:B7:2D:6E"), "{language}");
         // The Realtek and the disconnected WLAN; never vEthernet or Wi-Fi Direct.
         assert_eq!(targets.len(), 2, "{language}");
         let realtek = &targets[0];
         assert_eq!(realtek.kind, AdapterKind::Ethernet);
         assert!(realtek.route && realtek.connected);
-        assert_eq!(realtek.broadcasts, ["192.168.4.255"]);
+        assert_eq!(realtek.broadcasts, ["192.168.6.255"]);
         assert_eq!(realtek.state, TargetState::Ready, "{language}");
         assert_eq!(
             state(&realtek.checks, check::WAKE_ENABLED),

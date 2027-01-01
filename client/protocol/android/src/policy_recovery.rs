@@ -547,12 +547,13 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarPolicyJni_exitTer
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarPolicyJni_exitHostEndedStream(
+pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarPolicyJni_exitHostMaySayWhy(
     _: JNIEnv,
     _: JClass,
     error_code: jint,
+    keeps_why: jboolean,
 ) -> jboolean {
-    jbool(launch::host_ended_stream(error_code))
+    jbool(launch::host_may_say_why(error_code, keeps_why != JNI_FALSE))
 }
 
 #[unsafe(no_mangle)]
@@ -573,6 +574,16 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarPolicyJni_exitRef
 ) -> jboolean {
     let stage = native_api::string(&mut env, &stage);
     jbool(launch::refused_in_handshake(stage.as_deref()))
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarPolicyJni_clipboardGoesAsText(
+    mut env: JNIEnv,
+    _: JClass,
+    text: JString,
+) -> jboolean {
+    let text = native_api::string(&mut env, &text);
+    jbool(text.is_some_and(|text| nightjar_policy::clipboard::goes_as_text(&text)))
 }
 
 #[unsafe(no_mangle)]

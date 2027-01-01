@@ -7,6 +7,7 @@ import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.LinearGradient;
 import android.graphics.Paint;
+import android.graphics.Rect;
 import android.graphics.Shader;
 import android.util.AttributeSet;
 import android.view.Gravity;
@@ -32,7 +33,7 @@ public final class ShellFrame extends GlassHost {
     private static final int PHONE_TOP_LEAST_DP = 8;
     /** The canvas behind the bars ends in a fade this long. */
     private static final int FADE_DP = 16;
-    private final boolean overStage;
+    private final boolean overStage, splits;
     private final int phoneTopKind;
     private final GlassForm form;
     private final PageMetrics metrics;
@@ -42,6 +43,14 @@ public final class ShellFrame extends GlassHost {
     private Shade shade;
     private int barHeight;
     private int windowTop;
+    private int trialFoot;
+
+    /** Keep focus rings and button hints above the trial, with phone navigation still below it. */
+    void trialFoot(int pixels) {
+        if (trialFoot == pixels) return;
+        trialFoot = pixels;
+        ViewCompat.requestApplyInsets(this);
+    }
 
     public ShellFrame(Context context) {
         this(context, null);
@@ -51,6 +60,7 @@ public final class ShellFrame extends GlassHost {
         super(context, attrs);
         TypedArray a = context.obtainStyledAttributes(attrs, R.styleable.ShellFrame);
         overStage = a.getBoolean(R.styleable.ShellFrame_shellOverStage, false);
+        splits = a.getBoolean(R.styleable.ShellFrame_shellSplits, false);
         phoneTopKind = a.getInt(R.styleable.ShellFrame_shellPhoneTop, TOP_NONE);
         a.recycle();
         form = GlassForm.of(context);
@@ -79,6 +89,7 @@ public final class ShellFrame extends GlassHost {
         barHeight = phone ? Math.max(bar.getLayoutParams().height, ShellItem.stackedHeight(getContext())) : bar.getLayoutParams().height;
         ((LayoutParams) bar.getLayoutParams()).gravity = phone ? Gravity.BOTTOM : Gravity.TOP;
         addView(bar);
+        if (overStage) PluginBackdrop.apply(this, bar, findViewById(R.id.detail_stage) != null, canvas);
         if (!phone && !overStage) bar.setBackgroundColor(canvas);
     }
 
@@ -98,6 +109,18 @@ public final class ShellFrame extends GlassHost {
     public static int fade(PageMetrics metrics) {
         return metrics.px(FADE_DP);
     }
+
+    @Override
+    boolean splits() {
+        return splits;
+    }
+
+    /** What the window and the frame take at the foot without the bar of a look being tried: a page is laid out as it will stay. */
+    public int foot() {
+        return foot;
+    }
+
+    private int foot;
 
     /** The window's own inset at the top, which the bar stands under. */
     public int windowTop() {
@@ -132,25 +155,39 @@ public final class ShellFrame extends GlassHost {
             bar.setPadding(left, top, right, 0);
             params.height = barHeight + top;
             bar.setLayoutParams(params);
-            super.setSafeArea(left, top + barHeight, right, bottom);
+            if (bar instanceof ShellTopBar) ((ShellTopBar) bar).setHinge(isBook(hinge()) ? hinge() : null);
+            foot = bottom;
+            super.setSafeArea(left, top + barHeight, right, Math.max(bottom, trialFoot));
             return;
         }
         WindowInsetsCompat insets = ViewCompat.getRootWindowInsets(this);
         // While someone types the keyboard has the bar's place.
         boolean typing = insets != null && insets.isVisible(WindowInsetsCompat.Type.ime());
         bar.setVisibility(typing ? GONE : VISIBLE);
-        bar.setPadding(left, 0, right, bottom);
+        // Held like a book, the destinations stand under the half with the list: the one in the middle would be on the fold.
+        Rect fold = isBook(hinge()) ? hinge() : null;
+        boolean rtl = getLayoutDirection() == LAYOUT_DIRECTION_RTL;
+        bar.setPadding(fold != null && !rtl ? fold.right : left, 0, fold != null && rtl ? getWidth() - fold.left : right, bottom);
         params.height = barHeight + bottom;
         bar.setLayoutParams(params);
-        int foot = top;
+        int head = top;
         if (phoneTop != null) {
             LayoutParams row = (LayoutParams) phoneTop.getLayoutParams();
             row.gravity = Gravity.TOP;
-            row.setMargins(left + metrics.marginPx(), Math.max(top, metrics.px(PHONE_TOP_LEAST_DP)), right + metrics.marginPx(), 0);
+            // A page in one half has its way back there too; over a stage the picker keeps to the stage's half.
+            int from = left, to = right;
+            if (fold != null && !splits && rtl) to = getWidth() - fold.left;
+            else if (fold != null && !splits) from = fold.right;
+            row.setMargins(from + metrics.marginPx(), Math.max(top, metrics.px(PHONE_TOP_LEAST_DP)), to + metrics.marginPx(), 0);
             phoneTop.setLayoutParams(row);
-            foot = row.topMargin + getResources().getDimensionPixelSize(R.dimen.touch_target);
+            View first = ((ViewGroup) phoneTop).getChildAt(0);
+            int beyond = fold == null || !splits ? 0 : (rtl ? fold.right - left : getWidth() - right - fold.left)
+                    - metrics.marginPx() - metrics.px(2 * 56);
+            first.setPaddingRelative(0, 0, Math.max(0, beyond), 0);
+            head = row.topMargin + getResources().getDimensionPixelSize(R.dimen.touch_target);
         }
-        super.setSafeArea(left, foot, right, typing ? bottom : bottom + barHeight);
+        foot = typing ? bottom : bottom + barHeight;
+        super.setSafeArea(left, head, right, Math.max(trialFoot, foot));
     }
 
     /** The canvas behind the bar while the page is scrolled under it; it fades out below. */

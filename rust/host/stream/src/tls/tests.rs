@@ -180,6 +180,53 @@ async fn until_closed(socket: &mut tokio::net::TcpStream) -> Option<String> {
 }
 
 #[tokio::test]
+async fn serve_listener_keeps_a_bound_pairing_peer_on_wan_after_registration_ends() {
+    use axum::routing::get;
+    use rubylight_traverse::host::pairing_source;
+    use std::net::Ipv4Addr;
+    use tokio::{
+        io::AsyncWriteExt,
+        net::{TcpListener, TcpSocket},
+    };
+
+    let bind =
+        std::env::var("RUBYLIGHT_TEST_BIND").map_or(Ipv4Addr::LOCALHOST, |v| v.parse().unwrap());
+    let listener = TcpListener::bind((bind, 0)).await.unwrap();
+    let target = listener.local_addr().unwrap();
+    let router = Router::new().route(
+        "/",
+        get(|Extension(c): Extension<Connection>| async move {
+            assert!(!crate::network::peer_at_home(c.peer, c.local));
+            assert!(rubylight_traverse::peers::on_tailnet(c.peer.ip()));
+            c.peer.to_string()
+        }),
+    );
+    let server = tokio::spawn(serve_listener(listener, router, None, Limits::LISTENER));
+
+    let alias = Ipv4Addr::new(127, 78, 7, 9);
+    let port = pairing_source(bind.into(), alias.into(), 0);
+    assert_ne!(port, 0);
+    let source = SocketAddr::from((bind, port));
+    let socket = TcpSocket::new_v4().unwrap();
+    socket.bind(source).unwrap();
+    let mut client = socket.connect(target).await.unwrap();
+    // Go waits for the real listener's acknowledgement before forwarding.
+    let accepted =
+        tokio::task::spawn_blocking(move || pairing_source(bind.into(), alias.into(), port))
+            .await
+            .unwrap();
+    assert_eq!(accepted, 1);
+    assert!(!crate::network::tunnelled(source));
+    client
+        .write_all(b"GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let response = until_closed(&mut client).await.unwrap();
+    assert!(response.ends_with(&format!("{alias}:{port}")), "{response}");
+    server.abort();
+}
+
+#[tokio::test]
 async fn silent_slow_and_idle_clients_are_dropped() {
     use tokio::io::AsyncWriteExt;
     let address = quick_listener(QUICK).await;
@@ -275,12 +322,12 @@ async fn a_connection_over_the_cap_is_closed_at_once() {
 #[test]
 fn the_caps_count_per_address_and_in_total() {
     let admission = Admission::new(QUICK);
-    let a: IpAddr = "192.168.4.20".parse().unwrap();
-    let b: IpAddr = "192.168.4.21".parse().unwrap();
+    let a: IpAddr = "192.168.6.20".parse().unwrap();
+    let b: IpAddr = "192.168.6.21".parse().unwrap();
     let first = admission.admit(a).unwrap();
     // The v4-mapped form is the same address.
     let second = admission
-        .admit("::ffff:192.168.4.20".parse().unwrap())
+        .admit("::ffff:192.168.6.20".parse().unwrap())
         .unwrap();
     assert!(admission.admit(a).is_none(), "over the per-address cap");
     let other = admission.admit(b).unwrap();

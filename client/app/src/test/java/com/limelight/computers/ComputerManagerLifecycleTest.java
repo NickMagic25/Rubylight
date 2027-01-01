@@ -166,6 +166,33 @@ public class ComputerManagerLifecycleTest {
     }
 
     @Test
+    public void anOldStreamCannotRestoreSoundMemoryAfterRemoval() throws Exception {
+        ServiceController<Manager> controller = Robolectric.buildService(Manager.class).create();
+        ComputerManagerService service = controller.get();
+        ComputerDetails pc = new ComputerDetails();
+        pc.uuid = "sound-pc";
+        HostSoundMemory old = new HostSoundMemory(service, pc.uuid, 40);
+        try {
+            old.levelMs("speaker");
+            for (int s = 0; s < 60; s++) old.second(74, s % 10 == 0);
+            HostSoundMemory.awaitWritten();
+            HostSoundMemory check = new HostSoundMemory(service, pc.uuid, 40);
+            assertEquals(74, check.levelMs("speaker"));
+            check.close();
+            service.removeComputer(pc);
+            for (int s = 0; s < 60; s++) old.second(99, s % 10 == 0);
+            HostSoundMemory.awaitWritten();
+            HostSoundMemory next = new HostSoundMemory(service, pc.uuid, 40);
+            assertEquals(0, next.levelMs("speaker"));
+            next.close();
+        } finally {
+            old.close();
+            HostSoundMemory.awaitWritten();
+            controller.destroy();
+        }
+    }
+
+    @Test
     public void deletingComputerRemovesItsCachedLibraryArtworkAndHiddenAppsOnly() throws Exception {
         ServiceController<Manager> controller = Robolectric.buildService(Manager.class).create();
         ComputerManagerService service = controller.get();
@@ -243,6 +270,8 @@ public class ComputerManagerLifecycleTest {
             assertTrue(HostNotices.claim(service, "another-host", HostNotices.Notice.PYROWAVE_FALLBACK));
             HostNames.set(service, computer.uuid, "Removed PC");
             HostNames.set(service, "another-host", "Retained PC");
+            HiddenDevices.set(service, computer.uuid, true);
+            HiddenDevices.set(service, "another-host", true);
 
             service.removeComputer(computer);
             for (String file : files) {
@@ -255,6 +284,8 @@ public class ComputerManagerLifecycleTest {
             assertFalse(HostNotices.claim(service, "another-host", HostNotices.Notice.PYROWAVE_FALLBACK));
             assertNull(HostNames.get(service, computer.uuid));
             assertEquals("Retained PC", HostNames.get(service, "another-host"));
+            assertEquals("added again, it is in sight",
+                    Collections.singleton("another-host"), HiddenDevices.keys(service));
         } finally {
             controller.destroy();
         }
@@ -458,7 +489,7 @@ public class ComputerManagerLifecycleTest {
                 @Override public void setListener(MdnsDiscoveryListener listener) {
                     ComputerDetails details = new ComputerDetails();
                     try {
-                        Inet4Address v4 = (Inet4Address) InetAddress.getByAddress(new byte[] {(byte) 192, (byte) 168, 4, 21});
+                        Inet4Address v4 = (Inet4Address) InetAddress.getByAddress(new byte[] {(byte) 192, (byte) 168, 6, 21});
                         Inet6Address v6 = (Inet6Address) InetAddress.getByAddress(
                                 new byte[] {0x20, 1, 0x0d, (byte) 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x21});
                         MdnsComputer discovered = new MdnsComputer("Desk", v4, v6, 47989);
@@ -478,7 +509,7 @@ public class ComputerManagerLifecycleTest {
             };
             discovery.setListener(null);
             assertEquals(1, added.size());
-            assertEquals("192.168.4.21", added.get(0).localAddress.address);
+            assertEquals("192.168.6.21", added.get(0).localAddress.address);
             assertEquals("2001:db8:0:0:0:0:0:21", added.get(0).ipv6Address.address);
             assertEquals(47989, added.get(0).ipv6Address.port);
             assertFalse(Arrays.asList(MdnsDiscoveryAgent.class.getInterfaces()).isEmpty());
@@ -924,6 +955,35 @@ public class ComputerManagerLifecycleTest {
             assertTrue("failed clientCreate must show pairing error dialog", actions.isShowingError());
         } finally {
             act.pause().stop().destroy();
+        }
+    }
+
+    /** nightjar#531: the list starts without a PC that was only discovered and stayed away for 30 days of use. */
+    @Test
+    public void theListStartsWithoutLongMissedDiscoveries() throws Exception {
+        File hosts = new File(RuntimeEnvironment.getApplication().getFilesDir(), "hosts.json");
+        String pc = "{\"unique_id\":\"%s\",\"name\":\"%s\",\"address\":\"192.168.1.10\",\"http_port\":47989," +
+                "\"missed_days\":%d,\"missed_day\":20800}";
+        Files.write(hosts.toPath(), ("[" + String.format(java.util.Locale.ROOT, pc, "gone", "gone", 30) + "," +
+                String.format(java.util.Locale.ROOT, pc, "away", "away", 29) + "," +
+                String.format(java.util.Locale.ROOT, pc, "set-up", "set-up", 30) + "," +
+                String.format(java.util.Locale.ROOT, pc, "own-buttons", "own-buttons", 30) + "]").getBytes(StandardCharsets.UTF_8));
+        // Settings are offered for a PC that is not paired, too.
+        com.limelight.preferences.HostDisplayChoice.save(RuntimeEnvironment.getApplication(), "set-up",
+                com.limelight.preferences.HostDisplayChoice.values()[1]);
+        com.limelight.binding.input.TouchLayout.setEnabled(RuntimeEnvironment.getApplication(),
+                com.limelight.binding.input.TouchLayout.profileKey("own-buttons", "game", 7), true);
+        ServiceController<Manager> controller = Robolectric.buildService(Manager.class).create();
+        try {
+            ComputerManagerService.ComputerManagerBinder binder =
+                    (ComputerManagerService.ComputerManagerBinder) controller.get().onBind(null);
+            assertTrue(binder.hostManagerHandle() != 0);
+            assertNull(binder.getComputer("gone"));
+            assertNotNull(binder.getComputer("away"));
+            assertNotNull("a PC with settings of its own stays", binder.getComputer("set-up"));
+            assertNotNull("and one with a touch layout for a game", binder.getComputer("own-buttons"));
+        } finally {
+            controller.destroy();
         }
     }
 

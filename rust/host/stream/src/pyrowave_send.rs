@@ -466,6 +466,7 @@ impl Sender {
                 // Same boundary as the conventional packetizer. Neither the
                 // prepared frame's queue nor packet pacing can change it.
                 let packetized = Instant::now();
+                let wire_latency = crate::video_send::moonlight_us(frame.presentation, packetized);
                 let processing = micros(packetized.saturating_duration_since(processing_started));
                 let capture_start_us = current.config.capture_timing.then(|| {
                     butterpollo_media_policy::clock_sync::capture_timestamp_us(
@@ -500,7 +501,7 @@ impl Sender {
                             true,
                             false,
                             timestamp,
-                            processing,
+                            wire_latency,
                             fec,
                             Some(&shared.pool),
                             options,
@@ -529,7 +530,7 @@ impl Sender {
                 }
                 // The framed picture is copied from the codec's output straight into contiguous slabs.
                 let prepared = match frame.payload() {
-                    Ok(payload) => packetizer.pyrowave_blocks_slab_pooled_with_options(payload, timestamp, processing, PyrowaveFec {
+                    Ok(payload) => packetizer.pyrowave_blocks_slab_pooled_with_options(payload, timestamp, wire_latency, PyrowaveFec {
                         records: current.config.pyrowave_records, critical_percentage, detail_percentage,
                         wire_budget, ipv6: crate::video_send::peer_is_ipv6(peer.ip()),
                     }, Some(&shared.pool), options),
@@ -583,7 +584,7 @@ impl Sender {
 
     pub fn submit(
         &self,
-        frames: Vec<Encoded>,
+        frames: impl IntoIterator<Item = Encoded, IntoIter: ExactSizeIterator>,
         peer: SocketAddr,
         latency: Duration,
         processing_started: Instant,
@@ -592,7 +593,8 @@ impl Sender {
         if let Some(error) = self.slot.error.lock().unwrap().as_ref() {
             bail!("video sender stopped: {error}");
         }
-        if frames.is_empty() {
+        let frames = frames.into_iter();
+        if frames.len() == 0 {
             return Ok(());
         }
         let polled = Instant::now();

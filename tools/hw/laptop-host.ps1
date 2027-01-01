@@ -35,8 +35,8 @@
 # laptop is busy, locked, building or not idle.
 #Requires -Version 7
 param(
-    [string]$Laptop = 'ramaz@192.168.4.12',
-    [string]$LaptopAddress = '192.168.4.12',
+    [string]$Laptop = 'you@192.168.6.12',
+    [string]$LaptopAddress = '192.168.6.12',
     [int]$Port = 48123,
     [string]$LaptopRoot = 'C:\tests\laptop-host',
     [string]$LaptopPackage = 'C:\Users\ramaz\rc4\pkg',

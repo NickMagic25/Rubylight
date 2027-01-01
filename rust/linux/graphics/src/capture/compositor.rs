@@ -2,7 +2,7 @@
 //! time, so a picture is on its way the moment the compositor shows it.
 use super::{
     Device, GpuImage, Picture, Pixel, for_cpu, instant,
-    route::{self, Import, Maker, Route},
+    route::{self, Maker, Route},
     slot::{Runner, Slot},
     source::{Frame, Source},
 };
@@ -27,12 +27,45 @@ pub struct Session {
     runner: Runner,
     cursor: Arc<AtomicBool>,
     /// The encoder's GPU.
-    encoder: usize,
+    encoder: Device,
     /// Whether the thread was last known to use GPU buffers.
     on_gpu: AtomicBool,
+    /// The publication that first showed the latest desktop.
+    origin: u64,
 }
 impl Session {
     pub fn open(name: &str, hdr: bool, config: &Config) -> Result<Self> {
+        use rubylight_linux_desktop as desktop;
+        // The output may be replaced between display preparation and the first
+        // capture request. Rebuild the device as well as the capture in that
+        // case. Never repeat a portal selection or substitute another screen.
+        if name.is_empty()
+            || super::WindowTarget::parse(name)?.is_some()
+            || name == desktop::gamescope::OUTPUT
+            || desktop::game_mode::active()
+        {
+            return Self::start(name, hdr, config);
+        }
+        let before = desktop::outputs_generation().ok();
+        let result = Self::start(name, hdr, config);
+        let Err(error) = result else { return result };
+        if matches!(
+            error.downcast_ref(),
+            Some(rubylight_linux_screencast::Error::Selection(_))
+        ) {
+            return Err(error);
+        }
+        let present = |outputs: &[desktop::Output]| outputs.iter().any(|o| o.name == name);
+        let changed = before.is_some_and(|(outputs, generation)| {
+            !present(&outputs)
+                || desktop::outputs_generation().is_ok_and(|(_, now)| now != generation)
+        });
+        if changed && desktop::wait_outputs(SETTLE, present)?.is_some() {
+            return Self::start(name, hdr, config);
+        }
+        Err(error)
+    }
+    fn start(name: &str, hdr: bool, config: &Config) -> Result<Self> {
         let target = super::WindowTarget::parse(name)?;
         let device = Device::for_display(
             target.as_ref().map_or(name, |t| &t.display),
@@ -45,11 +78,11 @@ impl Session {
         } else {
             name.to_owned()
         };
-        let encoder = device.key();
+        let encoder = device.clone();
         let cursor = Arc::new(AtomicBool::new(config.boolean("wgc_cursor_capture", true)));
         let wanted = cursor.clone();
         let software = for_cpu(config);
-        let gpu = !software && route::import(device.key(), Maker::Capture) != Import::Refused;
+        let gpu = !software && !device.through_memory();
         let options = Options {
             output: (!output.is_empty()).then_some(output),
             cursor: cursor.load(Ordering::Relaxed),
@@ -58,28 +91,19 @@ impl Session {
                 node: device.node.clone(),
             }),
         };
-        let (runner, ()) = Runner::start("desktop-capture", move |slot, ready| {
+        let open = move |slot: &Slot| {
             let mut options = options;
             let buffers = options.dmabuf.clone();
-            let opened =
-                Source::open(&mut options, device.display.refresh_mhz).and_then(|capture| {
-                    settle(capture, &mut options, &device, software, desktop, slot)
-                });
-            let mut capture = match opened {
-                Ok((capture, route)) => {
-                    tracing::info!(protocol = capture.protocol(), output = ?options.output, encoder = %device.display.adapter, route = route.name(), "capturing through the compositor");
-                    let _ = ready.send(Ok(()));
-                    capture
-                }
-                Err(error) => {
-                    let _ = ready.send(Err(error));
-                    return;
-                }
-            };
+            let capture = Source::open(&mut options, device.display.refresh_mhz)?;
+            let (capture, route) = settle(capture, &mut options, &device, software, desktop, slot)?;
+            tracing::info!(protocol = capture.protocol(), output = ?options.output, encoder = %device.display.adapter, route = route.name(), "capturing through the compositor");
+            Ok((capture, options, buffers, device))
+        };
+        let runner = Runner::start("desktop-capture", open, move |slot, opened, priority| {
+            let (capture, options, buffers, device) = opened;
             while !slot.stopped() {
                 let cursor = wanted.load(Ordering::Acquire);
-                let refused = options.dmabuf.is_some()
-                    && route::import(device.key(), Maker::Capture) == Import::Refused;
+                let refused = options.dmabuf.is_some() && device.through_memory();
                 let step = if refused {
                     tracing::warn!(
                         route = Route::Memory.name(),
@@ -91,36 +115,37 @@ impl Session {
                     options.cursor = cursor;
                     Err(Error::Changed)
                 } else {
-                    step(&mut capture, &device, desktop, slot)
+                    step(capture, device, desktop, slot)
                 };
                 let Err(error) = step else { continue };
                 device.update(|shown| shown.cursor = None);
-                let reopened = match error {
-                    Error::Changed => {
-                        // What stood against GPU buffers may be gone, such as a turned monitor.
-                        if route::import(device.key(), Maker::Capture) != Import::Refused {
-                            options.dmabuf.clone_from(&buffers);
-                        }
-                        reopen(&mut options, &device, slot)
-                    }
-                    error => Err(anyhow!(error)),
-                };
-                match reopened {
-                    Ok(Some(next)) => {
-                        capture = next;
-                        refresh(&device);
-                    }
-                    Ok(None) => return,
-                    Err(error) => return slot.fail(error),
+                if !matches!(error, Error::Changed) {
+                    return Err(anyhow!(error));
+                }
+                // What stood against GPU buffers may be gone, such as a turned monitor.
+                if !device.through_memory() {
+                    options.dmabuf.clone_from(buffers);
+                }
+                let reopened = priority.without(|| {
+                    let next = reopen(options, device, slot)?;
+                    Ok::<_, anyhow::Error>(next.map(|next| {
+                        *capture = next;
+                        refresh(device);
+                    }))
+                })?;
+                if reopened.is_none() {
+                    return Ok(());
                 }
             }
             device.update(|shown| shown.cursor = None);
+            Ok(())
         })?;
         Ok(Self {
             runner,
             cursor,
             encoder,
             on_gpu: gpu.into(),
+            origin: 0,
         })
     }
     pub fn set_cursor(&self, enabled: bool) {
@@ -128,17 +153,15 @@ impl Session {
             self.runner.wake();
         }
     }
-    pub fn take(&self, origin: u64) -> Result<Option<GpuImage>> {
-        if self.on_gpu.load(Ordering::Relaxed)
-            && route::import(self.encoder, Maker::Capture) == Import::Refused
-        {
+    pub fn take(&mut self, origin: u64) -> Result<Option<GpuImage>> {
+        if self.on_gpu.load(Ordering::Relaxed) && self.encoder.through_memory() {
             // The desktop may stand still; the thread must not wait for its next picture.
             self.on_gpu.store(false, Ordering::Relaxed);
             self.runner.wake();
         }
         let mut image = self.runner.take()?;
         if let Some(image) = &mut image {
-            image.origin = origin;
+            image.keep_origin(&mut self.origin, origin);
         }
         Ok(image)
     }
@@ -166,12 +189,15 @@ fn settle(
     if test && let Some(frame) = capture.next(Some(Instant::now() + FIRST_PICTURE))? {
         let image = picture(frame, device, desktop);
         let started = Instant::now();
-        let result = crate::encoder::imports(&image);
+        let result = crate::encoder::import_check(&image)?();
         tracing::info!(
             took_ms = started.elapsed().as_secs_f64() * 1000.,
             result = %result.as_ref().map_or_else(|error| format!("{error:#}"), |()| "works".into()),
             "tested whether the encoder's GPU reads the desktop's pictures"
         );
+        crate::device_loss::DeviceLost::check(
+            device.node.as_deref().and_then(std::path::Path::to_str),
+        )?;
         if result.is_ok() {
             slot.put(image);
         } else {
@@ -273,4 +299,57 @@ pub(super) fn picture(mut frame: Frame, device: &Device, desktop: bool) -> GpuIm
     image.captured = stamp.unwrap_or(detected);
     image.wgc_stamp = stamp;
     image
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use butterpollo_media_policy::capture_policy::desktop_changed;
+
+    fn image(desktop_updated: bool) -> GpuImage {
+        let mut image = GpuImage::blank();
+        image.desktop_updated = desktop_updated;
+        image
+    }
+
+    #[test]
+    fn a_pointer_move_is_no_new_desktop_but_never_hides_one() {
+        let (step, steps) = std::sync::mpsc::channel::<Vec<bool>>();
+        let (put, done) = std::sync::mpsc::channel();
+        let run = move |slot: &Slot| {
+            for pictures in steps {
+                for desktop in pictures {
+                    slot.put(image(desktop));
+                }
+                let _ = put.send(());
+            }
+            Ok(())
+        };
+        let runner = Runner::start("test cast", |_| Ok(()), move |slot, _, _| run(slot)).unwrap();
+        let mut session = Session {
+            runner,
+            cursor: Arc::default(),
+            encoder: Device::none(),
+            on_gpu: false.into(),
+            origin: 0,
+        };
+        // Dropped before the session, whose thread ends with it, also when a check fails.
+        let step = step;
+        let mut submitted = 0;
+        let mut changed = |pictures: &[bool], publication| {
+            step.send(pictures.to_vec()).unwrap();
+            done.recv().unwrap();
+            let image = session.take(publication).unwrap().unwrap();
+            let changed = desktop_changed(image.desktop_updated, image.origin, submitted);
+            submitted = image.origin;
+            changed
+        };
+        assert!(changed(&[true], 1));
+        assert!(!changed(&[false], 2));
+        assert!(!changed(&[false], 2));
+        assert!(changed(&[true], 2));
+        // A move that replaces a picture nobody took yet still brings that picture.
+        assert!(changed(&[true, false], 3));
+        assert!(!changed(&[false], 4));
+    }
 }

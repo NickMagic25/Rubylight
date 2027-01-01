@@ -22,7 +22,6 @@ use nightjar_core::connect::{
     preflight as core_preflight,
 };
 
-use nightjar_policy::bitrate::wired_start_kbps;
 use nightjar_policy::quick_suspend::PauseOffer;
 
 /// Only ask when this host explicitly offers a guarded start to this client. An old cached
@@ -233,6 +232,7 @@ pub(crate) fn connect(
         virtual_display_scale: settings.virtual_display_scale,
         virtual_display_dpi: settings.virtual_display_dpi,
         host_display: settings.host_display.into(),
+        launch_monitor: plan.launch_monitor.clone(),
         fec: Some(settings.error_correction.into()),
         small_stream_input_only: plan.small_stream_input_only,
         mic_only: plan.mic_only(),
@@ -256,6 +256,7 @@ pub(crate) fn connect(
         launch_curtain: plan.audio_only.is_none() && !crate::second_screen::this_process(),
         party_audio: role == AppRole::Stream && plan.info.capabilities.party_audio_control(),
         motion_cover: settings.motion_cover,
+        running_game: settings.steam_game_layout && crate::gamepad::launched_in_steam(),
         headphone_surround: spatial_sound.plan.headphone_surround,
         ..Default::default()
     };
@@ -390,17 +391,10 @@ pub(crate) fn connect(
         .parse()
         .is_ok_and(nightjar_core::internet::is_tunnel);
     if fresh_auto_start(plan, role, pyrowave) {
-        bitrate = wired_start_kbps(bitrate, wired_port_mbps(&route, punched));
-        if settings.stream_tips
-            && let Ok(dir) = crate::config::config_dir()
-        {
-            bitrate = crate::config::Store::tips_in(&dir).start(
-                &plan.record,
-                &network,
-                bitrate,
-                nightjar_desktop_config::tips::now(),
-            );
-        }
+        bitrate = super::auto_rate::with_limits(
+            &plan.record, &network, settings, bitrate, wired_port_mbps(&route, punched),
+        );
+        request.auto_rate = super::auto_rate::launch(plan, &route, bitrate, sent_link_mbps);
     }
     if interrupt.is_interrupted() {
         client.cancel_pending_requests();
@@ -441,6 +435,16 @@ pub(crate) fn connect(
     check_pause(plan, &mut request, || {
         pause_offer(plan, || client.quick_suspend().ok())
     })?;
+    // What comes along should be there when the game looks for it. A game that runs already
+    // gets it in the stream.
+    let brings = role == AppRole::Stream && !plan.resume && !plan.reconnecting;
+    let usb_began = Instant::now();
+    let usb_start = format!("{:016x}", u64::from_be_bytes(random_bytes()));
+    let native = plan.native.as_ref();
+    let usb = brings
+        .then(|| crate::usb::Panel::ahead(&client, &usb_start, native, settings, &plan.usb))
+        .flatten();
+    request.usb_start = usb.is_some().then_some(usb_start);
     let launched = preflight_then_launch(
         || match preflight {
             JumboPreflight::Probe { candidate } => {
@@ -483,6 +487,15 @@ pub(crate) fn connect(
             }
             if !plan.reconnecting {
                 plan.client_commands.start_before_launch(&shared, interrupt);
+            }
+            if let Some(usb) = &usb {
+                let missing = timeline.step("usb devices", || {
+                    usb.settle(&plan.usb.devices, usb_began, &|| interrupt.is_interrupted())
+                });
+                for text in missing {
+                    eprintln!("nightjar: USB: {text}");
+                    shared.notify(Notice::UsbMissing(text));
+                }
             }
             if interrupt.is_interrupted() {
                 return Err(HttpError::Cancelled);
@@ -562,6 +575,7 @@ pub(crate) fn connect(
         }
         Ok(Some(mut launched)) => {
             *lock(&shared.game_target) = (launched.targeted_quit, launched.game_target.take());
+            shared.desktop.store(launched.desktop, Ordering::Relaxed);
             // Shown once the stream runs; an automatic reconnect does not show it again.
             if let Some(warning) = launched.warning.take().filter(|_| !auto_reconnect) {
                 shared.notify(crate::stream::pipeline::Notice::LaunchWarning(warning));
@@ -618,7 +632,11 @@ pub(crate) fn connect(
         &plan.base_decodable,
         plan.hardware == Hardware::None,
         super::env_flag("NIGHTJAR_DESKTOP_RFI").unwrap_or(true),
-        super::env_flag("NIGHTJAR_DESKTOP_SLICES").unwrap_or(false),
+        super::early::software_slices(
+            offer.formats,
+            cores,
+            super::env_flag("NIGHTJAR_DESKTOP_SLICES"),
+        ),
         cores,
     );
     let stream = StreamConfig {
@@ -632,7 +650,11 @@ pub(crate) fn connect(
         experimental_packed_444: packed444,
         packed444_modes: plan.packed_modes,
         client_refresh_rate_x100: refresh_x100 as i32,
-        screen_rate_x100: screen_rate_x100(settings, plan.display, plan.kms_planes),
+        screen_rate_x100: screen_rate_x100(
+            settings,
+            plan.display,
+            plan.kms_planes || cfg!(target_os = "tvos"),
+        ),
         color_space: if settings.hdr {
             COLORSPACE_REC_2020
         } else {
@@ -701,8 +723,12 @@ pub(crate) fn connect(
     };
     let watch = roam_watch(settings, &host.address, &shared);
     let roam_shared = shared.clone();
-    let usb_ask_started = settings.usb_forwarding && plan.info.capabilities.has(Feature::NativeApi);
-    if usb_ask_started {
+    let usb_ask_started =
+        !settings.no_usb_devices && plan.info.capabilities.has(Feature::NativeApi);
+    if usb.is_some() {
+        // It takes them: it just did. The stream goes on with the devices at once.
+        *lock(&shared.usb_native) = plan.native.clone().map(Ok);
+    } else if usb_ask_started {
         let usb_client = client.clone();
         let usb_shared = shared.clone();
         if let Err(err) = std::thread::Builder::new()
@@ -729,33 +755,46 @@ pub(crate) fn connect(
         watch.is_some() && settings.client_roaming,
     );
     config.speakers_only = plan.speakers_only();
+    config.first_video_wait = plan.first_video_wait();
     config.frame_warp = frame_warp.clone();
     config.cursor_shape_large = plan.info.capabilities.cursor_shape_large();
     config.cursor_state = plan.info.capabilities.cursor_state();
     let jumbo_untested = jumbo_path.as_ref().is_some_and(JumboPath::untested);
     config.jumbo_path = jumbo_path;
+    if settings.packet_size == 0
+        && !settings.jumbo_frames
+        && !pyrowave
+        && let Ok(dir) = crate::config::config_dir()
+    {
+        config.packet_path = Some(nightjar_core::session::PacketPath::new(
+            &dir,
+            &plan.record.unique_id,
+            nightjar_desktop_config::tips::network_mark(&network, &plan.record.address),
+            network.link_mbps,
+        ));
+    }
     config.timeline = timeline;
+    let decoder = pipeline::Decoder::new(shared.clone(), plan.hardware)
+        .with_early_decode(early)
+        .with_native_decoding(plan.settings.native_decoding)
+        .with_gpu_decoder(plan.gpu_decoder)
+        .with_dmabuf(plan.dmabuf)
+        .with_kms_planes(plan.kms_planes)
+        .with_metal_renderer(plan.metal_renderer)
+        .with_gpu_renderer(plan.gpu_renderer)
+        .with_device(plan.device.clone());
+    #[cfg(target_os = "linux")]
+    let decoder = decoder.with_stable_clocks(plan.settings.amd_stable_clocks);
     let session = Session::start(
         &host,
         config,
-        Box::new(
-            pipeline::Decoder::new(shared.clone(), plan.hardware)
-                .with_early_decode(early)
-                .with_native_decoding(plan.settings.native_decoding)
-                .with_gpu_decoder(plan.gpu_decoder)
-                .with_dmabuf(plan.dmabuf)
-                .with_kms_planes(plan.kms_planes)
-                .with_metal_renderer(plan.metal_renderer)
-                .with_gpu_renderer(plan.gpu_renderer)
-                .with_device(plan.device.clone()),
-        ),
+        Box::new(decoder),
         pipeline::audio_renderer(
             shared.clone(),
             passthrough,
-            settings.mute_audio,
-            settings.audio_output_device.clone(),
+            settings,
             spatial_sound.on_device(),
-            settings.sound_buffer.floor_us(),
+            sound_memory::SoundMemory::new(plan.record.sound_memory.clone(), &network),
         ),
         Arc::new(pipeline::Events::new(shared.clone())),
         interrupt,
@@ -787,6 +826,10 @@ pub(crate) fn connect(
             ..ConnectError::default()
         }
     })?;
+    if let Some(usb) = usb {
+        usb.join(&session);
+        *lock(&shared.usb_ahead) = Some(usb);
+    }
     let outcome = session.outcome();
     let (stream_width, stream_height, stream_fps) = (
         outcome.config.width as u32,
@@ -841,7 +884,11 @@ pub(crate) fn connect(
         fps: outcome.config.fps,
         bitrate_kbps: outcome.config.bitrate_kbps,
         bitrate_lowered,
-        packet_size: super::facts_packet_size(packet_size, outcome.config.packet_size),
+        packet_size: if session.uses_small_packets() {
+            nightjar_policy::doctor_v2::packets::SMALL
+        } else {
+            super::facts_packet_size(packet_size, outcome.config.packet_size)
+        },
         format: outcome.negotiated_video_format,
         host_timing: outcome
             .host_control_messages
@@ -859,6 +906,12 @@ pub(crate) fn connect(
         quick_suspend: outcome
             .host_control_messages
             .contains(&rubylight_protocol::quick_suspend::QUICK_SUSPEND_MESSAGE_TYPE),
+        guests_changed: outcome
+            .host_control_messages
+            .contains(&rubylight_protocol::guests_changed::GUESTS_CHANGED_MESSAGE_TYPE),
+        running_game: outcome
+            .host_control_messages
+            .contains(&rubylight_protocol::running_game::RUNNING_GAME_MESSAGE_TYPE),
         launch_curtain: outcome
             .host_control_messages
             .contains(&rubylight_protocol::launch_curtain::LAUNCH_CURTAIN_STATE_MESSAGE_TYPE),
@@ -920,18 +973,16 @@ pub(crate) fn connect(
         party_audio_control: outcome
             .host_control_messages
             .contains(&rubylight_protocol::party_audio::PARTY_AUDIO_CONTROL_MESSAGE_TYPE),
-        usb: if !settings.usb_forwarding {
-            Availability::Unknown
-        } else if !usb_ask_started {
-            crate::usb::availability(&plan.info.capabilities, None)
+        usb: if !usb_ask_started {
+            crate::usb::Offer::NONE
         } else if let Some(native) = lock(&shared.usb_native).take() {
-            crate::usb::availability(&plan.info.capabilities, Some(native))
+            crate::usb::offer(&plan.info.capabilities, Some(native))
         } else {
             // Defer waiting on slow/stalled hosts to Streaming::pump so connect readiness never blocks on USB metadata.
             shared
                 .usb_pending
                 .store(true, std::sync::atomic::Ordering::Release);
-            Availability::Unknown
+            crate::usb::Offer::NONE
         },
         touch: outcome.sunshine_feature_flags
             & nightjar_core::control::negotiation::feature::PEN_TOUCH_EVENTS

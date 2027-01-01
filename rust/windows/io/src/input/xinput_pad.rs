@@ -4,6 +4,7 @@
 //! for. It is there as long as this file holds its two handles: the driver hides the pad when
 //! the first closes, and Windows removes the device with the second, also when the host dies.
 
+use super::gamepad_backend::Hold;
 use anyhow::{Context, Result, anyhow, bail};
 use rubylight_vgamepad_proto::xinput::{
     HARDWARE_ID, HOST_INTERFACE_GUID, MAX_PADS, container_id,
@@ -57,8 +58,36 @@ const RETRY_AFTER: [Duration; 4] = [
 /// taken, so the next pad moves on to another.
 const NAMES: u8 = 4;
 
-/// The players that have a pad, for the whole host: XInput has four numbers for all sessions.
+/// The players that have a pad, for the whole host. XInput has four numbers in a session, and
+/// the host keeps to four for all sessions together.
 static PLAYERS: Mutex<[bool; MAX_PADS as usize]> = Mutex::new([false; MAX_PADS as usize]);
+
+/// Whether a stream's pads are for the programs of this host's own Windows session alone. The
+/// host turns it on while this PC can run a background game: that game has a session of its own,
+/// reads every controller it can open, and so stays closed beside a pad that every session reads.
+/// The driver then refuses the game's session, as it refuses every other session a game's own pad
+/// (the idea of a pad for one session is Nonary's Multiseat, see NOTICE).
+static OWN_SESSION_ONLY: AtomicBool = AtomicBool::new(false);
+
+/// See [`OWN_SESSION_ONLY`]. Each pad is asked for when it is plugged in, and keeps the readers
+/// it got then.
+pub fn keep_stream_pads_to_this_session(keep: bool) {
+    if OWN_SESSION_ONLY.swap(keep, Ordering::AcqRel) != keep {
+        tracing::info!(
+            keep,
+            "Updated session restriction for new stream XInput pads"
+        );
+    }
+}
+
+/// The one session that may read a stream's pads, `None` for every session. The services'
+/// session and one that can't be told are no session a game runs in, and the driver takes
+/// neither.
+fn stream_session(keep: bool, own: impl FnOnce() -> Option<u32>) -> Option<u32> {
+    keep.then(own)
+        .flatten()
+        .filter(|session| !matches!(*session, 0 | u32::MAX))
+}
 
 struct Player(u8);
 impl Player {
@@ -76,6 +105,11 @@ impl Drop for Player {
     fn drop(&mut self) {
         PLAYERS.lock().unwrap()[usize::from(self.0)] = false;
     }
+}
+
+/// Whether one of the four players is free, for all sessions together.
+pub(super) fn place_free() -> bool {
+    PLAYERS.lock().unwrap().iter().any(|taken| !taken)
 }
 
 fn wide(text: &str) -> Vec<u16> {
@@ -99,9 +133,9 @@ struct SoftwareDevice {
 // SAFETY: the handle names a device, not a thread's state, and only its owner closes it.
 unsafe impl Send for SoftwareDevice {}
 
-/// What Windows is told about a pad's device. An ordinary pad is one somebody plugged in. A pad
-/// for one session alone (`private`) belongs to a game that nobody at the PC sees, so it isn't
-/// announced there as something to plug in and pull out.
+/// What Windows is told about a pad's device. An ordinary pad is one somebody plugged in. A
+/// `private` pad belongs to a background game that nobody at the PC sees, so it isn't announced
+/// there as something to plug in and pull out.
 fn capabilities(private: bool) -> u32 {
     let own = SWDeviceCapabilitiesSilentInstall.0 | SWDeviceCapabilitiesDriverRequired.0;
     let pulled_out = if private {
@@ -427,11 +461,18 @@ struct DriverPad {
     _device: SoftwareDevice,
 }
 impl DriverPad {
-    fn plug(player: u8, session: Option<u32>, cancelled: &AtomicBool) -> Result<Box<dyn Device>> {
+    /// `private` is a background game's pad, which nobody at the PC sees. A stream's pad for
+    /// its own session alone is still one that somebody plugged in there.
+    fn plug(
+        player: u8,
+        session: Option<u32>,
+        private: bool,
+        cancelled: &AtomicBool,
+    ) -> Result<Box<dyn Device>> {
         let until = Instant::now() + START_TIMEOUT;
         let mut name = 0;
         let (handle, device) = loop {
-            let (named, private) = (device_name(player, name), session.is_some());
+            let named = device_name(player, name);
             let silent = silent(private, name);
             match start(&named, player, private, silent, until, cancelled) {
                 Ok(started) => break started,
@@ -475,17 +516,31 @@ impl Device for DriverPad {
     }
 }
 
+// Even a stream of identical reports must notice a lost device promptly.
+const RESUBMIT_AFTER: Duration = Duration::from_millis(250);
+
 struct Pad {
     // The player is free for another once the device is gone.
     device: Box<dyn Device>,
     _player: Player,
     last: Submit,
+    submitted: Option<Instant>,
     /// The last [`Feedback::sequence`] a game's motors were read at.
     rumble: u32,
 }
 impl Pad {
     fn submit(&mut self, next: Submit) -> Result<()> {
+        let now = Instant::now();
+        if self.last == next
+            && self
+                .submitted
+                .is_some_and(|at| now.duration_since(at) < RESUBMIT_AFTER)
+        {
+            return Ok(());
+        }
+        self.submitted = None;
         self.device.submit(next)?;
+        self.submitted = Some(now);
         self.last = next;
         Ok(())
     }
@@ -531,7 +586,38 @@ enum Place {
     Ready(Pad),
 }
 
-type Plug = dyn Fn(u8, Option<u32>, &AtomicBool) -> Result<Box<dyn Device>> + Send + Sync;
+/// Player light, the session that may read the pad, whether it is a background game's.
+type Plug = dyn Fn(u8, Option<u32>, bool, &AtomicBool) -> Result<Box<dyn Device>> + Send + Sync;
+
+/// Whose pads a client's are, which says who may read each of them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Readers {
+    /// One session alone, or every session: what the tests ask for.
+    #[cfg(test)]
+    Fixed(Option<u32>),
+    /// A stream at the PC: what [`keep_stream_pads_to_this_session`] says when the pad is
+    /// plugged in.
+    Stream,
+    /// A background game in its session, which nobody at the PC sees.
+    Game(u32),
+}
+
+impl Readers {
+    fn session(self) -> Option<u32> {
+        match self {
+            #[cfg(test)]
+            Self::Fixed(session) => session,
+            Self::Stream => stream_session(OWN_SESSION_ONLY.load(Ordering::Acquire), || {
+                crate::process::current_session().ok()
+            }),
+            Self::Game(session) => Some(session),
+        }
+    }
+
+    fn private(self) -> bool {
+        matches!(self, Self::Game(_))
+    }
+}
 
 /// One client's pads that work without focus. A pad may take [`START_TIMEOUT`] to start, and the
 /// client's other pads play on meanwhile.
@@ -539,8 +625,10 @@ pub(super) struct Client {
     pads: BTreeMap<u32, Place>,
     /// Starts whose controller left. Each may hold its player number for a moment longer.
     leaving: Vec<JoinHandle<()>>,
-    /// The only Windows session whose games may read these pads; `None` lets all of them.
-    session: Option<u32>,
+    /// The place [`Self::hold`] took for the next pad.
+    held: Option<Player>,
+    /// Who may read these pads.
+    readers: Readers,
     /// When a pad last would not start, and why.
     failed: Option<(Instant, String)>,
     /// How many starts in a row have failed.
@@ -549,11 +637,26 @@ pub(super) struct Client {
     plug: Arc<Plug>,
 }
 impl Client {
+    /// Pads for `session` alone or for every session.
+    #[cfg(test)]
     pub(super) fn open(session: Option<u32>) -> Self {
+        Self::with(Readers::Fixed(session))
+    }
+    /// A stream's pads at the PC, each for whom [`keep_stream_pads_to_this_session`] says when
+    /// it is plugged in.
+    pub(super) fn of_stream() -> Self {
+        Self::with(Readers::Stream)
+    }
+    /// The pad of a background game in `session`, which nobody at the PC sees.
+    pub(super) fn of_game(session: u32) -> Self {
+        Self::with(Readers::Game(session))
+    }
+    fn with(readers: Readers) -> Self {
         Self {
             pads: BTreeMap::new(),
             leaving: Vec::new(),
-            session,
+            held: None,
+            readers,
             failed: None,
             misses: 0,
             plug: Arc::new(DriverPad::plug),
@@ -629,22 +732,40 @@ impl Client {
             Player::reserve()
         })
     }
+    /// Takes a place for the next pad, while what it replaces still plays.
+    pub(super) fn hold(&mut self) -> Hold {
+        if self.resting().is_some() {
+            return Hold::Resting;
+        }
+        if self.held.is_none() {
+            self.held = self.reserve().ok();
+        }
+        if self.held.is_some() {
+            Hold::Held
+        } else {
+            Hold::Full
+        }
+    }
     /// Starts a pad and returns at once; [`Self::submit`] and [`Self::feedback`] take it in,
     /// and [`Self::started`] says when.
     pub(super) fn plug(&mut self, slot: u32) -> Result<()> {
         // The old pad gives its player number back first.
         self.remove(slot);
-        let player = self.reserve()?;
+        let player = match self.held.take() {
+            Some(player) => player,
+            None => self.reserve()?,
+        };
         if let Some(why) = self.resting() {
             bail!("{why}");
         }
         let cancel = CancelOnDrop(Arc::default());
-        let (plug, session, handover) = (self.plug.clone(), self.session, cancel.0.clone());
+        let (plug, handover) = (self.plug.clone(), cancel.0.clone());
+        let (session, private) = (self.readers.session(), self.readers.private());
         let thread = std::thread::Builder::new()
             .name("xinput-pad-start".into())
             .spawn(move || {
                 let asked = Instant::now();
-                let started = plug(player.0, session, &handover.cancelled).map(|device| {
+                let started = plug(player.0, session, private, &handover.cancelled).map(|device| {
                     tracing::info!(
                         player = player.0,
                         started_ms = asked.elapsed().as_millis() as u64,
@@ -654,6 +775,7 @@ impl Client {
                         device,
                         _player: player,
                         last: Submit::default(),
+                        submitted: None,
                         rumble: 0,
                     }
                 });

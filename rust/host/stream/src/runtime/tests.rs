@@ -99,6 +99,12 @@ fn the_host_is_idle_only_with_nothing_the_tick_follows() {
     assert!(!idle(&f.host));
     f.host.updates.lock().unwrap()["phase"] = serde_json::json!("idle");
     assert!(idle(&f.host));
+    // A remote monitor's end, which is off the list while the displays move back.
+    f.host.monitors_ending.during(|| {
+        assert!(!idle(&f.host));
+        assert!(f.host.has_displays_to_release());
+    });
+    assert!(idle(&f.host));
     // The session machine, held by an action.
     let held = f.host.session.lock().unwrap();
     assert!(!idle(&f.host));
@@ -697,6 +703,22 @@ fn display_recovery_retry_runs_immediately_when_session_unlocks() {
         },
     );
     assert_eq!(launches, 3);
+}
+
+#[test]
+fn display_recovery_looks_again_while_a_streams_end_is_still_at_work() {
+    let mut retry = DisplayRecoveryRetry::default();
+    let t0 = Instant::now();
+    let at_work = |_: Arc<AtomicBool>, result: Arc<std::sync::Mutex<_>>| {
+        *result.lock().unwrap() = Some(Ok(false));
+    };
+    retry.poll(t0, true, true, || true, at_work);
+    retry.drain_result(t0);
+    // Not at once, which would keep the resting host busy, and not never.
+    let next = t0 + DisplayRecoveryRetry::MIN_BACKOFF;
+    assert_eq!(retry.due(true), Some(next));
+    assert!(!retry.needs_session_check(t0, true, true));
+    assert!(retry.needs_session_check(next, true, true));
 }
 
 #[test]

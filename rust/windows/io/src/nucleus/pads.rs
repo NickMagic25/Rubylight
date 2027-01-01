@@ -5,7 +5,7 @@
 //! player k that pad's XInput index, and ProtoInput feeds it to instance k.
 use crate::input::{GamepadThread, PadReport};
 use anyhow::{Context, Result, bail, ensure};
-use butterpollo_input_policy::input::Input;
+use butterpollo_input_policy::{input::Input, xinput_players::is_xbox};
 use butterpollo_session::nucleus::coop::{self, MAX_PLAYERS};
 use butterpollo_session::session::Warnings;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
@@ -170,17 +170,27 @@ impl Pads for SessionPads {
     }
 }
 
-/// The session's pads on the PC: [`Policy::session_pad`], whatever the
-/// clients' controllers are.
-///
-/// [`Policy::session_pad`]: butterpollo_input_policy::input_policy::Policy::session_pad
+/// The controller type a session's pads start with: `session_pad` (`Policy::session_pad`), or
+/// Automatic where this Windows can't show that Xbox pad to games (`no_xbox_driver`). Every player
+/// then gets the XInput pad, and the stream says so
+/// (`butterpollo_input_policy::unseen_pads::seen_instead`).
+pub(crate) fn session_profile(session_pad: u16, no_xbox_driver: bool) -> u16 {
+    if no_xbox_driver && is_xbox(session_pad) {
+        0
+    } else {
+        session_pad
+    }
+}
+
+/// The session's pads on the PC: [`session_profile`], whatever the clients' controllers are.
 pub fn virtual_pads(
     mut policy: butterpollo_input_policy::input_policy::Policy,
     warnings: Arc<Warnings>,
 ) -> Result<SessionPads> {
     // The session's game finds its players by XInput alone.
     policy.stand_in_past_xinput = false;
-    let thread = GamepadThread::new(policy.session_pad, policy, warnings.clone())
+    let profile = session_profile(policy.session_pad, crate::input::xbox_driver_missing());
+    let thread = GamepadThread::new(profile, policy, warnings.clone())
         .context("start the virtual controllers for the co-op helper")?;
     Ok(session_pads(thread, warnings))
 }

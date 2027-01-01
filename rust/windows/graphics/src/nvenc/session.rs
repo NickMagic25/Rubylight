@@ -159,7 +159,6 @@ impl Session {
             config: Box::default(),
             initialize: Box::default(),
             stream: stream.clone(),
-            av1_nv12: None,
             chroma_packing: stream.chroma_packing | chroma_packing,
             metadata: Metadata::new(stream.codec),
             hdr_metadata: butterpollo_media_policy::hdr::Metadata::default(),
@@ -242,24 +241,10 @@ impl Session {
             bail!("NVENC returned no session");
         }
         session.configure(tuning)?;
-        // The negotiated output stays 10-bit. NVENC handles the upconversion
-        // when this API accepted 8-bit input (nvEncodeAPI.h:2116-2119).
-        if stream.sdr_10bit
-            && session.input_buffer_format() == _NV_ENC_BUFFER_FORMAT_NV_ENC_BUFFER_FORMAT_NV12
-        {
-            let mut input = stream.clone();
-            input.sdr_10bit = false;
-            session.av1_nv12 = Some(Box::new(input));
-        }
         Ok(session)
     }
-    /// Borrow the original, unpacked settings for the conversion shaders
-    /// except when the encoder itself converts 8-bit NV12 to 10-bit AV1.
-    pub(super) fn conversion_config<'a>(&'a self, original: &'a Negotiated) -> &'a Negotiated {
-        self.av1_nv12.as_deref().unwrap_or(original)
-    }
     pub(super) fn input_buffer_format(&self) -> NV_ENC_BUFFER_FORMAT {
-        input_buffer_format(&self.stream, self.api, self.chroma_packing)
+        buffer_format(&self.stream)
     }
     /// Before calls into the driver: the session is open, its device is not
     /// lost, and its CUDA context, if it has one, is current until the guard
@@ -393,8 +378,9 @@ impl Session {
     /// Whether `frame` should force a fresh keyframe to reset HEVC
     /// `PicOrderCntVal` before signed 16-bit rollover (`2^15`), matching AMF
     /// (`Rubylight#213`).
-    pub(super) fn needs_idr_rollover(&self, frame: u64) -> bool {
-        if self.stream.codec != 1 {
+    pub(super) fn needs_idr_rollover(&self, frame: u64, repeat: bool) -> bool {
+        let limit = butterpollo_media_policy::ltr::hevc_rollover_frames(repeat);
+        if self.stream.codec != 1 || frame.saturating_sub(self.last_idr) < limit {
             return false;
         }
         let last_idr = self
@@ -403,9 +389,7 @@ impl Session {
             .rev()
             .find(|pending| pending.idr)
             .map_or(self.last_idr, |pending| pending.frame.max(self.last_idr));
-        last_idr > 0
-            && frame.saturating_sub(last_idr)
-                >= butterpollo_media_policy::ltr::HEVC_POC_ROLLOVER_FRAMES
+        last_idr > 0 && frame.saturating_sub(last_idr) >= limit
     }
     /// Whether the next picture, asked as `idr`, is coded as a keyframe. The
     /// driver emits HDR metadata on keyframes, so a change in the values
@@ -414,7 +398,7 @@ impl Session {
     pub(super) fn keyframe(&self, idr: bool) -> bool {
         idr || self.force_idr
             || self.encoded_metadata() != self.submitted_metadata
-            || self.needs_idr_rollover(self.next)
+            || self.needs_idr_rollover(self.next, false)
     }
 }
 /// A drain's view of a session: its frames in flight and the time it has

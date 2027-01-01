@@ -122,12 +122,6 @@ impl Client {
     pub fn allows_restart_shutdown(&self) -> bool {
         self.enabled && self.extra.get("allow_restart_shutdown") == Some(&Value::Bool(true))
     }
-    /// Whether the administrator let this device attach USB devices to the
-    /// host (`allow_usb`). Only a JSON `true` counts: no permission bit or Host
-    /// control implies it.
-    pub fn allows_usb(&self) -> bool {
-        self.enabled && self.extra.get("allow_usb") == Some(&Value::Bool(true))
-    }
     /// Whether this device may join other devices' co-op sessions (`coop_join`,
     /// `nucleus::coop::may_join`): it needs Launch apps, as joining launches the
     /// co-op entry; never set, it follows them, set, only true counts. A

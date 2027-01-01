@@ -87,7 +87,7 @@ public class GameMagnifierTest {
     private static FrameLayout stream(Game game) {
         FrameLayout frame = new FrameLayout(game);
         game.streamView = new StreamView(game);
-        game.streamView.initializeSurface(false);
+        game.streamView.initializeSurface();
         game.streamView.setOnTouchListener(game);
         game.streamView.setOnGenericMotionListener(game);
         frame.addView(game.streamView, new FrameLayout.LayoutParams(1600, 720));
@@ -132,6 +132,26 @@ public class GameMagnifierTest {
         layOut(frame);
         assertNotSame(MagnifierLens.CLOSED, drawn(game));
         return game;
+    }
+
+    @Test
+    @Config(qualifiers = "en-w800dp-h360dp-land-xhdpi")
+    public void onlyThePrimaryStreamPersistsTheLens() {
+        try (var window = Robolectric.buildActivity(Activity.class).setup()) {
+            Game game = openLens(window.get());
+            var store = game.getSharedPreferences(GameMagnifier.PREFS, Context.MODE_PRIVATE);
+            store.edit().clear().commit();
+            for (Intent intent : new Intent[]{new Intent().putExtra(DualScreen.EXTRA_SECOND_SCREEN, true),
+                    new Intent().putExtra(SplitScreen.EXTRA_SIDE, 0), new Intent().putExtra(SplitScreen.EXTRA_SIDE, 1)}) {
+                game.setIntent(intent);
+                game.magnifier.settled();
+                assertTrue(store.getAll().isEmpty());
+            }
+            game.setIntent(new Intent());
+            game.magnifier.settled();
+            assertEquals(5, store.getAll().size());
+            assertTrue(store.getFloat("zoom", 0) > 0);
+        }
     }
 
     @Test

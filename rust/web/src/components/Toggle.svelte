@@ -4,12 +4,15 @@
     label,
     hint,
     disabled = false,
+    bare = false,
     onchange,
   }: {
     checked?: boolean;
     label: string;
     hint?: string;
     disabled?: boolean;
+    /** The switch alone, for a row that says its name; the label is only read out. */
+    bare?: boolean;
     onchange?: (checked: boolean) => void;
   } = $props();
 </script>
@@ -23,7 +26,7 @@
     onchange={() => onchange?.(checked)}
   />
   <span class="track" aria-hidden="true"><span class="thumb"></span></span>
-  <span class="text">
+  <span class="text" class:visually-hidden={bare}>
     <span class="label">{label}</span>
     {#if hint}<span class="hint">{hint}</span>{/if}
   </span>

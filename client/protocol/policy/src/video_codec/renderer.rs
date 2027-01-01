@@ -59,11 +59,11 @@ pub enum FrameWarpReason {
 #[repr(u8)]
 pub enum ColorLutReason {
     None = 0,
-    /// HDR or 10-bit video without Vulkan: GLES calibrates SDR and packed 4:4:4 only.
+    /// No compatible presenter for HDR or 10-bit calibration.
     UnsupportedHdr = 1,
 }
 
-/// Result of [`choose`] / [`choose_resolved`] / [`choose_with_lut`].
+/// Result of [`choose`] / [`choose_resolved_with_lut`] / [`choose_with_lut`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VideoRendererDecision {
     pub renderer: Renderer,
@@ -137,26 +137,6 @@ pub fn can_use_vulkan(sdk_int: i32, vulkan_supported: impl FnOnce() -> bool) -> 
     can_use_vulkan_sdk(sdk_int) && vulkan_supported()
 }
 
-/// Whether `choose` needs to probe Vulkan support at all (at most once across all options).
-pub const fn needs_vulkan_probe(
-    vulkan_preferred: bool,
-    pyro_wave: bool,
-    sdk_int: i32,
-    packed444: bool,
-    frame_warp: bool,
-) -> bool {
-    needs_vulkan_probe_with_lut(
-        vulkan_preferred,
-        pyro_wave,
-        sdk_int,
-        packed444,
-        frame_warp,
-        false,
-        false,
-        false,
-    )
-}
-
 /// Whether `choose_with_lut` needs to probe Vulkan support (at most once across all options).
 #[allow(clippy::too_many_arguments)]
 pub const fn needs_vulkan_probe_with_lut(
@@ -175,32 +155,6 @@ pub const fn needs_vulkan_probe_with_lut(
         && (vulkan_preferred || frame_warp || (color_lut && (!upscaling_on || hdr_or_ten_bit)))
 }
 
-/// Unified renderer decision given an already-probed (when [`needs_vulkan_probe`] is true)
-/// `vulkan_supported` result.
-#[allow(clippy::too_many_arguments)]
-pub const fn choose_resolved(
-    vulkan_preferred: bool,
-    pyro_wave: bool,
-    sdk_int: i32,
-    vulkan_supported: bool,
-    packed444: bool,
-    upscaling_on: bool,
-    frame_warp: bool,
-    hdr_or_ten_bit: bool,
-) -> VideoRendererDecision {
-    choose_resolved_with_lut(
-        vulkan_preferred,
-        pyro_wave,
-        sdk_int,
-        vulkan_supported,
-        packed444,
-        upscaling_on,
-        frame_warp,
-        hdr_or_ten_bit,
-        false,
-    )
-}
-
 /// Unified renderer decision including optional client-side 3D color LUT routing.
 #[allow(clippy::too_many_arguments)]
 pub const fn choose_resolved_with_lut(
@@ -213,6 +167,7 @@ pub const fn choose_resolved_with_lut(
     frame_warp: bool,
     hdr_or_ten_bit: bool,
     color_lut: bool,
+    gles_pq: bool,
 ) -> VideoRendererDecision {
     let without = if pyro_wave {
         Renderer::Direct
@@ -310,7 +265,9 @@ pub const fn choose_resolved_with_lut(
             color_lut: false,
             color_lut_reason: ColorLutReason::None,
         }
-    } else if hdr_or_ten_bit {
+    } else if hdr_or_ten_bit && !(gles_pq && sdk_int >= 33) {
+        // Only a static HDR10 stream with a verifiable SurfaceTexture dataspace
+        // can use the PQ window. Keep dynamic formats and SDR10 on the decoder.
         VideoRendererDecision {
             frame_warp: false,
             frame_warp_reason: FrameWarpReason::Hdr,
@@ -338,7 +295,8 @@ pub const fn choose_resolved_with_lut(
             ..base
         };
     }
-    if matches!(base.renderer, Renderer::Gles) && !hdr_or_ten_bit {
+    if matches!(base.renderer, Renderer::Gles) && (!hdr_or_ten_bit || (base.frame_warp && gles_pq))
+    {
         return VideoRendererDecision {
             color_lut: true,
             color_lut_reason: ColorLutReason::None,
@@ -431,6 +389,7 @@ pub fn choose_with_lut(
         frame_warp,
         hdr_or_ten_bit,
         color_lut,
+        false,
     )
 }
 

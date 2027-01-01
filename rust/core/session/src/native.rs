@@ -407,7 +407,8 @@ pub fn installed(app: &App, scan: &Scan) -> Option<bool> {
         .and_then(|(_, game_id)| scan.installed_for(app, &game_id))
 }
 
-fn steam_app_id(app: &App) -> Option<u32> {
+/// The app's number in Steam: a store game's, or the one Steam made up for a game added by hand.
+pub fn steam_app_id(app: &App) -> Option<u32> {
     match app.extra.get("steam-id") {
         Some(Value::Number(id)) => {
             if let Some(id) = id.as_u64().and_then(|id| u32::try_from(id).ok()) {

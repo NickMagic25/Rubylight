@@ -46,6 +46,18 @@ pub(crate) fn require_kernel_input() -> std::io::Result<()> {
     }
 }
 
+/// A host without a sign-in may still make controllers, for its private games only.
+pub(crate) fn may_make_controllers() -> bool {
+    is_console_session_for_virtual_hid_quiet() || super::early_controllers::allowed()
+}
+pub(crate) fn require_controllers() -> std::io::Result<()> {
+    if may_make_controllers() {
+        Ok(())
+    } else {
+        require_kernel_input()
+    }
+}
+
 /// A private subscription bound to one service owner and one session object.
 /// The seat and Work lock watches need the same ordering and lifetime checks.
 pub(crate) struct SessionSignals {

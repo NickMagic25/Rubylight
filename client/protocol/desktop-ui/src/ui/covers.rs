@@ -5,6 +5,7 @@ use super::design_tokens as t;
 use super::frame::Form;
 use super::*;
 use egui::Shape;
+use nightjar_policy::plugin::{Names, name_lines};
 use std::borrow::Cow;
 
 /// The gap between covers in a row, and between the rows of a grid.
@@ -22,7 +23,21 @@ const DOT_GAP: f32 = 6.0;
 
 /// A cover's height at `width`: 2:3, the same whatever it shows, so nothing moves as art arrives.
 pub(super) fn cover_height(width: f32) -> f32 {
-    (width / t::COVER_ASPECT).floor()
+    use nightjar_policy::plugin::Covers;
+    match crate::theme::plugin::active().map(|p| p.covers) {
+        Some(Covers::Wide) => (width * 9. / 16.).floor().max(64.),
+        Some(Covers::Square) => width,
+        _ => (width / t::COVER_ASPECT).floor(),
+    }
+}
+
+/// Between two covers beside each other. A look has one distance for its shelves and its grids.
+pub(super) fn cover_gap(form: Form) -> f32 {
+    match crate::theme::plugin::active() {
+        Some(look) => (POSTER_GAP * look.spacing).round(),
+        None if form == Form::Phone => 12.0,
+        None => POSTER_GAP,
+    }
 }
 
 /// How covers stand in a grid: as many side by side as fit at their least width, from one edge of the page
@@ -44,10 +59,10 @@ impl CoverGrid {
     }
 
     pub(super) fn of(form: Form, room: f32, least: f32) -> Self {
-        let (gap, row_gap) = match form {
-            Form::Phone => (12.0, 16.0),
-            Form::Tv => (POSTER_GAP, POSTER_GAP),
-            Form::Handheld | Form::Desktop => (POSTER_GAP, GRID_ROW_GAP),
+        let gap = cover_gap(form);
+        let row_gap = match form {
+            Form::Phone | Form::Tv => POSTER_GAP,
+            Form::Handheld | Form::Desktop => GRID_ROW_GAP,
         };
         let columns = ((room + gap) / (least + gap)).floor().max(1.0);
         let width = ((room - gap * (columns - 1.0)) / columns).floor().max(1.0);
@@ -99,6 +114,57 @@ pub(super) fn cover_uv(art: Vec2, box_size: Vec2) -> Rect {
     }
 }
 
+/// Where a tall cover stands whole in a look's square or wide `frame`, over a soft copy of itself. Games print their
+/// names at a cover's top or foot, and a cut would go through them. None where it is cropped by a few points at most.
+pub(super) fn whole_in(art: Vec2, frame: Rect) -> Option<Rect> {
+    let tall = art.y * frame.width() > 1.15 * art.x * frame.height();
+    (tall && art.x > 0.0 && crate::theme::plugin::active().is_some()).then(|| {
+        let width = (frame.height() * art.x / art.y).round();
+        Rect::from_center_size(frame.center(), vec2(width, frame.height()))
+    })
+}
+
+/// The whole cover in `rect`, its two sides fading into what is behind it. It stays inside the round corners of `frame`.
+pub(super) fn soft_sides(
+    texture: egui::TextureId,
+    rect: Rect,
+    frame: Rect,
+    r: f32,
+    tint: Color32,
+) -> egui::epaint::Mesh {
+    const FADE: f32 = 0.07;
+    // Steps along a corner's arc.
+    const STEPS: usize = 8;
+    let mut mesh = egui::epaint::Mesh::with_texture(texture);
+    let r = r.min(frame.width() * 0.5).min(frame.height() * 0.5);
+    let arc = (0..=STEPS)
+        .map(|n| (frame.left() + r * n as f32 / STEPS as f32 - rect.left()) / rect.width());
+    let mut left: Vec<f32> = arc
+        .filter(|x| *x > 0.0 && *x < 0.5)
+        .chain([0.0, FADE])
+        .collect();
+    left.sort_by(f32::total_cmp);
+    let right: Vec<f32> = left.iter().rev().map(|x| 1.0 - x).collect();
+    for x in left.into_iter().chain(right) {
+        let at = rect.left() + rect.width() * x;
+        let into = (r - (at - frame.left()).min(frame.right() - at)).clamp(0.0, r);
+        let cut = (r - (r * r - into * into).sqrt()) / rect.height();
+        let ink = tint.gamma_multiply((x.min(1.0 - x) / FADE).min(1.0));
+        for y in [cut, 1.0 - cut] {
+            mesh.vertices.push(egui::epaint::Vertex {
+                pos: rect.min + rect.size() * vec2(x, y),
+                uv: pos2(x, y),
+                color: ink,
+            });
+        }
+    }
+    for i in (0..mesh.vertices.len() as u32 - 2).step_by(2) {
+        mesh.add_triangle(i, i + 1, i + 2);
+        mesh.add_triangle(i + 1, i + 2, i + 3);
+    }
+    mesh
+}
+
 /// The two ends of the tile's gradient for one of its hues.
 pub(super) fn tile_colors(hue: usize) -> (Color32, Color32) {
     const HUES: [(Color32, Color32); nightjar_policy::tile::TILE_HUES as usize] = [
@@ -114,12 +180,26 @@ pub(super) fn tile_colors(hue: usize) -> (Color32, Color32) {
     HUES[hue % HUES.len()]
 }
 
+/// The two ends of the gradient on the tile of `title`, for a picture of it outside the app.
+pub fn tile_ends(title: &str) -> (Color32, Color32) {
+    use nightjar_policy::tile::{tile_pair, title_hash};
+    tile_colors(tile_pair(title_hash(title)))
+}
+
+/// Whether an app is no game but the PC's desktop or a launcher.
+pub fn is_no_game(title: &str) -> bool {
+    tile_icon(title).is_some()
+}
+
 /// What stands on the tile of an app that is no game, over its name.
 fn tile_icon(title: &str) -> Option<Icon> {
     let title = title.trim().to_lowercase();
     match title.as_str() {
         "desktop" => Some(Icon::Monitor),
         "big picture" | "steam big picture" => Some(Icon::Gamepad),
+        "playnite (fullscreen)" | "playnite fullscreen" | "playnite big picture" => {
+            Some(Icon::Grid)
+        }
         _ => None,
     }
 }
@@ -268,19 +348,22 @@ pub(super) fn cover_art(
                 0.0
             };
             let reveal = ctx.animate_bool_with_time(anim_id, true, seconds);
-            if reveal < 1.0 {
+            let tint = Color32::WHITE.gamma_multiply(reveal);
+            let whole = whole_in(texture.size_vec2(), rect);
+            let soft = whole.and_then(|_| crate::ambient::soft_in_turn(ctx, texture.id()));
+            if reveal < 1.0 || whole.is_some() && soft.is_none() {
                 glass::solid(out, ctx, rect, r, shade::COVER_PLACEHOLDER.get());
             }
-            let tint = Color32::WHITE.gamma_multiply(reveal);
-            glass::image(
-                out,
-                ctx,
-                rect,
-                r,
-                texture.id(),
-                cover_uv(texture.size_vec2(), rect.size()),
-                tint,
-            );
+            if let Some(whole) = whole {
+                if let Some(soft) = soft {
+                    let uv = cover_uv(soft.size_vec2(), rect.size());
+                    glass::image(out, ctx, rect, r, soft.id(), uv, tint);
+                }
+                out.push(Shape::mesh(soft_sides(texture.id(), whole, rect, r, tint)));
+            } else {
+                let uv = cover_uv(texture.size_vec2(), rect.size());
+                glass::image(out, ctx, rect, r, texture.id(), uv, tint);
+            }
             crate::hosts::cover_used(ctx, texture);
         }
         // One given up for room shows as one on its way: it is, from its file.
@@ -315,7 +398,7 @@ pub(super) fn paint_cover(
     let mut shapes = Vec::new();
     // A tile this small cannot hold its name in a size anyone reads.
     let named = image.width() >= 80.0;
-    let r = t::RADIUS_COVER.min(image.width() / 5.0);
+    let r = crate::theme::plugin_metrics::cover(t::RADIUS_COVER).min(image.width() / 5.0);
     let width = image.width();
     cover_art(ui, &mut shapes, image, width, r, cover_id, name, art, named);
     if running {
@@ -412,20 +495,30 @@ pub(super) struct Caption {
 }
 
 impl Caption {
-    /// The name alone.
-    pub(super) const NAME: Caption = Caption { lines: 1 };
+    /// The name alone, under covers `width` wide: a look's small ones have two lines for it.
+    pub(super) fn name(width: f32) -> Caption {
+        let small = crate::theme::plugin::active()
+            .is_some_and(|p| !p.over && name_lines(Names::Under, width, 1.0) > 1);
+        Caption {
+            lines: 1 + u8::from(small),
+        }
+    }
 
     /// Under a row of covers: a second line where some of them run or are missing (`badges`) and say so.
-    pub(super) fn for_row(badges: impl IntoIterator<Item = Badge>) -> Caption {
+    pub(super) fn for_row(badges: impl IntoIterator<Item = Badge>, width: f32) -> Caption {
         let said = badges.into_iter().any(|badge| badge != Badge::None);
         Caption {
-            lines: 1 + u8::from(said),
+            lines: Self::name(width).lines.max(1 + u8::from(said)),
         }
     }
 
     /// The height of the words and the air over them.
     pub(super) fn height(self) -> f32 {
-        CAPTION_GAP + f32::from(self.lines) * CAPTION_LINE
+        if crate::theme::plugin::active().is_some_and(|p| p.over) {
+            0.
+        } else {
+            CAPTION_GAP + f32::from(self.lines) * CAPTION_LINE
+        }
     }
 }
 
@@ -449,37 +542,80 @@ pub(super) fn poster(
     let size = vec2(width, height + caption.height());
     let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
     let response = ui.interact(rect, ui.scope_id().with(("slot", key)), Sense::click());
-    let said = badge.said(name);
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, said.clone()));
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, badge.said(name)));
     if !ui.is_rect_visible(rect.expand(glass::focus_reach(ui.ctx()))) {
         return response;
     }
     let ctx = ui.ctx().clone();
     let feel = glass::feel(&ctx, &response, 1.0, 1.0);
-    let r = t::RADIUS_COVER;
+    let recipe = crate::theme::plugin::active();
+    let over = recipe.is_some_and(|p| p.over);
+    let r = recipe.map_or(t::RADIUS_COVER, |p| {
+        f32::from(p.shape.cover).min(height * 0.5).min(width * 0.5)
+    });
     let shown = glass::scaled_rect(
         Rect::from_min_size(rect.min, vec2(width, height)),
         feel.scale,
     );
     ctx.data_mut(|d| d.insert_temp(response.id.with("shown"), shown));
     let mut shapes = Vec::new();
-    cover_art(ui, &mut shapes, shown, width, r, cover_id, name, art, true);
+    cover_art(ui, &mut shapes, shown, width, r, cover_id, name, art, !over);
+    let lines = if over && badge == Badge::None {
+        1
+    } else {
+        caption.lines
+    };
+    if over {
+        // Even a pure white cover is at most #494949 under the text. Leave
+        // the top of a short tile bright when the row has a two-line sibling.
+        let edge = (1. - (8. + CAPTION_LINE * f32::from(lines)) / shown.height()).max(0.);
+        let start = (edge - 0.32).max(0.);
+        glass::shaded(&mut shapes, &ctx, shown, r, &[start, edge], &|p| {
+            let y = (p.y - shown.top()) / shown.height();
+            let strength = if y >= edge {
+                1.
+            } else {
+                ((y - start) / (edge - start)).max(0.)
+            };
+            Color32::from_black_alpha((182. * strength + 32. * y.clamp(0., 1.)) as u8)
+        });
+    }
     if badge == Badge::NotInstalled {
         glass::solid(&mut shapes, &ctx, shown, r, NIGHT.gamma_multiply(0.55));
     } else if badge == Badge::Running && caption.lines < 2 {
         running_dot(&mut shapes, shown);
     }
-    paint_lift(&mut shapes, &ctx, shown, r, feel.lift);
+    pointed_at(&mut shapes, &ctx, shown, r, &feel);
     ui.painter().extend(shapes);
     if let Some(bounds) = focus_bounds(&ctx, shown, &response) {
         let mut ring = Vec::new();
         glass::focus(&mut ring, &ctx, bounds, r, false);
         glass::defer_focused(ui, ring);
     }
-    let at = pos2(rect.left(), rect.top() + height + CAPTION_GAP);
-    caption_name(ui, &response, at, name, width);
-    if caption.lines > 1
+    let (at, width) = if over {
+        (
+            pos2(
+                shown.left() + 10.,
+                shown.bottom() - 8. - CAPTION_LINE * f32::from(lines),
+            ),
+            shown.width() - 20.,
+        )
+    } else {
+        (pos2(rect.left(), rect.top() + height + CAPTION_GAP), width)
+    };
+    if !frame::shows_words(&ctx, at.y + CAPTION_LINE) {
+        return response;
+    }
+    // Under a look's cover a name alone has the free line too.
+    let rows = if recipe.is_some() && !over && badge == Badge::None {
+        lines
+    } else {
+        1
+    };
+    caption_name(ui, &response, at, name, width, rows);
+    if lines > 1
         && let Some(words) = badge.words()
+        && frame::shows_words(&ctx, at.y + 2.0 * CAPTION_LINE)
     {
         let words = match badge {
             Badge::Update(line) if chrome::measure(ui, &words, regular(text::LABEL)) > width => {
@@ -492,9 +628,30 @@ pub(super) fn poster(
     response
 }
 
+/// A cover the pointer is on: a line around it, which bright and dark art show the same and leave as it is.
+/// A tint lies on the art only while it is held. The focus has its own ring there.
+fn pointed_at(out: &mut Vec<Shape>, ctx: &egui::Context, rect: Rect, r: f32, feel: &glass::Feel) {
+    const LINE: f32 = 2.0;
+    if feel.lift <= 0.0 {
+        return;
+    }
+    if !feel.focused {
+        let ink = OUTLINE.gamma_multiply(feel.lift.min(1.0));
+        glass::rim(out, ctx, rect.expand(LINE), r + LINE, LINE, &|_| ink);
+    }
+    if feel.lift > 1.0 {
+        let held = shade::PRESS_FILL_LIFT.get().gamma_multiply(feel.lift - 1.0);
+        glass::solid(out, ctx, rect, r, held);
+    }
+}
+
 /// The second line under a cover: a dot when the game runs or sleeps, and a word or two in the quieter ink.
 fn caption_about(ui: &Ui, at: Pos2, words: &str, dot: Option<Color32>, width: f32) {
-    let ink = *ON_SURFACE_VARIANT;
+    let ink = if crate::theme::plugin::active().is_some_and(|p| p.over) {
+        Color32::from_gray(230)
+    } else {
+        *ON_SURFACE_VARIANT
+    };
     let mut x = at.x;
     if let Some(dot) = dot {
         let center = pos2(x + DOT / 2.0, at.y + CAPTION_LINE / 2.0 + 0.5);
@@ -509,11 +666,25 @@ fn caption_about(ui: &Ui, at: Pos2, words: &str, dot: Option<Color32>, width: f3
     ui.painter().galley(pos2(x, y), galley, ink);
 }
 
-/// The name under a cover, cut with "…". While the cover has the focus one that does not fit runs
-/// sideways on its line instead, for two passes.
-fn caption_name(ui: &Ui, cover: &Response, at: Pos2, name: &str, room: f32) {
-    let ink = *ON_SURFACE;
+/// The name under a cover, cut with "…" after `rows` lines. While the cover has the focus one that does not fit
+/// runs sideways on its line instead, for two passes.
+fn caption_name(ui: &Ui, cover: &Response, at: Pos2, name: &str, room: f32, rows: u8) {
+    let ink = if crate::theme::plugin::active().is_some_and(|p| p.over) {
+        Color32::WHITE
+    } else {
+        *ON_SURFACE
+    };
     let font = semibold(text::LABEL);
+    if rows > 1 {
+        let mut job = egui::text::LayoutJob::simple(name.to_owned(), font.clone(), ink, room);
+        job.wrap.max_rows = usize::from(rows);
+        for section in &mut job.sections {
+            section.format.line_height = Some(CAPTION_LINE);
+        }
+        let galley = super::widgets::cut_after_a_word(ui, job);
+        ui.painter().galley(at, galley, ink);
+        return;
+    }
     let since_id = cover.id.with("caption-since");
     let (now, window_focused) = ui.input(|i| (i.time, i.focused));
     let since = if cover.has_focus() {
@@ -548,7 +719,11 @@ fn caption_name(ui: &Ui, cover: &Response, at: Pos2, name: &str, room: f32) {
     }
     let mut job = egui::text::LayoutJob::simple_singleline(name.to_owned(), font, ink);
     job.wrap = egui::text::TextWrapping::truncate_at_width(room);
-    let galley = ui.painter().layout_job(job);
+    let galley = if crate::theme::plugin::active().is_some() {
+        super::widgets::cut_after_a_word(ui, job)
+    } else {
+        ui.painter().layout_job(job)
+    };
     ui.painter().galley(line(galley.size().y), galley, ink);
 }
 
@@ -617,7 +792,7 @@ pub(super) fn cover_dots(ui: &mut Ui, cover: &Response, image: Rect) -> Option<R
         SCRIM
     };
     let mut shapes = Vec::new();
-    let r = f32::from(radius::SMALL);
+    let r = f32::from(crate::theme::plugin_metrics::inset_u8(radius::SMALL));
     glass::solid(&mut shapes, ui.ctx(), rect, r, fill);
     if high_contrast() {
         glass::rim(&mut shapes, ui.ctx(), rect, r, 1.5, &|_| t::HC_COLOR_RIM);
@@ -632,13 +807,13 @@ pub(super) fn cover_dots(ui: &mut Ui, cover: &Response, image: Rect) -> Option<R
 /// fill shows a soft light while motion is on. A short bar holds the place of the name below.
 pub(super) fn cover_placeholder(ui: &mut Ui, width: f32) {
     let height = cover_height(width);
-    let size = vec2(width, height + Caption::NAME.height());
+    let size = vec2(width, height + Caption::name(width).height());
     let (slot, _) = ui.allocate_exact_size(size, Sense::hover());
     if !ui.is_rect_visible(slot) {
         return;
     }
     let rect = Rect::from_min_size(slot.min, vec2(width, height));
-    let r = t::RADIUS_COVER;
+    let r = crate::theme::plugin_metrics::cover(t::RADIUS_COVER);
     let mut shapes = Vec::new();
     glass::solid(
         &mut shapes,

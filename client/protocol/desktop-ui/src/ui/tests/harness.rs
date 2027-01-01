@@ -120,6 +120,14 @@ impl Frames {
     }
 
     pub(super) fn frame(&mut self, events: Vec<egui::Event>) -> Vec<Command> {
+        self.frame_with(events, |_| {})
+    }
+
+    pub(super) fn frame_with(
+        &mut self,
+        events: Vec<egui::Event>,
+        mut overlay: impl FnMut(&egui::Context),
+    ) -> Vec<Command> {
         self.time += 0.05;
         let mut input = egui::RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)),
@@ -145,6 +153,7 @@ impl Frames {
                     waking: self.waking.clone(),
                 },
             );
+            overlay(ui.ctx());
         });
         self.access = output.platform_output.accesskit_update.clone();
         // Only screenshots read the textures; everyone else lets them go. A run that writes them
@@ -360,6 +369,7 @@ pub(super) fn game(id: i32) -> nightjar_policy::http::App {
         uuid: String::new(),
         host_index: None,
         art_version: String::new(),
+        desktop: false,
         control: nightjar_policy::http::AppControl::None,
         monitor_resume: false,
     }
@@ -494,6 +504,16 @@ pub(super) fn every_state() -> Vec<State> {
                 Vec::new(),
             )
         },
+        State {
+            native: Some((usb_native(UsbHostState::NeedsSetup), None)),
+            ..state(
+                "usb setup",
+                record("Couch PC", true, false),
+                Reach::Online,
+                Some(answer(true, 0)),
+                Vec::new(),
+            )
+        },
         // Lists Restart PC and Shut down PC, not selectable, with the reason; no update without Host control.
         State {
             native: Some(power_native(false, false)),
@@ -560,6 +580,14 @@ pub(super) fn power_native(
         install_now: false,
     };
     (capabilities, Some(update))
+}
+
+/// A native PC that says where it stands with USB devices.
+pub(super) fn usb_native(state: UsbHostState) -> nightjar_policy::http::NativeCapabilities {
+    let (mut native, _) = power_native(false, false);
+    native.capabilities.features = vec!["usb".into()];
+    native.capabilities.usb = Some(rubylight_native_api::usb::UsbHost { version: 2, state });
+    native
 }
 
 /// A native PC's answer with its native read merged in: `session.mic_only` listed, with or
@@ -846,7 +874,7 @@ pub(super) fn tv_request(id: &str) -> nightjar_policy::http::PairingRequest {
     nightjar_policy::http::PairingRequest {
         id: id.into(),
         name: "TV".into(),
-        address: "192.168.4.116".into(),
+        address: "192.168.6.116".into(),
         age_seconds: 3,
     }
 }

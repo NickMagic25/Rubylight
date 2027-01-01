@@ -2,6 +2,8 @@
 //! parity, and passes completed frames to the depacketizer in sequence order. Port of
 //! `RtpVideoQueue.c` and Nightjar's `android_rtp_video.c` (PyroWave records keep the data
 //! of incomplete blocks).
+//! Modified 2026-12-30 by [Rubylight](https://github.com/RamazanKara/Rubylight) to start over at
+//! another picture.
 
 use super::depacketizer::Depacketizer;
 use super::{
@@ -222,6 +224,34 @@ impl RtpQueue {
         }
         (!self.pending.is_empty() || self.current_block != 0)
             && is_before32(self.current_frame, frame)
+    }
+
+    /// When the latest block began and how many of its packets came.
+    pub(super) fn progress(&self) -> (u64, u32) {
+        (
+            self.buffer_first_recv_time_us,
+            self.received_data_packets + self.received_parity_packets,
+        )
+    }
+
+    /// Goes on at `frame`, whatever was queued.
+    pub(super) fn restart_at<S: VideoSink>(
+        &mut self,
+        frame: u32,
+        depacketizer: &mut Depacketizer,
+        io: &mut Io<S>,
+    ) {
+        self.purge_pending(io);
+        self.purge_completed(depacketizer, io);
+        self.current_frame = frame;
+        self.current_block = 0;
+        self.rfi_retry_us = None;
+    }
+
+    /// Whether `pkt` is the first packet of its picture.
+    pub(super) fn starts_picture(pkt: &[u8]) -> bool {
+        let offset = rtp_data_offset(pkt[0]);
+        (pkt[offset + 11] >> 4) & 3 == 0 && le32(pkt, offset + 12) & 0x3F_F000 == 0
     }
 
     /// The previous behaviour, every block of a frame processed at its last, for comparison.
@@ -609,6 +639,32 @@ impl RtpQueue {
         }
     }
 
+    /// Complete blocks are permutations of the data offsets. Each swap puts one
+    /// packet in its final slot without comparing or moving the ordered prefix.
+    fn order_data_packets(&mut self) {
+        let lowest = self.buffer_lowest_seq;
+        let offset = |p: &Packet| usize::from(p.seq.wrapping_sub(lowest));
+        let packets = &mut self.pending;
+        if packets.len() != self.buffer_data_packets as usize {
+            // Incomplete PyroWave blocks retain their gaps.
+            packets.sort_unstable_by_key(offset);
+            return;
+        }
+        let mut i = usize::from(self.next_contiguous_seq.wrapping_sub(lowest));
+        while i < packets.len() {
+            let target = offset(&packets[i]);
+            if target == i {
+                i += 1;
+            } else if target >= packets.len() || offset(&packets[target]) == target {
+                // Out-of-range or duplicate offsets cannot make progress.
+                packets.sort_unstable_by_key(offset);
+                return;
+            } else {
+                packets.swap(i, target);
+            }
+        }
+    }
+
     /// Moves the block's data packets to the completed list in sequence order and drops the
     /// parity packets. With early records the packets not yet forwarded go straight on to the
     /// depacketizer, so the envelope stays in packet order across blocks.
@@ -626,9 +682,7 @@ impl RtpQueue {
             });
         }
         if !self.use_fast_queue_path {
-            let lowest = self.buffer_lowest_seq;
-            self.pending
-                .sort_unstable_by_key(|p| p.seq.wrapping_sub(lowest));
+            self.order_data_packets();
         }
         if self.early {
             let forwarded = std::mem::take(&mut self.forwarded) as usize;

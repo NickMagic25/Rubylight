@@ -39,6 +39,18 @@ public final class TestHosts {
         return GameQuitTarget.read(Json.obj().put("targeted_quit", true).put("game_quit_target", target));
     }
 
+    /** A paired PC that names its running game for Quit: "none" for a device that may not quit it. */
+    public static HostCapabilities quitTarget(String target) {
+        return caps("<root status_code=\"200\"><RustHostVersion>3.0.0</RustHostVersion>"
+                + "<PairStatus>1</PairStatus><GameQuitTarget>" + target + "</GameQuitTarget></root>");
+    }
+
+    /** {@link #quitTarget} on a PC that says what it runs is its desktop. */
+    public static HostCapabilities desktopTarget(String target) {
+        return caps("<root status_code=\"200\"><RustHostVersion>3.0.0</RustHostVersion><PairStatus>1</PairStatus>"
+                + "<GameQuitTarget>" + target + "</GameQuitTarget><GameIsDesktop>1</GameIsDesktop></root>");
+    }
+
     /** Paired Rubylight 2.2.21 with every permission and feature. */
     public static HostCapabilities rubylight() {
         return fixture("rubylight-serverinfo.xml");

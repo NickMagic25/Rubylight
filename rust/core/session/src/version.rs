@@ -63,6 +63,21 @@ mod version_tests {
             assert!(newer("v8.1.0", old) && !newer(old, "v8.1.0"), "{old}");
         }
         assert!(newer("8.10.0", "8.9.0"));
+        // The daily betas lead from the last release candidate to the next release.
+        let line = [
+            "8.3.0",
+            "8.3.1-rc.70",
+            "8.3.1",
+            "8.3.2-beta.1",
+            "8.3.2-beta.2",
+            "8.3.2-beta.10",
+            "8.3.2",
+        ];
+        for (at, old) in line.iter().enumerate() {
+            for (other, new) in line.iter().enumerate() {
+                assert_eq!(newer(new, old), other > at, "{new} after {old}");
+            }
+        }
         assert!(!newer("8.1", "8.1.0") && !newer("8.1.0", "8.1"));
     }
 }

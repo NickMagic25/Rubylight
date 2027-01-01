@@ -463,6 +463,36 @@ mod lan_priority_tests {
     }
 }
 
+/// `address_family = ipv6`: nothing listens on 127.0.0.1 then.
+#[test]
+fn tunnels_reach_the_hosts_ports_where_it_listens() {
+    let any: IpAddr = "::".parse().unwrap();
+    let one: IpAddr = "192.168.1.69".parse().unwrap();
+    let v6 = IpAddr::from(std::net::Ipv6Addr::LOCALHOST);
+    let v4 = IpAddr::from(Ipv4Addr::LOCALHOST);
+    assert_eq!(own_address(any, false), (v6, false));
+    assert_eq!(own_address(any, true), (v4, true));
+    assert_eq!(own_address(Ipv4Addr::UNSPECIFIED.into(), true), (v4, true));
+    assert_eq!(own_address(one, true), (one, false));
+
+    if !crate::state::test_support::may_listen_everywhere() {
+        println!("not listening on every address: Windows Firewall would ask");
+        return;
+    }
+    // As the host listens then.
+    let listener = socket2::Socket::new(socket2::Domain::IPV6, socket2::Type::STREAM, None);
+    let Ok(listener) = listener else { return };
+    listener.set_only_v6(true).unwrap();
+    let address = SocketAddr::new(any, 0);
+    if listener.bind(&address.into()).is_err() {
+        return; // A PC without IPv6.
+    }
+    listener.listen(1).unwrap();
+    let port = listener.local_addr().unwrap().as_socket().unwrap().port();
+    std::net::TcpStream::connect((v6, port)).unwrap();
+    assert!(std::net::TcpStream::connect((v4, port)).is_err());
+}
+
 #[test]
 fn a_failed_network_lock_keeps_networks_closed_and_says_why() {
     let fixture = crate::state::test_support::Fixture::new();

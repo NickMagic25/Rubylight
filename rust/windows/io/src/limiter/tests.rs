@@ -222,6 +222,12 @@ fn a_provider_is_usable_only_when_rtss_is_there_and_a_limiter_is_asked_for() {
 
 #[test]
 fn limiter_reports_missing_and_failed_providers() {
+    let asked = |mhz| {
+        Some(Cap {
+            rate: Rate(mhz),
+            nominal: Rate(mhz),
+        })
+    };
     assert!(
         limiter_warning(true, true, "none", "", (None, None))
             .unwrap()
@@ -247,27 +253,50 @@ fn limiter_reports_missing_and_failed_providers() {
     );
     assert!(limiter_warning(true, true, "rtss", "", (None, None)).is_none());
     assert!(
-        limiter_warning(
-            true,
-            true,
-            "rtss",
-            "",
-            (Some(Rate(116_000)), Some(Rate(60_000)))
-        )
-        .unwrap()
-        .contains("60 fps")
+        limiter_warning(true, true, "rtss", "", (asked(116_000), asked(60_000)))
+            .unwrap()
+            .contains("60 fps")
     );
-    assert!(limiter_warning(false, true, "rtss", "", (None, Some(Rate(60_000)))).is_some());
-    assert!(
-        limiter_warning(
-            true,
-            true,
-            "rtss",
-            "",
-            (Some(Rate(60_000)), Some(Rate(60_000)))
-        )
-        .is_none()
-    );
+    assert!(limiter_warning(false, true, "rtss", "", (None, asked(60_000))).is_some());
+    assert!(limiter_warning(true, true, "rtss", "", (asked(60_000), asked(60_000))).is_none());
+}
+
+/// Two devices at the same rate, each held at the exact one of its own display, share a cap
+/// without a warning. Rates that were asked for conflict however close they are. Either way it
+/// does not matter which stream came first.
+#[test]
+fn only_caps_for_different_rates_conflict() {
+    let warns = |stream: (u32, u32), owner: (u32, u32)| {
+        let policy = |(rate, nominal)| Policy {
+            nominal: Rate(nominal),
+            ..Policy::resolve(&Config::default(), Rate(rate), true, "none", false).unwrap()
+        };
+        let state = State {
+            users: 2,
+            shared: true,
+            active: "rtss".into(),
+            rate: Some(Rate(owner.0)),
+            policy: Some(policy(owner)),
+            ..State::default()
+        };
+        warning_for_state(&state, &policy(stream), false).is_some()
+    };
+    for (a, b, conflict) in [
+        // Exact rates of 120 fps.
+        ((119_730, 120_000), (120_000, 120_000), false),
+        ((119_730, 120_000), (119_830, 120_000), false),
+        ((119_700, 120_000), (120_300, 120_000), false),
+        // The same two rates, each set by hand.
+        ((119_700, 119_700), (120_300, 120_300), true),
+        // An exact rate of 240 fps is neither 239 nor 120 fps.
+        ((239_000, 239_000), (240_000, 240_000), true),
+        ((239_460, 240_000), (239_000, 239_000), true),
+        ((239_460, 240_000), (240_000, 240_000), false),
+        ((60_000, 60_000), (120_000, 120_000), true),
+    ] {
+        assert_eq!(warns(a, b), conflict, "{a:?} joins {b:?}");
+        assert_eq!(warns(b, a), conflict, "{b:?} joins {a:?}");
+    }
 }
 
 /// RL56's 3.4.0: "RTSS did not confirm restoration of LimitDenominator"
@@ -1323,6 +1352,73 @@ mod sign_in_tests {
             assert!(begin_retarget(&mut state, &root, &policy_60, false, false).is_some());
             state.retarget_busy = false;
         }
+    }
+
+    #[test]
+    fn a_live_rate_change_during_the_first_apply_survives_its_completion() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("RTSS");
+        std::fs::create_dir(&root).unwrap();
+        for file in ["RTSS.exe", "RTSSHooks64.dll"] {
+            std::fs::write(root.join(file), []).unwrap();
+        }
+        let config = Config::parse(&format!("rtss_install_path={}", root.display())).unwrap();
+        let state = std::sync::Mutex::new(State::default());
+        let mut initial = sample_policy();
+        initial.enabled = true;
+        initial.provider = Provider::Rtss;
+        initial.rate = Rate(120_000);
+        let mut policy = initial.clone();
+        let mut generation = None;
+        let handed_off = std::cell::Cell::new(false);
+        Lease::acquire_with(
+            directory.path(),
+            &config,
+            &initial,
+            || handed_off.set(movable(&state.lock().unwrap())),
+            &state,
+            |_, _, root, cap, _| {
+                assert!(handed_off.get(), "the lease must accept changes at handoff");
+                assert_eq!(cap.0, Rate(120_000));
+                let mut change = |rate| {
+                    policy.rate = Rate(rate);
+                    begin_retarget(&mut state.lock().unwrap(), root, &policy, false, false).unwrap()
+                };
+                let old = change(90_000);
+                let latest = change(60_000);
+                assert_ne!(latest, old);
+                generation = Some(latest);
+                Ok(vec![])
+            },
+            || {},
+        )
+        .unwrap();
+        assert_eq!(state.lock().unwrap().rate, Some(Rate(120_000)));
+        let generation = generation.unwrap();
+        run_retarget_worker(
+            &state,
+            rtss_op(),
+            RetargetRequest {
+                generation,
+                root,
+                policy,
+                clamp_on: false,
+                explicit: false,
+            },
+            RetargetOps {
+                rtss_available: |_: &Path| true,
+                stand_down: |_: &Path, _: &Path| unreachable!(),
+                retarget_cap: |_: &Path, _: &Path, cap: (Rate, u32)| {
+                    assert_eq!(cap.0, Rate(60_000));
+                    Ok(vec![])
+                },
+                apply_from_none: |_: &Path, _: &Path, _, _: &mut ManagedProcess| unreachable!(),
+            },
+            || {},
+        );
+        let s = state.lock().unwrap();
+        assert_eq!(s.rate, Some(Rate(60_000)));
+        assert_eq!(s.policy.as_ref().unwrap().rate, Rate(60_000));
     }
 
     #[test]

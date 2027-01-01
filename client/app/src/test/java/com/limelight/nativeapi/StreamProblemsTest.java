@@ -26,9 +26,31 @@ public class StreamProblemsTest {
         assertEquals(List.of("sound_stopped", "controller_driver"), two.names);
         assertTrue(two.reconnect);
         assertEquals(resources.getString(R.string.pc_problem_sound_stopped) + "\n\n"
-                + resources.getString(R.string.pc_problem_controller_driver), two.text(resources));
+                + resources.getString(R.string.pc_problem_controller_unavailable), two.text(resources));
         assertEquals("the next equal answer changes nothing", two, StreamProblems.parse(
                 "{\"problems\":[\"sound_stopped\",\"controller_driver\"],\"reconnect\":true}"));
+    }
+
+    @Test
+    public void aGameWindowThatIsGoneSaysSo() {
+        var resources = RuntimeEnvironment.getApplication().getResources();
+        StreamProblems gone = StreamProblems.parse("{\"problems\":[\"window_lost\"],\"reconnect\":true}");
+        assertEquals(resources.getString(R.string.pc_problem_window_lost), gone.text(resources));
+        assertTrue(gone.reconnect);
+    }
+
+    @Test
+    public void controllerAdviceRequiresAnExplicitCause() {
+        var resources = RuntimeEnvironment.getApplication().getResources();
+        String report = "{\"problems\":[\"controller_driver\"],\"reconnect\":false}";
+        assertEquals(resources.getString(R.string.pc_problem_controller_unavailable),
+                StreamProblems.parse(report.replace("controller_driver", "controller_unavailable")).text(resources));
+        assertEquals(resources.getString(R.string.pc_problem_controller_unavailable),
+                StreamProblems.parse(report).text(resources));
+        assertEquals(resources.getString(R.string.pc_problem_controller_admin),
+                StreamProblems.parse(report.replace("controller_driver", "controller_admin")).text(resources));
+        assertEquals(resources.getString(R.string.pc_problem_controller_driver),
+                StreamProblems.parse(report.replace("controller_driver", "controller_repair")).text(resources));
     }
 
     private static final String TRYING = "{\"problems\":[],\"reconnect\":false,\"colour\":[{\"name\":\"read_as_hdr10\","
@@ -75,6 +97,45 @@ public class StreamProblemsTest {
             assertEquals(owner ? NativeStreamDoctor.HDR10_PICTURE : null, lines.get(0).remedy);
             assertTrue("a device without the picture", StreamProblems.of(pc, false, true, true, true).colours.isEmpty());
         }
+    }
+
+    @Test
+    public void aControllerGamesCannotSeeHasTheButtonForTheTypeTheySee() {
+        android.content.res.Resources resources = RuntimeEnvironment.getApplication().getResources();
+        String answer = "{\"schema_version\":1,\"session_active\":true,\"caller_is_owner\":true,\"window_seconds\":30,"
+                + "\"encoder\":null,\"host_stages\":null,\"active_trials\":[],\"eligible_remedies\":["
+                + "{\"id\":\"xinput_pad\",\"configurable\":true}],\"problems\":[\"xbox_controller_unseen\"]}";
+        NativeStreamDoctor pc = NativeStreamDoctor.parse(com.limelight.nvstream.jni.Json.parseObject(answer));
+        StreamProblems page = StreamProblems.of(pc, true, true, true, true);
+        assertFalse("a new stream has the same type", page.reconnect);
+        assertEquals(1, page.colours.size());
+        StreamProblems.Colour line = page.colours.get(0);
+        assertEquals(resources.getString(R.string.pc_pad_unseen), line.text(resources));
+        assertEquals(resources.getString(R.string.pc_pad_button), line.button(resources));
+        assertEquals(NativeStreamDoctor.XINPUT_PAD, line.remedy);
+        assertTrue("nobody plays with a controller here",
+                StreamProblems.of(pc, true, true, true, false).colours.isEmpty());
+        StreamProblems refused = StreamProblems.parse("{\"problems\":[],\"reconnect\":false,\"colour\":["
+                + "{\"name\":\"pads_full\"},{\"name\":\"pad_needs_setup\"}]}");
+        assertEquals(resources.getString(R.string.pc_pads_full), refused.colours.get(0).text(resources));
+        assertEquals(resources.getString(R.string.pc_pad_needs_setup), refused.colours.get(1).text(resources));
+        assertNull("nothing to press", refused.colours.get(0).button(resources));
+        for (String name : new String[] {"controller_unseen", "xbox_stand_in"}) {
+            assertEquals(List.of(name), StreamProblems.parse("{\"problems\":[\"" + name + "\"],\"reconnect\":false}").names);
+        }
+    }
+
+    @Test
+    public void onlyAMissingPictureIsAStrugglingStream() {
+        String answer = "{\"schema_version\":1,\"session_active\":true,\"caller_is_owner\":true,\"window_seconds\":30,"
+                + "\"encoder\":null,\"host_stages\":null,\"active_trials\":[],\"eligible_remedies\":[],\"problems\":[\"%s\"]}";
+        for (String name : List.of("picture_stopped", "display_lost", "window_lost", "sound_stopped", "controller_admin", "input_blocked", "games_on_monitor")) {
+            StreamProblems page = StreamProblems.of(NativeStreamDoctor.parse(com.limelight.nvstream.jni.Json.parseObject(
+                    String.format(answer, name))), true, true, true, true);
+            assertEquals(List.of(name), page.names);
+            assertEquals(name, name.equals("picture_stopped") || name.equals("display_lost") || name.equals("window_lost"), page.pictureGone());
+        }
+        assertFalse(StreamProblems.NONE.pictureGone());
     }
 
     @Test

@@ -102,6 +102,11 @@ impl SplitScreen {
         }
     }
 
+    /// The other side's controllers, as Nightjar goes: nothing else tells them to be still.
+    pub(super) fn stop_rumble(&self) {
+        self.other_pads.stop_rumble();
+    }
+
     fn side(&self, side: Side) -> &SideSetup {
         &self.setup.sides[side.index()]
     }
@@ -110,6 +115,11 @@ impl SplitScreen {
     /// away: it goes back now, with its releases.
     fn keyboard_goes_back(&self, returning: Side) -> bool {
         self.assignments.keyboard_mouse() == returning
+    }
+
+    fn park_pads(&mut self, pads: &mut Gamepads, returning: Side) {
+        std::mem::swap(pads, &mut self.other_pads);
+        self.current = returning;
     }
 
     /// A side's stream size.
@@ -191,6 +201,15 @@ impl SplitScreen {
         Some(*plan)
     }
 
+    /// The plan of the side that waits for the other's start to reconnect.
+    #[cfg(target_os = "linux")]
+    pub(super) fn waiting(&self) -> Option<&LaunchPlan> {
+        match &self.ended {
+            Some(EndedWhileStarting::Reconnects(plan)) => Some(plan),
+            None | Some(EndedWhileStarting::Gone) => None,
+        }
+    }
+
     /// The other side's stream, while it plays.
     pub(crate) fn other(&self) -> Option<&Streaming> {
         self.other.as_ref().map(|(s, _)| s)
@@ -224,6 +243,11 @@ impl SplitScreen {
     /// The other side's controllers, while they drive the Control Center that shows this side.
     fn driving_pads(&self) -> Option<&Gamepads> {
         (self.both_play() && self.panel == Some(self.current.other())).then_some(&self.other_pads)
+    }
+
+    /// Whether the other side's player holds a controller as it is.
+    pub(crate) fn others_in_hand(&self) -> bool {
+        self.other_pads.in_hand()
     }
 
     /// Whether the other side's controllers hold this one.
@@ -278,6 +302,17 @@ pub(super) fn other_side_plan<'a>(
         Some(EndedWhileStarting::Reconnects(plan)) => Some(plan),
         None | Some(EndedWhileStarting::Gone) => None,
     }
+}
+
+#[cfg(target_os = "macos")]
+/// A queued event can belong to either side, regardless of which side opened the menu.
+pub(super) fn suppresses_puck_event(
+    split: Option<&SplitScreen>,
+    pads: &Gamepads,
+    event: &SDL_Event,
+) -> bool {
+    pads.suppresses_puck_event(event)
+        || split.is_some_and(|s| s.other_pads.suppresses_puck_event(event))
 }
 
 /// The controllers that drive the Control Center: the presenting side's (`pads`), or the other
@@ -381,6 +416,10 @@ fn for_both(kind: SDL_EventType) -> bool {
             | SDL_EVENT_WINDOW_DISPLAY_CHANGED
             | SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED
             | SDL_EVENT_DISPLAY_CURRENT_MODE_CHANGED
+            | SDL_EVENT_DISPLAY_DESKTOP_MODE_CHANGED
+            | SDL_EVENT_DISPLAY_CONTENT_SCALE_CHANGED
+            | SDL_EVENT_DISPLAY_USABLE_BOUNDS_CHANGED
+            | SDL_EVENT_DISPLAY_MOVED
             | SDL_EVENT_DISPLAY_ADDED
             | SDL_EVENT_DISPLAY_REMOVED
             | SDL_EVENT_AUDIO_DEVICE_ADDED
@@ -1121,8 +1160,10 @@ impl App {
         };
         // A side waiting aside (from before the start ran beside the stream) plays again.
         if let Some(other) = split.other.take() {
-            self.streaming = Some(other);
             std::mem::swap(&mut self.pads, &mut split.other_pads);
+            self.pads.set_split_parked(false, &other.0.settings);
+            other.0.direct_motion.set_primary(true);
+            self.streaming = Some(other);
             split.current = side.other();
         }
         let after = aftermath::after(split.sides(self.streaming.is_some()), Event::NotStarted);
@@ -1200,21 +1241,24 @@ impl App {
         };
         if self.streaming.is_none() && split.introduced && split.current != side {
             // The other side's stream ended meanwhile, and its controllers are still here.
-            std::mem::swap(&mut self.pads, &mut split.other_pads);
-            split.current = side;
+            split.park_pads(&mut self.pads, side);
+            self.pads.set_split_parked(false, settings);
             return;
         }
         if split.other.is_some() || self.streaming.is_none() {
             return;
         }
+        self.split_finish_wheel();
+        let split = self.split.as_mut().expect("parking the presenting side");
         if !split.introduced {
             split.other_pads = self.pads.for_second_side(settings);
         }
-        std::mem::swap(&mut self.pads, &mut split.other_pads);
+        split.park_pads(&mut self.pads, side);
+        self.pads.set_split_parked(false, settings);
         let goes_back = split.keyboard_goes_back(side);
         split.other = self.streaming.take();
-        split.current = side;
         if let Some((s, _)) = split.other.as_mut() {
+            debug_assert!(!s.is_radial_wheel_open());
             s.steps_aside();
             // Key releases follow the keyboard: nothing stays down on the PC it leaves.
             if goes_back {
@@ -1235,6 +1279,10 @@ impl App {
         }
         self.streaming = split.other.take();
         std::mem::swap(&mut self.pads, &mut split.other_pads);
+        if let Some((s, _)) = &self.streaming {
+            self.pads.set_split_parked(false, &s.settings);
+            s.direct_motion.set_primary(true);
+        }
         split.current = split.current.other();
         // The selector had every input. It is away with the side, and this one plays on.
         let captured = std::mem::take(&mut split.keeps_capture)
@@ -1255,6 +1303,8 @@ impl App {
             s.set_split_pads_play(false);
             s.keep_window(self.window, captured);
         }
+        self.gui.set_over_video(true);
+        self.launcher.finish_plugins();
     }
 
     /// While a side starts beside the one playing: the start's network read, its decoder checks
@@ -1367,6 +1417,43 @@ impl App {
         if !split.both_play() {
             return;
         }
+        // Coordinate Windows USB forwarding SDL_INIT_GAMEPAD suspend/resume across both
+        // Split Screen Gamepads instances before either side runs `drain_notices`, so one side
+        // never quits SDL_INIT_GAMEPAD while the other still holds open `SDL_Gamepad*` handles.
+        let mut resumed_split_pads = false;
+        if let Some((current, _)) = self.streaming.as_mut()
+            && let Some((other, _)) = split.other.as_mut()
+        {
+            let primary_audio = current.controller_audio_available();
+            let primary_input = current
+                .sends_controllers()
+                .then(|| current.session.input_handle());
+            let other_audio = other.controller_audio_available();
+            let other_input = other
+                .sends_controllers()
+                .then(|| other.session.input_handle());
+            let (primary_failed, other_failed, resumed) = Gamepads::arbitrate_split_handle(
+                &mut self.pads,
+                primary_input.as_ref(),
+                primary_audio,
+                &mut split.other_pads,
+                other_input.as_ref(),
+                other_audio,
+            );
+            for why in primary_failed {
+                current.show_toast(why.message());
+            }
+            for why in other_failed {
+                other.show_toast(why.message());
+            }
+            resumed_split_pads = resumed;
+        }
+        if resumed_split_pads {
+            self.split_sync_filter();
+        }
+        let Some(split) = self.split.as_mut() else {
+            return;
+        };
         // SAFETY: a live window.
         let flags = unsafe { SDL_GetWindowFlags(window) };
         let away = flags & (SDL_WINDOW_MINIMIZED | SDL_WINDOW_HIDDEN) != 0;
@@ -1429,7 +1516,7 @@ impl App {
         {
             let local = focused && !away;
             if !sc26_events.is_empty() {
-                self.dispatch_sc26_stream_events(&sc26_events, local);
+                self.dispatch_sc26_stream_events(&sc26_events, local, false);
             }
             self.handle_sc26_stream_pointer(&sc26_pointer, local, away);
         }
@@ -1533,7 +1620,9 @@ impl App {
             return false;
         }
         // The pages open on this side are its own; the Control Center itself carries on.
+        let center = self.overlay.menu.center.clone();
         self.overlay.sync_to_stream(current);
+        self.overlay.menu.center = center;
         self.split_swap();
         self.split_follow_host();
         self.overlay.split_card = self.split_card_view();
@@ -1547,9 +1636,9 @@ impl App {
         let Some((s, _)) = self.streaming.as_ref() else {
             return;
         };
-        let disconnect_quits = self.disconnect_quits(s);
+        let leaving = self.leaving(s);
         let update = self.host_update_offer(s);
-        self.overlay.disconnect_quits = disconnect_quits;
+        self.overlay.leaving = leaving;
         self.overlay.host_update_version = update;
     }
 
@@ -1639,15 +1728,27 @@ impl App {
         }
     }
 
+    /// Release the tap and restore controller forwarding while the outgoing side still
+    /// owns its pads. A parked stream keeps playing without another overlay update.
+    fn split_finish_wheel(&mut self) {
+        self.flush_pending_radial_start_tap();
+        if split_swap_wheel(&mut self.overlay) {
+            self.sync_radial_overlay_isolation();
+        }
+        if let Some((s, _)) = &self.streaming {
+            s.direct_motion.set_primary(false);
+            self.pads.set_split_parked(true, &s.settings);
+        }
+    }
+
     /// Swaps the sides: the other side's stream and controllers become `App::streaming` and
     /// `App::pads`, so the app's frame and the Control Center act on it.
     pub(crate) fn split_swap(&mut self) {
-        let Some(split) = self.split.as_mut() else {
+        let Some(other) = self.split.as_mut().and_then(|split| split.other.take()) else {
             return;
         };
-        let Some(other) = split.other.take() else {
-            return;
-        };
+        self.split_finish_wheel();
+        let split = self.split.as_mut().expect("swapping two sides");
         let Some(current) = self.streaming.replace(other) else {
             return;
         };
@@ -1666,6 +1767,7 @@ impl App {
         }
         // The keyboard and mouse stay in the game where they were in one.
         if let Some((s, _)) = self.streaming.as_mut() {
+            self.pads.set_split_parked(false, &s.settings);
             if captured {
                 s.set_capture(window, true);
             }
@@ -2235,6 +2337,7 @@ impl App {
         }
         let others = std::mem::take(&mut split.other_pads);
         if let Some((s, _)) = self.streaming.as_mut() {
+            s.direct_motion.set_primary(true);
             // No panel holds its input, or lets it past one, any more.
             s.set_split_input_held(false);
             s.set_split_pads_play(false);
@@ -2479,11 +2582,76 @@ pub(crate) fn split_wait(wait: stream::Wait, other: stream::Wait) -> stream::Wai
     }
 }
 
+fn split_swap_wheel(overlay: &mut super::overlay::StreamOverlay) -> bool {
+    overlay.pending_radial_action = None;
+    overlay.radial_wheel_pad_style = None;
+    overlay.radial_wheel.dismiss(false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::tests::launch_plan;
     use super::*;
     use config::WindowMode;
+
+    #[test]
+    fn split_swap_clears_the_first_pads_wheel_before_the_second_can_hold() {
+        use nightjar_policy::radial_wheel::{
+            HOLD_DELAY_MS, PollAction, StartDownAction, StartUpAction,
+        };
+        for open in [false, true] {
+            let mut overlay = super::super::overlay::StreamOverlay::default();
+            let wheel = &mut overlay.radial_wheel;
+            assert_eq!(
+                wheel.on_start_down(true, 1, false, 0),
+                StartDownAction::HoldStart
+            );
+            if open {
+                assert_eq!(wheel.poll(true, HOLD_DELAY_MS), PollAction::OpenWheel);
+            }
+            assert!(split_swap_wheel(&mut overlay));
+            let wheel = &mut overlay.radial_wheel;
+            assert_eq!(wheel.poll(true, 500), PollAction::None);
+            assert_eq!(
+                wheel.on_start_down(true, 2, false, 501),
+                StartDownAction::HoldStart
+            );
+            assert_eq!(wheel.on_start_up(1, 502), StartUpAction::Pass);
+            assert_eq!(wheel.on_start_up(2, 503), StartUpAction::Tap);
+        }
+    }
+
+    #[test]
+    fn split_park_releases_the_wheel_when_the_keyboard_side_reconnects() {
+        use nightjar_policy::radial_wheel::{HOLD_DELAY_MS, PollAction, Sector};
+
+        for countdown in [false, true] {
+            let mut split = split(false, true);
+            split.assignments.place(Input::KeyboardMouse, Side::Second);
+            split.starting = Some(Side::Second);
+            let returning = split.starting.unwrap();
+            assert!(split.keyboard_goes_back(returning));
+            let mut overlay = super::super::overlay::StreamOverlay::default();
+            let wheel = &mut overlay.radial_wheel;
+            wheel.on_start_down(true, 1, false, 0);
+            assert_eq!(wheel.poll(true, HOLD_DELAY_MS), PollAction::OpenWheel);
+            if countdown {
+                wheel.start_disconnect_countdown(Sector::Disconnect.place(), 500);
+            }
+            let mut capture = stream::OverlayCaptureState::default();
+            capture.set_radial_wheel(wheel.is_overlay_visible(), true, false);
+            assert!(capture.any_open());
+
+            // The parked side has no more overlay frames to restore its capture.
+            assert!(split_swap_wheel(&mut overlay));
+            let visible = overlay.radial_wheel.is_overlay_visible();
+            assert_eq!(capture.set_radial_wheel(visible, false, false), Some(true));
+            split.park_pads(&mut Gamepads::default(), returning);
+            assert_eq!(split.current, Side::Second);
+            assert!(!capture.any_open());
+            assert_eq!(overlay.radial_wheel.owner(), None);
+        }
+    }
 
     const DISPLAY: (u32, u32) = (3840, 2160);
 
@@ -2534,6 +2702,40 @@ mod tests {
             bitrate_kbps: 25_000,
             window_mode: WindowMode::Fullscreen,
             ..Default::default()
+        }
+    }
+
+    /// As Nightjar goes, the controllers of the side that isn't in `App::pads` are still too.
+    #[test]
+    fn the_other_sides_controllers_stop_as_nightjar_goes() {
+        use sdl3_sys::everything::*;
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static RUMBLE: AtomicU32 = AtomicU32::new(0);
+        unsafe extern "C" fn rumble(_: *mut std::ffi::c_void, low: u16, high: u16) -> bool {
+            RUMBLE.store(u32::from(low) << 16 | u32::from(high), Ordering::SeqCst);
+            true
+        }
+        let _sdl = nightjar_desktop_media::sdl::TEST_LOCK.lock().unwrap();
+        // SAFETY: SDL calls on this test's thread; the descriptor outlives the attach.
+        unsafe {
+            assert!(SDL_Init(SDL_INIT_GAMEPAD));
+            let mut desc: SDL_VirtualJoystickDesc = std::mem::zeroed();
+            desc.version = std::mem::size_of::<SDL_VirtualJoystickDesc>() as u32;
+            desc.r#type = SDL_JOYSTICK_TYPE_GAMEPAD.0 as u16;
+            desc.naxes = SDL_GAMEPAD_AXIS_COUNT.0 as u16;
+            desc.nbuttons = SDL_GAMEPAD_BUTTON_COUNT.0 as u16;
+            desc.Rumble = Some(rumble);
+            let id = SDL_AttachVirtualJoystick(&desc);
+            assert!(id.0 != 0, "{}", nightjar_desktop_media::sdl::error());
+            let mut split = split(false, true);
+            split.other_pads.added(id).unwrap();
+            split.other_pads.rumble(0, 7, 8);
+            assert_eq!(RUMBLE.load(Ordering::SeqCst), 7 << 16 | 8);
+            split.stop_rumble();
+            assert_eq!(RUMBLE.load(Ordering::SeqCst), 0);
+            split.other_pads.close_all();
+            SDL_DetachVirtualJoystick(id);
+            SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
         }
     }
 

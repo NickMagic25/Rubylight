@@ -163,8 +163,10 @@ pub(super) fn run_drivers(
         let script = install.join("drivers\\usbip\\install.ps1");
         if script.is_file() {
             progress.set("Installing Steam Deck and DualSense USB audio and haptics…");
-            set_up.restart |=
-                run_driver_script(install, &script, &[], notes, "USB audio and haptics");
+            if run_driver_script(install, &script, &[], notes, "USB audio and haptics") {
+                note_until_restart(host_service::RESTART_USB, "1");
+                set_up.restart = true;
+            }
         } else {
             notes.push("The USB audio and haptics package is missing. Run the complete Rubylight installer to add it.".into());
         }
@@ -177,16 +179,16 @@ pub(super) fn run_drivers(
 /// Has the host say that Windows must `restart`, until it has: after an update from the console
 /// nobody sees setup's own answer.
 pub(super) fn tell_restart(restart: bool) {
-    if restart
-        && let Err(error) = system::write_key_until_restart(
-            HKEY_LOCAL_MACHINE,
-            host_service::RESTART_KEY,
-            &[(
-                host_service::RESTART_VALUE,
-                system::Value::Text(env!("CARGO_PKG_VERSION")),
-            )],
-        )
-    {
+    if restart {
+        note_until_restart(host_service::RESTART_VALUE, env!("CARGO_PKG_VERSION"));
+    }
+}
+fn note_until_restart(name: &str, value: &str) {
+    if let Err(error) = system::write_key_until_restart(
+        HKEY_LOCAL_MACHINE,
+        host_service::RESTART_KEY,
+        &[(name, system::Value::Text(value))],
+    ) {
         line(format!(
             "warning: the console will not say that Windows must restart: {error:#}"
         ));
@@ -234,7 +236,11 @@ pub(super) fn limit_usb_driver() -> bool {
     match usb_driver::limit(restart, warn) {
         Ok(outcome) => {
             line(format!("USB driver access: {outcome:?}"));
-            outcome == usb_driver::Limited::RestartRequired
+            let restart = outcome == usb_driver::Limited::RestartRequired;
+            if restart {
+                note_until_restart(host_service::RESTART_USB, "1");
+            }
+            restart
         }
         Err(error) => {
             line(format!(

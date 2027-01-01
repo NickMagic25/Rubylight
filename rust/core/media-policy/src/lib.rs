@@ -161,6 +161,7 @@ pub mod encoded;
 pub mod encoder_backlog;
 pub mod encoder_focus;
 pub mod encoder_gpu;
+pub mod encoder_padding;
 pub mod encoder_policy;
 pub mod encoder_start;
 pub mod enhancement_cost;
@@ -181,6 +182,7 @@ pub mod host_timing;
 pub mod image_quality;
 pub mod keyframe_loss;
 pub use rubylight_wire::launch_timeline;
+pub mod launch_monitor;
 pub mod limit_phase;
 pub mod link_control;
 pub mod link_notice;
@@ -219,7 +221,7 @@ pub mod stream_preset;
 pub mod stutter_report;
 pub mod timing_record;
 pub mod topology;
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub mod user_helper;
 pub mod virtual_output;
 pub mod wifi_keepawake;

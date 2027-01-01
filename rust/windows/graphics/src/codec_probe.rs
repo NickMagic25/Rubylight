@@ -21,13 +21,18 @@ use std::{
 #[cfg(windows)]
 use windows::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
 
+#[cfg(target_os = "linux")]
+mod linux;
+
 const PIPE_PREFIX: &str = r"\\.\pipe\Butterpollo.CodecProbe.";
 const TIMEOUT: Duration = Duration::from_secs(15);
 /// A packed probe takes about 0.4 s per mode; a hardware encoder call over 2 s
 /// has hung. PyroWave's Vulkan probe takes about 2 s when healthy and is not
 /// judged.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 const HANG: Duration = Duration::from_secs(2);
 const FLAGS: u32 = 0x0780_0000;
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 const STATUS_DLL_INIT_FAILED: u32 = 0xC000_0142;
 
 /// The probe could not run in the signed-in user's session yet: nobody is
@@ -108,6 +113,7 @@ impl Crashed {
     }
 }
 
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 fn early_exit(code: u32) -> anyhow::Error {
     let message = format!("optional codec probe exited before replying (0x{code:08x})");
     if code == STATUS_DLL_INIT_FAILED {
@@ -119,6 +125,7 @@ fn early_exit(code: u32) -> anyhow::Error {
 /// A pipe that breaks before the reply means the worker ended. Its exit code
 /// says how; the pipe's own error ("The pipe has been ended") said neither,
 /// which left issue #94 without the code of the fault.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 fn ended(worker: &dyn UserChild, error: anyhow::Error) -> anyhow::Error {
     match worker.wait(Duration::from_secs(1)) {
         Ok(code) => early_exit(code),
@@ -129,9 +136,11 @@ fn ended(worker: &dyn UserChild, error: anyhow::Error) -> anyhow::Error {
 /// or before the request. A worker still running [`HANG`] after it when a
 /// stream stops it may hold an encoder call that hung, and the stream opens
 /// the encoder at once: that is warned about.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 fn hang_watch(packed: Option<&Negotiated>) -> Option<Instant> {
     packed.map(|_| Instant::now())
 }
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 fn check_worker(
     exit_code: Option<u32>,
     now: Instant,
@@ -266,6 +275,18 @@ fn checked(reply: Result<Reply>) -> Result<Outcome> {
 }
 
 impl Request {
+    #[cfg(target_os = "linux")]
+    fn selection(&self) -> Config {
+        let mut config = Config::default();
+        config.values.clone_from(&self.encoder_options);
+        config
+            .values
+            .insert("adapter_name".into(), self.adapter_name.clone());
+        config
+            .values
+            .insert("adapter_pnp_id".into(), self.adapter_pnp_id.clone());
+        config
+    }
     /// A request for the GPU a stream with `config` encodes on.
     fn on_gpu_of(config: &Config) -> Self {
         Self {
@@ -322,14 +343,46 @@ fn run(
     }
 }
 
+/// The other probes ask about modes macOS does not have here yet; no helper process is needed
+/// to say so.
+#[cfg(target_os = "macos")]
+fn ask(request: &Request, stop: &dyn Fn() -> bool, _: &dyn UserLauncher) -> Result<Reply> {
+    if stop() {
+        return Err(Interrupted.into());
+    }
+    Ok(if request.check.is_some() {
+        Reply::Error {
+            message: "This video mode isn't available on macOS yet".into(),
+        }
+    } else {
+        Reply::Done {
+            flags: 0,
+            errors: vec!["This video mode isn't available on macOS yet".into()],
+        }
+    })
+}
+
 /// Starts a child, hands it `request` and returns its answer.
+#[cfg(not(target_os = "macos"))]
 fn ask(request: &Request, stop: &dyn Fn() -> bool, launcher: &dyn UserLauncher) -> Result<Reply> {
     #[cfg(target_os = "linux")]
-    crate::device_loss::DeviceLost::check()?;
+    if let Some(loss) = crate::device_loss::DeviceLost::selected(&request.selection()) {
+        return Err(loss.into());
+    }
+    #[cfg(target_os = "linux")]
+    let slept = crate::device_loss::DeviceLost::interrupted_by_sleep();
+    #[cfg(target_os = "linux")]
+    let stop = &|| stop() || slept();
     // A stream that started while the caller waited gets the encoder alone.
     if stop() {
         return Err(Interrupted.into());
     }
+    #[cfg(target_os = "linux")]
+    let lease = if request.packed.is_some() || request.check.is_some() {
+        crate::encoder::child_check(&request.selection()).map_err(linux::admission)?
+    } else {
+        None
+    };
     // The pipe admits only the signed-in user, so it fails before sign-in.
     let (pipe, name) = launcher
         .pipe_server(PIPE_PREFIX)
@@ -346,6 +399,51 @@ fn ask(request: &Request, stop: &dyn Fn() -> bool, launcher: &dyn UserLauncher) 
             ],
         )
         .map_err(|error| SessionNotReady(format!("start optional codec probe: {error:#}")))?;
+    #[cfg(windows)]
+    let opening = (request.packed.is_some() || request.check.is_some())
+        .then(|| crate::amf::OPENING.enter())
+        .transpose()?;
+    let mut dispatched = false;
+    let result = exchange(
+        request,
+        stop,
+        &*worker,
+        &*pipe,
+        &mut dispatched,
+        #[cfg(target_os = "linux")]
+        lease.as_ref(),
+    );
+    #[cfg(windows)]
+    if let Some(mut pending) = opening
+        && dispatched
+        && result.is_err()
+    {
+        let _ = worker.terminate();
+        *pending = Some(Box::new(move || worker.wait(HANG).map(|_| ())));
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(lease) = lease {
+        return result.map_err(|error| {
+            linux::finish(lease, worker, dispatched, &error);
+            if dispatched {
+                error
+            } else {
+                linux::before_dispatch(error)
+            }
+        });
+    }
+    result
+}
+
+#[cfg(not(target_os = "macos"))]
+fn exchange(
+    request: &Request,
+    stop: &dyn Fn() -> bool,
+    worker: &dyn UserChild,
+    pipe: &dyn crate::user_helper::HelperPipe,
+    dispatched: &mut bool,
+    #[cfg(target_os = "linux")] lease: Option<&crate::encoder::ChildCheck>,
+) -> Result<Reply> {
     let pid = worker.pid();
     let deadline = Instant::now() + TIMEOUT;
     let check = |requested: Option<Instant>| -> Result<()> {
@@ -362,29 +460,45 @@ fn ask(request: &Request, stop: &dyn Fn() -> bool, launcher: &dyn UserLauncher) 
     while !pipe.connected(pid)? {
         check(None)?;
     }
+    #[cfg(target_os = "linux")]
+    let latch = crate::device_loss::DeviceLost::watch_probe();
+    if stop() {
+        return Err(Interrupted.into());
+    }
     pipe.send_json(request)
-        .map_err(|error| ended(&*worker, error))?;
+        .map_err(|error| ended(worker, error))?;
+    *dispatched = true;
     let requested = hang_watch(request.packed.as_ref());
     let reply = loop {
         match pipe.receive_json::<Reply>() {
             Ok(Some(reply)) => break reply,
             Ok(None) => check(requested)?,
-            Err(error) => return Err(ended(&*worker, error)),
+            Err(error) => return Err(ended(worker, error)),
         }
     };
     // Record a fatal reply before acknowledging it, even if the worker
     // then crashes or the pipe closes during shutdown.
     #[cfg(target_os = "linux")]
     if matches!(reply, Reply::Lost { fatal: true, .. }) {
-        crate::device_loss::DeviceLost::latch();
+        // Preserve a real AMD failure even when sleep has retired the old
+        // native latch and the pipe closes before the acknowledgement.
+        if let Some(lease) = lease {
+            lease.pause();
+        }
+        let node = capture::stream_node(&request.selection()).ok();
+        latch(node.as_deref().and_then(std::path::Path::to_str));
     }
     pipe.send_json(&())?;
-    ensure!(
-        worker.wait(Duration::from_secs(1))? == 0,
-        "optional codec probe failed during shutdown"
-    );
+    let exit = worker.wait(Duration::from_secs(1));
     #[cfg(target_os = "linux")]
-    crate::device_loss::DeviceLost::check()?;
+    let exit = exit.map_err(|_| TimedOut)?;
+    #[cfg(windows)]
+    let exit = exit?;
+    ensure!(exit == 0, "optional codec probe failed during shutdown");
+    #[cfg(target_os = "linux")]
+    if let Some(loss) = crate::device_loss::DeviceLost::selected(&request.selection()) {
+        return Err(loss.into());
+    }
     Ok(reply)
 }
 
@@ -437,7 +551,7 @@ fn probe(request: &Request, open: &mut Vec<Encoder>) -> Result<Reply> {
                         Some(_) => Reply::Lost {
                             message,
                             #[cfg(target_os = "linux")]
-                            fatal: crate::device_loss::DeviceLost::fatal_latched(),
+                            fatal: crate::device_loss::DeviceLost::selected(&gpu).is_some(),
                         },
                         None => Reply::Error { message },
                     }
@@ -476,7 +590,9 @@ fn probe(request: &Request, open: &mut Vec<Encoder>) -> Result<Reply> {
         (true, true, 0x0400_0000),
     ] {
         #[cfg(target_os = "linux")]
-        crate::device_loss::DeviceLost::check()?;
+        if let Some(loss) = crate::device_loss::DeviceLost::selected(&request.selection()) {
+            return Err(loss.into());
+        }
         let mode = Negotiated {
             width: 640,
             height: 480,
@@ -601,7 +717,7 @@ pub fn worker_with(name: &str, parent: u32, launcher: &dyn UserLauncher) -> Resu
         message: format!("{error:#}").chars().take(600).collect(),
     });
     #[cfg(target_os = "linux")]
-    let reply = match crate::device_loss::DeviceLost::latched() {
+    let reply = match crate::device_loss::DeviceLost::selected(&request.selection()) {
         Some(loss) => Reply::Lost {
             message: loss.to_string(),
             fatal: true,
@@ -637,7 +753,7 @@ fn end_without_teardown(open: Vec<Encoder>) -> ! {
     unsafe {
         let _ = TerminateProcess(GetCurrentProcess(), 0);
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     crate::process_info::exit_worker();
     #[cfg(windows)]
     std::process::exit(0)

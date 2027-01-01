@@ -101,6 +101,48 @@ at most three restart attempts with a 60-second cooldown, and a three-second cal
 Console/status checks do not trigger recovery. The host never installs a driver or requests
 a Windows reboot through this path; an unelevated process may be unable to restart it.
 
+Each [successful assignment](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/iddcx/nc-iddcx-evt_idd_cx_monitor_assign_swapchain)
+has one owner, with a WDF reference held through deletion. If the worker fails to exit
+within five seconds of a stop, or monitor callbacks fail to drain in six seconds,
+the isolated driver process ends. The INF disables process sharing.
+
+Discovery shares a single worker and a two-second cache. Cold status reads wait up
+to 150 ms and subsequent reads can use the previous answer. Launch probes and new
+display handles each allow one second for a cold start, including named outputs
+that skip discovery. Only a pending or successful PnP restart extends that wait
+to the existing three-second recovery deadline.
+Resume and the game heartbeat check the lease outside the session and display
+locks, with one second for renewal and a separate deadline for reopening.
+On an IOCTL timeout the host signals the service to check independently. Two handshake
+timeouts in a row a minute apart on a present device allow one PnP restart by
+hardware ID. Setup must first confirm the host has no streams, pending launches or
+active application. A busy or unknown host defers the attempt.
+The watch waits for a successful check before allowing another restart.
+
+A monitor lists every size at the rates the host asked for and at no slower one, so a game in
+exclusive fullscreen cannot take the display down to the stream's own rate, where drifting
+clocks cost pictures (#460). Only beside a rate above 480 Hz, which Windows may refuse, stand
+480 and 240 Hz. Sizes from earlier modes stay.
+
+A stream that comes back from another device can need a faster display than the one it left.
+Windows switches a live display to a mode `IOCTL_UPDATE_MODES` adds only if the monitor
+description had it on arrival, or a nearly equal one (120 and 119.88 Hz). So the description
+names the first size also at faster rates (`described_modes`), while the target modes, which are
+what games find, hold only the offered ones.
+
+The rates from before stay with a new one, as Windows switches a display off whose current mode
+leaves the list, until the same rate is offered again; a new monitor starts without them. The
+mode callbacks append 4:3 sizes that fit, including a full-height size when the height is
+divisible by six. These leave the preferred desktop and history unchanged. The existing
+picture and input mappings share the same pillarbox rectangle.
+
+A driver with `CAP_OWN_SIZES` also takes `IOCTL_ADD_SIZES` (`0xB11`): the paired request with
+up to eight sizes behind it, which the player adds in the console. They follow every other
+size, one entry each. A size larger than the preferred mode, or listed already, is left out,
+and a rate above both the display's and 60 Hz comes down to the faster of them. The monitor
+keeps them for its lifetime, also after `IOCTL_UPDATE_MODES`; its history never holds them. A
+host sends the request only when the player has added sizes, so nothing else changes for it.
+
 The lifecycle and restart-selection policies have ordinary tests. Real sleep, hibernation,
 PnP restart and multi-session capture still require separate hardware validation of the
 installed driver; compiling the DLL does not perform those transitions.

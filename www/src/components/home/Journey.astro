@@ -11,6 +11,7 @@ import { type Lang, to } from '@/i18n/routes.ts'
 import Actions from './Actions.astro'
 import Alone from './Alone.astro'
 import One from './One.astro'
+import Start from './Start.astro'
 import { still } from './pictures.ts'
 import Stills from './Stills.astro'
 import { hero, one, places, rooms, stage, stops } from './text.ts'
@@ -36,7 +37,7 @@ const alone = (stop: number) => {
         <p class="lead">{hero.lead[lang]}</p>
         <Actions lang={lang} />
         <div class="small beside">
-          <ul class="facts" role="list">{hero.facts[lang].map((fact) => <li><Icon name="check" size={18} />{fact}</li>)}</ul>
+          <ul class="facts" role="list"><li><Icon name="check" size={18} /><a href="#one-picture">{hero.delay[lang]}</a></li>{hero.facts[lang].map((fact) => <li><Icon name="check" size={18} />{fact}</li>)}</ul>
           <p class="switching"><a href="#switching">{hero.switching[lang]}</a></p>
         </div>
       </div>
@@ -67,7 +68,7 @@ const alone = (stop: number) => {
         <div class="words" data-words>
           <div class="small below">
             <p class="fine">{stage.note[lang]}</p>
-            <ul class="facts" role="list">{hero.facts[lang].map((fact) => <li><Icon name="check" size={18} />{fact}</li>)}</ul>
+            <ul class="facts" role="list"><li><Icon name="check" size={18} /><a href="#one-picture">{hero.delay[lang]}</a></li>{hero.facts[lang].map((fact) => <li><Icon name="check" size={18} />{fact}</li>)}</ul>
             <p class="switching"><a href="#switching">{hero.switching[lang]}</a></p>
           </div>
           <div class="half">
@@ -81,6 +82,8 @@ const alone = (stop: number) => {
         </div>
       </div>
     </section>
+
+    <Start lang={lang} />
 
     {
       stops.map((stop, i) => (
@@ -358,6 +361,18 @@ const alone = (stop: number) => {
     gap: var(--space-2);
   }
 
+  .facts a {
+    position: relative;
+    text-decoration-color: color-mix(in srgb, currentColor 45%, transparent);
+  }
+
+  /* as high as a finger needs, without moving the lines apart */
+  .facts a::after {
+    content: '';
+    position: absolute;
+    inset: -12px 0;
+  }
+
   .switching {
     font-size: var(--text-sm);
   }
@@ -596,7 +611,7 @@ const alone = (stop: number) => {
   /* a low window: the headline keeps its distance from the bar */
   @media (max-height: 760px) and (min-width: 900px) {
     .hero .words > .display {
-      font-size: min(var(--display), 10svh);
+      font-size: min(var(--display), 8.8svh);
     }
   }
 
@@ -701,9 +716,15 @@ const alone = (stop: number) => {
       display: block;
     }
 
+    /* its sheets of paper go over the picture, so they must be able to lie above it */
     .way {
+      z-index: auto;
       padding-block-start: var(--show);
       background: var(--land);
+    }
+
+    .way > :global([data-leaf]) {
+      z-index: 3;
     }
 
     .stop {
@@ -715,8 +736,19 @@ const alone = (stop: number) => {
       scroll-margin-block-start: calc(var(--show) - var(--head) - var(--space-4));
     }
 
+    /* and so does whatever the keyboard goes to */
+    .way :global(:is(a, button, summary)) {
+      scroll-margin-block-start: calc(var(--show) - var(--head) + var(--space-5));
+    }
+
     .stop:has(+ .tunnel) {
       padding-block-end: 6svh;
+    }
+
+    /* the picture comes out from under the sheet before the next words go under the picture */
+    .way > :global([data-leaf]) + .stop {
+      padding-block-start: calc(var(--show) * 0.86);
+      scroll-margin-block-start: calc(var(--head) * -1);
     }
 
     .tunnel {
@@ -771,6 +803,10 @@ const alone = (stop: number) => {
       padding-block-end: var(--space-7);
       scroll-margin-block-start: 0;
     }
+
+    .way :global(:is(a, button, summary)) {
+      scroll-margin-block-start: 0;
+    }
   }
 
   /* half a monitor, or a tablet held upright: a larger picture, and each text stays below it like a caption, in two halves,
@@ -784,6 +820,13 @@ const alone = (stop: number) => {
       min-block-size: 84svh;
       padding-block: 0;
       scroll-margin-block-start: calc(var(--show) - var(--head) - 20svh);
+    }
+
+    /* under the sheet that goes before it, its words wait for the picture */
+    .way > :global([data-leaf]) + .stop {
+      min-block-size: calc(84svh + var(--show));
+      padding-block-start: 0;
+      scroll-margin-block-start: calc(-1 * var(--head) - 10svh);
     }
 
     .stop .wrap {

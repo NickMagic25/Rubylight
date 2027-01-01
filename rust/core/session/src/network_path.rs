@@ -72,6 +72,26 @@ pub fn refused(path: &str) -> Option<Refusal> {
         .then_some(Refusal::Device)
 }
 
+/// `path` without the `\\?\` that `std::fs::canonicalize` puts before a drive path on Windows:
+/// `\\?\C:\x` becomes `C:\x`, which [`refused`] lets through. `None` for any other path, and for a
+/// drive path that would mean something else without the prefix, where Windows takes every name
+/// as it is: one with `/`, which it reads there as part of a name, or with a name that is empty,
+/// `.` or `..`, or ends in a dot or a space, which it trims or resolves without the prefix.
+pub fn without_verbatim_prefix(path: &str) -> Option<&str> {
+    let rest = path.strip_prefix(r"\\?\")?;
+    let drive = rest.as_bytes();
+    let plain = drive.len() > 3
+        && drive[0].is_ascii_alphabetic()
+        && drive[1] == b':'
+        && drive[2] == b'\\'
+        && !rest.contains('/')
+        && !rest
+            .split('\\')
+            .any(|name| name.is_empty() || name.ends_with(['.', ' ']))
+        && refused(rest).is_none();
+    plain.then_some(rest)
+}
+
 /// Native absolute paths for filesystem operations on non-Windows builds of the core.
 /// Keep Windows drive syntax separate and reject UNC and device spellings on every OS.
 pub(crate) fn posix_absolute(path: &str) -> bool {
@@ -131,6 +151,41 @@ mod tests {
             r"C:\x\LPT¹.jpg",
         ] {
             assert_eq!(refused(path), Some(Refusal::Device), "{path}");
+        }
+    }
+
+    #[test]
+    fn a_verbatim_drive_path_loses_only_its_prefix() {
+        assert_eq!(
+            without_verbatim_prefix(r"\\?\C:\ProgramData\Rubylight\covers\a.png"),
+            Some(r"C:\ProgramData\Rubylight\covers\a.png")
+        );
+        assert_eq!(
+            without_verbatim_prefix(r"\\?\d:\Games\cover.jpg"),
+            Some(r"d:\Games\cover.jpg")
+        );
+        for path in [
+            // Network, device and other verbatim paths stay refused.
+            r"\\?\UNC\server\share\x.png",
+            r"\\?\GLOBALROOT\Device\HarddiskVolume1\x.png",
+            r"\\.\C:\x.png",
+            r"\\?\C:\x\NUL.png",
+            // Windows does not resolve these after `\\?\`, so they would change meaning.
+            r"\\?\C:\x\..\y.png",
+            r"\\?\C:\x\.\y.png",
+            r"\\?\C:\x/y.png",
+            r"\\?\C:\x.\y.png",
+            r"\\?\C:\x \y.png",
+            r"\\?\C:\x\\y.png",
+            r"\\?\C:\x\y.png.",
+            r"\\?\C:\x\",
+            r"\\?\C:",
+            // Not verbatim at all.
+            r"C:\x.png",
+            r"\\server\share\x.png",
+            "",
+        ] {
+            assert_eq!(without_verbatim_prefix(path), None, "{path}");
         }
     }
 

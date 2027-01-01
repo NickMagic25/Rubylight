@@ -3,8 +3,10 @@
 //! Windows' job object is a cgroup of its own below the host's delegated one where systemd gives
 //! the host one, and otherwise an environment marker every descendant inherits.
 
+mod addresses;
 pub mod boot;
 mod control;
+pub(crate) mod early_controllers;
 mod inspect;
 mod job;
 mod seat;
@@ -17,9 +19,9 @@ pub mod suspend_watch;
 pub(crate) use control::Event;
 pub use control::{CommandCancellation, HostShutdown, StopSignal, request_stop};
 pub use inspect::{
-    PinnedProcess, PinnedProcess as AudioProcess, Usage, command_arguments, command_target,
-    creation_time, environment_of, find_program, image_path, now, processes, session_processes,
-    shell_command, steam_command, stop_processes, usage,
+    PinnedProcess, PinnedProcess as AudioProcess, Usage, adopt_games_folders, command_arguments,
+    command_target, creation_time, environment_of, find_program, image_path, now, processes,
+    session_processes, shell_command, steam_command, stop_processes, usage,
 };
 pub(crate) use inspect::{belongs_to, environment, quoted, variable, words};
 pub(crate) use inspect::{pidfd, pids, stat, wait_fd};
@@ -28,7 +30,7 @@ pub use rubylight_linux_desktop::gamescope;
 pub use seat::*;
 pub use security::*;
 pub use session::*;
-pub use spawn::{PipedChild, Process, user_environment};
+pub use spawn::{PipedChild, Process, gamescope_available, user_environment};
 
 use std::path::Path;
 

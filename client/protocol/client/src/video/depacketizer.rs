@@ -1,6 +1,9 @@
 //! Frame reassembly from the RTP queue's ordered packets: frame headers, Annex B parsing for
 //! H.264 and HEVC, the IDR and RFI wait states, and loss reporting. Port of
 //! `VideoDepacketizer.c` and Nightjar's `android_depacketizer.c` (PyroWave record envelopes).
+//! Modified 2026-12-30 for [Rubylight](https://github.com/RamazanKara/Rubylight)
+//! to record the first whole frame skipped during startup and to go on after wrong numbers.
+//! Modified 2026-12-31 to put parameter sets that run over a packet's edge together again.
 
 mod annexb;
 mod pyrowave;
@@ -74,6 +77,8 @@ pub(super) struct Depacketizer {
     drop_state_pending: bool,
     idr_frame_processed: bool,
     consecutive_frame_drops: u32,
+    /// A frame whose final block reached us intact, yet could not end the IDR wait.
+    pub(super) first_skipped: Option<u32>,
     /// The decode queue overflowed and since then only whole frames were dropped, waiting for
     /// the key frame it requested: those are the decoder's backlog, not network loss. Any other
     /// drop (a lost or abandoned frame) ends it.
@@ -87,6 +92,10 @@ pub(super) struct Depacketizer {
 
     /// The SEI ranges a key frame's first packet holds back, kept for its capacity.
     held: Vec<Range<usize>>,
+
+    /// The first packet of a key frame ended within its headers. The frame keeps them as they
+    /// came, for [`Self::finish_split_headers`]. Set anew by each frame's first packet.
+    split_headers: bool,
 
     /// Packets of the frame in progress processed ahead of its last block
     /// ([`Self::queue_ahead`]), and the state from before the first of them.
@@ -169,11 +178,13 @@ impl Depacketizer {
             drop_state_pending: false,
             idr_frame_processed: false,
             consecutive_frame_drops: 0,
+            first_skipped: None,
             decoder_overflow: false,
             pyro_last_block: 0,
             pyro_last_block_ended: false,
             pyro_header_buf: Vec::new(),
             held: Vec::new(),
+            split_headers: false,
             ahead: 0,
             rewind_to: Rewind::default(),
         }
@@ -404,6 +415,11 @@ impl Depacketizer {
             || (flags & FLAG_SOF == 0 && stream_packet_index != expected_index)
         {
             self.abandon_frame(frame_index, io);
+            if flags & FLAG_SOF != 0 {
+                // An earlier packet with a damaged index moved it ahead. The next picture counts
+                // on from here again.
+                self.last_packet_in_stream = stream_packet_index;
+            }
             return;
         }
 
@@ -418,6 +434,7 @@ impl Depacketizer {
             self.decoding_frame = true;
             self.frame_type = FrameType::P;
             self.frame_after_invalidation = false;
+            self.split_headers = false;
             self.first_packet_receive_time_us = receive_time_us;
 
             // Some Sunshine versions send no PTS; synthesize one from the receive time.
@@ -543,14 +560,16 @@ impl Depacketizer {
 
         if self.codec != Codec::Opaque {
             if first_packet && self.is_idr_frame_start(data, cur) {
-                self.process_avc_hevc_payload_slow(data, cur, sei);
+                self.process_avc_hevc_payload_slow(data, cur, sei, last_packet);
             } else {
-                // Intel's H.264 Media Foundation encoder prepends a PPS to each P-frame.
+                // Intel's H.264 encoders prepend their PPS to each P-frame, one or several.
                 if first_packet && self.is_picture_parameter_set_nal(data, cur) {
                     if !sei.is_empty() {
                         self.queue_fragment(&data[sei]);
                     }
-                    Self::skip_to_next_nal_or_end(data, &mut cur);
+                    while self.is_picture_parameter_set_nal(data, cur) {
+                        Self::skip_to_next_nal_or_end(data, &mut cur);
+                    }
                 } else {
                     cur.length += cur.offset - sei.start;
                     cur.offset = sei.start;
@@ -573,12 +592,11 @@ impl Depacketizer {
         if last_packet {
             self.decoding_frame = false;
             self.next_frame_number = frame_index.wrapping_add(1);
-            if !first_packet && self.codec != Codec::Opaque {
-                self.finish_split_key_prefix();
-            }
+            self.finish_split_headers();
 
             if self.waiting_for_idr_frame || self.waiting_for_ref_inval_frame {
                 if self.waiting_for_idr_frame {
+                    self.first_skipped.get_or_insert(frame_index);
                     // Request the key frame only once a frame arrived whole, when the network
                     // has likely recovered.
                     if self.waiting_for_next_successful_frame {
@@ -641,6 +659,29 @@ impl Depacketizer {
         } else if !already_reported {
             self.detected_frame_loss(io, frame_number);
         }
+    }
+
+    /// The stream is at picture `frame`, whose first packet has `stream_packet_index`, although
+    /// later numbers were seen: forget those, and ask for a key frame unless every picture is one.
+    pub(super) fn restart_at<S: VideoSink>(
+        &mut self,
+        frame: u32,
+        stream_packet_index: u32,
+        io: &mut Io<S>,
+    ) {
+        self.rewind();
+        self.start_frame_number = frame;
+        self.next_frame_number = frame;
+        self.last_packet_in_stream = stream_packet_index.wrapping_sub(1) & 0xFF_FFFF;
+        if self.records {
+            self.cleanup_frame_state();
+            return;
+        }
+        self.waiting_for_idr_frame = true;
+        self.waiting_for_ref_inval_frame = false;
+        self.waiting_for_next_successful_frame = false;
+        self.drop_frame_state(io);
+        io.sink.signal(VideoSignal::RequestIdr);
     }
 
     /// Processes a whole frame reassembled from GF(2^16) FEC blocks, swapping `gf.data` directly
@@ -753,7 +794,7 @@ impl Depacketizer {
             }
             sei.end = cur.offset;
             if self.is_idr_frame_start(&gf.data, cur) {
-                self.process_avc_hevc_payload_slow(&gf.data, cur, sei);
+                self.process_avc_hevc_payload_slow(&gf.data, cur, sei, true);
             } else {
                 let mut had_pps = false;
                 if self.is_picture_parameter_set_nal(&gf.data, cur) {
@@ -761,7 +802,9 @@ impl Depacketizer {
                     if !sei.is_empty() {
                         self.queue_fragment(&gf.data[sei]);
                     }
-                    Self::skip_to_next_nal_or_end(&gf.data, &mut cur);
+                    while self.is_picture_parameter_set_nal(&gf.data, cur) {
+                        Self::skip_to_next_nal_or_end(&gf.data, &mut cur);
+                    }
                 } else {
                     cur.length += cur.offset - sei.start;
                     cur.offset = sei.start;
@@ -785,6 +828,7 @@ impl Depacketizer {
         self.next_frame_number = frame_index.wrapping_add(1);
         if self.waiting_for_idr_frame || self.waiting_for_ref_inval_frame {
             if self.waiting_for_idr_frame {
+                self.first_skipped.get_or_insert(frame_index);
                 if self.waiting_for_next_successful_frame {
                     io.sink.signal(VideoSignal::RequestIdr);
                 }

@@ -51,6 +51,7 @@ fn launch(role: butterpollo_session::session::Role) -> crate::state::Launch {
         host_audio: false,
         requested_rate: 0,
         options: Default::default(),
+        curtain: Default::default(),
         audio_preparation: Default::default(),
         preparing: Default::default(),
         transport: Default::default(),
@@ -166,6 +167,19 @@ fn install_now_does_not_wait_for_an_idle_host() {
     assert_eq!(h.updates.lock().unwrap()["idle_since"], 0);
 }
 #[test]
+fn an_update_waits_until_the_usb_driver_is_installed() {
+    let f = Fixture::new();
+    let h = &f.host;
+    *h.updates.lock().unwrap() = json!({"phase":"ready","idle_since":0,"now":true});
+    let installing = h.usb_setup.installing();
+    poll(h);
+    assert_eq!(h.updates.lock().unwrap()["phase"], "ready");
+    drop(installing);
+    // On to the installer, which this test host, no installed service, refuses.
+    poll(h);
+    assert_eq!(h.updates.lock().unwrap()["phase"], "failed");
+}
+#[test]
 fn the_installer_is_hashed_with_no_lock_held_and_checked_again_after() {
     let f = Fixture::new();
     let h = &f.host;
@@ -273,7 +287,7 @@ fn disabling_automatic_updates_cancels_an_automatic_queue_only() {
     }
     assert!(!status(h)["install_supported"].as_bool().unwrap());
     assert!(status(h)["installed_by"].is_null(), "nobody's package");
-    assert_eq!(status(h)["update_check_interval"], 3600);
+    assert_eq!(status(h)["update_check_interval"], 86400);
     h.config
         .write()
         .unwrap()
@@ -281,6 +295,143 @@ fn disabling_automatic_updates_cancels_an_automatic_queue_only() {
         .insert("update_check_interval".into(), "0".into());
     assert_eq!(status(h)["update_check_interval"], 0);
     assert!(queue(h, false, false, None).is_err());
+}
+#[cfg(target_os = "linux")]
+#[test]
+fn an_installation_blocks_nobody_and_says_how_it_ended() {
+    fn refusal(code: Option<i32>, said: &str) -> anyhow::Error {
+        anyhow::anyhow!("{code:?} {}", said.trim())
+    }
+    for (script, limit, phase, error) in [
+        ("exec sleep 0.4", 0, "failed", Some("None ")),
+        ("sleep 0.3", 20, "installed", None),
+        (
+            "sleep 0.3; echo no >&2; exit 3",
+            20,
+            "failed",
+            Some("Some(3) no"),
+        ),
+    ] {
+        let f = Fixture::new();
+        let h = &f.host;
+        let package = h.directory.join(".staging/download-x/package");
+        std::fs::create_dir_all(package.parent().unwrap()).unwrap();
+        std::fs::write(&package, "x").unwrap();
+        let child = std::process::Command::new("sh")
+            .args(["-c", script])
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let limit = Duration::from_secs(limit);
+        h.updates.lock().unwrap()["phase"] = json!("installing");
+        follow(h, child, &package, "v900.0.0", limit, refusal, || {});
+        // The console, a device and a launch need these meanwhile.
+        assert!(h.updates.try_lock().is_ok() && h.launch_transition.try_lock().is_ok());
+        let began = Instant::now();
+        // The state follows the record.
+        while (last_install(&h.directory).is_null()
+            || error.is_some() && h.updates.lock().unwrap()["phase"] == "installing")
+            && began.elapsed() < Duration::from_secs(60)
+        {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let record = last_install(&h.directory);
+        assert_eq!(record["phase"], phase, "{script}");
+        assert_eq!(record["version"], "v900.0.0");
+        assert_eq!(record["error"].as_str(), error);
+        let state = h.updates.lock().unwrap();
+        assert_eq!(state["phase"] == "failed", error.is_some());
+        assert!(!h.directory.join(".staging").exists());
+    }
+}
+fn release(tag: &str) -> Value {
+    let version = tag.trim_start_matches('v');
+    json!({"tag_name":tag,"prerelease":tag.contains('-'),"body":"New things","assets":[
+        {"name":format!("rubylight-setup-{version}.exe")},
+        {"name":format!("rubylight-{version}-linux-x86_64.deb")}]})
+}
+/// What a release check leaves while a full release and a newer beta are out.
+fn found_a_beta(h: &Shared, phase: &str) {
+    *h.updates.lock().unwrap() = json!({"checking":false,"checked_at":now(),"phase":phase,
+        "queued_version":"v900.0.1-beta.2","download_id":"d","partial":"setup.exe",
+        "update_available":true,"latest_version":"v900.0.1-beta.2",
+        "releases":[release("v900.0.1-beta.2"), release("v900.0.0")]});
+}
+/// Saves Beta releases as the console does.
+fn switch_betas(h: &Shared, on: bool) {
+    let before = h.config.read().unwrap().clone();
+    h.config
+        .write()
+        .unwrap()
+        .values
+        .insert("notify_pre_releases".into(), on.to_string());
+    crate::maintenance::settings_saved(h, &before);
+}
+#[test]
+fn turning_beta_releases_off_takes_a_beta_back_everywhere() {
+    let f = Fixture::new();
+    let h = &f.host;
+    // A stream holds back the check that would follow, so nothing is asked here.
+    h.sessions
+        .lock()
+        .unwrap()
+        .queue(launch(butterpollo_session::session::Role::Stream))
+        .unwrap();
+    switch_betas(h, true);
+    for (phase, after) in [
+        ("waiting", "idle"),
+        ("downloading", "idle"),
+        ("ready", "idle"),
+        ("installing", "installing"),
+    ] {
+        found_a_beta(h, phase);
+        switch_betas(h, false);
+        let state = status(h);
+        assert_eq!(state["latest_version"], "v900.0.0", "{phase}");
+        assert_eq!(state["releases"].as_array().unwrap().len(), 1);
+        assert_eq!(state["update_available"], true);
+        assert_eq!(state["phase"], after);
+        assert_eq!(state["download_id"].is_null(), after == "idle");
+        switch_betas(h, true);
+    }
+    // Nothing else is out: nothing is offered.
+    found_a_beta(h, "idle");
+    h.updates.lock().unwrap()["releases"]
+        .as_array_mut()
+        .unwrap()
+        .pop();
+    switch_betas(h, false);
+    assert_eq!(status(h)["update_available"], false);
+    assert!(status(h)["latest_version"].is_null());
+}
+#[test]
+fn switching_beta_releases_checks_at_once_or_after_the_stream() {
+    let f = Fixture::new();
+    let h = &f.host;
+    h.sessions
+        .lock()
+        .unwrap()
+        .queue(launch(butterpollo_session::session::Role::Stream))
+        .unwrap();
+    for time in ["", "04:00"] {
+        set_time(h, time);
+        for on in [true, false] {
+            found_a_beta(h, "idle");
+            assert_ne!(next_check(h), Some(0));
+            switch_betas(h, on);
+            assert_eq!(status(h)["deferred"], true, "{time:?} {on}");
+            assert_eq!(next_check(h), Some(0));
+            // Another setting is no reason.
+            found_a_beta(h, "idle");
+            let before = h.config.read().unwrap().clone();
+            crate::maintenance::settings_saved(h, &before);
+            assert_ne!(next_check(h), Some(0));
+        }
+    }
+    // Automatic checks are off: the player looks with Check now.
+    set_interval(h, "0");
+    switch_betas(h, true);
+    assert_eq!(next_check(h), None);
 }
 fn set_interval(h: &Shared, seconds: &str) {
     h.config
@@ -354,19 +505,16 @@ fn repeated_failures_back_off_up_to_the_interval() {
 fn a_changed_interval_applies_without_a_restart_and_a_failed_check_is_retried() {
     let f = Fixture::new();
     let h = &f.host;
-    // Checked two hours ago: due with the default hourly interval.
+    // Checked two hours ago: not due yet with the default, once a day.
     let t = now();
     *h.updates.lock().unwrap() =
         json!({"checking":false,"check_failed":false,"checked_at":t - 7200});
-    assert!(check_due(h));
-    assert_eq!(status(h)["next_check_at"], t - 7200 + 3600);
-    // A daily interval is not due yet.
-    set_interval(h, "86400");
     assert!(!check_due(h));
     assert_eq!(status(h)["next_check_at"], t - 7200 + 86400);
     // The user picks the minimum: due now, same running host.
     set_interval(h, "3600");
     assert!(check_due(h));
+    assert_eq!(status(h)["next_check_at"], t - 7200 + 3600);
     // Turned off.
     set_interval(h, "0");
     assert!(!check_due(h));
@@ -486,46 +634,82 @@ fn a_time_of_day_decides_the_check_in_place_of_the_interval() {
     assert!(!check_due(h));
     assert_eq!(status(h)["deferred"], true);
 }
-#[test]
-fn the_daily_check_counts_the_last_check_before_a_restart() {
-    let f = Fixture::new();
-    let h = &f.host;
-    let t = now();
-    let time = hours_ago(4);
-    // Never checked: at once.
-    set_time(h, &time);
-    assert!(check_due(h));
-    // A check two hours ago succeeded; then the host restarts.
-    h.updates.lock().unwrap()["checked_at"] = json!(t - 2 * 3600);
-    remember_check(h);
-    let saved = butterpollo_session::state::load_json(&h.aliases_path, json!(null)).unwrap();
-    assert_eq!(saved["root"][LAST_CHECK], t - 2 * 3600);
+/// The host started again: its last check was `hours` ago and found a newer release. `change` is
+/// what differs since.
+fn restarted(f: &Fixture, hours: u64, change: impl FnOnce(&Shared)) -> Shared {
+    *f.host.updates.lock().unwrap() = json!({"checking":false,"checked_at":now() - hours * 3600,
+        "update_available":true,"latest_version":"v900.0.0",
+        "releases":[release("v900.0.0"), release("v899.0.0")]});
+    remember_check(&f.host, false);
     let again =
         crate::state::Host::load(f.directory.clone(), f.directory.join("assets"), None).unwrap();
     assert_eq!(again.updates.lock().unwrap()["checked_at"], 0);
+    change(&again);
+    crate::maintenance::resume_check(&again);
+    again
+}
+#[test]
+fn a_restart_neither_checks_again_nor_forgets_the_newer_release() {
+    let f = Fixture::new();
+    // Never checked: at once.
+    crate::maintenance::resume_check(&f.host);
+    assert!(check_due(&f.host));
+    let t = now();
+    let h = restarted(&f, 5, |_| {});
+    assert!(!check_due(&h));
+    let state = status(&h);
+    assert_eq!(state["update_available"], true);
+    assert_eq!(state["latest_version"], "v900.0.0");
+    assert_eq!(state["releases"][0]["body"], "New things");
+    let next = state["next_check_at"].as_u64().unwrap();
+    assert!((t + 19 * 3600..t + 19 * 3600 + 60).contains(&next));
+}
+#[test]
+fn a_start_checks_at_once_when_the_last_check_no_longer_counts() {
+    let f = Fixture::new();
+    let checks = |hours, change: &dyn Fn(&Shared)| {
+        let h = restarted(&f, hours, change);
+        assert!(status(&h)["latest_version"].is_null());
+        check_due(&h)
+    };
+    assert!(checks(25, &|_| {}), "a day is over");
+    assert!(checks(2, &|h| set_interval(h, "3600")), "an hour is over");
+    let betas = |h: &Shared| {
+        let mut config = h.config.write().unwrap();
+        config
+            .values
+            .insert("notify_pre_releases".into(), "true".into());
+    };
+    assert!(checks(2, &betas), "it didn't look at betas");
+    let older = |h: &Shared| {
+        let mut aliases = h.aliases.lock().unwrap();
+        aliases["root"].as_object_mut().unwrap().remove(LAST_FOUND);
+    };
+    assert!(checks(2, &older), "an older version kept only the time");
+    // Automatic checks are off.
+    assert!(!checks(2, &|h| set_interval(h, "0")));
+}
+#[test]
+fn the_daily_check_counts_the_last_check_before_a_restart() {
+    let f = Fixture::new();
+    let time = hours_ago(4);
     // Today's check is done: the restarted host waits for tomorrow's time.
-    set_time(&again, &time);
-    assert!(!check_due(&again));
-    assert!(status(&again)["next_check_at"].as_u64().unwrap() > t);
-    // With an interval it checks at every start, as before.
-    set_time(&again, "");
-    assert!(check_due(&again));
-    // A restart after the time passed catches the check up.
-    again.aliases.lock().unwrap()["root"][LAST_CHECK] = json!(t - 8 * 3600);
-    set_time(&again, &time);
-    assert!(check_due(&again));
+    let h = restarted(&f, 2, |h| set_time(h, &time));
+    assert!(!check_due(&h));
+    assert!(status(&h)["next_check_at"].as_u64().unwrap() > now());
     // A check that failed in this run is retried by its own time, not
     // held back by the one remembered.
-    again.aliases.lock().unwrap()["root"][LAST_CHECK] = json!(t - 2 * 3600);
-    *again.updates.lock().unwrap() =
-        json!({"checking":false,"check_failed":true,"check_failures":1,"checked_at":t - 600});
-    assert!(check_due(&again));
+    *h.updates.lock().unwrap() =
+        json!({"checking":false,"check_failed":true,"check_failures":1,"checked_at":now() - 600});
+    assert!(check_due(&h));
+    // A restart after the time passed catches the check up.
+    assert!(check_due(&restarted(&f, 8, |h| set_time(h, &time))));
 }
 #[tokio::test]
 #[ignore = "downloads the official public installer; never executes it"]
 async fn official_release_download_verifies_with_github_digest() -> Result<()> {
     let f = Fixture::new();
-    let releases = release_list(&client(Duration::from_secs(35))?).await?;
+    let releases = release_list(&client(Duration::from_secs(35))?, false).await?;
     let candidate = releases
         .iter()
         .find_map(|r| installer(r).ok())
@@ -849,6 +1033,7 @@ mod hsc16_tests {
         assert_eq!(active_status["phase"], "active", "{active_status}");
         assert_eq!(active_status["ready"], true, "{active_status}");
         assert_blocked(h, "active Work session");
+        assert!(crate::auto_lock::busy_for_check(h, None));
 
         // 5. Detached Work session (controller disconnected; child apps still running).
         let _ = runtime

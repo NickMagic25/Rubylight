@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 use rubylight_vdisplay_proto::control::{self, AddRequest, MonitorStatus};
 use rubylight_vdisplay_proto::edid;
 use rubylight_vdisplay_proto::modes::{self, IdError, Mode, flatten};
+use rubylight_vdisplay_proto::own_sizes::{self, OwnSize};
 use wdk_sys::{NTSTATUS, WDFOBJECT, call_unsafe_wdf_function_binding, iddcx};
 
 use crate::frame_ring::RingHandles;
@@ -85,6 +86,8 @@ pub struct Monitor {
     modes: Mutex<Vec<Mode>>,
     /// The two sizes of a monitor created with `IOCTL_ADD_PAIR`, set before it exists.
     pair: OnceLock<[(u32, u32); 2]>,
+    /// The player's own sizes (`IOCTL_ADD_SIZES`), set before it exists.
+    own: OnceLock<Vec<OwnSize>>,
     /// Serializes optimistic mode updates so an older failed update cannot clobber a newer one.
     mode_gen: AtomicU64,
     /// The live swap-chain worker; dropping it joins the thread.
@@ -124,7 +127,9 @@ impl Drop for DdiGuard<'_> {
     }
 }
 
-const DDI_DRAIN_BUDGET: Duration = Duration::from_secs(2);
+// Allow the five-second swap worker join to complete. Never depart a
+// monitor while a callback still owns its borrowed framework handles.
+const DDI_DRAIN_BUDGET: Duration = Duration::from_secs(6);
 const RING_CLEAR_WAIT_BUDGET: Duration = Duration::from_secs(2);
 
 fn take<T>(slot: &Mutex<Option<T>>) -> Option<T> {
@@ -134,10 +139,16 @@ fn take<T>(slot: &Mutex<Option<T>>) -> Option<T> {
 impl Monitor {
     fn updated_modes(&self, width: u32, height: u32, applied: u32, history: &[Mode]) -> Vec<Mode> {
         // A custom rate can be slower than the stream. Only this arrival's
-        // advertised rate may raise the ceiling, never a previous session's.
+        // advertised rate may raise the ceiling, never a previous session's. One within 1 Hz
+        // is the same rate to a player, and Windows would mix the two up.
         let mut refresh_mhz = vec![applied];
-        if self.arrival_rate > applied {
+        if self.arrival_rate > applied + 1_000 {
             refresh_mhz.push(self.arrival_rate);
+        }
+        // Windows switches a display off whose current mode leaves the list, so the rates from
+        // before stay with a new one. Only the next offer at the same rate leaves them out.
+        if let Some(before) = history.first().filter(|m| m.refresh_mhz[..1] != [applied]) {
+            refresh_mhz.extend(&before.refresh_mhz);
         }
         modes::advertised_screens(
             self.pair.get(),
@@ -148,6 +159,15 @@ impl Monitor {
             },
             history,
         )
+    }
+
+    /// `modes` as Windows is told them: with the sizes for games and the player's own.
+    fn listed(&self, modes: Vec<Mode>) -> Vec<Mode> {
+        own_sizes::listed(modes, self.own.get().map_or(&[], Vec::as_slice))
+    }
+
+    pub fn listed_modes(&self) -> Vec<Mode> {
+        self.listed(self.modes())
     }
 
     pub(crate) fn pending(
@@ -172,6 +192,7 @@ impl Monitor {
             arrival_rate,
             modes: Mutex::new(modes),
             pair: OnceLock::new(),
+            own: OnceLock::new(),
             mode_gen: AtomicU64::new(0),
             swap: Mutex::new(None),
             ring: Mutex::new(None),
@@ -257,9 +278,22 @@ impl Monitor {
         Ok(displaced)
     }
 
-    #[must_use]
-    pub fn take_swap(&self) -> Option<SwapChainProcessor> {
-        take(&self.swap)
+    /// The slot is empty while a callback joins the previous worker.
+    /// Keep monitor departure behind that join even when the registry
+    /// already lost this monitor (the owner closed its last handle).
+    pub fn take_swap(&self) -> Option<(Option<SwapChainProcessor>, DdiGuard<'_>)> {
+        let guard = self.ddi()?;
+        Some((take(&self.swap), guard))
+    }
+
+    /// Keep the guard through the join.
+    pub fn stop_swap(&self) -> bool {
+        let Some((worker, _guard)) = self.take_swap() else {
+            return false;
+        };
+        let had = worker.is_some();
+        drop(worker);
+        had
     }
 
     pub fn has_swap_chain(&self) -> bool {
@@ -607,7 +641,9 @@ impl Monitor {
                     self.ddi_inflight.load(Ordering::SeqCst),
                     DDI_DRAIN_BUDGET.as_millis()
                 );
-                break;
+                // The INF disables process sharing. A hung DDI leaves no
+                // safe way to release this monitor in the current process.
+                std::process::abort();
             }
             std::thread::sleep(Duration::from_millis(1));
         }
@@ -727,7 +763,8 @@ pub fn target_mode2(width: u32, height: u32, refresh_mhz: u32) -> iddcx::IDDCX_T
     }
 }
 
-/// `IOCTL_ADD`, or with the `other` size `IOCTL_ADD_PAIR`: create and arrive `owner`'s monitor.
+/// `IOCTL_ADD`, `IOCTL_ADD_PAIR` with the `other` size or `IOCTL_ADD_SIZES` with the player's
+/// `own` ones: create and arrive `owner`'s monitor.
 /// Returns `(monitor_id, target_id, adapter_luid_low, adapter_luid_high)`, or the status to fail
 /// the IOCTL with.
 ///
@@ -738,6 +775,7 @@ pub fn create_monitor(
     owner: u32,
     req: &AddRequest,
     other: Option<(u32, u32)>,
+    own: &[OwnSize],
 ) -> Result<(u32, u32, u32, i32), NTSTATUS> {
     // No adapter yet: busy, so the host retries instead of reporting the display missing.
     let adapter = crate::adapter::adapter().ok_or(crate::STATUS_DEVICE_BUSY)?;
@@ -773,6 +811,7 @@ pub fn create_monitor(
     if let Some(pair) = pair {
         let _ = monitor.pair.set(pair);
     }
+    let _ = monitor.own.set(own.to_vec());
 
     let lum = edid::ClientLuminance {
         max_nits: req.max_luminance_nits,
@@ -878,8 +917,9 @@ pub fn create_monitor(
 }
 
 /// `IOCTL_UPDATE_MODES`: lead the live monitor's list with a new mode and push the target
-/// list with `IddCxMonitorUpdateModes2`. The list is a union (the OS pins the settable set at
-/// arrival), and the stored list reverts if the DDI fails. The DDI runs with no lock held:
+/// list with `IddCxMonitorUpdateModes2`. Sizes stay listed (the OS pins the settable set at
+/// arrival, see [`modes::described_modes`]), rates only until the same rate is offered again ([`Monitor::updated_modes`]), and
+/// the stored list reverts if the DDI fails. The DDI runs with no lock held:
 /// it re-enters the mode callbacks.
 pub fn update_monitor_modes(
     owner: u32,
@@ -907,7 +947,7 @@ pub fn update_monitor_modes(
             epoch,
         )
     };
-    let new_modes = modes::with_game_sizes(new_modes);
+    let new_modes = m.listed(new_modes);
     let mut targets: Vec<iddcx::IDDCX_TARGET_MODE2> = flatten(&new_modes)
         .map(|item| target_mode2(item.width, item.height, item.refresh_mhz))
         .collect();
@@ -973,7 +1013,7 @@ pub fn suspend_capture() {
         // Never invoke `IddCxMonitorSetupHardwareCursor` during `EvtDeviceD0Exit`; only stop
         // the worker and drop host handles, matching `take_swap`/`take_ring`.
         monitor.clear_hardware_cursor_local(0, false);
-        drop(monitor.take_swap());
+        monitor.stop_swap();
         drop(monitor.take_ring());
     }
 }

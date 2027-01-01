@@ -954,6 +954,50 @@ static void t_uevents(void)
 	teardown(&s);
 }
 
+/* A display that changes all the time doesn't bury udev, and the last change is reported. */
+static void t_change_events(void)
+{
+	struct rvd_mode m = mode(640, 480, 60, 1);
+	struct rvd_configure cfg = { .mask = RVD_CONFIGURE_MODES, .modes_ptr = PTR(&m), .mode_count = 1 };
+	unsigned int events = 0, changes = 0;
+	int uevents = uevent_open();
+	struct setup s;
+	uint64_t start;
+
+	CHECK(uevents >= 0);
+	setup_flags(&s, 640, 480, 60, 1, 0);
+	CHECK(uevent_hotplug(uevents, s.in.connector_id, 1000));
+
+	/* A single one at once, and only once */
+	start = now_ns();
+	EQ(xioctl(s.fd, RVD_IOC_CONFIGURE, &cfg), 0);
+	CHECK(uevent_hotplug(uevents, s.in.connector_id, 1000));
+	CHECK(now_ns() - start < 5000000);
+	EQ(uevent_hotplug(uevents, 0, 50), 0);
+
+	for (start = now_ns(); now_ns() - start < 500000000; changes++) {
+		EQ(xioctl(s.fd, RVD_IOC_CONFIGURE, &cfg), 0);
+		while (uevent_hotplug(uevents, s.in.connector_id, 0))
+			events++;
+	}
+	note("%u changes, %u events", changes, events);
+	CHECK(changes > 1000);
+	CHECK(events > 10 && events <= 102);	/* two in 10 ms at most */
+
+	/* The last of several is reported after it */
+	while (uevent_hotplug(uevents, 0, 50))
+		;
+	EQ(xioctl(s.fd, RVD_IOC_CONFIGURE, &cfg), 0);
+	CHECK(uevent_hotplug(uevents, s.in.connector_id, 1000));
+	m = mode(800, 600, 60, 1);
+	EQ(xioctl(s.fd, RVD_IOC_CONFIGURE, &cfg), 0);
+	CHECK(uevent_hotplug(uevents, s.in.connector_id, 1000));
+	CHECK(comp_probe(&s.c));
+	EQ(s.c.mode.hdisplay, 800);
+	EQ(uevent_hotplug(uevents, 0, 50), 0);
+	teardown(&s);
+}
+
 /* The compositor never takes a new client's monitor for the last client's. */
 static void t_identity(void)
 {
@@ -1763,6 +1807,116 @@ static void t_import_udmabuf(void)
 	teardown(&s);
 }
 
+/* A dumb buffer of any card with a picture in it, as a DMA-BUF */
+static int foreign_buffer(int card, uint32_t width, uint32_t height, uint32_t seed, uint32_t *pitch)
+{
+	struct drm_mode_create_dumb dumb = { .width = width, .height = height, .bpp = 32 };
+	uint64_t offset;
+	uint8_t *map;
+	int dmabuf;
+
+	EQ(drmIoctl(card, DRM_IOCTL_MODE_CREATE_DUMB, &dumb), 0);
+	EQ(drmModeMapDumbBuffer(card, dumb.handle, &offset), 0);
+	map = mmap(NULL, dumb.size, PROT_READ | PROT_WRITE, MAP_SHARED, card, offset);
+	CHECK(map != MAP_FAILED);
+	for (uint64_t i = 0; i < (uint64_t)dumb.pitch * height; i++)
+		map[i] = pattern(seed, i);
+	munmap(map, dumb.size);
+	EQ(drmPrimeHandleToFD(card, dumb.handle, DRM_CLOEXEC | DRM_RDWR, &dmabuf), 0);
+	EQ(drmCloseBufferHandle(card, dumb.handle), 0);
+	*pitch = dumb.pitch;
+	return dmabuf;
+}
+
+/* A picture and a cursor image in another card's buffers, or in our own come back */
+static void show_foreign(struct setup *s, int card, const char *name, bool own)
+{
+	static uint8_t image[64 * 64 * 4];
+	struct rvd_cursor cur = { .image_ptr = PTR(image), .image_len = sizeof(image) };
+	uint32_t pitch, cursor_pitch;
+	struct buffer cursor;
+	int dmabuf = foreign_buffer(card, 640, 480, 71, &pitch);
+	int arrow = foreign_buffer(card, 64, 64, 72, &cursor_pitch);
+
+	for (uint32_t flags = 0; flags <= DRM_MODE_FB_MODIFIERS; flags += DRM_MODE_FB_MODIFIERS) {
+		struct rvd_acquire a;
+		struct buffer b;
+		uint8_t *map;
+
+		import(s, &b, dmabuf, 640, 480, pitch, 0, flags);
+		EQ(comp_modeset(&s->c, &b), 0);
+		EQ(acquire(s->fd, RVD_ACQUIRE_EXPORT, &a), 0);
+		if (!!(a.frame_flags & RVD_FRAME_IMPORTED) == own)
+			fail("%s is taken for %s", name, own ? "another card's" : "our own");
+		EQ(!!(a.frame_flags & RVD_FRAME_NO_MODIFIER), !flags && !own);
+		if (!own)
+			CHECK(same_file(a.fds[0], dmabuf));
+		map = mmap(NULL, (size_t)pitch * 480, PROT_READ, MAP_SHARED, a.fds[0], 0);
+		CHECK(map != MAP_FAILED);
+		for (uint64_t i = 0; i < (uint64_t)pitch * 480; i++)
+			if (map[i] != pattern(71, i))
+				fail("%s: byte %llu is wrong", name, (unsigned long long)i);
+		munmap(map, (size_t)pitch * 480);
+		close_fds(&a);
+		EQ(release(s->fd, a.frame_id, NULL), 0);
+		buffer_free(s->c.fd, &b);
+	}
+
+	/* The driver maps this one itself. */
+	cursor = (struct buffer){ .width = 64, .height = 64, .format = DRM_FORMAT_ARGB8888,
+				  .pitch = cursor_pitch };
+	EQ(drmPrimeFDToHandle(s->c.fd, arrow, &cursor.handle), 0);
+	EQ(buffer_add_fb(s->c.fd, &cursor, 0), 0);
+	EQ(comp_modeset(&s->c, &s->b[0]), 0);
+	EQ(cursor_commit(s, &cursor, 1, 2, 0), 0);
+	EQ(xioctl(s->fd, RVD_IOC_CURSOR, &cur), 0);
+	EQ(cur.image_len, sizeof(image));
+	for (int y = 0; y < 64; y++)
+		for (int x = 0; x < 256; x++)
+			EQ(image[y * 256 + x], pattern(72, y * cursor_pitch + x));
+	EQ(cursor_commit(s, NULL, 0, 0, 0), 0);
+	buffer_free(s->c.fd, &cursor);
+	close(arrow);
+	close(dmabuf);
+	note("%s", name);
+}
+
+static void t_import_cards(void)
+{
+	int vgem = open_vgem(), others = 0;
+	struct setup s;
+
+	setup_lit(&s, 640, 480, 60);
+	for (int i = 0; i < 16; i++) {
+		struct drm_mode_create_dumb dumb = { .width = 64, .height = 64, .bpp = 32 };
+		drmVersionPtr version;
+		char path[32];
+		int fd;
+
+		snprintf(path, sizeof(path), "/dev/dri/card%d", i);
+		fd = open(path, O_RDWR | O_CLOEXEC);
+		if (fd < 0)
+			continue;
+		version = drmGetVersion(fd);
+		CHECK(version);
+		/* vgem makes them without the capability, which only cards with outputs have. */
+		if (!drmIoctl(fd, DRM_IOCTL_MODE_CREATE_DUMB, &dumb)) {
+			bool own = !strcmp(version->name, RVD_DRM_DRIVER_NAME);
+
+			/* Another file of our card: with the same one DRM finds its handle again. */
+			show_foreign(&s, fd, version->name, own);
+			others += !own;
+		}
+		drmFreeVersion(version);
+		close(fd);
+	}
+	teardown(&s);
+	if (vgem >= 0)
+		close(vgem);
+	if (!others)
+		skip("no other card with dumb buffers");
+}
+
 /* The compositor's GPU is still drawing when it commits. */
 static void t_fences(void)
 {
@@ -2284,6 +2438,7 @@ static const struct {
 	{ "color", t_color },
 	{ "transform", t_transform },
 	{ "uevents", t_uevents },
+	{ "change-events", t_change_events },
 	{ "identity", t_identity },
 	{ "grace", t_grace },
 	{ "pool", t_pool },
@@ -2300,6 +2455,7 @@ static const struct {
 	{ "at-vblank", t_at_vblank },
 	{ "standby", t_standby },
 	{ "import-udmabuf", t_import_udmabuf },
+	{ "import-cards", t_import_cards },
 	{ "fences", t_fences },
 	{ "crc", t_crc },
 	{ "unbind", t_unbind },

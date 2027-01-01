@@ -1,6 +1,6 @@
 // Generated from rust/core/config/settings.toml by tools/generated_docs.py; do not edit by hand.
 import { type Setting } from '../settings-types';
-import { amf, amfUsageCaution, coderWords, nvenc, on, qsv, read, switchWords, tristate } from './rules.gen';
+import { amf, amfUsageCaution, nvenc, on, qsv, read, switchWords, tristate } from './rules.gen';
 
 export const settings: Setting[] = [
   {
@@ -47,6 +47,17 @@ export const settings: Setting[] = [
     group: 'Encoder',
     control: { kind: 'toggle' },
     default: true,
+    advanced: true,
+  },
+  {
+    key: 'stream_gpu_priority',
+    label: 'GPU priority of the stream',
+    description: 'Automatic lets a PyroWave stream keep up while a game fills the graphics card; the game then draws fewer frames. Choose Normal if the game matters more.',
+    details: 'High also asks for it when Rubylight converts pictures itself, with every codec, if the graphics driver allows that. The hardware encoders keep their own priority. A change counts from the next stream.',
+    category: 'encoders',
+    group: 'Encoder',
+    control: { kind: 'select', options: [{ value: 'auto', label: 'Automatic' }, { value: 'normal', label: 'Normal' }, { value: 'high', label: 'High' }] },
+    default: 'auto',
     advanced: true,
   },
   {
@@ -195,22 +206,11 @@ export const settings: Setting[] = [
   {
     key: 'amd_enforce_hrd',
     label: 'Strict buffer limits (HRD)',
-    description: 'Strictly enforces the decoder buffer model to flatten bitrate spikes. May reduce image quality on some GPUs.',
+    description: 'Default limits bitrate spikes in constant bitrate modes only. This can reduce picture quality in busy scenes.',
     category: 'encoders',
     group: 'AMD AMF',
-    control: { kind: 'toggle' },
-    default: false,
-    inactiveHint: 'Applies when encoding with AMD AMF.',
-    visibleWhen: amf,
-  },
-  {
-    key: 'amd_coder',
-    label: 'H.264 entropy coding',
-    description: 'CABAC compresses H.264 more efficiently. Try CAVLC if an older device struggles to decode H.264.',
-    category: 'encoders',
-    group: 'AMD AMF',
-    control: { kind: 'select', options: [{ value: 'auto', label: 'Driver default' }, { value: 'cabac', label: 'CABAC' }, { value: 'cavlc', label: 'CAVLC' }] },
-    aliases: coderWords,
+    control: { kind: 'select', options: [{ value: 'auto', label: 'Default' }, { value: 'enabled', label: 'On' }, { value: 'disabled', label: 'Off' }] },
+    aliases: switchWords,
     default: 'auto',
     inactiveHint: 'Applies when encoding with AMD AMF.',
     visibleWhen: amf,
@@ -368,25 +368,14 @@ export const settings: Setting[] = [
   {
     key: 'nvenc_twopass',
     label: 'Multi-pass encoding',
-    description: 'A second pass helps control bitrate spikes but uses more GPU time. Try Off if the encoder falls behind.',
+    description: 'A second pass helps control bitrate spikes but uses more GPU time. Try Off or Quarter resolution below 120 fps if the encoder falls behind.',
+    details: 'Quarter resolution below 120 fps uses single-pass encoding for HEVC and AV1 streams at 119.88 fps or higher while keeping two-pass at lower rates and on H.264.',
     category: 'encoders',
     group: 'NVIDIA NVENC',
-    control: { kind: 'select', options: [{ value: 'disabled', label: 'Off' }, { value: 'quarter_res', label: 'Quarter resolution' }, { value: 'full_res', label: 'Full resolution' }] },
+    control: { kind: 'select', options: [{ value: 'disabled', label: 'Off' }, { value: 'below_120', label: 'Quarter resolution below 120 fps' }, { value: 'quarter_res', label: 'Quarter resolution' }, { value: 'full_res', label: 'Full resolution' }] },
     default: 'quarter_res',
     inactiveHint: 'Applies when encoding with NVIDIA NVENC.',
     visibleWhen: nvenc,
-  },
-  {
-    key: 'nvenc_high_refresh',
-    label: 'High refresh mode',
-    description: 'Use single-pass encoding for HEVC and AV1 streams at 120 fps or higher, including 119.88 fps. This can reduce encoder load at the cost of some detail.',
-    details: 'Uses the requested stream rate and takes effect on the next stream. An explicit Multi-pass encoding choice takes priority. Spatial adaptive quantization stays as configured.',
-    category: 'encoders',
-    group: 'NVIDIA NVENC',
-    control: { kind: 'toggle' },
-    default: false,
-    inactiveHint: 'Applies when encoding with NVIDIA NVENC (HEVC, AV1).',
-    visibleWhen: (values) => nvenc(values) && (read(values, 'hevc_mode', '0') !== '1' || read(values, 'av1_mode', '0') !== '1'),
   },
   {
     key: 'nvenc_spatial_aq',
@@ -477,18 +466,6 @@ export const settings: Setting[] = [
     advanced: true,
   },
   {
-    key: 'nvenc_h264_cavlc',
-    label: 'Use CAVLC for H.264',
-    description: 'Use simpler H.264 coding for older decoders. CAVLC needs more bandwidth than CABAC for the same quality.',
-    category: 'encoders',
-    group: 'NVIDIA NVENC',
-    control: { kind: 'toggle' },
-    default: false,
-    inactiveHint: 'Applies when encoding with NVIDIA NVENC.',
-    visibleWhen: nvenc,
-    advanced: true,
-  },
-  {
     key: 'nvenc_insert_filler_data',
     label: 'Insert filler data',
     description: 'Pad simple frames to keep a constant bitrate. Leave this off to save bandwidth when the picture barely changes.',
@@ -555,12 +532,12 @@ export const settings: Setting[] = [
   {
     key: 'nvenc_cuda_444_compute',
     label: 'Prepare NVIDIA 10-bit 4:4:4 beside the game',
-    description: "Lets an NVIDIA card convert 10-bit 4:4:4 pictures apart from the game's own graphics work. Leave it off unless such a stream stutters while a game fills the card.",
-    details: 'Only HEVC streams with native 4:4:4 color in HDR or 10-bit use it. The encoder waits for each picture to be ready, which can add delay. Turn it off again if colors look wrong or the picture stutters more. Applies when the next stream starts. If the graphics card or its driver cannot do it, or fails later, the same stream goes on in the usual way and shows the reason.',
+    description: "Lets an NVIDIA card convert 10-bit 4:4:4 pictures apart from the game's own graphics work. Turn it off if it adds delay or stutter.",
+    details: 'Only HEVC streams with native 4:4:4 color in HDR or 10-bit use it. The encoder waits for each picture to be ready, which can add delay. Turn it off if colors look wrong or the picture stutters more. Applies when the next stream starts. If the graphics card or its driver cannot do it, or fails later, the same stream goes on in the usual way and shows the reason.',
     category: 'encoders',
     group: 'NVIDIA NVENC',
     control: { kind: 'toggle' },
-    default: false,
+    default: true,
     inactiveHint: 'Applies when encoding with NVIDIA NVENC.',
     visibleWhen: nvenc,
     advanced: true,

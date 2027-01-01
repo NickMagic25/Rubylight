@@ -113,7 +113,7 @@ pub fn account_name(sid: &str) -> Option<String> {
     }
     uid_name(uid_of(sid)?)
 }
-fn uid_name(uid: u32) -> Option<String> {
+pub(super) fn uid_name(uid: u32) -> Option<String> {
     let mut buffer = vec![0u8; 16 * 1024];
     // SAFETY: the record and buffer are live and sized; the name is read before either goes.
     unsafe {

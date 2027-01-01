@@ -13,7 +13,7 @@ const {TestHost} = require('../host.cjs');
 
 const SSH = 'C:\\Windows\\System32\\OpenSSH\\ssh.exe';
 const SCP = 'C:\\Windows\\System32\\OpenSSH\\scp.exe';
-const TARGET = process.env.BUTTERPOLLO_LAPTOP || 'ramaz@192.168.4.12';
+const TARGET = process.env.BUTTERPOLLO_LAPTOP || 'you@192.168.6.12';
 // The address the echo window and the test host answer on. It is the ssh target's host unless
 // BUTTERPOLLO_LAPTOP_ADDRESS says otherwise (ssh through a name or a jump host, the LAN address here).
 const ADDRESS = process.env.BUTTERPOLLO_LAPTOP_ADDRESS || TARGET.split('@').pop();

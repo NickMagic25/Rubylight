@@ -266,6 +266,24 @@ test('Capture method lists only what this PC can run, and what is chosen', async
   assert.match(await source('pages/Settings.svelte'), /setting=\{offeredHere\(setting, model\.value, session\.metadata\)\}/);
 });
 
+test('Video encoder lists only the makers whose card this PC has, and what is chosen', async () => {
+  const { offeredHere } = await server.ssrLoadModule('/src/components/settings/values.ts');
+  const { schema } = await server.ssrLoadModule('/src/lib/settings-schema.ts');
+  const encoder = schema.settings.find((setting) => setting.key === 'encoder');
+  const offered = (value, metadata, linux = false) => offeredHere(encoder, value, metadata, linux).control.options.map((option) => option.value);
+  const all = encoder.control.options.map((option) => option.value);
+  const without = (...left) => all.filter((value) => !left.includes(value));
+  const pc = (...vendors) => ({ gpus: vendors.map((vendor) => ({ name: 'GPU', vendor })), features: {} });
+  for (const linux of [false, true]) {
+    assert.deepEqual(offered('auto', pc(0x10de), linux), without('amf', 'qsv'));
+    assert.deepEqual(offered('auto', pc(0x8086, 0x10de), linux), without('amf'));
+    assert.deepEqual(offered('auto', pc(0x1002), linux), without('nvenc', 'qsv'));
+    assert.deepEqual(offered('amf', pc(0x10de), linux), without('qsv'), 'a choice stays visible');
+    // A host that doesn't say, or lists no card, counts as able.
+    for (const unknown of [null, { gpus: null, features: {} }, pc()]) assert.deepEqual(offered('auto', unknown, linux), all);
+  }
+});
+
 test('Essentials offers the monitors choice only where streams can use a virtual display, gated as the categories are', async () => {
   const { withHostGates, virtualDisplayUsed } = await server.ssrLoadModule('/src/components/settings/values.ts');
   const { VIRTUAL_DISPLAY_OS, NATIVE_ENCODERS, NVIDIA_ENHANCEMENTS } = await server.ssrLoadModule('/src/lib/settings-types.ts');
@@ -294,5 +312,20 @@ test('Essentials offers the monitors choice only where streams can use a virtual
 test('pages call the library by its navigation name, Games', async () => {
   for (const name of ['pages/Stream.svelte', 'pages/Overview.svelte', 'pages/Library.svelte', 'App.svelte']) {
     assert.doesNotMatch(await source(name), /Games &(amp;)? apps/, name);
+  }
+});
+
+test('the microphone check stays on the Windows host and sends no recording to the browser', async () => {
+  const row = await source('components/settings/SettingRow.svelte');
+  assert.match(row, /windowsHost && setting.key === 'stream_mic'.*<MicrophoneCheck/);
+  const check = await source('components/settings/MicrophoneCheck.svelte');
+  assert.match(check, /api\.config\.testMicrophone\(\)/);
+  assert.match(check, /The virtual microphone received the test signal/);
+  assert.match(check, /Level .*peak_db/);
+  assert.match(check, /delay_ms === null[\s\S]*Delay couldn't be measured[\s\S]*Delay .*delay_ms/);
+  assert.match(check, /Choose \{result.endpoint\} in your game or voice app/);
+  assert.doesNotMatch(check, /getUserMedia|MediaRecorder|AudioContext/);
+  for (const field of ['endpoint', 'format', 'peak_db', 'delay_ms', 'clipped', 'error']) {
+    assert.ok(check.includes(field), field);
   }
 });

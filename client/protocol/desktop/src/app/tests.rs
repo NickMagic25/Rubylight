@@ -5,7 +5,7 @@ use super::*;
 #[test]
 fn a_pc_added_by_address_is_paired_once_it_answers() {
     use hosts::Reach::{Offline, Online, Unknown};
-    let step = |pc, busy, free, late| added_step(pc, busy, free, late);
+    let step = |pc, busy, free, late| added_step(pc, false, busy, free, late);
     // Asked, then answered.
     assert_eq!(
         step(Some((Unknown, false)), true, true, false),
@@ -60,6 +60,11 @@ fn a_pc_added_by_address_is_paired_once_it_answers() {
         step(Some((Online, false)), false, false, false),
         AddedStep::Done
     );
+    // A new certificate where the PC was: its card stays away until it is paired again.
+    let renewed = |busy, free| added_step(Some((Offline, false)), true, busy, free, false);
+    assert_eq!(renewed(true, true), AddedStep::Wait);
+    assert_eq!(renewed(false, true), AddedStep::Pair);
+    assert_eq!(renewed(false, false), AddedStep::Done);
 }
 
 /// Without Local Network access an iPhone or iPad reaches no address and says nothing of it.
@@ -163,6 +168,49 @@ fn a_manual_pc_recheck_uses_the_answer_even_when_the_worker_beats_the_next_frame
 }
 
 #[test]
+fn only_hdr_turned_on_by_hand_switches_the_screen() {
+    let by_hand = config::Settings {
+        hdr: true,
+        ..Default::default()
+    };
+    assert!(win_renderer::may_switch_screen_hdr(&by_hand, false));
+    assert!(
+        !win_renderer::may_switch_screen_hdr(&by_hand, true),
+        "Auto, and HDR turned on before 8.0.2, which the settings cannot tell apart"
+    );
+    let kept = config::Settings {
+        hdr_screen_switch: false,
+        ..by_hand
+    };
+    assert!(!win_renderer::may_switch_screen_hdr(&kept, false));
+    assert!(
+        !win_renderer::may_switch_screen_hdr(&Default::default(), false),
+        "SDR"
+    );
+}
+
+#[test]
+fn a_refused_screen_starts_no_hdr_stream_while_it_goes_back() {
+    assert!(win_renderer::start_takes_hdr(false, true));
+    assert!(!win_renderer::start_takes_hdr(false, false));
+    assert!(!win_renderer::start_takes_hdr(true, true));
+}
+
+#[test]
+fn a_refused_hdr_start_says_its_reason_first() {
+    let shown =
+        |failure| launch::refusal_text("HDR output unavailable", "On battery. Plug in.", failure);
+    assert_eq!(
+        shown(ui::Failure::NoHdr),
+        "On battery. Plug in.\n\nHDR output unavailable"
+    );
+    assert_eq!(
+        shown(ui::Failure::Start),
+        "HDR output unavailable\n\nOn battery. Plug in."
+    );
+}
+
+#[test]
 fn windows_only_uses_scrgb_swapchain_for_hdr_10bit_sdr_and_ai_on_hdr_display() {
     let default = config::Settings::default();
     // PyroWave, 4:4:4 and shader upscaling in 8-bit SDR stay on 8-bit BGRA.
@@ -222,7 +270,7 @@ fn windows_only_uses_scrgb_swapchain_for_hdr_10bit_sdr_and_ai_on_hdr_display() {
             }
         }
     }
-    // AI enhancement, 10-bit SDR and the calibration page go by the display as it is now.
+    // AI enhancement and 10-bit SDR go by the display as it is now.
     for (case, window_hdr, monitor_hdr, scrgb) in [
         (
             "HDR off, or switched off since the start",
@@ -245,7 +293,7 @@ fn windows_only_uses_scrgb_swapchain_for_hdr_10bit_sdr_and_ai_on_hdr_display() {
         ),
     ] {
         let display_hdr = win_renderer::windows_display_hdr(window_hdr, || monitor_hdr);
-        assert_eq!(display_hdr, scrgb, "calibration: {case}");
+        assert_eq!(display_hdr, scrgb, "{case}");
         for hybrid in [false, true] {
             let sdr10_scrgb =
                 win_renderer::windows_sdr10_uses_scrgb(display_hdr, hybrid && !display_hdr, None);
@@ -316,6 +364,23 @@ fn passive_controller_events_use_the_time_left_before_the_next_picture() {
     // The menu asks for the repaint after polling, with no time to subtract again.
     let repaint = Duration::from_micros(300);
     assert_eq!(remaining(frame, None, Some(repaint)), repaint);
+}
+
+/// A plain sleep before the picture held a key, a click or a move for up to 1.5 ms. What the wait
+/// leaves to the main loop is read right after it, before the picture is drawn.
+#[test]
+fn the_last_wait_before_a_picture_lends_the_input() {
+    let source = include_str!("../app.rs");
+    let body = &source[source.find("fn wait_stream_events(").unwrap()..];
+    let arm = &body[body.find("StreamSleep::DelayNs(ns) =>").unwrap()..];
+    let lends = arm
+        .find("streaming.delay_lending(self.window, ns)")
+        .unwrap();
+    let plain = arm.find("None => SDL_DelayNS(ns)").unwrap();
+    let ends = arm.find("if Instant::now() >= deadline").unwrap();
+    assert!(lends < plain && plain < ends);
+    assert_eq!(body.matches("SDL_DelayNS(").count(), 1, "without a stream");
+    assert!(arm[ends..].contains("while self.next_stream_event(&mut event, 0)"));
 }
 
 #[test]
@@ -1175,8 +1240,10 @@ fn kms_overlay_leave_and_switch_reset_host_covers_and_launcher_textures() {
 #[test]
 fn away_wake_outcome_awake_waits_for_online_reach_without_disarming_open_play() {
     use crate::hosts::{Apps, Host, Hosts, Reach};
-    use crate::open_play::{AppsSeen, HostSeen, Run, Seen, SessionSeen, Step, Target};
     use nightjar_desktop_config::config::{HostRecord, OpenGame};
+    use nightjar_desktop_ui::open_play::{
+        AppsSeen, HostSeen, Run, Seen, SessionSeen, Step, Target,
+    };
 
     let record = HostRecord {
         unique_id: "uid-awake".into(),
@@ -1420,6 +1487,7 @@ fn join_running_target_resolves_without_loaded_apps_or_reported_running_game() {
         uuid: "GAME-UUID".into(),
         host_index: None,
         art_version: String::new(),
+        desktop: false,
         control: nightjar_core::http::AppControl::None,
         monitor_resume: false,
     };
@@ -1428,6 +1496,28 @@ fn join_running_target_resolves_without_loaded_apps_or_reported_running_game() {
         launch::join_running_target(&hosts.list[0], 77, Some("GAME-UUID")),
         listed
     );
+}
+
+#[test]
+fn a_lost_4_4_4_shows_with_connection_warnings_hidden_once_per_stream() {
+    let lost = "4:4:4 full color is not available from this PC. Starting without it.";
+    let mut plan = launch_plan(config::Settings::default());
+    let told = plan.full_color_lost_notice(Some(lost.into()));
+    let toast = session::stream_start_toast(
+        true,
+        Some("Network"),
+        Some(lost),
+        None,
+        true,
+        [None, told.as_deref(), None],
+    );
+    assert_eq!(toast.as_deref(), Some(lost));
+    // A reconnect clones the plan.
+    assert_eq!(plan.clone().full_color_lost_notice(Some(lost.into())), None);
+    // It may also be the first to lose it.
+    let mut plan = launch_plan(config::Settings::default());
+    assert_eq!(plan.full_color_lost_notice(None), None);
+    assert!(plan.full_color_lost_notice(Some(lost.into())).is_some());
 }
 
 /// A plan as a launch makes it, for a PC that streams nothing.
@@ -1449,16 +1539,20 @@ pub(super) fn launch_plan(settings: config::Settings) -> LaunchPlan {
             uuid: String::new(),
             host_index: None,
             art_version: String::new(),
+            desktop: false,
             control: nightjar_core::http::AppControl::None,
             monitor_resume: false,
         },
         resume: false,
+        launch_monitor: None,
         reconnecting: false,
         pyrowave_fallback_shown: false,
+        full_color_lost_shown: false,
         negotiated_packet_size: 0,
         join: false,
         joined: false,
         small_stream_input_only: false,
+        above_pad: false,
         audio_only: None,
         settings,
         identity: Arc::new(ClientIdentity::generate().expect("identity")),
@@ -1504,40 +1598,29 @@ pub(super) fn launch_plan(settings: config::Settings) -> LaunchPlan {
         resume_bitrate_kbps: None,
         resume_quality: None,
         client_commands: Default::default(),
+        usb: Default::default(),
     }
 }
 
 #[test]
-fn dock_vrr_recovery_does_not_force_vrr_pacing_and_refresh_recomputes_plan_vrr() {
+fn a_display_without_vrr_gets_no_vrr_pacing_and_refresh_recomputes_plan_vrr() {
     use crate::stream::present::PacingMode;
 
     let settings = config::Settings {
         vrr: true,
         vsync: true,
-        steamos_dock_vrr_recovery: true,
         ..config::Settings::default()
     };
 
-    // Finding #4: opt-in dock VRR recovery may initiate preflight when connector reports no VRR,
-    // but post-preflight overlay warnings and final pacing gate strictly on `tearing_supported`.
-    let (for_recovery, for_launch) = App::vrr_launch_flags(false, false, &settings, false, true);
-    assert_eq!(for_recovery, cfg!(target_os = "linux"));
+    // Overlay warnings and final pacing gate strictly on `tearing_supported`.
+    let vrr = |small, audio, tearing| App::vrr_for_launch(small, audio, &settings, tearing, true);
     assert!(
-        !for_launch,
+        !vrr(false, false, false),
         "negative connector capability must not activate VRR overlay warning"
     );
-    assert_eq!(
-        App::vrr_launch_flags(false, false, &settings, true, true),
-        (true, true)
-    );
-    assert_eq!(
-        App::vrr_launch_flags(true, false, &settings, true, true),
-        (false, false)
-    );
-    assert_eq!(
-        App::vrr_launch_flags(false, true, &settings, true, true),
-        (false, false)
-    );
+    assert!(vrr(false, false, true));
+    assert!(!vrr(true, false, true));
+    assert!(!vrr(false, true, true));
 
     let mut plan = launch_plan(settings);
     // Reached through a router's port 50000, the PC's stream still uses the ports beside its own.
@@ -1602,7 +1685,7 @@ fn dock_vrr_recovery_does_not_force_vrr_pacing_and_refresh_recomputes_plan_vrr()
     assert_eq!(plan.pacing, PacingMode::HostTimes);
 
     // Finding #5: moving to a fixed-refresh monitor before ConfirmReplace or reconnect clears
-    // stale VRR and falls back to the user's non-VRR pacing even with dock recovery enabled.
+    // stale VRR and falls back to the user's non-VRR pacing.
     App::apply_plan_vrr_pacing(&mut plan, false);
     assert!(!plan.vrr);
     assert_eq!(plan.pacing, PacingMode::Vsync);

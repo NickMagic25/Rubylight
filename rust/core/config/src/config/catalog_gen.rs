@@ -3,8 +3,9 @@
 
 use super::{
     BitrateAdaptation, Config, DisplayAdjust, MAX_STREAM_RESOLUTION, PrivacyCurtainMode,
-    QuickSuspendMode, RemoveRemoteMonitor, SwapChainChoice, TouchMode, UpdatesMode, invalid,
-    parse_boolean, parse_integer, parse_max_stream_resolution, unquote,
+    QuickSuspendMode, RemoteTakeoverConfirm, RemoveRemoteMonitor, SwapChainChoice, TouchMode,
+    UpdatesMode, invalid, parse_boolean, parse_display_sizes, parse_integer,
+    parse_max_stream_resolution, unquote,
 };
 use anyhow::{Result, bail};
 use std::path::PathBuf;
@@ -37,8 +38,7 @@ pub const OVERRIDE_ALLOWED: &[&str] = &[
     "ds4_back_as_touchpad_click",
     "back_button_timeout",
     "guide_button_chord",
-    "motion_as_ds4",
-    "touchpad_as_ds4",
+    "auto_dualsense_features",
     "back_grip_r4",
     "back_grip_l4",
     "back_grip_r5",
@@ -87,7 +87,7 @@ pub const OVERRIDE_ALLOWED: &[&str] = &[
     "dd_disconnect_behavior",
     "dd_hold_layout_while_paused",
     "dd_paused_virtual_display_timeout_secs",
-    "dd_activate_virtual_display",
+    "virtual_display_mode",
     "dd_virtual_display_scale",
     "virtual_display_d3d12",
     "max_bitrate",
@@ -97,7 +97,6 @@ pub const OVERRIDE_ALLOWED: &[&str] = &[
     "fec_percentage",
     "packet_pacing",
     "bitrate_adaptation",
-    "pyrowave_critical_fec_percentage",
     "hevc_mode",
     "av1_mode",
     "capture",
@@ -121,7 +120,6 @@ pub const OVERRIDE_ALLOWED: &[&str] = &[
     "amd_quality",
     "amd_preanalysis",
     "amd_vbaq",
-    "amd_coder",
     "amd_ltr_frames",
     "amd_smart_access_video",
     "amd_split_frame",
@@ -142,9 +140,7 @@ pub const OVERRIDE_ALLOWED: &[&str] = &[
     "nvenc_min_qp_h264",
     "nvenc_min_qp_hevc",
     "nvenc_min_qp_av1",
-    "nvenc_h264_cavlc",
     "nvenc_insert_filler_data",
-    "nvenc_high_refresh",
     "nvenc_realtime_hags",
     "encoder_focus",
     "hdr_peak_brightness",
@@ -169,12 +165,12 @@ pub const OVERRIDE_ALLOWED: &[&str] = &[
     "dd_rotation_option",
     "dd_manual_rotation",
     "privacy_curtain_mode",
+    "privacy_curtain_required",
     "privacy_curtain_image",
     "gamescope",
     "gamescope_steam_profile",
     "steam_big_picture",
     "steam_account",
-    "library_limit_total",
 ];
 
 /// Settings read only when the host starts (`restart_required`).
@@ -272,6 +268,7 @@ pub(super) const CHOICES: &[(&str, bool, &[&str])] = &[
     ("origin_web_ui_allowed", false, &["pc", "lan", "wan"]),
     ("mcp_troubleshooting_duration", false, &["1h", "4h", "restart"]),
     ("audio_capture_mode", false, &["system", "game", "display"]),
+    ("microphone_device", false, &["auto", "steam", "rubylight"]),
     ("keyboard_mode", false, &["auto", "virtual_keyboard", "injection"]),
     ("mouse_mode", false, &["auto", "virtual_mouse", "injection", "vmouse", "sendinput"]),
     ("gamepad", false, &["auto", "vhf_xbox", "vhf_xbox_one", "vhf_ds4", "vhf_ds5", "usbip_ds5", "usbip_switch2", "vhf_switch", "vhf_steam", "xinput_x360", "vigem_x360", "vigem_ds4", "x360", "ds4", "ds5", "vhf"]),
@@ -291,16 +288,16 @@ pub(super) const CHOICES: &[(&str, bool, &[&str])] = &[
     ("bitrate_adaptation", false, &["off", "on", "delay"]),
     ("dvr_ring_seconds", false, &["30", "60", "90", "120"]),
     ("encoder", false, &["auto", "amf", "nvenc", "qsv", "pyrowave", "amdvce", "amdvce_experimental", "amdvce_ffmpeg", "amdvce_legacy", "nvenc_experimental", "nvenc_legacy", "quicksync"]),
+    ("stream_gpu_priority", false, &["auto", "normal", "high"]),
     ("encoder_focus", false, &["off", "static", "centre", "center"]),
     ("amd_usage", false, &["ultralowlatency", "lowlatency", "lowlatency_high_quality", "high_quality", "webcam", "transcoding", "auto"]),
     ("amd_quality", false, &["speed", "balanced", "quality", "auto"]),
     ("amd_rc", false, &["vbr_latency", "vbr_peak", "cbr", "qvbr", "hqvbr", "hqcbr", "cqp", "auto"]),
-    ("amd_coder", false, &["auto", "cabac", "cavlc", "ac", "vlc"]),
     ("amd_av1_latency_mode", false, &["auto", "none", "power_saving", "realtime", "lowest"]),
     ("amd_av1_tiles", false, &["0", "1", "2", "4"]),
     ("nvenc_rate_control", false, &["cbr", "vbr"]),
     ("nvenc_peak_bitrate_ratio", false, &["1", "1.25", "1.5", "2", "3"]),
-    ("nvenc_twopass", false, &["disabled", "quarter_res", "full_res"]),
+    ("nvenc_twopass", false, &["disabled", "below_120", "quarter_res", "full_res"]),
     ("nvenc_split_encode", false, &["auto", "driver_decides", "enabled", "disabled", "two_strips", "three_strips", "four_strips", "true", "forced", "false"]),
     ("virtual_display_mode", false, &["disabled", "per_client", "shared"]),
     ("virtual_display_layout", false, &["exclusive", "extended", "extended_primary", "extended_isolated", "extended_primary_isolated", "ensure_active", "ensure_primary", "ensure_only_display"]),
@@ -310,11 +307,14 @@ pub(super) const CHOICES: &[(&str, bool, &[&str])] = &[
     ("dd_refresh_rate_option", false, &["auto", "prefer_highest", "disabled", "manual"]),
     ("dd_disconnect_behavior", false, &["restore", "keep_while_paused"]),
     ("remove_remote_monitor", false, &["never", "stream_end", "disconnect"]),
+    ("remote_takeover_confirm", false, &["always", "quit_only", "replace_only", "never"]),
     ("frame_limiter_enable", true, &["auto", "always", "off", "true", "1", "yes", "on", "enabled", "enable", "false", "0", "no", "disabled", "disable", "none", "automatic"]),
     ("virtual_display_refresh", true, &["legacy", "enabled", "480hz", "vrr", "disabled", "0", "1", "480", "1000", "2x", "fixed-2x", "8x", "fixed-480hz", "enable", "true", "yes", "on", "smooth", "smoother", "fixed-1000hz", "1000hz", "disable", "false", "no", "off"]),
     ("rtss_frame_limit_type", true, &["auto", "async", "front edge sync", "back edge sync", "nvidia reflex", "reflex"]),
     ("dd_hdr_option", false, &["auto", "force_on", "force_off", "disabled"]),
     ("quick_suspend", false, &["off", "manual"]),
+    ("gamescope_provider", false, &["auto", "system"]),
+    ("playnite_fullscreen_entry_enabled", false, &["auto", "true", "false", "1", "yes", "on", "enable", "enabled", "0", "no", "off", "disable", "disabled"]),
     ("guest_join", false, &["off", "ask", "allow"]),
     ("guest_permission", false, &["view", "controller", "controller-keyboard-mouse"]),
     ("touch_mode", false, &["client", "mouse", "trackpad"]),
@@ -468,6 +468,11 @@ pub(super) fn validate_changed(next: &Config, changed: &dyn Fn(&str) -> bool) ->
     {
         bail!("steam_stick_touch_threshold must be between 0 and 30");
     }
+    if changed("auto_dualsense_features")
+        && parse_boolean(&next.values["auto_dualsense_features"]).is_none()
+    {
+        bail!("auto_dualsense_features must be true or false");
+    }
     if changed("back_button_timeout")
         && !parse_integer(&next.values["back_button_timeout"])
             .is_some_and(|n| (-1..=60000).contains(&n))
@@ -515,12 +520,6 @@ pub(super) fn validate_changed(next: &Config, changed: &dyn Fn(&str) -> bool) ->
     {
         bail!("fec_percentage must be between 0 and 80");
     }
-    if changed("pyrowave_critical_fec_percentage")
-        && !parse_integer(&next.values["pyrowave_critical_fec_percentage"])
-            .is_some_and(|n| (0..=255).contains(&n))
-    {
-        bail!("pyrowave_critical_fec_percentage must be between 0 and 255");
-    }
     if changed("dvr_max_ram_mb")
         && !parse_integer(&next.values["dvr_max_ram_mb"]).is_some_and(|n| (128..=2048).contains(&n))
     {
@@ -541,9 +540,7 @@ pub(super) fn validate_changed(next: &Config, changed: &dyn Fn(&str) -> bool) ->
         bail!("amd_preanalysis must be true or false");
     }
     check_tristate("amd_vbaq")?;
-    if changed("amd_enforce_hrd") && parse_boolean(&next.values["amd_enforce_hrd"]).is_none() {
-        bail!("amd_enforce_hrd must be true or false");
-    }
+    check_tristate("amd_enforce_hrd")?;
     if changed("amd_ltr_frames")
         && !parse_integer(&next.values["amd_ltr_frames"]).is_some_and(|n| (0..=4).contains(&n))
     {
@@ -591,9 +588,6 @@ pub(super) fn validate_changed(next: &Config, changed: &dyn Fn(&str) -> bool) ->
     {
         bail!("nvenc_weighted_prediction must be true or false");
     }
-    if changed("nvenc_h264_cavlc") && parse_boolean(&next.values["nvenc_h264_cavlc"]).is_none() {
-        bail!("nvenc_h264_cavlc must be true or false");
-    }
     if changed("nvenc_insert_filler_data")
         && parse_boolean(&next.values["nvenc_insert_filler_data"]).is_none()
     {
@@ -613,6 +607,9 @@ pub(super) fn validate_changed(next: &Config, changed: &dyn Fn(&str) -> bool) ->
         && !parse_integer(&next.values["nvenc_min_qp_av1"]).is_some_and(|n| (0..=255).contains(&n))
     {
         bail!("nvenc_min_qp_av1 must be between 0 and 255");
+    }
+    if changed("virtual_display_sizes") {
+        parse_display_sizes(&next.list("virtual_display_sizes"))?;
     }
     if changed("virtual_display_d3d12")
         && SwapChainChoice::parse(&next.values["virtual_display_d3d12"]).is_none()
@@ -658,6 +655,12 @@ pub(super) fn validate_changed(next: &Config, changed: &dyn Fn(&str) -> bool) ->
     if changed(MAX_STREAM_RESOLUTION) {
         parse_max_stream_resolution(&next.values[MAX_STREAM_RESOLUTION])?;
     }
+    if changed("terminate_on_pause_delay_minutes")
+        && !parse_integer(&next.values["terminate_on_pause_delay_minutes"])
+            .is_some_and(|n| (0..=1440).contains(&n))
+    {
+        bail!("terminate_on_pause_delay_minutes must be between 0 and 1440");
+    }
     if changed("exit_timeout")
         && !parse_integer(&next.values["exit_timeout"]).is_some_and(|n| (0..=300).contains(&n))
     {
@@ -696,72 +699,6 @@ pub(super) fn validate_changed(next: &Config, changed: &dyn Fn(&str) -> bool) ->
             .is_some_and(|n| (0..=3650).contains(&n))
     {
         bail!("library_recent_max_age_days must be between 0 and 3650");
-    }
-    if changed("library_limit_total")
-        && !parse_integer(&next.values["library_limit_total"])
-            .is_some_and(|n| (0..=10000).contains(&n))
-    {
-        bail!("library_limit_total must be between 0 and 10000");
-    }
-    if changed("library_limit_steam")
-        && !parse_integer(&next.values["library_limit_steam"])
-            .is_some_and(|n| (0..=10000).contains(&n))
-    {
-        bail!("library_limit_steam must be between 0 and 10000");
-    }
-    if changed("library_limit_epic")
-        && !parse_integer(&next.values["library_limit_epic"])
-            .is_some_and(|n| (0..=10000).contains(&n))
-    {
-        bail!("library_limit_epic must be between 0 and 10000");
-    }
-    if changed("library_limit_battlenet")
-        && !parse_integer(&next.values["library_limit_battlenet"])
-            .is_some_and(|n| (0..=10000).contains(&n))
-    {
-        bail!("library_limit_battlenet must be between 0 and 10000");
-    }
-    if changed("library_limit_ea")
-        && !parse_integer(&next.values["library_limit_ea"])
-            .is_some_and(|n| (0..=10000).contains(&n))
-    {
-        bail!("library_limit_ea must be between 0 and 10000");
-    }
-    if changed("library_limit_ubisoft")
-        && !parse_integer(&next.values["library_limit_ubisoft"])
-            .is_some_and(|n| (0..=10000).contains(&n))
-    {
-        bail!("library_limit_ubisoft must be between 0 and 10000");
-    }
-    if changed("library_limit_gog")
-        && !parse_integer(&next.values["library_limit_gog"])
-            .is_some_and(|n| (0..=10000).contains(&n))
-    {
-        bail!("library_limit_gog must be between 0 and 10000");
-    }
-    if changed("library_limit_microsoft")
-        && !parse_integer(&next.values["library_limit_microsoft"])
-            .is_some_and(|n| (0..=10000).contains(&n))
-    {
-        bail!("library_limit_microsoft must be between 0 and 10000");
-    }
-    if changed("library_limit_local")
-        && !parse_integer(&next.values["library_limit_local"])
-            .is_some_and(|n| (0..=10000).contains(&n))
-    {
-        bail!("library_limit_local must be between 0 and 10000");
-    }
-    if changed("library_limit_rom")
-        && !parse_integer(&next.values["library_limit_rom"])
-            .is_some_and(|n| (0..=10000).contains(&n))
-    {
-        bail!("library_limit_rom must be between 0 and 10000");
-    }
-    if changed("library_limit_playnite")
-        && !parse_integer(&next.values["library_limit_playnite"])
-            .is_some_and(|n| (0..=10000).contains(&n))
-    {
-        bail!("library_limit_playnite must be between 0 and 10000");
     }
     if changed("playnite_autosync_delete_after_days")
         && !parse_integer(&next.values["playnite_autosync_delete_after_days"])
@@ -829,6 +766,10 @@ impl Config {
             }
         }
     }
+    /// Require coverage before launch and stop after three seconds of lost coverage.
+    pub fn privacy_curtain_required(&self) -> bool {
+        self.boolean("privacy_curtain_required", false)
+    }
     /// Whether paired clients may read hardware metrics during a stream (`hardware_metrics`, on unless turned off).
     pub fn hardware_metrics(&self) -> bool {
         self.boolean("hardware_metrics", true)
@@ -838,18 +779,22 @@ impl Config {
         self.integer("hardware_metrics_interval", 1000)
             .clamp(500, 10000) as u64
     }
-    /// USB forwarding from devices with `allow_usb` (off by default).
+    /// USB devices from paired devices that may use them (`Client::allows_usb`). Off until Set up was pressed once.
     pub fn usb_forwarding(&self) -> bool {
         self.boolean("usb_forwarding", false)
     }
-    /// How many forwarded USB devices the host takes at once (`usb_max_devices`, 1 to 16, 4 by default).
+    /// How many forwarded USB devices the host takes at once (`usb_max_devices`, 1 to 16, 8 by default).
     pub fn usb_max_devices(&self) -> u8 {
         self.check_range(
             "usb_max_devices",
-            self.integer("usb_max_devices", 4),
-            4,
+            self.integer("usb_max_devices", 8),
+            8,
             1..=16,
         ) as u8
+    }
+    /// Whether a client's USB network adapter may be attached (`usb_network_adapters`, off by default).
+    pub fn usb_network_adapters(&self) -> bool {
+        self.boolean("usb_network_adapters", false)
     }
     /// Away wake relay (`away_wake_relay`): an always-on paired device on this PC's network wakes it for a device that is away.
     pub fn away_wake_relay(&self) -> bool {
@@ -942,6 +887,10 @@ impl Config {
             0..=30,
         ) as u8
     }
+    /// Emulate a DualSense under Automatic gamepad selection when the client controller reports motion sensors or a touchpad (on by default).
+    pub fn auto_dualsense_features(&self) -> bool {
+        self.boolean("auto_dualsense_features", true)
+    }
     /// Whether the DSU motion server listens where other devices on the network can reach it (`dsu_server_lan`, off by default).
     pub fn dsu_server_lan(&self) -> bool {
         self.boolean("dsu_server_lan", false)
@@ -1007,6 +956,10 @@ impl Config {
         let value = unquote(self.get("dvr_directory", "").trim()).trim();
         (!value.is_empty()).then(|| PathBuf::from(value))
     }
+    /// Whether devices are offered Remote Monitor and may start one (`enable_remote_monitor`, on by default).
+    pub fn enable_remote_monitor(&self) -> bool {
+        self.boolean("enable_remote_monitor", true)
+    }
     /// When a remote monitor is removed from Windows: `never` (default), `stream_end` or `disconnect`.
     pub fn remove_remote_monitor(&self) -> RemoveRemoteMonitor {
         let value = self.get("remove_remote_monitor", "never");
@@ -1019,6 +972,25 @@ impl Config {
                 RemoveRemoteMonitor::Never
             }
         }
+    }
+    /// Confirmation before another device quits or replaces the running app (`always` by default, `quit_only`, `replace_only`, or `never`).
+    pub fn remote_takeover_confirm(&self) -> RemoteTakeoverConfirm {
+        let value = self.get("remote_takeover_confirm", "always");
+        match unquote(value.trim()).to_ascii_lowercase().as_str() {
+            "always" => RemoteTakeoverConfirm::Always,
+            "quit_only" => RemoteTakeoverConfirm::QuitOnly,
+            "replace_only" => RemoteTakeoverConfirm::ReplaceOnly,
+            "never" => RemoteTakeoverConfirm::Never,
+            _ => {
+                invalid("remote_takeover_confirm", value);
+                RemoteTakeoverConfirm::Always
+            }
+        }
+    }
+    /// Minutes an app that closes on pause waits for a device to return (clamped to 0..=1440, 0 by default).
+    pub fn terminate_on_pause_delay_minutes(&self) -> u64 {
+        self.integer("terminate_on_pause_delay_minutes", 0)
+            .clamp(0, 1440) as u64
     }
     /// Seconds to wait after a tracked game exits on its own before ending the stream (clamped to 0..=60, 5 by default).
     pub fn game_exit_grace_secs(&self) -> u64 {
@@ -1129,6 +1101,6 @@ impl Config {
     }
     /// Whether Frame Warp analyses the picture apart from colour conversion (`frame_warp_separate_analysis`, Windows).
     pub fn frame_warp_separate_analysis(&self) -> bool {
-        self.boolean("frame_warp_separate_analysis", false)
+        self.boolean("frame_warp_separate_analysis", true)
     }
 }

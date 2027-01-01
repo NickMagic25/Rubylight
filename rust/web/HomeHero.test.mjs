@@ -179,6 +179,41 @@ test('a settings fix saves exactly its keys on the click, silently', async () =>
   assert.equal(toasts.length, toastCount);
 });
 
+test('the firewall fix asks the host once, names the rules it turned off and says why Windows still blocks it', async () => {
+  const rule = { code: 'firewall_rules', message: 'Windows Firewall rule "x" blocks incoming connections to the host.' };
+  const blocked = { ...metadata, warnings: [rule] };
+  const check = problems(blocked).find((found) => found.fix?.kind === 'firewall');
+  const allowed = serve([['/api/firewall/allow', { status: true, turned_off: ['butterpollo.exe', 'x'] }], ['/api/metadata', { ...blocked, warnings: [] }]]);
+  try {
+    await applyFix(check);
+  } finally {
+    allowed.restore();
+  }
+  assert.deepEqual(allowed.sent.map(([method, url]) => `${method} ${url}`), ['POST /api/firewall/allow', 'GET /api/metadata']);
+  assert.equal(session.metadata.warnings.length, 0);
+  // Whoever wants a rule back finds it by its name, so the notice waits to be read.
+  assert.equal(toasts.at(-1).message, 'Turned off in Windows Firewall: butterpollo.exe, x');
+  assert.equal(toasts.at(-1).ms, 0);
+  const count = toasts.length;
+  const only = serve([['/api/firewall/allow', { status: true, turned_off: [] }], ['/api/metadata', { ...blocked, warnings: [] }]]);
+  try {
+    await applyFix(check);
+  } finally {
+    only.restore();
+  }
+  assert.equal(toasts.length, count, 'the warning is gone: that says it');
+  const refused = serve([['/api/firewall/allow', { status: false, error: 'A rule of your company blocks it.' }, 409]]);
+  try {
+    await applyFix(check);
+  } finally {
+    refused.restore();
+  }
+  const said = JSON.stringify(toasts.at(-1));
+  assert.match(said, /Windows Firewall still blocks Rubylight/);
+  assert.match(said, /A rule of your company blocks it/);
+  assert.equal(fixes.running, '');
+});
+
 test('the driver fix asks setup once, waits for its result and says only what is left to do', async () => {
   const gone = { code: 'gamepad_driver_broken', message: 'The virtual gamepad driver is missing.' };
   const running = { status: true, repairing: true, works: false, last: null };

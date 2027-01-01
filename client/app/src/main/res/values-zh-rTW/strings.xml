@@ -4,7 +4,7 @@
     <string name="title_frame_warp">Frame Warp</string>
     <string name="summary_frame_warp">讓轉動視角的反應更快。在 PC 的下一張影格到達前，畫面會隨滑鼠或搖桿移動。Rubylight 會先學習每款遊戲，因此玩一會兒後才會開始生效。可能取代放大功能。需要相容的 PC。</string>
     <string name="title_motion_cover">平滑銜接遺失的影格</string>
-    <string name="summary_motion_cover">適用於較弱的 Wi-Fi 或行動網路連線。遺失影格時，畫面會繼續隨視角移動，而不會停住。邊緣可能變模糊。連線穩定時沒有任何作用。需要相容的 PC。</string>
+    <string name="summary_motion_cover">使用相容的電腦時，短暫掉幀期間鏡頭會繼續移動。即使連線穩定，Vulkan 或 OpenGL ES 仍可能增加延遲與耗電量，並取代升頻或 Dolby Vision。</string>
     <string name="motion_cover_unavailable">此串流已關閉「平滑銜接遺失的影格」：%1$s</string>
     <string name="motion_cover_replaces_upscaling">「平滑銜接遺失的影格」繪製畫面時不進行放大。</string>
     <string name="frame_warp_overlay_mouse">Frame Warp：已鎖定 %1$s px/計數，延遲 %2$s ms，平移 %3$s px（峰值 %4$s）</string>
@@ -13,7 +13,7 @@
     <string name="frame_warp_overlay_not_offered">Frame Warp：電腦未提供</string>
     <string name="frame_warp_overlay_off">Frame Warp：此串流中已關閉</string>
     <string name="frame_warp_unavailable">此串流中 Frame Warp 已關閉：%1$s</string>
-    <string name="frame_warp_reason_hdr">此裝置只能直接從解碼器顯示 HDR</string>
+    <string name="frame_warp_reason_hdr">需要直接輸出才能保留此色彩格式</string>
     <string name="frame_warp_reason_full_chroma">已開啟全色度</string>
     <string name="frame_warp_reason_renderer">GPU 算繪路徑未能啟動</string>
     <string name="frame_warp_replaces_upscaling">Frame Warp 繪製畫面時不使用升頻。</string>
@@ -35,7 +35,6 @@
     <string name="pair_pc_offline">請喚醒電腦並啟動其串流應用程式。\n使用同一個網路，然後重試。</string>
     <string name="pair_pc_ingame">請停止電腦的串流，然後重新配對。</string>
     <string name="pair_pairing_title">與電腦配對</string>
-    <string name="pair_pairing_help">在電腦上開啟串流應用程式的網頁介面，找出配對要求。</string>
     <string name="pair_incorrect_pin">PIN 碼遭拒。請重新配對並在電腦上輸入新的 PIN 碼。</string>
     <string name="pair_fail">電腦結束了配對，例如因為沒有及時輸入 PIN 碼。請重新開始配對，並在電腦上輸入新的 PIN 碼。</string>
     <string name="pair_already_in_progress">另一個配對要求正在等待處理。請在電腦上完成配對，或等候要求逾時後再試。</string>
@@ -57,12 +56,12 @@
     <string name="error_usb_prohibited">你的裝置管理員已封鎖 USB 存取權。</string>
     <string name="unable_to_pin_shortcut">你的啟動器無法新增捷徑。</string>
     <string name="video_decoder_init_failed">此裝置無法開始播放影片。</string>
-    <string name="no_video_received_error">電腦已回應，但沒有收到影像。可能是防火牆封鎖了串流。</string>
-    <string name="no_frame_received_error">未收到來自電腦的完整畫面。</string>
+    <string name="no_video_received_error">電腦已回應，但沒有收到影像。可能是防火牆封鎖了串流。\n請在電腦的防火牆中允許串流應用程式，然後再試一次。</string>
+    <string name="no_frame_received_error">未收到來自電腦的完整畫面。\n網路正在遺失資料。請用網路線連接這部裝置或電腦，或靠近路由器。</string>
     <string name="early_termination_error">電腦正在顯示受保護的影片，無法串流。請在電腦上關閉它，然後重新開始串流。</string>
     <string name="early_stop_error">電腦在顯示第一個畫面之前就結束了串流。\n遊戲可能已關閉。請重新啟動遊戲。</string>
     <string name="host_failure_reason">電腦回報：%1$s</string>
-    <string name="frame_conversion_error">電腦無法準備影片。</string>
+    <string name="frame_conversion_error">電腦無法準備影片。\n請再試一次。如果問題持續發生，請重新啟動電腦並更新圖形驅動程式。</string>
     <string name="check_ports_msg">需要在電腦防火牆中允許的連接埠（透過網際網路遊玩時還需在路由器上轉送）：</string>
     <string name="conn_establishing_title">正在連線</string>
     <string name="conn_establishing_msg">正在啟動連線</string>
@@ -70,7 +69,7 @@
     <string name="conn_starting">正在啟動</string>
     <string name="conn_error_title">無法連線</string>
     <string name="conn_terminated_title">串流已結束</string>
-    <string name="ip_hint">IP 位址或電腦名稱</string>
+    <string name="ip_hint">電腦的位址或名稱</string>
     <string name="searching_pc">正在搜尋電腦…</string>
     <string name="yes">是</string>
     <string name="lost_connection">與電腦的連線中斷</string>
@@ -101,13 +100,17 @@
     <string name="applist_menu_cancel">取消</string>
     <string name="applist_menu_details">查看詳細資料</string>
     <string name="applist_menu_scut">建立捷徑</string>
+    <string name="hide_device">隱藏裝置</string>
+    <string name="unhide_device">取消隱藏裝置</string>
+    <string name="show_hidden_devices">顯示已隱藏的裝置 (%1$d)</string>
+    <string name="show_fewer_devices">收合 (%1$d)</string>
     <string name="applist_menu_hide_app">隱藏遊戲</string>
     <string name="applist_quit_app">正在結束</string>
     <string name="applist_quit_success">已成功結束</string>
     <string name="applist_quit_confirmation">要結束電腦上的遊戲嗎？\n執行中遊戲未儲存的進度將會遺失。</string>
     <string name="title_add_pc">新增電腦</string>
     <string name="msg_add_pc">正在連線至電腦…</string>
-    <string name="addpc_fail">Nightjar 無法連線到電腦上的串流應用程式。</string>
+    <string name="addpc_fail">此位址沒有電腦回應。\n請檢查位址，並確認電腦已開機且其串流應用程式正在執行。</string>
     <string name="addpc_success">已新增電腦</string>
     <string name="addpc_unknown_host">Nightjar 在這個位址找不到電腦。</string>
     <string name="addpc_enter_ip">請輸入 IP 位址或電腦名稱</string>
@@ -279,7 +282,7 @@
     <string name="latency_csv_failed">無法儲存延遲 CSV。</string>
     <string name="latency_csv_lost">因積壓而遺失的 CSV 列數：%1$d</string>
     <string name="title_phone_performance_hints">手機效能提示</string>
-    <string name="summary_phone_performance_hints">向 Android 回報解碼時間，以便在解碼落後時提高 CPU 時脈。預設為關閉；若解碼落後，可開啟試試。</string>
+    <string name="summary_phone_performance_hints">向 Android 回報解碼時間。將 Vulkan 的繪製目標時間從 2 毫秒改為影格間隔。</string>
     <string name="title_fractional_vsync">分數 V-Sync</string>
     <string name="summary_fractional_vsync">在更新率為串流 fps 2 至 4 倍的固定更新率顯示器上（例如在 120 Hz 上顯示 60 fps），讓每個影格停留相同時間以減少卡頓，延遲略增。在 1:1、非整數倍或 VRR 顯示器上沒有作用，也不會增加延遲。</string>
     <string name="stream_menu">串流</string>
@@ -397,6 +400,13 @@
     <string name="keyboard_shortcuts_save">儲存</string>
     <string name="keyboard_shortcuts_delete">刪除</string>
     <string name="keyboard_shortcuts_name">按鈕名稱</string>
+    <string name="macro_add">新增步驟</string>
+    <string name="macro_remove">移除步驟</string>
+    <string name="macro_step">第 %1$d 步</string>
+    <string name="macro_hold">按住（毫秒）</string>
+    <string name="macro_wait">等待（毫秒）</string>
+    <string name="macro_limits">可設定 1–16 步，按住 10–5000 毫秒，等待 0–10000 毫秒，總時間不得超過 30 秒。</string>
+    <string name="macro_hotkeys">按 Ctrl + Alt + Shift + 1–9 可依清單順序執行前九個巨集。將數字換成 0 即可停止。</string>
     <string name="keyboard_shortcuts_chord">按鍵，例如 CTRL + C</string>
     <string name="keyboard_shortcuts_invalid">請輸入名稱和 1–8 個支援的按鍵，且不可重複。</string>
     <string name="keyboard_shortcuts_import">匯入快速鍵</string>
@@ -444,6 +454,7 @@
     <string name="scut_unreadable">無法讀取這個捷徑。請改從電腦清單啟動遊戲。</string>
     <string name="scut_which_pc">哪台電腦？</string>
     <string name="pair_unverified">電腦未通過身分驗證，因此沒有進行配對。這個網路上的另一台裝置可能在冒充你的電腦：請只在可信任的網路中配對。</string>
+    <string name="pair_older_way">請在這台電腦上更新 Rubylight。它不再提供安全的配對方式。</string>
     <string name="conn_stage_finding">正在尋找電腦</string>
     <string name="conn_stage_setup">正在設定串流</string>
     <string name="conn_stage_stream">正在啟動串流</string>
@@ -502,8 +513,7 @@
     <string name="settings_section_simple">推薦</string>
     <string name="settings_section_simple_summary">流暢度、畫面、聲音和操控</string>
     <string name="summary_simple_hdr">在 HDR 顯示器上呈現更明亮的亮部與更豐富的色彩。「自動」只在螢幕、解碼器與電腦皆支援時開啟 HDR。</string>
-    <string name="home_setup_title">已配合此裝置和 %1$s 完成設定</string>
-    <string name="home_setup_codec_auto">串流開始時選擇編解碼器</string>
+    <string name="home_setup_title">一切就緒</string>
     <string name="home_setup_dismiss">關閉</string>
     <string name="help_loading_error">沒有 WebView 或瀏覽器，無法開啟說明。</string>
     <string name="summary_hdr_shield_firmware_update">更新 NVIDIA SHIELD Android TV 上的韌體以啟用 HDR</string>
@@ -521,6 +531,7 @@
     <string name="hdr_format_auto">自動</string>
     <string name="hdr_format_no_dolby_vision">不使用 Dolby Vision</string>
     <string name="hdr_format_hdr10">僅 HDR10</string>
+    <string name="hdr_format_hdr10_plus">HDR10+ (延遲較高)</string>
     <string name="host_error_next_step">解決方法：%1$s</string>
     <string name="host_error_technical_detail">技術詳細資料：%1$s</string>
     <string name="stream_dvr_title">即時重播</string>
@@ -672,7 +683,6 @@
     <string name="widget_wake_sent">已向 %1$s 傳送喚醒封包</string>
     <string name="widget_config_title">設定電腦小工具</string>
     <string name="widget_config_empty">新增此小工具前，請先在 Nightjar 中配對一台電腦。</string>
-    <string name="pc_list_not_seen_hint">找不到電腦？請確認兩台裝置都在同一個網路，或選擇「新增電腦」。</string>
     <string name="widget_config_prompt">選擇要釘選到主畫面的已配對電腦：</string>
     <string name="widget_quick_app_none">繼續執行中的遊戲或開啟遊戲庫</string>
     <string name="widget_config_pick_app_title">選擇快速啟動動作</string>
@@ -1103,7 +1113,7 @@
     <string name="low_latency_release_fast_vsync">快速 V-Sync</string>
     <string name="low_latency_release_immediate">立即</string>
     <string name="tag_unused_fast_vsync_rate">需要串流影格率與螢幕更新率一致</string>
-    <string name="stream_ended_by_pc_error">電腦已停止串流。\n%1$s</string>
+    <string name="stream_ended_by_pc_error">電腦意外結束串流。\n請檢查電腦上的串流應用程式（%1$s）。</string>
     <string name="library_unpaired">%1$s 不再識別此裝置。請重新配對以查看其遊戲。</string>
     <string name="backup_restore_not_saved">部分設定無法儲存到此裝置，因此還原不完整。請釋出儲存空間，然後重新還原備份。</string>
     <string name="applist_quit_other_device_confirm">另一台裝置已開啟此遊戲。\n要在電腦上結束嗎？未儲存的進度將會遺失。</string>
@@ -1175,7 +1185,7 @@
     <string name="frame_generation_reconnects">%1$s (會重新連線串流)</string>
     <string name="frame_generation_both">電腦也在生成影格。小瑕疵會疊加，通常只開其中一個就夠了。</string>
     <string name="stream_auto_smoother">已將位元率降至 %1$.1f Mbps，讓遊戲更流暢。</string>
-    <string name="stream_video_safe">影片已停止，Nightjar 已簡化畫面設定並重新連線。</string>
+    <string name="stream_video_safe">影片已停止，因此本次串流使用較簡單的畫面。下次串流將恢復使用你的設定。</string>
     <string name="stream_video_restored">影片停止後，Nightjar 已復原上次自動變更。</string>
     <string name="ws_device_access">裝置存取權 · %1$s</string>
     <string name="ws_access_view">檢視</string>
@@ -1192,4 +1202,20 @@
     <string name="wake_relay_host_running">正在背景執行。</string>
     <string name="wake_relay_host_paused">串流期間已暫停。</string>
     <string name="wake_relay_host_turn_off">關閉</string>
+    <string name="title_custom_decoder_flags">自訂解碼器旗標</string>
+    <string name="summary_custom_decoder_flags">在設定前向硬體視訊解碼器傳送額外的 Android MediaFormat 鍵，覆寫內建低延遲與廠商旗標。錯誤的值可能會增加延遲、破壞 HDR 或導致無法解碼；除非正在測試特定鍵值，否則請留空。</string>
+    <string name="custom_decoder_flags_dialog_help">在設定前向硬體視訊解碼器傳送額外的 Android MediaFormat 鍵，覆寫 Nightjar 的低延遲與廠商旗標。錯誤的鍵或值可能會增加延遲、破壞 HDR 或導致無法解碼；除非正在測試特定鍵值，否則請留空。\n\n每行一筆（或以逗號/分號分隔）：\n• key=value（整數、小數、帶 L 的長整數或文字）\n• -key 用於移除旗標\n• # 註解</string>
+    <string name="custom_decoder_flags_none">關閉</string>
+    <string name="custom_decoder_flags_count">%1$d 個旗標</string>
+    <string name="custom_decoder_flags_with_invalid">%1$s（已略過 %2$d 個）</string>
+    <string name="custom_decoder_flags_clear">清除</string>
+    <string name="custom_decoder_flags_invalid">無效項目：%1$s</string>
+    <string name="custom_decoder_flags_dropped_notice">解碼器拒絕了您的自訂解碼器旗標，因此 Nightjar 已在不使用它們的情況下啟動。</string>
+    <string name="perf_overlay_custom_decoder_flags">自訂解碼器旗標：%1$s</string>
+    <string name="perf_overlay_custom_decoder_flags_dropped">自訂解碼器旗標：已略過（被解碼器拒絕）</string>
+    <string name="title_hdr_window_color_mode">HDR 視窗色彩模式</string>
+    <string name="summary_hdr_window_color_mode">在 Android 14 及以上版本串流 HDR 時要求 HDR 視窗；可能會增加 GPU 合成負載或影響疊加層亮度。除非 HDR 畫面發灰或偏暗，否則請保持關閉。</string>
+    <string name="stream_video_safe_after_crash">上次影片停止了，因此本次串流使用較簡單的畫面。下次串流將恢復使用你的設定。</string>
+    <string name="wake_relay_no_path">從這個網路無法開啟通往喚醒中繼裝置（%1$s）的直接路徑。如果電信業者提供 IPv6，請在家中開啟，或換一個網路再試一次。</string>
+    <string name="wake_relay_host_hard_to_reach">使用行動數據的裝置可能無法穿過你的路由器連線到這個中繼裝置。在路由器中開啟 IPv6 可能會有幫助。</string>
 </resources>

@@ -991,6 +991,12 @@ fn all_games_shows_the_library_loading_as_home_does() {
         "{:?}",
         f.drawn
     );
+    f.l.hidden_devices.insert("Desk".into());
+    f.settle();
+    assert!(!shows(&f, "Loading the games…"));
+    f.l.go(Screen::Home);
+    f.settle();
+    assert!(!shows(&f, "Loading the games…"));
 }
 
 /// The first game takes focus on arrival on All games, and ArrowUp moves cleanly to the header bar
@@ -1155,7 +1161,7 @@ fn a_cover_menu_opens_by_the_cover_and_gives_focus_back() {
     for row in [
         "Game details",
         "Add to favourites",
-        "Open this when Nightjar starts",
+        "Open when Nightjar starts",
         "Open library",
     ] {
         assert!(shows(&f, row), "{row}: {:?}", f.drawn);

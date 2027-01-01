@@ -816,7 +816,7 @@ static int ioctl_configure(void *context, void *arg, struct rvd_fds *fds)
 		hotplug = true;
 	}
 	if (hotplug)
-		rvd_hotplug(slot);
+		rvd_changed(slot);
 	return 0;
 }
 
@@ -1438,7 +1438,7 @@ static int ioctl_info(void *context, void *arg, struct rvd_fds *fds)
 	info->max_hold_vblanks = RVD_MAX_HOLD;
 	info->drm_major = DRM_MAJOR;
 	info->drm_minor = rvd->drm.primary->index;
-	strscpy(info->driver_version, RVD_VERSION);
+	strscpy(info->driver_version, RVD_VERSION, sizeof(info->driver_version));
 	return 0;
 }
 
@@ -1664,7 +1664,7 @@ static int ioctl_create(void *context, void *arg, struct rvd_fds *fds)
 	io->assigned_slot = slot->index + 1;
 	io->connector_id = slot->connector.base.id;
 	io->crtc_id = slot->crtc.base.id;
-	strscpy_pad(io->connector, slot->connector.name);
+	strscpy_pad(io->connector, slot->connector.name, sizeof(io->connector));
 	mutex_unlock(&rvd->lock);
 
 	if (left && left != slot)
@@ -1728,8 +1728,8 @@ static int ioctl_list(void *context, void *arg, struct rvd_fds *fds)
 		}
 		if (READ_ONCE(slot->scan.active) && !READ_ONCE(display->blocked))
 			entry->state |= RVD_LIST_ACTIVE;
-		strscpy_pad(entry->name, display->name);
-		strscpy_pad(entry->connector, slot->connector.name);
+		strscpy_pad(entry->name, display->name, sizeof(entry->name));
+		strscpy_pad(entry->connector, slot->connector.name, sizeof(entry->connector));
 		if (uid_eq(display->uid, current_euid()))
 			memcpy(entry->identity, display->identity, RVD_IDENTITY_LEN);
 	}

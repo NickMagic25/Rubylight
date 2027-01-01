@@ -4,6 +4,7 @@
 //! Control Center (`control_center.rs` hosts it).
 
 use super::*;
+use nightjar_policy::launch::Leaving;
 
 pub(super) const NATIVE_NOTE: &str = crate::strings::en(
     "Your graphics chip now decodes the video directly. If the picture looks wrong, open the Control Center and turn this off.",
@@ -34,6 +35,26 @@ pub(crate) fn privacy_curtain_mode_label(
         PrivacyCurtainMode::Poster => tr(strings::en("Poster")),
         PrivacyCurtainMode::Unknown => tr("Unknown"),
     }
+}
+
+pub(crate) fn curtain_count(
+    status: &nightjar_core::http::native_api::privacy_curtain::PrivacyCurtainStatus,
+) -> Option<String> {
+    use nightjar_core::http::native_api::privacy_curtain::PrivacyCurtainMode;
+    if status.mode == PrivacyCurtainMode::Off {
+        return None;
+    }
+    let total = status.monitors_total?;
+    if total == 0
+        || (status.monitors_covered >= total
+            && !nightjar_policy::privacy_curtain::confirmed(status, status.mode))
+    {
+        return Some(tr(strings::en("Coverage unconfirmed")).to_owned());
+    }
+    Some(trf(
+        strings::en("Monitors covered {}/{}"),
+        &[&status.monitors_covered, &total],
+    ))
 }
 
 enum PrivacyCurtainReply {
@@ -176,10 +197,23 @@ impl PrivacyCurtainControl {
                     self.toggling = false;
                     match res {
                         Ok(status) => {
-                            let label = privacy_curtain_mode_label(status.mode);
+                            let label = privacy_curtain_mode_label(requested);
+                            let confirmed =
+                                nightjar_policy::privacy_curtain::confirmed(&status, requested);
+                            let count = curtain_count(&status);
+                            self.error = (!confirmed).then(|| {
+                                trf(
+                                    strings::en("Could not set privacy curtain to {}: {}"),
+                                    &[
+                                        &label,
+                                        &count.as_deref().unwrap_or_else(|| tr("Unavailable")),
+                                    ],
+                                )
+                            });
+                            toast = self.error.clone().or(count).or_else(|| {
+                                Some(trf(strings::en("Privacy curtain: {}"), &[&label]))
+                            });
                             self.status = Some(status);
-                            self.error = None;
-                            toast = Some(trf(strings::en("Privacy curtain: {}"), &[&label]));
                         }
                         Err(e) => {
                             let label = privacy_curtain_mode_label(requested);
@@ -487,12 +521,40 @@ pub(crate) fn overlay_back_to_main(
     true
 }
 
-/// Cached compact overlay line with battery & local clock appended.
-struct CachedCompactDevice {
-    revision: u64,
+/// What Compact shows beside a new install's values: the player's choice of values
+/// (`Streaming::compact_metrics`), this device's battery and the local clock.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct CompactExtras {
+    metrics: u32,
     battery_pct: Option<u8>,
     clock: Option<[u8; 5]>,
+}
+
+/// Compact's line with [`CompactExtras`], made once per window and change.
+struct CachedCompact {
+    revision: u64,
+    extras: CompactExtras,
     compact: stream::overlay::Compact,
+}
+
+#[derive(Default)]
+struct HudTitle(Option<(String, String, std::sync::Arc<str>)>);
+
+impl HudTitle {
+    fn get(&mut self, app_name: &str, host_name: &str) -> &std::sync::Arc<str> {
+        if self
+            .0
+            .as_ref()
+            .is_none_or(|(app, host, _)| app != app_name || host != host_name)
+        {
+            self.0 = Some((
+                app_name.to_owned(),
+                host_name.to_owned(),
+                format!("{app_name} · {host_name}").into(),
+            ));
+        }
+        &self.0.as_ref().expect("populated above").2
+    }
 }
 
 /// UI-owned in-stream menu/overlay state lifted off [`stream::Streaming`].
@@ -502,6 +564,8 @@ pub(crate) struct StreamOverlay {
     pub(crate) split_selector: Option<ui::split_screen::SelectorView>,
     /// Its Done was clicked.
     pub(crate) split_selector_done: bool,
+    /// The question about a USB device that was plugged in during the stream (`app::usb_plugged`).
+    pub(crate) usb: super::usb_plugged::OverStream,
     /// What the starting side's PC asks first, and the half that asks it (`app::split`).
     pub(crate) split_question: Option<(SDL_FRect, ui::split_screen::QuestionView)>,
     /// Its answer, clicked.
@@ -518,6 +582,8 @@ pub(crate) struct StreamOverlay {
     /// What that row asked for, for the app's next frame.
     pub(crate) split_action: Option<ui::split_screen::CardAction>,
     pub(crate) menu: control_center::Navigation,
+    // The menu can close between two draws, including via its controller combo.
+    pub(crate) editor_context: Option<egui::Context>,
     /// What was in the hand last while the Control Center was open: its hints name that device.
     pub(crate) input: input_source::InputSource,
     /// The last input was a finger on the screen.
@@ -530,8 +596,9 @@ pub(crate) struct StreamOverlay {
     pub(crate) session_page_requested: bool,
     pub(crate) pending_exit: Option<page_hosts::PendingExit>,
     pub(crate) session_snapshot: page_hosts::SessionSnapshot,
-    /// The launch option for this game, including CLI and secondary display policy.
-    pub(crate) disconnect_quits: bool,
+    /// What Leave leaves: the PC's desktop, or a game that the launch option (the CLI's and the secondary
+    /// display's policy included) quits too.
+    pub(crate) leaving: Leaving,
     /// The held buttons while the menu is open, for its show/hide combo (`menu_combo::Gate`).
     pub(crate) menu_gate: nightjar_policy::controller::menu_combo::Gate,
     /// The game's cover from the launcher's PC, while the launch curtain is down.
@@ -546,7 +613,7 @@ pub(crate) struct StreamOverlay {
     /// Launcher UI zoom and Control Center scale in percent (0 = Auto), synced from launcher settings.
     pub(crate) ui_zoom: u32,
     pub(crate) control_center_scale: u32,
-    /// Optional draggable translucent ruby orb that opens the Control Center on click.
+    /// Optional draggable translucent orb that opens the Control Center on click.
     pub(crate) floating_orb: ui::stream_hud::FloatingOrbState,
     /// The magnifier's lens. It stays from stream to stream: a reconnect finds it open.
     pub(crate) magnifier: magnifier::StreamMagnifier,
@@ -562,7 +629,7 @@ pub(crate) struct StreamOverlay {
     pub(crate) overlay_revision: u64,
     /// Cached compact overlay line with battery & local clock appended, rebuilt only when
     /// `(overlay_revision, battery_percent, clock_bytes)` changes.
-    cached_compact_device: Option<CachedCompactDevice>,
+    cached_compact: Option<CachedCompact>,
     /// Interactive in-stream On-Screen Controls Layout Editor state.
     pub(crate) osc_editor: ui::onscreen_pad::EditorState,
     /// Translucent On-Screen PC Keyboard overlay state.
@@ -571,12 +638,17 @@ pub(crate) struct StreamOverlay {
     pub(crate) fingers_beside_keyboard: Vec<(SDL_TouchID, SDL_FingerID)>,
     /// Opens the system soft keyboard right after Control Center closes.
     pub(crate) open_soft_keyboard: bool,
+    /// How to get to the menu and out, still to be said over the first game's picture.
+    pub(crate) menu_hint: Option<String>,
     /// Set when the player edits or resets the on-screen virtual gamepad layout.
     pub(crate) osc_layout_dirty: bool,
     /// Debounced async disk writer for problem reports, stream settings, and OSC layouts.
     pub(crate) disk_io: super::session::StreamDiskIo,
     /// Cached formatted `"app · host"` title so visible HUD frames avoid allocating every frame.
-    cached_title: Option<(String, String, String)>,
+    cached_title: HudTitle,
+    other_title: HudTitle,
+    /// Snapshot before menu actions can replace the stream's toast.
+    cached_toast: Option<std::sync::Arc<str>>,
     /// Cached UTF-8 script scan for `(app_name, host_name)` so `ensure_overlay_fonts` avoids
     /// rescanning session titles on every frame.
     title_scripts: Option<(String, String, theme::ScriptSet)>,
@@ -656,8 +728,8 @@ pub(crate) struct StreamOverlay {
     /// Only this stream's guidance can enable the action, even after its toast expires.
     native_note_offered: bool,
     turn_off_native: bool,
-    /// Deferred synthetic Start release after a short tap when Hold-Start radial wheel is enabled.
-    pub(crate) pending_radial_start_tap: Option<(SDL_JoystickID, Instant)>,
+    /// Deferred synthetic button release after a short tap when the radial wheel is enabled.
+    pub(crate) pending_radial_start_tap: Option<(SDL_JoystickID, SDL_GamepadButton, Instant)>,
 }
 
 /// Classification of a stream-window mouse event for [`StreamOverlay::route_agent_banner_mouse`].
@@ -752,6 +824,22 @@ pub(crate) enum AgentBannerPointerRouting {
 }
 
 impl StreamOverlay {
+    /// The first game's line on the menu and the way out, once: when `ready`, its picture there and
+    /// nothing else being said. Whoever finds the menu before needs no line.
+    pub(crate) fn say_menu_hint(
+        &mut self,
+        main: &mut config::Settings,
+        menu: bool,
+        ready: bool,
+    ) -> Option<String> {
+        if menu {
+            self.menu_hint = None;
+        }
+        let hint = self.menu_hint.take_if(|_| ready)?;
+        main.menu_hint_shown = true;
+        Some(hint)
+    }
+
     /// The first native stream under Automatic offers a way back to FFmpeg.
     pub(crate) fn offer_native_note(
         &mut self,
@@ -785,8 +873,10 @@ impl StreamOverlay {
     }
 
     /// Another PC's stream is shown, or none: what the PC before said about its displays, its
-    /// curtain and its game's frames is not this one's. Each is asked again as the menu opens.
+    /// curtain and its game's frames is not this one's. Each is asked again with the next frame of the open
+    /// menu, or as it opens.
     pub(crate) fn forget_pc(&mut self) {
+        self.menu.another_pc();
         self.privacy_curtain.reset();
         self.monitor_switch.reset();
         self.frame_generation.reset();
@@ -876,55 +966,38 @@ impl StreamOverlay {
         ui::stream_hud::StatsLook::sized(s.overlay_opacity, s.overlay_size, on, ctx)
     }
 
-    pub(crate) fn formatted_title(&mut self, app_name: &str, host_name: &str) -> &str {
-        let stale = self
-            .cached_title
-            .as_ref()
-            .is_none_or(|(app, host, _)| app != app_name || host != host_name);
-        if stale {
-            let formatted = format!("{app_name} · {host_name}");
-            self.cached_title = Some((app_name.to_owned(), host_name.to_owned(), formatted));
+    fn cache_toast(&mut self, text: Option<&str>) {
+        if self.cached_toast.as_deref() != text {
+            self.cached_toast = text.map(std::sync::Arc::from);
         }
-        &self.cached_title.as_ref().expect("populated above").2
     }
 
-    fn cached_title_str(&self) -> &str {
-        self.cached_title
-            .as_ref()
-            .map_or("", |(_, _, title)| title.as_str())
-    }
-
-    fn compact_with_device_info_cached(
+    fn compact_cached(
         &mut self,
-        base: &stream::overlay::Compact,
-        battery: Option<u8>,
-        clock: Option<[u8; 5]>,
+        extras: CompactExtras,
+        base: impl FnOnce() -> stream::overlay::Compact,
     ) -> &stream::overlay::Compact {
-        let rev = self.overlay_revision;
-        let stale = self.cached_compact_device.as_ref().is_none_or(|cached| {
-            cached.revision != rev || cached.battery_pct != battery || cached.clock != clock
-        });
-        if stale {
-            let clock_str = clock
-                .as_ref()
-                .and_then(|bytes| std::str::from_utf8(bytes).ok());
-            let built = base.with_device_info(battery, clock_str);
-            self.cached_compact_device = Some(CachedCompactDevice {
-                revision: rev,
-                battery_pct: battery,
-                clock,
-                compact: built,
+        let revision = self.overlay_revision;
+        let cached = self.cached_compact.as_ref();
+        if cached.is_none_or(|c| (c.revision, c.extras) != (revision, extras)) {
+            let clock = extras.clock.as_ref();
+            let clock = clock.and_then(|bytes| std::str::from_utf8(bytes).ok());
+            self.cached_compact = Some(CachedCompact {
+                revision,
+                extras,
+                compact: base().with_device_info(extras.battery_pct, clock),
             });
         }
         &self
-            .cached_compact_device
+            .cached_compact
             .as_ref()
             .expect("populated above")
             .compact
     }
 
     /// Ensures overlay fallback fonts for `lang` and the session's `app_name`/`host_name` without
-    /// rescanning immutable title strings or locking `ctx` once fonts have settled.
+    /// rescanning immutable title strings or locking `ctx` once fonts have settled. Runs ahead of
+    /// the overlay's pass.
     pub(crate) fn ensure_fonts(
         &mut self,
         ctx: &egui::Context,
@@ -951,7 +1024,7 @@ impl StreamOverlay {
         self.fonts_settled = None;
         let mut scripts = theme::ScriptSet::current(ctx);
         scripts.merge(title_scripts);
-        theme::fonts_for_scripts(ctx, lang, scripts);
+        theme::fonts_before_pass(ctx, lang, scripts);
         let wanted = scripts.without_primary(lang);
         let settled = ctx.data(|d| d.get_temp::<strings::Lang>(theme::fonts_key()) == Some(lang))
             && theme::ScriptSet::current(ctx) == wanted;
@@ -974,6 +1047,27 @@ impl StreamOverlay {
         streaming.needs_redraw = true;
     }
 
+    fn prepare_menu_input(&mut self, ctx: &egui::Context) {
+        ui::numpad::set_pad_active(ctx, matches!(self.input, input_source::InputSource::Pad(_)));
+        if matches!(self.menu.page, stream_menu::Page::Editor(_)) {
+            self.editor_context.get_or_insert_with(|| ctx.clone());
+        } else {
+            self.clear_editor_keypad();
+        }
+    }
+
+    pub(super) fn clear_editor_keypad(&mut self) {
+        if let Some(ctx) = self.editor_context.take() {
+            ui::numpad::clear(&ctx);
+        }
+    }
+
+    pub(super) fn back_from_page(&mut self, ctx: &egui::Context, pending: &mut Option<usize>) {
+        if !ui::numpad::dismiss(ctx) {
+            self.menu.back_from_page(ctx, pending);
+        }
+    }
+
     pub(crate) fn sync_to_stream(&mut self, streaming: &mut Streaming) {
         if !streaming.menu_visible {
             self.session_page = None;
@@ -984,6 +1078,7 @@ impl StreamOverlay {
             self.command_focus = None;
             self.controller_audio.on_fold_closed();
             // Closed: the next frame the Control Center draws is an opening, back where it was left.
+            self.clear_editor_keypad();
             self.menu.closed();
         }
         streaming.session_page_open = self.session_page.is_some();
@@ -1633,11 +1728,12 @@ pub(crate) fn draw_overlay(
     let leaving = ui::transition::leaving(&gui.ctx, s.menu_leaves());
     overlay.follow_menu(&mut s.menu_turn, s.menu_visible, leaving);
     // While the game is paused on the PC, its line shows where a toast does.
-    let toast = s
-        .toast
-        .as_ref()
-        .map(|(t, _)| t.clone())
-        .or_else(|| s.quick_suspend.banner().map(str::to_owned));
+    overlay.cache_toast(
+        s.toast
+            .as_ref()
+            .map(|(t, _)| t.as_str())
+            .or_else(|| s.quick_suspend.banner()),
+    );
     let input_only = s.facts.role == nightjar_core::http::AppRole::InputOnly;
     let small_stream = s.small_stream_input_only();
     let audio_only = s.audio_only();
@@ -1687,7 +1783,10 @@ pub(crate) fn draw_overlay(
         overlay.radial_wheel.is_overlay_visible() && !s.menu_visible && curtain.is_none();
     let audio_muted_badge = !s.menu_visible && s.local_audio_available() && s.stream_muted();
     s.set_interactive_hud_visible(
-        overlay.pc_keyboard.visible || radial_visible || overlay.split_panel_shown(),
+        overlay.pc_keyboard.visible
+            || radial_visible
+            || overlay.split_panel_shown()
+            || overlay.usb.asks(),
         agent_banner_shown,
     );
     // The picture is on a connected monitor: this screen says what it is for.
@@ -1701,7 +1800,7 @@ pub(crate) fn draw_overlay(
         && !input_only;
     let software_badge = s.software_badge().is_some();
     if !s.overlay_visible
-        && toast.is_none()
+        && overlay.cached_toast.is_none()
         && !software_badge
         && !input_only
         && !s.menu_visible
@@ -1716,6 +1815,7 @@ pub(crate) fn draw_overlay(
         && !radial_visible
         && !audio_muted_badge
         && !overlay.split_panel_shown()
+        && !overlay.usb.asks()
         && other_hud.is_none()
         && overlay.split_connecting.is_none()
         && !touchpad_text
@@ -1727,10 +1827,13 @@ pub(crate) fn draw_overlay(
         if std::mem::take(&mut overlay.open_soft_keyboard) {
             s.open_screen_keyboard(window);
         }
+        #[cfg(target_os = "windows")]
+        gui.overlay_hidden();
         s.kms_overlay_hidden();
         return false;
     }
     if s.menu_visible {
+        overlay.prepare_menu_input(&gui.ctx);
         // The Control Center's rows name their keys only with a keyboard in hand, as the launcher's.
         nightjar_desktop_ui::menu_style::set_keys_named(&gui.ctx, overlay.input.names_keys());
         // The tiles' buttons as the controllers in hand label them, none without one.
@@ -1764,6 +1867,11 @@ pub(crate) fn draw_overlay(
             .map(|touch| nightjar_policy::overlay::Center::on(&on, scale, touch));
         ui::control_center::set_close(&gui.ctx, center.is_some_and(|center| center.close));
         let zoom = gui.follow_overlay_zoom(window, overlay.ui_zoom, center.map(|c| c.zoom));
+        // The round button stays as large as it is over the stream, and where it is.
+        overlay.floating_orb.scale = match center {
+            Some(_) => crate::gui::Gui::overlay_zoom(window, overlay.ui_zoom) / zoom.max(0.1),
+            None => 1.0,
+        };
         overlay.stats_on = Some(on);
         overlay.zoom_key = Some(zoom_key);
         overlay.cached_zoom_factor = Some(zoom);
@@ -1775,7 +1883,7 @@ pub(crate) fn draw_overlay(
         let zoom = overlay
             .cached_zoom_factor
             .unwrap_or_else(|| gui.ctx.zoom_factor());
-        startup::mobile_context_with_info(window, zoom, overlay.cached_ios_info)
+        startup::mobile_context_with_info(window, zoom, overlay.cached_ios_info, None)
     } else {
         ui::safe_area::MobileContext::default()
     };
@@ -1797,14 +1905,21 @@ pub(crate) fn draw_overlay(
         ui::safe_area::SafeAreaInsets::ZERO
     };
     let visible = s.overlay_visible;
-    let _ = overlay.formatted_title(&s.facts.app_name, &s.facts.host_name);
+
     // Screen readers get the menu, PC keyboard, Radial Wheel, and Remote Input screen, not every stats frame.
-    gui.set_readable(s.menu_visible || input_only || overlay.pc_keyboard.visible || radial_visible);
+    gui.set_readable(
+        s.menu_visible
+            || input_only
+            || overlay.pc_keyboard.visible
+            || radial_visible
+            || overlay.usb.asks(),
+    );
     // The menu and the screens that take input always run egui. The overlay repaints the shapes it
     // drew while what it shows is unchanged: its lines change once a second, not every present.
     let live = s.menu_visible
         || leaving
         || overlay.split_panel_shown()
+        || overlay.usb.asks()
         || overlay.split_connecting.is_some()
         || audio_only
         || input_only
@@ -1814,25 +1929,30 @@ pub(crate) fn draw_overlay(
         || overlay.pc_keyboard.visible
         || agent_banner_shown
         || radial_visible;
-    let compact_device_key = (s.overlay_visible
+    let device_info = s.compact_overlay_device_info();
+    let compact_extras = (s.overlay_visible
         && mode == config::OverlayMode::Compact
-        && s.compact_overlay_device_info()
+        && (device_info || s.compact_metrics != nightjar_policy::overlay::COMPACT_METRICS)
         && !s.overlay.compact.text.is_empty())
-    .then(|| {
-        (
-            s.battery_percent(),
-            crate::startup::local_clock_hh_mm().map(|(_, bytes)| bytes),
-        )
+    .then(|| CompactExtras {
+        metrics: s.compact_metrics,
+        battery_pct: s.battery_percent().filter(|_| device_info),
+        clock: crate::startup::local_clock_hh_mm()
+            .filter(|_| device_info)
+            .map(|(_, bytes)| bytes),
     });
+    let title = overlay
+        .cached_title
+        .get(&s.facts.app_name, &s.facts.host_name);
     let digest = overlay_digest(
         s,
         mode,
         live,
         overlay.overlay_revision,
-        overlay.cached_title_str(),
-        toast.as_deref(),
+        title,
+        overlay.cached_toast.as_deref(),
         gui.surface(window, renderer),
-        compact_device_key,
+        compact_extras,
         floating_orb_shown,
         (overlay.floating_orb.norm_x, overlay.floating_orb.norm_y),
         osc_visible,
@@ -1860,16 +1980,17 @@ pub(crate) fn draw_overlay(
         }
         return false;
     }
-    let compact_device_line = compact_device_key.map(|(battery, clock)| {
-        overlay
-            .compact_with_device_info_cached(&s.overlay.compact, battery, clock)
-            .clone()
-    });
-    let title = overlay.cached_title_str().to_owned();
+    let title = title.clone();
+    let toast = overlay.cached_toast.clone();
     let output = gui.run(window, renderer, |ui| {
         let ctx = ui.ctx().clone();
         // Split screen: this side's statistics and toasts stay in its half.
         let half = s.split_view().map(|v| split_half_points(&ctx, v.area));
+        // Keep statistics and transient messages on the picture, clear of the player's thumbs.
+        let hud_area = half.or_else(|| s.mobile.above_pad.map(|(r, _)| {
+            let zoom = s.mobile.ui_zoom_factor;
+            egui::Rect::from_min_size(egui::pos2(r.x / zoom, r.y / zoom), egui::vec2(r.w / zoom, r.h / zoom))
+        }));
         // Split screen's selector, over the whole window: who plays where.
         if let Some(view) = &overlay.split_selector
             && ui::split_screen::selector(&ctx, view)
@@ -1882,6 +2003,7 @@ pub(crate) fn draw_overlay(
                 overlay.split_answer = Some(answer);
             }
         }
+        overlay.usb.draw(&ctx);
         // A screenshot leaves the lens out, as the picture does (`render::lens`).
         if !s.capture_wanted {
             overlay.magnifier.draw(&ctx);
@@ -1976,12 +2098,17 @@ pub(crate) fn draw_overlay(
                 );
             });
         }
+        // The window may have changed its size since the round button opened the Control Center.
+        if s.menu_visible && overlay.menu.center.dropped() {
+            let button = ui::stream_hud::orb_place(&ctx, &mut overlay.floating_orb);
+            overlay.menu.center.drop_from(button);
+        }
         if s.menu_visible && overlay.session_page.is_some() {
             // The page stands in the Control Center's frame, as a page a card opened does.
             let lines = page_hosts::connection_lines(s, &overlay.session_link);
             let hints = overlay.session_snapshot.hints(s.host_id);
             let target = s.quit_target();
-            let disconnect_quits = overlay.disconnect_quits;
+            let leaving = overlay.leaving;
             let mut outcome = session_ui::Outcome::Stay;
             if let Some(mut page) = overlay.session_page.take() {
                 control_center::show_page(
@@ -1994,7 +2121,7 @@ pub(crate) fn draw_overlay(
                     &title,
                     |ui| {
                         outcome =
-                            session_ui::show(ui, &mut page, &lines, hints, &target, disconnect_quits);
+                            session_ui::show(ui, &mut page, &lines, hints, &target, leaving);
                     },
                 );
                 overlay.session_page = Some(page);
@@ -2060,30 +2187,31 @@ pub(crate) fn draw_overlay(
         }
         // The HUD: shapes on `SURFACE_HUD_*`, no blur and no shadow, under the Control Center.
         if visible {
-            let stats = hud_stats(
-                s,
-                mode,
-                &title,
-                compact_device_line.as_ref().unwrap_or(&s.overlay.compact),
-            );
             let look = overlay.stats_look(&ctx, s);
+            let compact = match compact_extras {
+                Some(extras) => overlay.compact_cached(extras, || {
+                    s.compact_choice().unwrap_or_else(|| s.overlay.compact.clone())
+                }),
+                None => &s.overlay.compact,
+            };
+            let stats = hud_stats(s, mode, &title, compact);
             let (anchor, offset) = overlay_anchor(s.overlay_corner, clear_of, look);
             // iPhone Duo standing half open: off the picture too, in the middle under the menu button.
             let pane = ui::safe_area::duo(&ctx).and_then(|duo| duo.lower_pane(ctx.content_rect()));
-            let (anchor, offset) = pane.map_or((anchor, offset), |pane| {
+            let (anchor, offset) = pane.filter(|_| s.mobile.above_pad.is_none()).map_or((anchor, offset), |pane| {
                 (
                     egui::Align2::CENTER_TOP,
                     egui::vec2(0.0, pane.top() + ui::stream_hud::LOWER_PANE_STATS),
                 )
             });
-            match half {
+            match hud_area {
                 Some(area) => ui::stream_hud::stats_in(&ctx, (area, 0), anchor, offset, stats, look),
                 None => ui::stream_hud::stats(&ctx, anchor, offset, stats, look),
             };
         }
         // A playing game owns the pointer. The Control Center has local input and keeps
         // the first stream's one-click action available even after its toast expires.
-        if half.is_none()
+        if hud_area.is_none()
             && s.menu_visible
             && overlay.native_note_action(&s.settings, toast.as_deref())
             && s.decodes_natively()
@@ -2092,7 +2220,7 @@ pub(crate) fn draw_overlay(
                 &ctx, tr(NATIVE_NOTE), tr("Turn off"),
             );
         } else if let Some(text) = &toast {
-            match half {
+            match hud_area {
                 Some(area) => ui::stream_hud::toast_in(&ctx, area, 0, text),
                 None => ui::stream_hud::toast(&ctx, text),
             };
@@ -2105,10 +2233,12 @@ pub(crate) fn draw_overlay(
             && let Some(area) = o.split_view().map(|v| split_half_points(&ctx, v.area))
         {
             if o.overlay_visible {
-                let title = format!("{} · {}", o.facts.app_name, o.facts.host_name);
                 let look = overlay.stats_look(&ctx, o);
                 let (anchor, offset) = overlay_anchor(o.overlay_corner, clear_of, look);
-                let stats = hud_stats(o, o.overlay_mode, &title, &o.overlay.compact);
+                let title = overlay.other_title.get(&o.facts.app_name, &o.facts.host_name);
+                let chosen = o.compact_choice();
+                let compact = chosen.as_ref().unwrap_or(&o.overlay.compact);
+                let stats = hud_stats(o, o.overlay_mode, title, compact);
                 ui::stream_hud::stats_in(&ctx, (area, 1), anchor, offset, stats, look);
             }
             if let Some((text, _)) = &o.toast {
@@ -2143,15 +2273,26 @@ pub(crate) fn draw_overlay(
             // iPhone Duo standing half open: below the fold, off the picture, where touches look
             // for them too (`MobileRuntime::controls_pane`).
             let pane = ui::safe_area::duo(&ctx).and_then(|duo| duo.lower_pane(screen));
+            let zoom = s.mobile.ui_zoom_factor;
+            let below = s.mobile.above_pad.is_some();
+            let pane = if below {
+                s.mobile.controls_pane.map(|p| egui::Rect::from_min_max(
+                    egui::pos2(p.left / zoom, p.top / zoom),
+                    egui::pos2(screen.right() - p.right / zoom, screen.bottom() - p.bottom / zoom),
+                ))
+            } else {
+                pane
+            };
             let usable = safe.inset_rect(screen);
             let usable = pane.map_or(usable, |pane| usable.intersect(pane));
             let bounds = nightjar_policy::onscreen_pad::PadBounds {
+                below_mm: s.mobile.above_pad.map_or(0., |(_, mm)| mm / zoom),
                 x: usable.left(),
                 y: usable.top(),
                 w: usable.width().max(1.0),
                 h: usable.height().max(1.0),
             };
-            let portrait = screen.height() > screen.width() && pane.is_none();
+            let portrait = screen.height() > screen.width() && (pane.is_none() || below);
             let global_scale = nightjar_policy::onscreen_pad::pad_scale(s.settings.osc_scale);
             let face_style = match s.settings.emulated_controller.as_str() {
                 "ps4" | "ps5" | "playstation" => ui::onscreen_pad::FaceGlyphStyle::PlayStation,
@@ -2159,13 +2300,14 @@ pub(crate) fn draw_overlay(
                 _ => ui::onscreen_pad::FaceGlyphStyle::Xbox,
             };
             if overlay.osc_editor.active {
+                overlay.osc_editor.preset = s.mobile.game_pads.as_ref().filter(|_| !below).map(|pads| pads.selected());
                 let layout = s.mobile.active_layout_mut(portrait);
                 match ui::onscreen_pad::draw_editor(
                     &ctx,
                     bounds,
                     layout,
                     global_scale,
-                    s.settings.osc_opacity,
+                    if below { 100 } else { s.settings.osc_opacity },
                     face_style,
                     s.settings.swap_face_buttons,
                     &mut overlay.osc_editor,
@@ -2174,12 +2316,20 @@ pub(crate) fn draw_overlay(
                         overlay.osc_layout_dirty = true;
                     }
                     ui::onscreen_pad::EditorAction::Reset => {
-                        *layout = if portrait {
-                            nightjar_policy::onscreen_pad::PadLayout::default_portrait()
+                        *layout = if below {
+                            nightjar_policy::onscreen_pad::PadLayout::default_below()
                         } else {
-                            nightjar_policy::onscreen_pad::PadLayout::default_landscape()
+                            overlay.osc_editor.preset.unwrap_or_default().layout(portrait)
                         };
                         overlay.osc_layout_dirty = true;
+                    }
+                    ui::onscreen_pad::EditorAction::Switch(next) => {
+                        let mobile = &mut s.mobile;
+                        if let Some(pads) = &mut mobile.game_pads {
+                            pads.switch(next, &mut mobile.pad_layout_landscape, &mut mobile.pad_layout_portrait);
+                            overlay.osc_layout_dirty = true;
+                            s.needs_redraw = true;
+                        }
                     }
                     ui::onscreen_pad::EditorAction::Done => {
                         overlay.osc_layout_dirty = true;
@@ -2190,14 +2340,18 @@ pub(crate) fn draw_overlay(
             } else {
                 let layout = s.mobile.active_layout(portrait);
                 if let Some(pane) = pane {
-                    ui::onscreen_pad::draw_deck(&ctx, pane);
+                    if below {
+                        ctx.layer_painter(egui::LayerId::background()).rect_filled(pane, 0., egui::Color32::BLACK);
+                    } else {
+                        ui::onscreen_pad::draw_deck(&ctx, pane);
+                    }
                 }
                 ui::onscreen_pad::draw_overlay(
                     &ctx,
                     bounds,
                     layout,
                     &s.mobile.pad_runtime,
-                    s.settings.osc_opacity,
+                    if below { 100 } else { s.settings.osc_opacity },
                     global_scale,
                     s.settings.osc_only_l3_r3,
                     face_style,
@@ -2231,7 +2385,7 @@ pub(crate) fn draw_overlay(
                 controller_mouse_active: pads.mouse_active(),
                 controller_mouse_available: s.controller_mouse_offered(pads),
                 screenshot_available: control_center::screenshot_available(s),
-                disconnect_quits: overlay.disconnect_quits,
+                leaving: overlay.leaving,
                 virtual_keyboard_visible: overlay.pc_keyboard.visible,
                 stats_overlay_visible: s.overlay_visible,
                 dvr_available: s.dvr_menu().is_some_and(|entries| entries[0].enabled),
@@ -2252,6 +2406,7 @@ pub(crate) fn draw_overlay(
                 }),
                 input: overlay.input,
                 pad_style: overlay.radial_wheel_pad_style,
+                hold_button: s.settings.gamepad_radial_wheel_button,
                 swap_face_buttons: pads.swap_face_buttons,
             };
             let radial_action = ui::radial_wheel::draw(&ctx, &view);
@@ -2265,6 +2420,10 @@ pub(crate) fn draw_overlay(
         {
             overlay.floating_orb.reset_interaction();
             s.toggle_menu(window, pads);
+            if s.menu_visible {
+                let button = ui::stream_hud::orb_place(&ctx, &mut overlay.floating_orb);
+                overlay.menu.center.drop_from(button);
+            }
         }
     });
     if (!floating_orb_shown && overlay.floating_orb.reset_interaction())
@@ -2273,7 +2432,12 @@ pub(crate) fn draw_overlay(
         gui.pointer_gone();
         s.needs_redraw = true;
     }
-    if s.menu_visible || overlay.menu_was_visible || overlay.pc_keyboard.visible || radial_visible {
+    if s.menu_visible
+        || overlay.menu_was_visible
+        || overlay.pc_keyboard.visible
+        || radial_visible
+        || overlay.usb.asks()
+    {
         gui.platform(window, &output.platform_output);
     }
     if std::mem::take(&mut overlay.open_soft_keyboard) {
@@ -2311,6 +2475,8 @@ struct OtherHudDigest<'a> {
     app_name: &'a str,
     host_name: &'a str,
     overlay: &'a stream::Overlay,
+    /// Its own choice of Compact's values, and what a new install's line does not show of them.
+    compact: (u32, [Option<u32>; 2], Option<i64>),
     toast: Option<&'a str>,
 }
 
@@ -2333,6 +2499,12 @@ impl<'a> OtherHudDigest<'a> {
             app_name: &o.facts.app_name,
             host_name: &o.facts.host_name,
             overlay: &o.overlay,
+            compact: (
+                o.compact_metrics,
+                [o.last_measures.decode_ms, o.last_measures.video_mbps]
+                    .map(|value| value.map(f32::to_bits)),
+                o.hardware_sampled_at(),
+            ),
             toast: o.toast.as_ref().map(|(t, _)| t.as_str()),
         }
     }
@@ -2356,6 +2528,7 @@ impl<'a> OtherHudDigest<'a> {
                 config::OverlayMode::Compact => {
                     std::mem::discriminant(&self.overlay.compact.health).hash(hasher);
                     self.overlay.compact.text.hash(hasher);
+                    self.compact.hash(hasher);
                     self.overlay.notice.hash(hasher);
                 }
                 config::OverlayMode::Debug => {
@@ -2386,7 +2559,7 @@ fn overlay_digest(
     title: &str,
     toast: Option<&str>,
     surface: ((i32, i32), f32),
-    compact_device_key: Option<(Option<u8>, Option<[u8; 5]>)>,
+    compact_extras: Option<CompactExtras>,
     floating_orb_shown: bool,
     floating_orb_pos: (f32, f32),
     osc_visible: bool,
@@ -2418,6 +2591,10 @@ fn overlay_digest(
         other.hash_into(&mut hasher);
     }
     s.mobile.controls_pane.is_some().hash(&mut hasher);
+    s.mobile
+        .above_pad
+        .map(|(r, _)| (r.y.to_bits(), r.h.to_bits()))
+        .hash(&mut hasher);
     osc_visible.hash(&mut hasher);
     if osc_visible {
         let st = s.mobile.pad_runtime.state;
@@ -2446,7 +2623,7 @@ fn overlay_digest(
     title.hash(&mut hasher);
     toast.hash(&mut hasher);
     overlay_revision.hash(&mut hasher);
-    compact_device_key.hash(&mut hasher);
+    compact_extras.hash(&mut hasher);
     (s.overlay_opacity, s.overlay_size).hash(&mut hasher);
     s.software_badge().hash(&mut hasher);
     agent_feed_open.hash(&mut hasher);
@@ -2718,6 +2895,28 @@ mod native_note_tests {
     }
 
     #[test]
+    fn the_first_game_says_once_how_to_get_to_the_menu_and_out() {
+        let mut main = config::Settings::default();
+        let first = || StreamOverlay {
+            menu_hint: Some("Press Start+Back for the menu or to leave".into()),
+            ..Default::default()
+        };
+        // Not before the picture is there, nor over what else the start says.
+        let mut overlay = first();
+        assert_eq!(overlay.say_menu_hint(&mut main, false, false), None);
+        assert!(!main.menu_hint_shown && overlay.menu_hint.is_some());
+        assert!(overlay.say_menu_hint(&mut main, false, true).is_some());
+        assert!(main.menu_hint_shown);
+        assert_eq!(overlay.say_menu_hint(&mut main, false, true), None, "once");
+        // Whoever opened the menu already knows the way.
+        let mut main = config::Settings::default();
+        let mut overlay = first();
+        assert_eq!(overlay.say_menu_hint(&mut main, true, true), None);
+        assert_eq!(overlay.say_menu_hint(&mut main, false, true), None);
+        assert!(!main.menu_hint_shown);
+    }
+
+    #[test]
     fn a_split_start_without_a_view_yet_keeps_the_native_note_for_full_screen() {
         let mut main = config::Settings {
             native_decoding: config::NativeDecoding::Automatic,
@@ -2810,6 +3009,46 @@ mod pc_tests {
 #[cfg(test)]
 mod banner_tests {
     use super::*;
+
+    #[test]
+    fn stream_editor_back_dismisses_the_numpad_before_leaving_the_draft() {
+        use nightjar_desktop_ui::glyphs::Style;
+        use nightjar_desktop_ui::stream_menu::{Draft, Page};
+        use ui::numpad;
+
+        let ctx = egui::Context::default();
+        let owner = egui::Id::unique("hold");
+        let draft = Draft {
+            name: "Paste".into(),
+            keys: vec!["CTRL".into(), "V".into()],
+            ..Default::default()
+        };
+        let mut overlay = StreamOverlay::default();
+        overlay.menu.page = Page::Editor(draft.clone());
+        overlay.prepare_menu_input(&ctx);
+        assert!(!numpad::pad_active(&ctx));
+        overlay.input = input_source::InputSource::Pad(Style::Xbox);
+        overlay.prepare_menu_input(&ctx);
+        assert!(numpad::pad_active(&ctx));
+        numpad::open(&ctx, owner, 100., 10., 5000., 1., false);
+        overlay.back_from_page(&ctx, &mut None);
+        assert_eq!(overlay.menu.page, Page::Editor(draft.clone()));
+        assert!(!numpad::is_open(&ctx));
+        assert_eq!(numpad::take_committed(&ctx, owner), None);
+        assert_eq!(ctx.memory(|m| m.focused()), Some(owner));
+        overlay.back_from_page(&ctx, &mut None);
+        assert_eq!(overlay.menu.page, Page::Shortcuts);
+
+        // A controller combo can close the entire menu without another draw.
+        overlay.menu.page = Page::Editor(draft);
+        overlay.prepare_menu_input(&ctx);
+        numpad::open(&ctx, owner, 100., 10., 5000., 1., false);
+        overlay.clear_editor_keypad();
+        assert!(!numpad::is_open(&ctx));
+        overlay.input = input_source::InputSource::Keyboard;
+        overlay.prepare_menu_input(&ctx);
+        assert!(!numpad::pad_active(&ctx));
+    }
 
     /// What opened the Control Center decides its size until it closes: taking the controller, the
     /// mouse or a finger to it does not make it jump.
@@ -3099,58 +3338,111 @@ mod overlay_font_tests {
     }
 
     #[test]
-    fn stream_overlay_caches_formatted_title() {
+    fn toast_snapshot_is_shared_until_replaced_or_hidden() {
         let mut overlay = StreamOverlay::default();
-        assert_eq!(overlay.formatted_title("Doom", "DeskPC"), "Doom · DeskPC");
-        assert_eq!(overlay.formatted_title("Doom", "DeskPC"), "Doom · DeskPC");
-        assert_eq!(overlay.formatted_title("Hades", "DeskPC"), "Hades · DeskPC");
-        assert_eq!(
-            overlay.formatted_title("Hades", "CouchPC"),
-            "Hades · CouchPC"
-        );
+        overlay.cache_toast(Some("Paused"));
+        let shown = overlay.cached_toast.clone().unwrap();
+        overlay.cache_toast(Some("Paused"));
+        assert!(std::sync::Arc::ptr_eq(
+            &shown,
+            overlay.cached_toast.as_ref().unwrap()
+        ));
+        overlay.cache_toast(Some("Resumed"));
+        assert_eq!(overlay.cached_toast.as_deref(), Some("Resumed"));
+        assert_eq!(&*shown, "Paused");
+        overlay.cache_toast(None);
+        assert!(overlay.cached_toast.is_none());
     }
 
     #[test]
-    fn stream_overlay_caches_compact_device_line_by_revision_battery_and_clock() {
+    fn stream_overlay_caches_formatted_title() {
+        let mut title = HudTitle::default();
+        let first = title.get("Doom", "DeskPC").clone();
+        assert_eq!(&*first, "Doom · DeskPC");
+        assert!(std::sync::Arc::ptr_eq(&first, title.get("Doom", "DeskPC")));
+        assert_eq!(title.get("Hades", "DeskPC").as_ref(), "Hades · DeskPC");
+        assert_eq!(title.get("Hades", "CouchPC").as_ref(), "Hades · CouchPC");
+    }
+
+    #[test]
+    fn compacts_line_is_made_again_only_for_a_new_window_choice_battery_or_minute() {
         let mut overlay = StreamOverlay::default();
-        let base1 = stream::overlay::Compact {
-            health: nightjar_policy::overlay::Health::Good,
-            text: "120.0 fps · 5 ms RTT".to_owned(),
+        let line = |text: &str| {
+            let text = text.to_owned();
+            move || stream::overlay::Compact {
+                health: nightjar_policy::overlay::Health::Good,
+                text,
+            }
         };
-        let first = overlay
-            .compact_with_device_info_cached(&base1, Some(88), Some(*b"12:34"))
-            .text
-            .clone();
-        assert_eq!(first, "120.0 fps · 5 ms RTT · 88% · 12:34");
-
-        // Same revision + battery + clock reuses cached text even if base isn't re-evaluated.
-        let base_different = stream::overlay::Compact {
-            health: nightjar_policy::overlay::Health::Good,
-            text: "99.0 fps".to_owned(),
+        let mut extras = CompactExtras {
+            metrics: nightjar_policy::overlay::COMPACT_METRICS,
+            battery_pct: Some(88),
+            clock: Some(*b"12:34"),
         };
-        assert_eq!(
-            overlay
-                .compact_with_device_info_cached(&base_different, Some(88), Some(*b"12:34"))
-                .text,
-            first
-        );
+        let first = "120.0 fps · 5 ms RTT · 88% · 12:34";
+        let shown = overlay.compact_cached(extras, line("120.0 fps · 5 ms RTT"));
+        assert_eq!(shown.text, first);
+        let unread = || -> stream::overlay::Compact { panic!("the same window and choice") };
+        assert_eq!(overlay.compact_cached(extras, unread).text, first);
 
-        // Bumping overlay_revision rebuilds from the new base.
         overlay.overlay_revision += 1;
-        assert_eq!(
-            overlay
-                .compact_with_device_info_cached(&base_different, Some(88), Some(*b"12:34"))
-                .text,
-            "99.0 fps · 88% · 12:34"
-        );
+        let shown = overlay.compact_cached(extras, line("99.0 fps"));
+        assert_eq!(shown.text, "99.0 fps · 88% · 12:34");
+        (extras.battery_pct, extras.clock) = (Some(87), Some(*b"12:35"));
+        let shown = overlay.compact_cached(extras, line("99.0 fps"));
+        assert_eq!(shown.text, "99.0 fps · 87% · 12:35");
+        extras = CompactExtras {
+            metrics: nightjar_policy::overlay::METRIC_BITRATE,
+            battery_pct: None,
+            clock: None,
+        };
+        let shown = overlay.compact_cached(extras, line("45.0 Mbps"));
+        assert_eq!(shown.text, "45.0 Mbps", "chosen while the stream runs");
+    }
 
-        // Changing clock minute or battery percent also refreshes the cached line.
+    #[test]
+    fn privacy_curtain_distinguishes_legacy_unknown_and_partial_counts() {
+        use nightjar_core::http::native_api::privacy_curtain::{
+            PrivacyCurtainMode, PrivacyCurtainStatus,
+        };
+        let mut status = PrivacyCurtainStatus {
+            mode: PrivacyCurtainMode::Blank,
+            active: false,
+            emergency_dismissed: false,
+            can_toggle: true,
+            monitors_covered: 0,
+            monitors_total: None,
+            coverage_complete: None,
+        };
+        assert_eq!(curtain_count(&status), None);
+        status.monitors_total = Some(0);
+        status.coverage_complete = Some(false);
+        assert!(curtain_count(&status).is_some());
+        status.monitors_covered = 1;
+        status.monitors_total = Some(2);
+        assert!(curtain_count(&status).unwrap().contains("1/2"));
+        status.active = true;
+        status.monitors_covered = 2;
+        status.coverage_complete = Some(true);
+        assert!(curtain_count(&status).unwrap().contains("2/2"));
+        status.coverage_complete = Some(false);
         assert_eq!(
-            overlay
-                .compact_with_device_info_cached(&base_different, Some(87), Some(*b"12:35"))
-                .text,
-            "99.0 fps · 87% · 12:35"
+            curtain_count(&status).unwrap(),
+            tr(strings::en("Coverage unconfirmed"))
         );
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut ctl = PrivacyCurtainControl {
+            rx: Some(rx),
+            ..Default::default()
+        };
+        tx.send(PrivacyCurtainReply::Set(
+            ctl.generation,
+            status.mode,
+            Ok(status),
+        ))
+        .unwrap();
+        assert_eq!(ctl.poll(), ctl.error);
+        assert!(ctl.error.is_some());
     }
 
     #[test]
@@ -3267,6 +3559,8 @@ mod overlay_font_tests {
             emergency_dismissed: false,
             can_toggle: true,
             monitors_covered: 1,
+            monitors_total: None,
+            coverage_complete: None,
         };
         tx.send(PrivacyCurtainReply::Status(2, Ok(ok_status.clone())))
             .unwrap();
@@ -3295,6 +3589,8 @@ mod overlay_font_tests {
                 emergency_dismissed: false,
                 can_toggle: true,
                 monitors_covered: 1,
+                monitors_total: None,
+                coverage_complete: None,
             }),
         ))
         .unwrap();
@@ -3425,6 +3721,7 @@ mod overlay_font_tests {
             app_name: "Hades",
             host_name: "DeskPC",
             overlay: &overlay,
+            compact: (nightjar_policy::overlay::COMPACT_METRICS, [None; 2], None),
             toast: None,
         };
 
@@ -3442,6 +3739,11 @@ mod overlay_font_tests {
             ..base
         }));
         assert_ne!(d0, d_text);
+        let d_choice = digest_of(Some(OtherHudDigest {
+            compact: (nightjar_policy::overlay::METRIC_FPS, [None; 2], None),
+            ..base
+        }));
+        assert_ne!(d0, d_choice, "the player chose other values for Compact");
         assert!(gui::overlay_must_run(Some(d0), d_text, false, false, false));
 
         let d_toast = digest_of(Some(OtherHudDigest {

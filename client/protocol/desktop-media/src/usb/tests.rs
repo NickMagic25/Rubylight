@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use nightjar_core::usb::wire;
+use nightjar_core::usb::{wire, Reply};
 use rusb::TransferType;
 use rusb::constants::{LIBUSB_ERROR_NO_DEVICE, LIBUSB_ERROR_PIPE};
 
@@ -142,15 +142,63 @@ fn a_cancelled_password_prompt_stops_the_automatic_attach_until_the_user_acts() 
 }
 
 #[test]
-fn manual_usb_skips_the_worker_and_keeps_automatic_devices_for_other_games() {
+fn an_answer_counts_for_the_model_at_the_port_alone() {
     let forwarder = Forwarder::new(|_| Ok(()), |_| Err("unused".into()), || {});
-    let puck = plugged("1-2", 0x28de, 0x1304, None);
-    let mut panel = Panel::new(forwarder, false, vec![auto_key(puck.vid, puck.pid)], vec![]);
-    assert!(panel.auto_thread.is_none());
-    panel.set_auto(&puck, false);
-    assert!(panel.is_auto(&puck));
+    let mut panel = Panel::new(forwarder, true, vec![], vec![]);
+    let shown = plugged("1-2", 0x044f, 0xb10a, None);
+    let next = plugged("1-3", 0x046d, 0xc24f, None);
+    panel.found(vec![shown.clone(), next.clone()]);
+    panel.keep_here("1-2", Kind::Stick);
+    assert!(panel.answers(&auto_key(shown.vid, shown.pid)).keep);
+    assert!(!panel.answers(&auto_key(next.vid, next.pid)).keep);
+    assert_eq!(panel.take_ignored_change(), Some(vec![auto_key(shown.vid, shown.pid)]));
+    // Nothing is plugged in at that port any more: nothing is answered.
+    panel.keep_here("1-4", Kind::Wheel);
+    assert_eq!(panel.take_ignored_change(), None);
+}
+
+/// A password that was not given, or a device that cannot be opened, is no yes for every stream after it.
+#[test]
+fn a_yes_counts_once_the_device_could_be_opened() {
+    use nightjar_core::usb::{Blocking, fake::FakeDevice};
+    let forwarder = Forwarder::new(|_| Ok(()), |_| Err("unused".into()), || {});
+    let wheel = plugged("250-9", 0x046d, 0xc24f, None);
+    let key = auto_key(wheel.vid, wheel.pid);
+    let mut panel = Panel::new(forwarder, true, vec![], vec![key.clone()]);
+    panel.found(vec![wheel.clone()]);
+    // Nothing is plugged in at that port, so it cannot be opened.
+    panel.use_on_pc("250-9", Kind::Wheel);
+    let began = std::time::Instant::now();
+    while panel.stand("250-9").0 == Stand::OnItsWay && began.elapsed() < Duration::from_secs(20) {
+        assert_eq!(panel.take_auto_change(), None);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(panel.stand("250-9").0, Stand::Failed);
     assert_eq!(panel.take_auto_change(), None);
-    assert!(!panel.is_ignored(&puck));
+    assert_eq!(panel.answers(&key), Answers::default());
+
+    panel.opening().busids.push("250-9".into());
+    panel.said_yes.push((wheel, Kind::Wheel));
+    assert_eq!(panel.take_auto_change(), None, "the system still asks");
+    panel.forwarder.attach(Arc::new(Blocking::new(FakeDevice::new("250-9"))), "Wheel").unwrap();
+    panel.opening().finish("250-9");
+    assert_eq!(panel.take_auto_change(), Some(vec![key]));
+}
+
+#[test]
+fn a_game_that_keeps_the_marked_devices_here_leaves_the_lists_alone() {
+    let forwarder = Forwarder::new(|_| Ok(()), |_| Err("unused".into()), || {});
+    let wheel = plugged("1-2", 0x046d, 0xc24f, None);
+    let key = auto_key(wheel.vid, wheel.pid);
+    let mut panel = Panel::new(forwarder, false, vec![key.clone()], vec![]);
+    assert!(panel.auto_thread.is_none());
+    panel.found(vec![wheel]);
+    panel.bring_along("1-2", Kind::Wheel, true);
+    panel.keep_here("1-2", Kind::Wheel);
+    assert_eq!(panel.take_auto_change(), None);
+    assert_eq!(panel.take_ignored_change(), None);
+    assert!(!panel.answers(&key).along, "it stays here in this game");
+    assert_eq!(*panel.auto(), [key]);
 }
 
 #[test]
@@ -166,6 +214,114 @@ fn attach_now_refuses_ended_forwarder_without_claiming_arbitration() {
     let local = plugged("1-2", 0x28de, 0x1304, None);
     let err = attach_now(&forwarder, 9_999_999, Route::Direct, false, &local).unwrap_err();
     assert_eq!(err, attach_error(&AttachError::Ended));
+}
+
+/// A stream's panel whose messages to the PC the test sees, without a device of its own here.
+fn panel_with(sent: &Arc<Mutex<Vec<nightjar_core::usb::UsbMessage>>>) -> Panel {
+    let sent = sent.clone();
+    let send = move |message| {
+        let nightjar_core::control::ClientMessage::Usb(message) = message else {
+            panic!("sent {message:?}")
+        };
+        sent.lock().unwrap().push(message);
+        Ok(())
+    };
+    Panel::new(
+        Forwarder::new(send, |_| Err("unused".into()), || {}),
+        false,
+        vec![],
+        vec![],
+    )
+}
+
+#[test]
+fn a_device_the_pc_takes_after_its_sign_in_is_opened_again_or_says_why_not() {
+    use nightjar_core::usb::{Blocking, UsbMessage, fake::FakeDevice};
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    let panel = panel_with(&sent);
+    let ask = |busid: &str| {
+        panel
+            .forwarder
+            .attach(Arc::new(Blocking::new(FakeDevice::new(busid))), "Pad")
+            .unwrap()
+    };
+    let ready = |request_id| UsbMessage::TunnelReady {
+        request_id,
+        token: [7; 16],
+    };
+    // Taken at once: nothing was given back, so nothing is opened again.
+    let at_once = ask("250-1");
+    assert_eq!(panel.on_message(ready(at_once)), None);
+
+    let waited = ask("250-2");
+    let locked = UsbMessage::Status {
+        request_id: waited,
+        state: UsbState::Waiting,
+        reason: UsbReason::Locked,
+    };
+    assert_eq!(panel.on_message(locked), None);
+    let again = panel
+        .on_message(ready(waited))
+        .expect("the PC takes it now");
+    assert_eq!(
+        (again.request_id, phase_label(&again.phase).as_str()),
+        (waited, "Connecting")
+    );
+    assert_eq!(panel.on_message(ready(waited)), None, "once");
+
+    // It is gone: the stream says so, and the PC waits for nothing.
+    panel.open_again(again);
+    let until = std::time::Instant::now() + Duration::from_secs(30);
+    let why = loop {
+        if let (Stand::Failed, Some(why)) = panel.stand("250-2") {
+            break why;
+        }
+        assert!(std::time::Instant::now() < until, "nothing said");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert!(!why.is_empty());
+    assert!(
+        sent.lock()
+            .unwrap()
+            .contains(&UsbMessage::Detach { request_id: waited })
+    );
+    assert!(panel.attachments().iter().all(|a| !a.is_active() || a.busid != "250-2"));
+}
+
+#[test]
+fn a_device_plugged_in_anew_by_its_return_gets_a_moment() {
+    let calls = std::cell::Cell::new(0);
+    let up_at = |up: u32| {
+        calls.set(0);
+        tried_again(
+            Duration::ZERO,
+            || calls.get() < 5,
+            || {
+                calls.set(calls.get() + 1);
+                if calls.get() >= up {
+                    Ok(calls.get())
+                } else {
+                    Err(format!("try {}", calls.get()))
+                }
+            },
+        )
+    };
+    assert_eq!(up_at(1), Some(Ok(1)));
+    assert_eq!(up_at(3), Some(Ok(3)));
+    assert_eq!(
+        up_at(9),
+        Some(Err("try 3".into())),
+        "then the user hears why"
+    );
+    // The PC gave up or the user detached it meanwhile: nothing is opened any more.
+    assert_eq!(
+        tried_again(
+            Duration::ZERO,
+            || false,
+            || -> Result<(), String> { panic!("opened") }
+        ),
+        None
+    );
 }
 
 /// The native answer with these features and the usb permission.
@@ -188,19 +344,58 @@ fn the_stream_controls_offer_usb_devices_only_when_the_pc_does() {
         nightjar_policy::http::ServerInfo::parse(&xml, 47989).unwrap().capabilities
     };
     let caps = info("<RustHostVersion>3.0.0</RustHostVersion><NativeApiVersion>1</NativeApiVersion>");
-    let offered = |native| refusal(availability(&caps, Some(native)));
+    let offered = |native| refusal(offer(&caps, Some(native)));
     assert_eq!(offered(Ok(native("\"usb\"", true))), None);
     assert_eq!(
         offered(Ok(native("\"usb\"", false))),
         Some("This PC has not allowed USB devices for this device. On the PC, open the web UI’s Devices page and allow USB devices for it.")
     );
-    // The permission alone is no offer: the host turned USB forwarding off.
-    assert_eq!(offered(Ok(native("\"files.upload\"", true))), Some("The PC does not forward USB devices."));
+    // The permission alone is no offer: an older host turned USB forwarding off. Nobody asked.
+    let off = offer(&caps, Some(Ok(native("\"files.upload\"", true))));
+    assert_eq!((off, refusal(off)), (Offer::NONE, None));
     assert_eq!(offered(Err("timed out".into())), Some("Could not ask the PC whether it forwards USB devices."));
     // A host without the native API is not asked, and offers nothing.
     let old = info("<RustHostVersion>2.6.4</RustHostVersion>");
-    assert_eq!(refusal(availability(&old, None)), Some("The PC does not forward USB devices."));
+    assert_eq!(refusal(offer(&old, None)), None);
     assert!(!old.has(Feature::NativeApi));
+}
+
+#[test]
+fn a_pc_that_is_not_ready_says_what_is_missing() {
+    let caps = nightjar_policy::http::ServerInfo::parse(
+        "<root status_code=\"200\"><hostname>PC</hostname><uniqueid>uid</uniqueid><HttpsPort>47984</HttpsPort><ExternalPort>47989</ExternalPort>\
+         <PairStatus>1</PairStatus><currentgame>0</currentgame><state>SUNSHINE_SERVER_FREE</state><RustHostVersion>8.3.2</RustHostVersion>\
+         <NativeApiVersion>1</NativeApiVersion></root>",
+        47989,
+    ).unwrap().capabilities;
+    let told = |state, listed: bool, permission| {
+        let mut native = native(if listed { "\"usb\"" } else { "" }, permission);
+        native.capabilities.usb = Some(nightjar_core::http::native_api::usb::UsbHost { version: 2, state });
+        offer(&caps, Some(Ok(native)))
+    };
+    let ready = told(UsbHostState::Ready, true, true);
+    assert!(ready.availability.is_supported() && refusal(ready).is_none());
+    let mut said = std::collections::HashSet::new();
+    for state in [UsbHostState::NeedsSetup, UsbHostState::SettingUp, UsbHostState::NeedsRestart, UsbHostState::NeedsAdministrator, UsbHostState::Off] {
+        let offer = told(state, state == UsbHostState::NeedsRestart, true);
+        assert!(!offer.availability.is_supported(), "{state:?}");
+        assert!(said.insert(refusal(offer).unwrap()), "{state:?} has words of its own");
+    }
+    assert!(refusal(told(UsbHostState::NotAllowed, true, false)).unwrap().contains("has not allowed"));
+}
+
+#[test]
+fn a_locked_pc_and_the_pcs_new_reasons_have_words_of_their_own() {
+    assert!(phase_label(&Phase::Waiting { reason: UsbReason::Locked }).contains("signs in"));
+    assert!(!phase_failed(&Phase::Waiting { reason: UsbReason::Locked }));
+    let refused = |reason| phase_label(&Phase::Ended { state: UsbState::Refused, reason, error: None });
+    for reason in [UsbReason::Locked, UsbReason::NetworkAdapter, UsbReason::TooMany] {
+        assert_ne!(refused(reason), refused(UsbReason::None), "{reason:?}");
+    }
+    // The first thing to do once the driver failed before Windows restarted.
+    let failed = |reason| phase_label(&Phase::Ended { state: UsbState::Failed, reason, error: None });
+    assert!(failed(UsbReason::Restart).starts_with("Restart the PC once"));
+    assert_ne!(failed(UsbReason::Restart), failed(UsbReason::Driver));
 }
 
 #[test]
@@ -240,6 +435,7 @@ impl Configure for Fake {
     fn claim_interface(&self, interface: u8) -> rusb::Result<()> { self.note(format!("claim {interface}"), self.claim.take()) }
     fn release_interface(&self, interface: u8) -> rusb::Result<()> { self.note(format!("release {interface}"), None) }
     fn set_auto_detach_kernel_driver(&self, on: bool) -> rusb::Result<()> { self.note(format!("detach {on}"), None) }
+    fn attach_kernel_driver(&self, interface: u8) -> rusb::Result<()> { self.note(format!("attach {interface}"), None) }
     fn set_active_configuration(&self, value: u8) -> rusb::Result<()> { self.note(format!("set {value}"), self.set) }
     fn reset(&self) -> rusb::Result<()> { self.note("reset".into(), self.reset) }
 }
@@ -330,8 +526,10 @@ fn libusb_errors_become_usbip_ones() {
 fn refusals_and_failures_say_why() {
     let ended = |state, reason| Phase::Ended { state, reason, error: None };
     let refused = ended(UsbState::Refused, UsbReason::Permission);
-    assert_eq!(phase_label(&refused), "The PC has not allowed USB devices for this client.");
+    assert_eq!(phase_label(&refused), "On the PC, open Devices and allow USB forwarding for this client.");
     assert!(phase_failed(&refused));
+    assert!(phase_label(&ended(UsbState::Refused, UsbReason::Disabled)).contains("under Devices"));
+    assert!(phase_label(&ended(UsbState::Refused, UsbReason::Driver)).contains("Troubleshoot"));
     assert!(phase_failed(&ended(UsbState::Failed, UsbReason::None)));
     assert!(phase_failed(&ended(UsbState::Detached, UsbReason::DeviceError)));
     let error = Phase::Ended { state: UsbState::Failed, reason: UsbReason::DeviceError, error: Some("the USB tunnel failed".into()) };
@@ -537,20 +735,21 @@ fn winusb_overlapped_cancel_preserves_econnreset_and_error_87_does_not_retry() {
     assert_eq!(overlapped_error_to_errno(1167, None), wire::ENODEV);
     assert_eq!(overlapped_error_to_errno(31, None), wire::EPIPE);
 
+    let (sent, failed) = (Reply::sent(0), Reply::failed(wire::EPROTO));
     // Concurrent pipelined iso submissions start ContinueStream=false then true without gaps.
     let ep = Arc::new(Mutex::new(IsoEndpointState::default()));
     let submitted = Arc::new(Mutex::new(Vec::<bool>::new()));
     let gate = Arc::new(std::sync::Barrier::new(3));
     std::thread::scope(|s| {
         for _ in 0..3 {
-            let (ep, submitted, gate) = (ep.clone(), submitted.clone(), gate.clone());
+            let (ep, submitted, gate, sent) = (ep.clone(), submitted.clone(), gate.clone(), sent.clone());
             s.spawn(move || {
                 gate.wait();
                 let (_, ticket) = submit_pipelined(&ep, |cont| {
                     submitted.lock().unwrap().push(cont);
                     Ok(())
                 }).unwrap();
-                ep.lock().unwrap().finish(ticket, true);
+                ep.lock().unwrap().finish(ticket, &sent);
             });
         }
     });
@@ -564,7 +763,7 @@ fn winusb_overlapped_cancel_preserves_econnreset_and_error_87_does_not_retry() {
         if cont { Err((21, wire::EPROTO)) } else { Ok(()) }
     }).unwrap();
     assert_eq!(attempts, vec![true, false]);
-    ep.lock().unwrap().finish(ticket_21, true);
+    ep.lock().unwrap().finish(ticket_21, &sent);
 
     let mut attempts_87 = Vec::new();
     let err = submit_pipelined(&ep, |cont| -> Result<(), (u32, i32)> {
@@ -578,10 +777,48 @@ fn winusb_overlapped_cancel_preserves_econnreset_and_error_87_does_not_retry() {
     let (_, stale_ticket) = submit_pipelined(&ep, |_| Ok(())).unwrap();
     ep.lock().unwrap().reset();
     let (_, new_ticket) = submit_pipelined(&ep, |_| Ok(())).unwrap();
-    ep.lock().unwrap().finish(stale_ticket, false);
+    ep.lock().unwrap().finish(stale_ticket, &failed);
     assert!(ep.lock().unwrap().is_streaming(), "stale completion must not reset active epoch");
-    ep.lock().unwrap().finish(new_ticket, false);
+    ep.lock().unwrap().finish(new_ticket, &failed);
     assert!(!ep.lock().unwrap().is_streaming());
+}
+
+/// A camera whose stream dies: from then on WinUSB completes every transfer that continues it,
+/// with nothing but failed packets, and only a new stream brings pictures again.
+#[test]
+fn winusb_starts_a_new_stream_after_one_that_died() {
+    use std::sync::Mutex;
+    use nightjar_core::usb::IsoPacket;
+    use super::winusb::iso_coord::{submit_pipelined, IsoEndpointState};
+    use super::winusb::{pack_winusb_iso_in, UsbdIsoPacketDescriptor};
+
+    const NOT_ACCESSED: u32 = 0xC002_0000;
+    let asked = [0u32, 4].map(|offset| IsoPacket { offset, length: 4, actual_length: 0, status: 0 });
+    let ep = Mutex::new(IsoEndpointState::default());
+    let alive = std::cell::Cell::new(false);
+    // One transfer: whether it continued the stream, and how many of its packets arrived. The
+    // camera loses the first `lost` packets by itself.
+    let transfer = |lost: usize| {
+        let (continued, ticket) = submit_pipelined(&ep, |continued| {
+            if !continued { alive.set(true); }
+            Ok(continued)
+        }).unwrap();
+        let packets = [0u32, 1].map(|at| {
+            let arrived = alive.get() && at as usize >= lost;
+            UsbdIsoPacketDescriptor { offset: at * 4, length: if arrived { 4 } else { 0 }, status: if arrived { 0 } else { NOT_ACCESSED } }
+        });
+        let reply = pack_winusb_iso_in(8, &asked, &packets, &[7; 8]);
+        assert_eq!(reply.status, 0, "WinUSB calls the transfer itself a success");
+        ep.lock().unwrap().finish(ticket, &reply);
+        (continued, reply.iso.iter().filter(|packet| packet.status == 0).count())
+    };
+    assert_eq!(transfer(0), (false, 2));
+    assert_eq!(transfer(1), (true, 1));
+    assert_eq!(transfer(0), (true, 2), "one bad packet does not break the stream off");
+    alive.set(false);
+    assert_eq!(transfer(0), (true, 0));
+    assert_eq!(transfer(0), (false, 2), "a new stream after the dead one");
+    assert_eq!(transfer(0), (true, 2));
 }
 
 #[test]
@@ -775,7 +1012,7 @@ fn the_automatic_attach_never_takes_a_device_to_the_kernel_server_behind_the_pas
     let quiet = Mutex::new(Vec::new());
     let no_prompt = || -> Result<&str, String> { panic!("the automatic attach started the password prompt") };
     let opened = hushed_on_password_failure(&quiet, &webcam, || kernel_by_hand(true, no_prompt));
-    let press_attach = tr("Forwarding this device needs your password, so it isn’t attached automatically. Press Attach to forward it.");
+    let press_attach = tr("Linux asks for your password first. Choose “Use on PC”.");
     assert_eq!(opened, Err(press_attach.to_owned()));
     assert_eq!(*quiet.lock().unwrap(), vec![auto_key(0x046d, 0x085e)]);
     // Unplugged and plugged in again, past the cooldown: still left to the user.
@@ -880,7 +1117,7 @@ fn macos_takes_a_refused_device_as_root_and_asks_by_itself_once() {
 /// also after the automatic attach's own prompt was cancelled and the user attached the device
 /// by hand, or ticked Automatic for one that was attached already.
 #[test]
-fn macos_counts_an_attached_device_as_tried_for_this_plug_in() {
+fn manual_attach_counts_as_tried_for_this_plug_in() {
     use super::auto::{attached_have_been_tried, auto_due};
     use std::time::{Duration, Instant};
 
@@ -936,11 +1173,6 @@ fn windows_usbipd_shared_devices_offer_automatic_and_route_without_prompting() {
     let ready_puck = puck_with(UsbipdOffer::Ready);
     let unlisted_puck = puck_with(UsbipdOffer::None);
 
-    // UI Automatic visibility: shared usbipd-win devices offer it; unshared only when already on usb_auto.
-    assert!(shared_puck.can_auto(false));
-    assert!(!ready_puck.can_auto(false));
-    assert!(ready_puck.can_auto(true), "an existing usb_auto entry stays untickable");
-    assert!(!unlisted_puck.can_auto(false));
     assert!(shared_puck.usbipd.available() && ready_puck.usbipd.available() && !unlisted_puck.usbipd.available());
     assert!(blocked_message(&shared_puck).is_some_and(|m| m.contains("usbipd-win")));
 
@@ -970,7 +1202,7 @@ fn windows_usbipd_shared_devices_offer_automatic_and_route_without_prompting() {
     // Unshared usbipd-win device is hushed cleanly when refused unattended.
     let quiet = Mutex::new(Vec::new());
     let err = hushed_on_password_failure::<()>(&quiet, &ready_puck, || Err(usbipd_unattended_refusal())).unwrap_err();
-    assert!(err.contains("usbipd bind"), "{err}");
+    assert!(err.contains("administrator rights"), "{err}");
     assert_eq!(*quiet.lock().unwrap(), vec![auto_key(0x28de, 0x1304)]);
     assert!(auto_due(std::slice::from_ref(&ready_puck), &auto, &[], &quiet.lock().unwrap(), |_| false, &mut HashMap::new(), t0).is_empty());
 }

@@ -55,7 +55,7 @@ impl Registry {
             .collect();
         let id = modes::choose_id(&live, preferred_id, exact)?;
         if let Some((_, prev)) = self.mode_history.iter().find(|(i, _)| *i == id) {
-            modes::union_history(&mut modes, prev, requested_mhz);
+            modes::add_history(&mut modes, prev, &[requested_mhz]);
         }
         let monitor = Arc::new(Monitor::pending(
             owner,

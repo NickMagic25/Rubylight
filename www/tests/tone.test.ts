@@ -15,9 +15,10 @@ import * as play from '../src/components/play/text.ts'
 import * as words from '../src/components/works/words.ts'
 import * as features from '../src/data/features.ts'
 import * as rooms from '../src/data/rooms.ts'
+import * as scenes from '../src/data/scenes.ts'
 import * as works from '../src/data/works.ts'
 
-const pages = { home, later, pc, download, nightjar, platforms, list, features, rooms, room, play, works, words }
+const pages = { home, later, pc, download, nightjar, platforms, list, features, rooms, room, scenes, play, works, words }
 
 const doubt = {
   en: /\b(?:can’t|cannot|won’t|isn’t (?:possible|available|supported|in)|not (?:possible|available|supported|every|all)|unsupported|doesn’t (?:work|run|support|have)|unless|by default|(?<!when you )needs?|requires?|required|missing|lacks?|unfortunately|sadly|limitations?|limited to|at most|may not|might not|has to|have to|sorry|warning|careful|depends on|only (?:works?|runs?|on|with|in|if|when))\b/i,
@@ -35,6 +36,12 @@ const fine: [at: RegExp, why: string][] = [
   [/^works\.\w+\.\d+\.sources\./, 'what a guide calls its chapter'],
 ]
 
+/** What we measured on a device of ours says little about anybody else's. */
+const ours = {
+  en: /\bour (?:own )?(?:handheld|phone|tablet|laptop|TV|PC|computer|device|screen|graphics card|test|measurement)s?\b/i,
+  de: /(?<!\p{L})unser\p{L}* (?:eigenen? )?(?:Handheld|Handy|Tablet|Laptop|Fernseher|PC|Computer|Gerät|Bildschirm|Grafikkarte|Test|Messung)\p{L}*/iu,
+}
+
 /** Every sentence of a module with the place where it stands. */
 function* sentences(value: unknown, path: string[] = []): Generator<[place: string, lang: 'en' | 'de', text: string]> {
   if (typeof value === 'string') {
@@ -42,12 +49,19 @@ function* sentences(value: unknown, path: string[] = []): Generator<[place: stri
   } else if (value && typeof value === 'object') for (const [key, inner] of Object.entries(value)) yield* sentences(inner, [...path, key])
 }
 
-test('the product pages say what one gets, not what is in the way', () => {
-  const found = Object.entries(pages).flatMap(([name, module]) =>
+/** The sentences that have one of these words. */
+const having = (words: typeof doubt, fine: [at: RegExp, why: string][] = []) =>
+  Object.entries(pages).flatMap(([name, module]) =>
     [...sentences(module, [name])].flatMap(([place, lang, text]) => {
-      const word = text.match(doubt[lang])?.[0]
+      const word = text.match(words[lang])?.[0]
       return word && !fine.some(([at]) => at.test(`${place} ${text}`)) ? [`${place} [${word}] ${text}`] : []
     }),
   )
-  assert.deepEqual(found, [])
+
+test('the product pages say what one gets, not what is in the way', () => {
+  assert.deepEqual(having(doubt, fine), [])
+})
+
+test('no product page speaks of our own devices and tests', () => {
+  assert.deepEqual(having(ours), [])
 })

@@ -33,11 +33,9 @@ impl MicrophoneRoute {
             let connection = pw::connect()?;
             session_manager(&connection)?;
             let pending = read(directory, JOURNAL);
+            let now = connection.default(pw::Default::ConfiguredSource);
             let journal = Journal {
-                configured: match &pending {
-                    Some(before) => before.configured.clone(),
-                    None => connection.default(pw::Default::ConfiguredSource),
-                },
+                configured: chosen_before(pending.as_ref(), now),
                 current: None,
                 applied: MICROPHONE.into(),
             };
@@ -63,7 +61,8 @@ impl Drop for MicrophoneRoute {
             let restored = restore(&self.directory, JOURNAL, true)
                 .and_then(|()| hooks::mark_microphone(false));
             if let Err(error) = restored {
-                tracing::warn!(error = %format!("{error:#}"), "the recording device was not restored");
+                tracing::warn!(error = %format!("{error:#}"), "the recording device was not restored; trying again when PipeWire is back");
+                restore_later();
             }
         }
     }

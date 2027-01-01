@@ -6,6 +6,7 @@ use super::*;
 pub(in crate::ui) fn preset_label(preset: Preset) -> &'static str {
     match preset {
         Preset::Native => en("Native (recommended)"),
+        Preset::DesktopText => en("Desktop text"),
         Preset::Enthusiast => en("Enthusiast"),
         Preset::SmoothTv => en("Smooth TV"),
         Preset::WifiAway => en("Wi-Fi / Away"),
@@ -26,10 +27,51 @@ pub(in crate::ui) fn preset_value(preset: Preset) -> String {
 pub(in crate::ui) fn preset_key(preset: Preset) -> &'static str {
     match preset {
         Preset::Native => "preset-native",
+        Preset::DesktopText => "preset-desktop-text",
         Preset::Enthusiast => "preset-enthusiast",
         Preset::SmoothTv => "preset-smooth-tv",
         Preset::WifiAway => "preset-wifi-away",
         Preset::BatterySaver => "preset-battery-saver",
+    }
+}
+
+/// A preset's card: one every device has, or one of the Apple TV's ([`presets::TvPreset`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::ui) enum PresetCard {
+    Shared(Preset),
+    Tv(TvPreset),
+}
+
+impl PresetCard {
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::Shared(preset) => preset_label(preset),
+            Self::Tv(TvPreset::FullHd) => en("1080p at 120 fps"),
+            Self::Tv(TvPreset::QuadHd) => en("1440p at 120 fps"),
+        }
+    }
+
+    /// As the row's one-line value says it.
+    pub(super) fn value(self) -> String {
+        match self {
+            Self::Shared(preset) => preset_value(preset),
+            Self::Tv(_) => tr(self.label()).to_owned(),
+        }
+    }
+
+    pub(super) fn key(self) -> &'static str {
+        match self {
+            Self::Shared(preset) => preset_key(preset),
+            Self::Tv(TvPreset::FullHd) => "preset-1080p-120",
+            Self::Tv(TvPreset::QuadHd) => "preset-1440p-120",
+        }
+    }
+
+    pub(super) fn apply(self, s: &mut Settings, screen_hz: Option<f32>) {
+        match self {
+            Self::Shared(preset) => apply_preset(s, preset, screen_hz),
+            Self::Tv(preset) => apply_tv_preset(s, preset),
+        }
     }
 }
 
@@ -47,16 +89,22 @@ fn preset_pacing(pacing: FramePacing) -> Option<presets::Pacing> {
 /// The settings a preset is compared with (`nightjar_policy::presets`). Bitrate, VRR and upscaling
 /// read as the preset's at their defaults: Automatic, VRR where the display has it, bilinear; the
 /// resolution as a Native step (100 % or Wi-Fi / Away's two thirds). The latency switches are the
-/// three the desktop has of Android's. The page doesn't know the display's rate, so Wi-Fi / Away's
-/// 60 fps is not capped by it here.
-pub(in crate::ui) fn preset_current(s: &Settings, vrr_offered: bool) -> presets::Current {
+/// three the desktop has of Android's. `screen_hz` is the rate the display reported, which caps
+/// Desktop text's 60 fps; the desktop's Wi-Fi / Away, known by its smaller scale, is always 60.
+pub(in crate::ui) fn preset_current(
+    s: &Settings,
+    vrr_offered: bool,
+    screen_hz: Option<f32>,
+) -> presets::Current {
     let defaults = Settings::default();
     let scale = crate::stream_types::normalize_native_scale(s.native_scale);
     presets::Current {
         resolution_scale: (s.width == 0 || s.height == 0)
             .then_some(scale)
             .filter(|scale| *scale == 100 || *scale == presets::WIFI_AWAY_SCALE),
-        screen_fps: None,
+        screen_fps: screen_hz
+            .filter(|_| scale == 100)
+            .map(presets::stream_frame_rate),
         fps_follows_screen: s.fps == 0,
         fps: s.fps,
         default_bitrate: s.bitrate_kbps == 0,
@@ -86,8 +134,11 @@ pub(super) const PRESET_KEYS: [&str; 10] = [
     "frame_pacing",
 ];
 
-/// Whether `section` holds a row a preset changes: only those show the presets.
+/// Whether the cards stand on this section's page: Quick settings, and wherever a row they change is.
 pub(in crate::ui) fn preset_section(section: &str) -> bool {
+    if section == essentials::QUICK_SETTINGS {
+        return true;
+    }
     SETTINGS_SECTIONS
         .iter()
         .position(|&name| name == section)
@@ -110,11 +161,14 @@ pub(in crate::ui) fn controller_source(
 }
 
 /// What a preset sets, Android's `StreamPreset.apply` on the desktop's settings. The codec, HDR
-/// and 4:4:4 choices stay as they are.
-pub(in crate::ui) fn apply_preset(s: &mut Settings, preset: Preset) {
+/// and 4:4:4 choices stay as they are. `screen_hz` is as in [`preset_current`].
+pub(in crate::ui) fn apply_preset(s: &mut Settings, preset: Preset, screen_hz: Option<f32>) {
     let defaults = Settings::default();
     (s.width, s.height, s.native_scale) = (0, 0, preset.resolution_scale());
-    s.fps = preset.fps(None).unwrap_or(0);
+    let screen_fps = screen_hz
+        .filter(|_| preset == Preset::DesktopText)
+        .map(presets::stream_frame_rate);
+    s.fps = preset.fps(screen_fps).unwrap_or(0);
     s.bitrate_kbps = 0;
     s.vrr = preset.vrr();
     if preset.vrr() {
@@ -123,24 +177,77 @@ pub(in crate::ui) fn apply_preset(s: &mut Settings, preset: Preset) {
     s.vsync = !preset.ultra_low_latency();
     s.fractional_vsync = !preset.ultra_low_latency();
     s.upscaling = defaults.upscaling;
-    s.frame_pacing = match preset.pacing() {
+    s.frame_pacing = frame_pacing(preset.pacing());
+}
+
+fn frame_pacing(pacing: presets::Pacing) -> FramePacing {
+    match pacing {
         presets::Pacing::Latency => FramePacing::Latency,
         presets::Pacing::CapFps => FramePacing::CapFps,
         presets::Pacing::Balanced => FramePacing::Balanced,
         presets::Pacing::Smoothness => FramePacing::Smoothness,
-    };
+    }
+}
+
+/// The keys [`apply_tv_preset`] sets.
+pub(super) const TV_PRESET_KEYS: [&str; 14] = [
+    "width",
+    "height",
+    "native_scale",
+    "fps",
+    "bitrate_kbps",
+    "codec",
+    "hdr",
+    "sdr_10bit",
+    "prefer_yuv444",
+    "vsync",
+    "upscaling",
+    "frame_pacing",
+    "frame_generation",
+    "frame_warp",
+];
+
+/// What one of the Apple TV's presets sets ([`presets::TvPreset`]). Not VRR, which it has no row for.
+pub(in crate::ui) fn apply_tv_preset(s: &mut Settings, preset: TvPreset) {
+    let defaults = Settings::default();
+    (s.width, s.height) = preset.size();
+    (s.native_scale, s.fps, s.bitrate_kbps) = (100, preset.fps(), 0);
+    s.codec = crate::config::CodecPreference::Hevc;
+    (s.hdr, s.sdr_10bit, s.prefer_yuv444) = (false, false, false);
+    s.vsync = true;
+    s.upscaling = defaults.upscaling;
+    s.frame_pacing = frame_pacing(preset.pacing());
+    s.frame_generation = crate::config::FrameGeneration::Off;
+    s.frame_warp = false;
 }
 
 /// Every setting the page shows back at its default, but the language: Android's Reset all
 /// settings keeps it too. Settings with no row (beam racing, early decode) stay as they are.
-pub(in crate::ui) fn reset_to_defaults(settings: &Settings) -> Settings {
+pub(in crate::ui) fn reset_to_defaults(settings: &Settings, webos: bool) -> Settings {
     let mut defaults = Overrides::default();
     for keys in SECTION_KEYS.iter().flat_map(|keys| keys.iter()) {
         if keys[0] != "language" {
-            defaults.capture(&Settings::default(), keys);
+            defaults.capture(super::default_settings(webos), keys);
         }
     }
     defaults.apply(settings)
+}
+
+/// Whether a search is about USB devices, by the words of the setting this device leaves out.
+pub(super) fn looks_for_usb_devices(query: &settings_search::Query) -> bool {
+    let words = settings_search::desktop_words("usb_ask", Some("checkbox_usb_ask"));
+    let gear = tr("wheel, pedals, flight stick, drawing tablet");
+    settings_search::rank(query, tr("USB devices"), &[gear], words).is_some()
+}
+
+/// Where a wheel or stick works, on a device whose system lends none.
+pub(super) fn usb_devices_elsewhere(ui: &mut Ui) {
+    ui.add_space(crate::theme::plugin_metrics::gap(space::M));
+    ui.label(
+        RichText::new(tr("Controllers work through the stream. For a wheel or stick, use Nightjar on a computer, Android or Android TV."))
+            .font(regular(text::BODY))
+            .color(ON_SURFACE_VARIANT),
+    );
 }
 
 /// What the empty search page offers.
@@ -155,20 +262,20 @@ pub(super) enum NoResults {
 /// The search found nothing: say so, and offer the pages that answer most questions and the way
 /// back. The one clicked.
 pub(super) fn no_results(ui: &mut Ui, query: &str) -> Option<NoResults> {
-    ui.add_space(space::XXL);
+    ui.add_space(crate::theme::plugin_metrics::gap(space::XXL));
     ui.vertical_centered(|ui| {
         ui.label(
             RichText::new(trf("No settings match “{}”", &[&query]))
                 .font(semibold(text::CARD_TITLE))
                 .color(ON_SURFACE),
         );
-        ui.add_space(space::XS);
+        ui.add_space(crate::theme::plugin_metrics::gap(space::XS));
         ui.label(
             RichText::new(tr("Try another word, or pick a section."))
                 .font(regular(text::LABEL))
                 .color(ON_SURFACE_VARIANT),
         );
-        ui.add_space(space::L);
+        ui.add_space(crate::theme::plugin_metrics::gap(space::L));
         let mut chosen = None;
         for (page, name) in [
             (NoResults::ConnectionTest, en("Connection test")),
@@ -179,7 +286,7 @@ pub(super) fn no_results(ui: &mut Ui, query: &str) -> Option<NoResults> {
             if quiet_button(ui, name).clicked() {
                 chosen = Some(page);
             }
-            ui.add_space(space::S);
+            ui.add_space(crate::theme::plugin_metrics::gap(space::S));
         }
         chosen
     })
@@ -189,7 +296,7 @@ pub(super) fn no_results(ui: &mut Ui, query: &str) -> Option<NoResults> {
 /// What "Customized only" says with nothing to list. A PC's, game's or profile's page says above
 /// that it uses the main settings.
 pub(super) fn nothing_customized(ui: &mut Ui, layered: bool) {
-    ui.add_space(space::XXL);
+    ui.add_space(crate::theme::plugin_metrics::gap(space::XXL));
     ui.vertical_centered(|ui| {
         if !layered {
             ui.label(
@@ -197,7 +304,7 @@ pub(super) fn nothing_customized(ui: &mut Ui, layered: bool) {
                     .font(semibold(text::CARD_TITLE))
                     .color(ON_SURFACE),
             );
-            ui.add_space(space::XS);
+            ui.add_space(crate::theme::plugin_metrics::gap(space::XS));
         }
         ui.label(
             RichText::new(if layered {
@@ -327,6 +434,72 @@ pub fn overlay_size_list(
             }
         })
         .response
+}
+
+/// Android's names for the values a one-line overlay can show (`hud_metric_*`).
+fn metric_name(metric: u32) -> &'static str {
+    use nightjar_policy::overlay::{
+        METRIC_BITRATE, METRIC_DECODE, METRIC_HOST_HW, METRIC_RTT_LOSS,
+    };
+    match metric {
+        METRIC_DECODE => tr("Decode time (ms)"),
+        METRIC_BITRATE => tr("Bitrate"),
+        METRIC_RTT_LOSS => tr("RTT & frame loss"),
+        METRIC_HOST_HW => tr("Host CPU & GPU"),
+        // The same in every language.
+        _ => "fps",
+    }
+}
+
+/// The values Compact shows as the settings and the Control Center name them.
+pub(in crate::ui) fn overlay_metrics_name(saved: u32) -> String {
+    let shown = nightjar_policy::overlay::shown_metrics(saved);
+    let names: Vec<&str> = nightjar_policy::overlay::METRICS
+        .into_iter()
+        .filter(|metric| shown & metric != 0)
+        .map(metric_name)
+        .collect();
+    names.join(", ")
+}
+
+/// The `list` of the values Compact shows. It stays open, as more than one may be chosen; the last one
+/// cannot be turned off. The button is `width` wide, or as wide as the settings' row has room for: all
+/// names together may be longer, so they end in "…" there and stand in full over the button.
+pub fn overlay_metrics_list(
+    ui: &mut Ui,
+    salt: &str,
+    width: Option<f32>,
+    saved: &mut u32,
+) -> Response {
+    let shown = nightjar_policy::overlay::shown_metrics(*saved);
+    let names = overlay_metrics_name(shown);
+    // Beside the words, else under them.
+    let beside = ui.layout().prefer_right_to_left();
+    let most = width.unwrap_or(if beside { 300.0 } else { f32::INFINITY });
+    let mut list = Combo::from_id_salt(salt).truncate();
+    if let Some(width) = width {
+        list = list.width(width);
+    }
+    // The list has the width to itself, not what stands beside it.
+    let button = ui.scope(|ui| {
+        ui.set_max_width(ui.available_width().min(most));
+        list.selected_text(&names)
+            .show_many_ui(ui, |ui| {
+                for metric in nightjar_policy::overlay::METRICS {
+                    let on = shown & metric != 0;
+                    let entry = crate::ui::widgets::many_option(ui, on, metric_name(metric));
+                    if entry.clicked() && shown != metric {
+                        *saved = shown ^ metric;
+                    }
+                }
+            })
+            .response
+    });
+    // Not `on_hover_text`, which would also give the list the values for its name.
+    button.inner.on_hover_ui(|ui| {
+        ui.set_max_width(ui.spacing().tooltip_width);
+        ui.label(names);
+    })
 }
 
 /// An image enhancement's choice: the PC's app setting, on or off.

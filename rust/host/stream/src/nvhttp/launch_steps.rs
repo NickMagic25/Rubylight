@@ -44,6 +44,16 @@ pub fn validate_launch_request(
                     Some("No application is running".into()),
                 ));
             };
+            if !same_device(&game.owner, &client.uuid)
+                && h.device_guests
+                    .quit_restricted_in(&game.generation, &client.uuid)
+            {
+                return ControlFlow::Break(xml(
+                    403,
+                    &[("gamesession", "0".into())],
+                    Some(QUIT_REFUSED.into()),
+                ));
+            }
             #[cfg(target_os = "linux")]
             if butterpollo_win_io::process::gamescope::reserved()
                 && !same_device(&game.owner, &client.uuid)
@@ -54,11 +64,12 @@ pub fn validate_launch_request(
                     Some(QUIT_REFUSED.into()),
                 ));
             }
-            let guard = !h
+            let guard = h
                 .config
                 .read()
                 .unwrap()
-                .boolean("remote_monitor_terminate_on_first_request", false)
+                .remote_takeover_confirm()
+                .confirms_quit()
                 && !same_device(&game.owner, &client.uuid);
             let mut confirmations = h.confirmations.lock().unwrap();
             if guard
@@ -149,14 +160,51 @@ pub(crate) fn still_closing(h: &Shared) -> anyhow::Error {
 pub const CARD_HUNG: &str = "The PC's graphics driver isn't responding. Wait until the PC shows its picture again, then start the stream. If the picture doesn't return, restart the PC.";
 /// Refuses a launch that would put new work on a graphics card that answers nothing, before it
 /// ends or prepares anything. The open query of a stream that was on it says so; its answer, or one
-/// on a new device, lets the next launch through. On a PC with several cards any of them refuses:
-/// a launch learns which one it streams on only with its display, further down.
+/// on a new device, lets the next launch through. Linux already knows the card
+/// from the settings. Other hosts learn it later, with the display.
 pub(super) fn card_answers(h: &Shared, role: Role) -> Result<()> {
+    check_card(h, role, || {
+        #[cfg(target_os = "linux")]
+        {
+            let config = h.config.read().unwrap();
+            butterpollo_win_graphics::capture::stream_gpu(
+                config.get("output_name", ""),
+                config.get("adapter_name", ""),
+                config.get("adapter_pnp_id", ""),
+            )
+            .ok()
+            .map(|(_, gpu)| gpu)
+        }
+        #[cfg(not(target_os = "linux"))]
+        None
+    })?;
     #[cfg(target_os = "linux")]
-    if role != Role::InputOnly && crate::win_bridge::encoder_stopped(&h.config.read().unwrap()) {
-        return Err(LaunchFailure(503, crate::win_bridge::GPU_STOPPED).into());
+    if role != Role::InputOnly {
+        h.resume_packed_probe();
     }
-    if role == Role::InputOnly || !h.cards.answers_nothing() {
+    Ok(())
+}
+
+fn check_card(h: &Shared, role: Role, selected: impl FnOnce() -> Option<(u32, i32)>) -> Result<()> {
+    if role == Role::InputOnly {
+        return Ok(());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let config = h.config.read().unwrap();
+        if let Some(reason) = crate::win_bridge::encoder_stop_reason(&config) {
+            return Err(LaunchFailure(503, reason).into());
+        }
+        if config.get("encoder", "auto") == "software" {
+            return Ok(());
+        }
+    }
+    // Avoid enumerating adapters on the common path.
+    if !h.cards.hung() {
+        return Ok(());
+    }
+    let gpu = selected();
+    if (cfg!(target_os = "linux") && gpu.is_none()) || !h.cards.answers_nothing_on(gpu) {
         return Ok(());
     }
     *h.retry_until.lock().unwrap() = Some(Instant::now() + RETRY_WITHIN);
@@ -170,6 +218,22 @@ pub(super) fn plays_game(h: &Shared, device: &str) -> bool {
         .as_ref()
         .is_some_and(|game| device_uuid(&game.owner) == device_uuid(device))
 }
+/// Admission and launch must pick the same entry, including an old list's
+/// alias or a shortcut carrying both a number and a UUID.
+fn launch_entry<'a>(apps: &'a [App], id: u32, uuid: Option<&String>) -> Option<&'a App> {
+    apps.iter().find(|app| {
+        (id != 0 && (app.id() == id || app.aliases.contains(&id)))
+            || uuid.is_some_and(|uuid| {
+                !uuid.is_empty()
+                    && app.extra.get("uuid").and_then(serde_json::Value::as_str) == Some(uuid)
+            })
+    })
+}
+
+pub(super) fn launch_target(h: &Shared, args: &Args, requested: u32) -> u32 {
+    launch_entry(&h.apps.read().unwrap(), requested, args.get("appuuid")).map_or(requested, App::id)
+}
+
 pub fn resolve_launch_app(
     h: &Shared,
     args: &Args,
@@ -223,6 +287,16 @@ pub fn resolve_launch_app(
             "Remote Input is off on this PC. Turn on Remote Input app entry in the Rubylight console, under Settings."
         );
     }
+    // A stale Monitor tile for its owner is normalized to a resume before this check.
+    // A fresh launch by query alone must still respect the PC switch.
+    if role == Role::RemoteMonitor
+        && (!resume || owner != remote::Owner::Monitor)
+        && !h.config.read().unwrap().enable_remote_monitor()
+    {
+        bail!(
+            "Remote Monitor is off on this PC. Turn on Remote Monitor app entry in the Rubylight console, under Settings."
+        );
+    }
     if mic_only {
         // Whatever it names, it starts no app. It is a launch, never a resume
         // or a tile, so a device that may only view streams cannot start one.
@@ -259,21 +333,9 @@ pub fn resolve_launch_app(
     } else {
         requested
     };
-    let app = h
-        .apps
-        .read()
-        .unwrap()
-        .iter()
-        .find(|a| {
-            a.id() == app_id
-                || a.aliases.contains(&app_id)
-                // A resume is of the running game, whatever the client still calls it.
-                || (!resume
-                    && args.get("appuuid").is_some_and(|id| {
-                        a.extra.get("uuid").and_then(serde_json::Value::as_str) == Some(id)
-                    }))
-        })
-        .cloned();
+    // A resume is of the running game, whatever the client still calls it.
+    let uuid = if resume { None } else { args.get("appuuid") };
+    let app = launch_entry(&h.apps.read().unwrap(), app_id, uuid).cloned();
     // A Resume or Running Game tile names only a way to reach the game, and a device's own game
     // is its own whatever it calls it. Anyone else who names another game asked before it changed.
     if resume
@@ -386,6 +448,7 @@ pub fn build_launch(
             .and_then(|mode| mode.rsplit('x').next())
             .and_then(|rate| parse_launch_mode_rate(rate).ok())
             .map_or(0, |rate| rate.0),
+        curtain: Default::default(),
         audio_preparation: Default::default(),
         // A guest's id, PC-owned guest room options and whom a device came back for are the host's
         // to set, never the client's.
@@ -394,7 +457,8 @@ pub fn build_launch(
             .filter(|(k, _)| {
                 !matches!(
                     k.as_str(),
-                    butterpollo_session::multiclient::LAUNCH_OPTION
+                    "rlAutoRateTicket"
+                        | butterpollo_session::multiclient::LAUNCH_OPTION
                         | butterpollo_session::session::GUEST_ROOM_OPTION
                         | butterpollo_session::session::GUEST_ROOM_OUTPUT_OPTION
                         | butterpollo_session::session::RETURNED_FOR_OPTION
@@ -456,32 +520,69 @@ pub(super) fn pause_before_launch<'a>(
         .ok_or(LaunchFailure(409, REFUSED))?;
     Ok(Some(switch))
 }
-pub(super) fn replace_launch_app(
+/// Whether another device than `client`'s shows the running app, or is still connecting to it: its
+/// stream ends when the app is replaced.
+pub(super) fn streams_elsewhere(h: &Shared, client: &Client) -> bool {
+    let elsewhere = |launch: &Launch| {
+        launch.role == Role::Stream
+            && !launch.runs_apart()
+            && !same_device(&launch.client.uuid, &client.uuid)
+    };
+    let sessions = h.sessions.lock().unwrap();
+    sessions.pending.values().any(|p| p.live() && elsewhere(p))
+        || sessions
+            .active
+            .values()
+            .any(|s| !s.stopping() && elsewhere(&s.launch))
+}
+/// Whether `launch` closes `running` to start another app.
+fn replaces(launch: &Launch, resume: bool, running: &crate::process::RunningApp) -> bool {
+    launch.role == Role::Stream && !resume && !launch.is_guest_room() && running.id != launch.app_id
+}
+/// Refuses a launch that would close what runs, until its player agrees. Before the launch ends
+/// any stream: a device that is asked for keeps its own, and one whose stream has ended would no
+/// longer be asked for.
+pub(super) fn ask_before_replacing(
     h: &Shared,
     launch: &Launch,
     resume: bool,
     owner: remote::Owner,
 ) -> Result<()> {
-    if launch.is_guest_room() {
-        return Ok(());
-    }
-    let mut current = h.current_app.lock().unwrap();
-    if launch.role == Role::Stream
-        && !resume
-        && current.as_ref().is_some_and(|a| a.id != launch.app_id)
+    // Asked before the running app is locked, which a claim reads too.
+    let claimed = h.claimed_by_other(&launch.client.uuid);
+    let current = h.current_app.lock().unwrap();
+    if let Some(running) = current.as_ref()
+        && replaces(launch, resume, running)
     {
         if owner != remote::Owner::None {
             return Err(LaunchFailure(409, "Remote Input or Remote Monitor is running. Open Terminate first, then start this app.").into());
         }
-        let generation = &current.as_ref().unwrap().generation;
-        if h.config
-            .read()
-            .unwrap()
-            .boolean("remote_monitor_confirm_app_replacement", true)
-            && !replacement_confirmed(h, launch, generation)
+        // The desktop loses nothing when another app replaces it, so only a device that shows it
+        // is worth asking for.
+        let asks = !running.is_only_desktop() || claimed || streams_elsewhere(h, &launch.client);
+        if asks
+            && h.config
+                .read()
+                .unwrap()
+                .remote_takeover_confirm()
+                .confirms_replacement()
+            && !replacement_confirmed(h, launch, &running.generation)
         {
             return Err(LaunchFailure(410, "An app is already running. Launch this app again within 60 seconds to confirm that you want to close it.").into());
         }
+    }
+    Ok(())
+}
+/// Closes the running app for a launch of another one that [`ask_before_replacing`] let through.
+pub(super) fn replace_launch_app(h: &Shared, launch: &Launch, resume: bool) -> Result<()> {
+    if launch.is_guest_room() {
+        return Ok(());
+    }
+    let mut current = h.current_app.lock().unwrap();
+    if current
+        .as_ref()
+        .is_some_and(|running| replaces(launch, resume, running))
+    {
         h.confirmations
             .lock()
             .unwrap()
@@ -674,10 +775,13 @@ pub(super) fn prepare_launch_display(
     h: &Shared,
     args: &Args,
     launch: &Launch,
+    defaults: &std::sync::OnceLock<Option<butterpollo_win_io::audio_route::PreDisplayDefaults>>,
+    stopped: &crate::display_session::Stop,
+    turn_over: &mut dyn FnMut(),
 ) -> Result<crate::display_session::StreamPreparation> {
     // First: a watched display still reads as live to what follows, and a kept
     // display's resume or a co-op player's window prepares no stream of its own.
-    let _wake_watch = crate::display_session::hold_off_wake_watch();
+    let wake_watch = crate::display_session::hold_off_wake_watch();
     if crate::stream::launch_hdr_calibration(launch).is_none()
         && let Some(selection) = launch
             .client
@@ -724,13 +828,32 @@ pub(super) fn prepare_launch_display(
     crate::stream::cap_stream_resolution(&mut stream, &config, &launch.warnings);
     stream.validate()?;
     if crate::gamescope::held(launch) {
-        return crate::display_session::prepare_stream(h, launch, &stream, &config, &|| {
-            h.launch_stopped()
-        });
+        return crate::display_session::prepare_stream(h, launch, &stream, &config, stopped);
     }
-    // A co-op player streams its game window: no display is prepared.
+    // Save the original HDMI/DP endpoints before Windows can disconnect them (#217).
+    // A layout retry must keep the first snapshot, even after Windows picked another sink.
+    let before_display_change = || {
+        if cfg!(windows)
+            && config.boolean("stream_audio", true)
+            && config.get("audio_capture_mode", "system") == "system"
+        {
+            defaults.get_or_init(|| {
+                launch.timeline.step("audio snapshot", || {
+                    butterpollo_win_io::audio_route::snapshot_before_display(&h.directory)
+                })
+            });
+        }
+    };
+    // A co-op player streams its game window: no display is prepared. While it waits for that, a
+    // stream that ends gets the user's displays back at once, and the others have their turn.
     if launch.nucleus.is_some() {
-        return crate::nucleus::prepare(h, launch, &stream, &config, crate::nucleus::WINDOW_WAIT);
+        let mut wake_watch = Some(wake_watch);
+        // The request may have waited its turn behind another player's.
+        let left = crate::nucleus::START_WAIT.saturating_sub(launch.timeline.elapsed());
+        return crate::nucleus::prepare(h, launch, &stream, &config, left, stopped, &mut || {
+            drop(wake_watch.take());
+            turn_over();
+        });
     }
     if launch.role == Role::Stream {
         // Reuse only this client's own retained display; another
@@ -755,6 +878,9 @@ pub(super) fn prepare_launch_display(
         );
         match retained {
             Ok(lease) => {
+                if lease.resume_may_disconnect_audio(&config) {
+                    before_display_change();
+                }
                 lease.follow_resume_settings(app.as_ref(), launch, &stream, &config)?;
                 return lease.resume(&h.directory, &config, launch.warnings.clone());
             }
@@ -762,14 +888,23 @@ pub(super) fn prepare_launch_display(
             Err(released) => drop(released),
         }
     }
-    crate::display_session::prepare_stream(h, launch, &stream, &config, &|| h.launch_stopped())
+    crate::display_session::prepare_for_launch(
+        h,
+        launch,
+        &stream,
+        &config,
+        stopped,
+        &before_display_change,
+    )
 }
+#[cfg_attr(target_os = "linux", allow(clippy::too_many_arguments))]
 pub(super) fn prepare_launch_app(
     h: &Shared,
     args: &Args,
     app: Option<&App>,
     launch: &Launch,
     resume: bool,
+    #[cfg(target_os = "linux")] command_output: Option<&str>,
     pre_display_audio: Option<&butterpollo_win_io::audio_route::PreDisplayDefaults>,
     prepared_vhf_xbox: u32,
 ) -> Result<Option<crate::process::RunningApp>> {
@@ -777,14 +912,12 @@ pub(super) fn prepare_launch_app(
     if resume && launch.role == Role::Stream && h.current_app.lock().unwrap().is_none() {
         bail!(NOTHING_TO_RESUME);
     }
-    // A stream of a paused game runs it again before its capture starts.
-    if launch.role == Role::Stream {
-        crate::quick_suspend::resume_for(h, "a stream of the game starts");
-    }
     #[cfg(any(test, feature = "test-support"))]
     if let Some(fixture) = h.reconnect_fixture() {
         return fixture.prepare_app(h, app, launch);
     }
+    #[cfg(not(target_os = "linux"))]
+    let command_output: Option<&str> = None;
     let mut background = false;
     let mut steam_big_picture = false;
     let mut sdl_gamepad = false;
@@ -794,6 +927,21 @@ pub(super) fn prepare_launch_app(
         let config = timed("app configuration", || {
             crate::stream::effective_config(h, launch)
         })?;
+        if command_output.is_none() {
+            timed("privacy curtain", || {
+                h.privacy_curtain.before_app(h, launch, &config)
+            })?;
+        }
+        // A stream of a paused game runs it again before its capture starts.
+        if launch.role == Role::Stream {
+            #[cfg(windows)]
+            if h.quick_suspend.suspended()
+                && let Some(preparation) = launch.preparation.lock().unwrap().as_ref()
+            {
+                preparation.prepared().wait_for_limit();
+            }
+            crate::quick_suspend::resume_for(h, "a stream of the game starts");
+        }
         background = butterpollo_session::background::enabled(&config);
         steam_big_picture = config.steam_big_picture() && !crate::gamescope::held(launch);
         steam_account = config.get("steam_account", "").to_owned();
@@ -832,7 +980,7 @@ pub(super) fn prepare_launch_app(
                     Some(Box::new(std::sync::Arc::new(route)));
             }
         } else if config.boolean("stream_audio", true)
-            && config.get("audio_capture_mode", "system") == "system"
+            && crate::stream::routes_pc_sound(&config, launch)
             && !(launch.role == Role::RemoteMonitor
                 && config.boolean("remote_monitor_mute_audio", false))
         {
@@ -925,11 +1073,25 @@ pub(super) fn prepare_launch_app(
             }
             .into(),
         );
+        // Even a Desktop entry can have global preparation commands. Only
+        // a plain desktop has nothing to start under the cap.
+        #[cfg(windows)]
+        if (steam_big_picture
+            || app.is_some_and(|app| {
+                !app.name.eq_ignore_ascii_case("Desktop")
+                    || app.extra.contains_key("launcher-launch")
+                    || crate::process::runs_commands(h, app)
+            }))
+            && let Some(preparation) = launch.preparation.lock().unwrap().as_ref()
+        {
+            preparation.prepared().wait_for_limit();
+        }
         // The frame limiter's rate, which the stream's display set up, for the managed game
         // files' double limiter warning.
         // Without RTSS the graphics driver holds it, and games read its settings as they start.
         butterpollo_win_io::limiter::settle_driver(DRIVER_LIMIT_WAIT);
         process_args.remove(crate::game_files::FRAME_LIMIT_ARG);
+        #[cfg(not(target_os = "linux"))]
         if let Some(rate) = butterpollo_win_io::limiter::active_rate() {
             process_args.insert(
                 crate::game_files::FRAME_LIMIT_ARG.into(),
@@ -942,11 +1104,46 @@ pub(super) fn prepare_launch_app(
             crate::game_updates::note_at_start(h, app);
         }
         let running = timed("app start", || {
-            crate::process::launch(
-                h,
-                app.ok_or_else(|| anyhow::Error::new(LaunchFailure(404, APPLICATION_NOT_FOUND)))?,
-                &process_args,
-            )
+            let app =
+                app.ok_or_else(|| anyhow::Error::new(LaunchFailure(404, APPLICATION_NOT_FOUND)))?;
+            #[cfg(target_os = "linux")]
+            if let Some(output) = command_output {
+                let mut running = crate::process::launch_after_prep(h, app, &process_args, || {
+                    let config = crate::stream::effective_config(h, launch)?;
+                    let activate = matches!(
+                        config.get("dd_configuration_option", "verify_only"),
+                        "ensure_active" | "ensure_primary" | "ensure_only_display"
+                    );
+                    if !butterpollo_win_display::display::after_display_commands(
+                        output,
+                        activate,
+                        || h.launch_stopped(),
+                    )? {
+                        let message = "The desktop did not confirm the display layout after the preparation commands. Rubylight uses the displays it finds when the stream starts.";
+                        tracing::warn!(output, message);
+                        launch.warnings.set("display_layout", message);
+                    } else {
+                        let prepared = timed("display preparation", || {
+                            prepare_launch_display(
+                                h,
+                                args,
+                                launch,
+                                &Default::default(),
+                                &|| h.launch_stopped(),
+                                &mut || {},
+                            )
+                        })?;
+                        *launch.preparation.lock().unwrap() = Some(Box::new(prepared));
+                    }
+                    crate::session_return::allowed(h, launch)?;
+                    timed("privacy curtain", || {
+                        h.privacy_curtain.before_app(h, launch, &config)
+                    })
+                })?;
+                running.command_monitor = Some(output.to_owned());
+                return Ok(running);
+            }
+            crate::process::launch(h, app, &process_args)
         })?;
         if let Some(message) = h.steam_account.kept() {
             launch.warnings.set(
@@ -982,9 +1179,20 @@ pub(super) fn retain_launch_app(
     } else {
         crate::session_return::hold_game(h, launch);
     }
+    if launch.plain_stream()
+        && launch.guest().is_none()
+        && let Some(game) = &mut *h.current_app.lock().unwrap()
+        && game.id == launch.app_id
+    {
+        let device = device_uuid(&launch.client.uuid);
+        game.streamed_by.insert(device.to_owned());
+    }
     #[cfg(any(test, feature = "test-support"))]
     if let Some(fixture) = h.reconnect_fixture() {
         fixture.retain_resources();
+        if let Some(display) = fixture.monitor_of(launch) {
+            retain_display(h, launch, display);
+        }
         return;
     }
     if launch.role == Role::Stream {
@@ -1006,16 +1214,24 @@ pub(super) fn retain_launch_app(
             .as_ref()
             .map(|prepared| prepared.prepared().display.clone())
         {
-            lease.set_after_stream(crate::stream::after_stream_overrides(h, launch));
-            crate::display_session::record_game_display(h, launch, &lease);
-            let previous = h
-                .app_display
-                .lock()
-                .unwrap()
-                .insert(launch.client.uuid.clone(), (lease, None));
-            drop(previous);
+            retain_display(h, launch, lease);
         }
     }
+}
+/// The display of `launch` is the one its device streams now, and the running game's if it plays it.
+fn retain_display(
+    h: &Shared,
+    launch: &Launch,
+    lease: std::sync::Arc<crate::display_session::Ready>,
+) {
+    lease.set_after_stream(crate::stream::after_stream_overrides(h, launch));
+    crate::display_session::record_game_display(h, launch, &lease);
+    let previous = h
+        .app_display
+        .lock()
+        .unwrap()
+        .insert(launch.client.uuid.clone(), (lease, None));
+    drop(previous);
 }
 /// The setup fallback a successful launch reports to the client, if any; a control tile's
 /// launch (Resume, Running Game) reports none.
@@ -1032,8 +1248,11 @@ pub(super) fn launch_warning(
 pub struct Started {
     key: String,
     url: String,
+    pub(super) auto_rate: Option<String>,
     warning: Option<(String, String)>,
     target: Option<String>,
+    /// The stream shows the PC's desktop: there is no game to quit.
+    desktop: bool,
 }
 /// The session URL a launch reply names, on the address the client reached.
 pub(super) fn rtsp_url(scheme: &str, local: std::net::IpAddr, port: u16) -> String {
@@ -1066,11 +1285,17 @@ pub fn started(
     } else {
         None
     };
+    // For a guest too, who may not quit but still leaves a desktop rather than a game.
+    let desktop = launch.plain_stream()
+        && remote_game(h)
+            .is_some_and(|game| game.app.desktop && names_game(h, launch.app_id, Some(&game)));
     Started {
         key: reply.into(),
+        auto_rate: None,
         url,
         warning: launch_warning(launch, control),
         target,
+        desktop,
     }
 }
 pub fn launch_response(
@@ -1085,7 +1310,9 @@ pub fn launch_response(
             key,
             url,
             warning,
+            auto_rate,
             target,
+            desktop,
         }) => {
             let mut fields = vec![
                 (key.as_str(), "1".into()),
@@ -1093,8 +1320,14 @@ pub fn launch_response(
                 ("VirtualDisplayDriverReady", driver_ready.to_string()),
             ];
             // Additive: clients that do not know these tags ignore them.
+            if let Some(offer) = auto_rate {
+                fields.push(("autoRateCheck", offer));
+            }
             if let Some(game) = target {
                 fields.push(("GameQuitTarget", game));
+            }
+            if desktop {
+                fields.push((super::GAME_IS_DESKTOP, "1".into()));
             }
             if let Some((code, message)) = warning {
                 fields.push(("clientWarning", code));
@@ -1278,10 +1511,23 @@ mod launch_failure_text_tests {
 
 #[cfg(test)]
 mod hung_card_tests {
+    #[cfg(target_os = "linux")]
+    use super::check_card;
     use super::{CARD_HUNG, LaunchFailure, card_answers};
     use crate::state::test_support::Fixture;
     use butterpollo_session::session::Role;
     use std::time::Duration;
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_silent_card_does_not_block_a_launch_on_another_gpu() {
+        let f = Fixture::new();
+        let host = &f.host;
+        let _hung = host.cards.silent_card(Duration::from_secs(2));
+        assert!(check_card(host, Role::Stream, || Some((1, 0))).is_ok());
+        assert!(host.retry_until.lock().unwrap().is_none());
+        assert!(check_card(host, Role::Stream, || Some((0, 0))).is_err());
+    }
 
     #[test]
     fn a_hung_card_refuses_every_start_that_needs_it_and_no_other() {
@@ -1294,6 +1540,9 @@ mod hung_card_tests {
         assert!(host.retry_until.lock().unwrap().is_none());
         let hung = host.cards.silent_card(Duration::from_secs(2));
         for role in streams {
+            #[cfg(target_os = "linux")]
+            let refused = check_card(host, role, || Some((0, 0))).unwrap_err();
+            #[cfg(not(target_os = "linux"))]
             let refused = card_answers(host, role).unwrap_err();
             let LaunchFailure(status, words) = refused.downcast_ref().unwrap();
             assert_eq!((*status, *words), (503, CARD_HUNG));
@@ -1354,6 +1603,8 @@ mod launch_mode_rate_tests {
                 Some(&app),
                 &launch,
                 false,
+                #[cfg(target_os = "linux")]
+                None,
                 None,
                 attached,
             )
@@ -1405,6 +1656,7 @@ mod launch_mode_rate_tests {
         let mut running =
             crate::process::RunningApp::with_environment(&app, Default::default()).unwrap();
         running.owner = "owner".into();
+        running.mark_launching();
         *f.host.current_app.lock().unwrap() = Some(running);
 
         let windows = [Window {
@@ -1428,8 +1680,9 @@ mod launch_mode_rate_tests {
 
         let mut launch = f.launch(f.client(u32::MAX), Role::Stream);
         launch.app_id = app.id() + 1;
-        assert!(super::replace_launch_app(&f.host, &launch, false, Owner::None).is_err());
-        super::replace_launch_app(&f.host, &launch, false, Owner::None).unwrap();
+        assert!(super::ask_before_replacing(&f.host, &launch, false, Owner::None).is_err());
+        super::ask_before_replacing(&f.host, &launch, false, Owner::None).unwrap();
+        super::replace_launch_app(&f.host, &launch, false).unwrap();
 
         assert!(
             f.host.notes.launcher_notice("owner").is_none(),

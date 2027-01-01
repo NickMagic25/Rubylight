@@ -230,6 +230,31 @@ impl<T> Latest<T> {
         waiters.push(Arc::downgrade(&signal));
         Ok(signal)
     }
+    /// Reopens follow the applied encoder sizes, including rollbacks. Before the
+    /// first subscription the opening session supplies the initial request.
+    #[cfg(target_os = "macos")]
+    pub(super) fn native_request(
+        &self,
+        config: &butterpollo_config::config::Config,
+        initial: Option<butterpollo_win_graphics::capture::Yuv420>,
+    ) -> Option<butterpollo_win_graphics::capture::Yuv420> {
+        let subscribers = self.changed.lock().unwrap();
+        let mut requests = subscribers
+            .iter()
+            .filter_map(|consumer| consumer.upgrade()?.session.upgrade())
+            .map(|session| {
+                let mut negotiated = session.effective_config();
+                let mode = session.stream_mode();
+                negotiated.width = mode.width;
+                negotiated.height = mode.height;
+                butterpollo_win_graphics::encoder::native_capture(&negotiated, config)
+            });
+        let wanted = requests.next().unwrap_or(initial)?;
+        requests
+            .all(|other| other == Some(wanted))
+            .then_some(wanted)
+    }
+
     fn notify(&self) -> Result<()> {
         #[cfg(test)]
         self.notifications.fetch_add(1, Ordering::Relaxed);
@@ -271,7 +296,10 @@ impl<T> Latest<T> {
         let mut state = self.state.lock().unwrap();
         state.check()?;
         if state.recovery.lost(loss, now) {
-            warnings.set("gpu_recovery", format!("{loss}. Rebuilding capture and encoder; the picture may freeze for up to 30 seconds. If the adapter remains unavailable (Code 31), reboot Windows before reconnecting."));
+            warnings.set(
+                "gpu_recovery",
+                super::device_recovery::DeviceRecovery::warning(loss),
+            );
             // Vendor teardown can block inside a DLL. End the clients independently
             // of that worker; Windows cannot safely cancel an in-process driver call.
             let latest = Arc::downgrade(self);
@@ -314,12 +342,12 @@ impl<T> Latest<T> {
     pub(super) fn take_device_restart(&self) -> Result<bool> {
         let mut state = self.state.lock().unwrap();
         state.check()?;
-        Ok(std::mem::take(&mut state.recovery.restart))
+        Ok(state.recovery.take_restart())
     }
     /// The capture opened anew and has shown nothing yet, so a loss reported until now, such as
     /// the encoder's late one, was the old device's and asks for no other restart.
     pub(super) fn reopened(&self) {
-        self.state.lock().unwrap().recovery.restart = false;
+        self.state.lock().unwrap().recovery.reopened();
     }
     /// The GPU was lost, and no picture was encoded on the new device yet.
     pub(super) fn recovering(&self) -> bool {
@@ -330,13 +358,13 @@ impl<T> Latest<T> {
             return;
         }
         let mut state = self.state.lock().unwrap();
-        if state.error.is_none()
-            && state.recovery.check(Instant::now()).is_ok()
-            && state.recovery.recovered()
-        {
+        let woke = state.recovery.woke();
+        if state.error.is_none() && state.recovery.output_ready(Instant::now()) {
             self.recovering.store(false, Ordering::Release);
             warnings.clear("gpu_recovery");
-            warnings.event("gpu_reset", "The graphics device was reset; capture and encoding have resumed with a keyframe. Check the graphics driver if this repeats.", butterpollo_session::session::EVENT_PERIOD);
+            if !woke {
+                warnings.event("gpu_reset", "The graphics device was reset; capture and encoding have resumed with a keyframe. Check the graphics driver if this repeats.", butterpollo_session::session::EVENT_PERIOD);
+            }
             tracing::info!("GPU recovery completed; encoded output resumed");
         }
     }
@@ -427,10 +455,9 @@ impl<T> Latest<T> {
             |duration: std::time::Duration| duration.as_nanos().min(u128::from(u64::MAX)) as u64;
         let mut state = self.state.lock().unwrap();
         state.check()?;
-        if state.recovery.restart || !allowed(&state) {
+        if !allowed(&state) || !state.recovery.accept_capture() {
             return Ok(false);
         }
-        state.recovery.captured = true;
         let (captured_ns, delay_ns) = (
             nanos(captured.saturating_duration_since(self.origin)),
             nanos(now.saturating_duration_since(captured)),
@@ -634,7 +661,11 @@ impl<T> Latest<T> {
         state.check()?;
         if predicate(&state) && wake.prepare_wait()? {
             drop(state);
-            if precise {
+            #[cfg(windows)]
+            if precise && let Some(output) = extra {
+                return Ok(timer.until_claim(deadline, &[wake, output], || true)? == WaitEnd::Extra);
+            }
+            if precise && extra.is_none() {
                 timer.until_or_signal_precise(deadline, wake)?;
             } else {
                 return Ok(timer.until_or_signals(deadline, wake, extra)? == WaitEnd::Extra);
@@ -684,6 +715,20 @@ impl<T> Latest<T> {
                 .is_some_and(|current| Arc::ptr_eq(current, image))
         })
     }
+    /// Recheck the grid slot just before the timer's spin tail. Compare the
+    /// pinned allocation without holding a capture texture through the wait.
+    #[cfg(windows)]
+    pub(super) fn fresh_for_grid(&self, last: Option<&Weak<T>>) -> bool {
+        self.state
+            .lock()
+            .unwrap()
+            .image
+            .as_ref()
+            .is_some_and(|image| {
+                last.is_none_or(|old| !std::ptr::eq(old.as_ptr(), Arc::as_ptr(image)))
+            })
+    }
+
     /// Wait for a frame claim with a high-resolution timer, remaining
     /// interruptible by capture and recovery for the entire wait.
     pub(super) fn wait_if_current_precise(
@@ -692,8 +737,9 @@ impl<T> Latest<T> {
         wake: &Consumer,
         image: &Arc<T>,
         deadline: Instant,
+        extra: Option<&Signal>,
     ) -> Result<()> {
-        self.wait_if(timer, wake, deadline, true, None, |state| {
+        self.wait_if(timer, wake, deadline, true, extra, |state| {
             state
                 .image
                 .as_ref()
@@ -707,6 +753,23 @@ impl<T> Latest<T> {
 mod cursor_state_tests {
     use super::*;
     use std::time::Duration;
+
+    #[cfg(windows)]
+    #[test]
+    fn only_a_new_picture_earns_a_precise_grid_claim() -> Result<()> {
+        let latest = Latest::new();
+        assert!(!latest.fresh_for_grid(None));
+        let image = Arc::new(1u8);
+        let last = Arc::downgrade(&image);
+        latest.publish_captured(image, Instant::now())?;
+        assert!(latest.fresh_for_grid(None));
+        assert!(!latest.fresh_for_grid(Some(&last)));
+        latest.publish_captured(Arc::new(2), Instant::now())?;
+        assert!(latest.fresh_for_grid(Some(&last)));
+        latest.begin_recovery()?;
+        assert!(!latest.fresh_for_grid(Some(&last)));
+        Ok(())
+    }
 
     #[test]
     fn combined_check_and_release_needed_matches_separate_checks_and_keeps_errors_first()

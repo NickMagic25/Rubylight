@@ -19,7 +19,7 @@
 //!   QPC and signals the event; the host returns it after all GPU readers finish. Pixels
 //!   never leave the GPU.
 //!
-//! [`modes`] and [`edid`] hold the arithmetic the driver advertises to Windows. They live here
+//! [`modes`], [`own_sizes`] and [`edid`] hold the arithmetic the driver advertises to Windows. They live here
 //! because the driver only builds under the WDK, and this crate runs `cargo test` anywhere.
 #![no_std]
 
@@ -31,6 +31,7 @@ pub mod control;
 pub mod cursor;
 pub mod edid;
 pub mod modes;
+pub mod own_sizes;
 pub mod ring;
 
 // Exercise the driver's actual GPU-independent retry policy in ordinary workspace CI,
